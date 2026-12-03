@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react';
 import { shouldShowCustomWindowControls } from '../../services/api';
+import Tooltip from '@/components/common/Tooltip';
+import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 
-interface WindowControlsProps {
-  /** 控制按钮组高度，默认撑满父容器（如 Header 54px 或登录页 40px 拖拽条） */
-  height?: string;
-}
+// Windows / Linux 无边框窗口的系统按钮：撑满所在标题栏的高度，方形无圆角，键盘焦点用内描边
+const WIN_CTRL_BUTTON_CLASS =
+  'h-full w-11 rounded-none px-0 text-muted-foreground focus-visible:-outline-offset-2 hover:not-disabled:bg-muted hover:not-disabled:text-foreground active:not-disabled:bg-border';
 
-export default function WindowControls({ height = '100%' }: WindowControlsProps) {
+/** 自绘的窗口控制按钮组（最小化 / 最大化 / 关闭），高度跟随所在的拖拽条 */
+export default function WindowControls() {
   const visible = shouldShowCustomWindowControls();
   const [isMaximized, setIsMaximized] = useState(false);
 
@@ -59,73 +62,81 @@ export default function WindowControls({ height = '100%' }: WindowControlsProps)
 
   return (
     <div
-      className="bm-win-controls bm-titlebar-no-drag"
-      style={{ height }}
+      className="bm-titlebar-no-drag flex shrink-0 items-stretch self-stretch"
       role="group"
       aria-label="窗口控制"
     >
-      <button
-        type="button"
-        onClick={handleMinimize}
-        className="bm-win-ctrl-btn"
-        aria-label="最小化"
-        title="最小化"
-      >
-        <svg width="11" height="11" viewBox="0 0 11 11" aria-hidden="true">
-          <line x1="1" y1="5.5" x2="10" y2="5.5" stroke="currentColor" strokeWidth="1.2" />
-        </svg>
-      </button>
-
-      <button
-        type="button"
-        onClick={handleToggleMaximize}
-        className="bm-win-ctrl-btn"
-        aria-label={isMaximized ? '向下还原' : '最大化'}
-        title={isMaximized ? '向下还原' : '最大化'}
-      >
-        {isMaximized ? (
-          <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
-            <path
-              d="M3.2 3.2V1.5H9.5V7.8H7.8"
-              stroke="currentColor"
-              strokeWidth="1.15"
-              strokeLinejoin="miter"
-            />
-            <rect
-              x="1.5"
-              y="3.2"
-              width="6.3"
-              height="6.3"
-              stroke="currentColor"
-              strokeWidth="1.15"
-            />
+      <Tooltip content="最小化" placement="bottom" wrapperClassName="items-stretch">
+        <Button
+          variant="ghost"
+          type="button"
+          onClick={handleMinimize}
+          className={WIN_CTRL_BUTTON_CLASS}
+          aria-label="最小化"
+        >
+          <svg className="size-2.75" viewBox="0 0 11 11" aria-hidden="true">
+            <line x1="1" y1="5.5" x2="10" y2="5.5" stroke="currentColor" strokeWidth="1.2" />
           </svg>
-        ) : (
-          <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true">
-            <rect
-              x="1.5"
-              y="1.5"
-              width="8"
-              height="8"
-              stroke="currentColor"
-              strokeWidth="1.15"
-            />
-          </svg>
-        )}
-      </button>
+        </Button>
+      </Tooltip>
 
-      <button
-        type="button"
-        onClick={handleClose}
-        className="bm-win-ctrl-btn bm-win-ctrl-close"
-        aria-label="关闭"
-        title="关闭"
-      >
-        <svg width="11" height="11" viewBox="0 0 11 11" aria-hidden="true">
-          <line x1="1.8" y1="1.8" x2="9.2" y2="9.2" stroke="currentColor" strokeWidth="1.25" />
-          <line x1="9.2" y1="1.8" x2="1.8" y2="9.2" stroke="currentColor" strokeWidth="1.25" />
-        </svg>
-      </button>
+      <Tooltip content={isMaximized ? '向下还原' : '最大化'} placement="bottom" wrapperClassName="items-stretch">
+        <Button
+          variant="ghost"
+          type="button"
+          onClick={handleToggleMaximize}
+          className={WIN_CTRL_BUTTON_CLASS}
+          aria-label={isMaximized ? '向下还原' : '最大化'}
+        >
+          {isMaximized ? (
+            <svg className="size-2.75" viewBox="0 0 11 11" fill="none" aria-hidden="true">
+              <path
+                d="M3.2 3.2V1.5H9.5V7.8H7.8"
+                stroke="currentColor"
+                strokeWidth="1.15"
+                strokeLinejoin="miter"
+              />
+              <rect
+                x="1.5"
+                y="3.2"
+                width="6.3"
+                height="6.3"
+                stroke="currentColor"
+                strokeWidth="1.15"
+              />
+            </svg>
+          ) : (
+            <svg className="size-2.75" viewBox="0 0 11 11" fill="none" aria-hidden="true">
+              <rect
+                x="1.5"
+                y="1.5"
+                width="8"
+                height="8"
+                stroke="currentColor"
+                strokeWidth="1.15"
+              />
+            </svg>
+          )}
+        </Button>
+      </Tooltip>
+
+      <Tooltip content="关闭" placement="bottom" wrapperClassName="items-stretch">
+        <Button
+          variant="ghost"
+          type="button"
+          onClick={handleClose}
+          className={cn(
+            WIN_CTRL_BUTTON_CLASS,
+            'hover:not-disabled:bg-destructive hover:not-disabled:text-destructive-foreground active:not-disabled:bg-destructive-strong active:not-disabled:text-destructive-foreground',
+          )}
+          aria-label="关闭"
+        >
+          <svg className="size-2.75" viewBox="0 0 11 11" aria-hidden="true">
+            <line x1="1.8" y1="1.8" x2="9.2" y2="9.2" stroke="currentColor" strokeWidth="1.25" />
+            <line x1="9.2" y1="1.8" x2="1.8" y2="9.2" stroke="currentColor" strokeWidth="1.25" />
+          </svg>
+        </Button>
+      </Tooltip>
     </div>
   );
 }

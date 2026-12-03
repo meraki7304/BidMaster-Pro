@@ -14,12 +14,10 @@ import {
   Plus,
   Check,
   RefreshCw,
-  Loader2,
   Menu,
 } from 'lucide-react';
 import { canReadAllProjects, useAppStore, type ProjectScope } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
-import { useResponsive } from '../../hooks/useResponsive';
 import { getProjectDisplayStatus, getProjectWorkflowState } from '../../utils/workflow';
 import { hasPermission } from '../../utils/permissions';
 import {
@@ -34,6 +32,23 @@ import {
   type BackgroundTaskResponse,
 } from '../../services/api';
 import WindowControls from './WindowControls';
+import Tooltip from '@/components/common/Tooltip';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Spinner } from '@/components/ui/spinner';
+import { TabsCount } from '@/components/ui/tabs';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { cn } from '@/lib/utils';
 
 const TASK_TYPE_ROUTE_MAP: Record<string, string> = {
   tender_parse: '/interpret',
@@ -126,22 +141,36 @@ function pickPrimaryTask(tasks: BackgroundTaskResponse[]): BackgroundTaskRespons
   });
 }
 
-const pipelineMeta: Record<string, { label: string; step: number; color: string }> = {
-  '/interpret': { label: '招标解读', step: 1, color: '#2563eb' },
-  '/generate': { label: '投标生成', step: 2, color: '#059669' },
-  '/export': { label: '标书导出', step: 3, color: '#0f766e' },
+type StepTone = 'primary' | 'success' | 'teal';
+
+const pipelineMeta: Record<string, { label: string; step: number; tone: StepTone }> = {
+  '/interpret': { label: '招标解读', step: 1, tone: 'primary' },
+  '/generate': { label: '投标生成', step: 2, tone: 'success' },
+  '/export': { label: '标书导出', step: 3, tone: 'teal' },
 };
 
-const otherPageMeta: Record<string, { label: string; color: string }> = {
-  '/check': { label: '标书合规审查', color: '#d97706' },
-  '/format': { label: 'Word 排版', color: '#475569' },
-  '/knowledge': { label: '知识库', color: '#059669' },
-  '/news': { label: '资讯中心', color: '#2563eb' },
-  '/admin': { label: '管理中心', color: '#2563eb' },
-  '/settings': { label: '平台设置', color: '#475569' },
+/** 面包屑里的步骤序号：环节色约 10% 的浅底 + 环节色文字 */
+const STEP_BADGE_CLASS: Record<StepTone, string> = {
+  primary: 'bg-primary/10 text-primary',
+  success: 'bg-success/10 text-success-strong',
+  teal: 'bg-teal/10 text-teal',
 };
 
-export default function Header() {
+const otherPageMeta: Record<string, { label: string }> = {
+  '/check': { label: '标书合规审查' },
+  '/format': { label: 'Word 排版' },
+  '/knowledge': { label: '知识库' },
+  '/news': { label: '资讯中心' },
+  '/admin': { label: '管理中心' },
+  '/settings': { label: '平台设置' },
+};
+
+interface HeaderProps {
+  /** 用户从菜单主动退出登录时、清除登录态之前调用 */
+  onLogout?: () => void;
+}
+
+export default function Header({ onLogout }: HeaderProps) {
   const location = useLocation();
   const navigate = useNavigate();
   const {
@@ -162,7 +191,6 @@ export default function Header() {
   } = useAppStore();
   const canSwitchScope = canReadAllProjects(user, authRequired);
   const canCreateProject = hasPermission(user, 'project.create', authRequired);
-  const { isMobile } = useResponsive();
 
   const currentPath = location.pathname;
   const searchParams = new URLSearchParams(location.search);
@@ -184,7 +212,6 @@ export default function Header() {
 
   const isElectron = isElectronApp();
   const showWindowControls = shouldShowCustomWindowControls();
-  const headerRef = useRef<HTMLElement>(null);
   const lastRefreshContextKeyRef = useRef<string>('');
 
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
@@ -308,30 +335,8 @@ export default function Header() {
     refreshProjects,
   ]);
 
-  // 点击外部或按 Esc 自动收起弹出菜单
-  useEffect(() => {
-    const handlePointerDown = (e: MouseEvent) => {
-      if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
-        setShowProjectMenu(false);
-        setShowUserMenu(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setShowProjectMenu(false);
-        setShowUserMenu(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, []);
-
-  const handleToggleProjectMenu = () => {
-    const nextOpen = !showProjectMenu;
+  // 点击触发按钮切换；点外部、按 Esc 由弹出层自行关闭
+  const handleProjectMenuOpenChange = (nextOpen: boolean) => {
     setShowProjectMenu(nextOpen);
     setShowUserMenu(false);
     setCreateError('');
@@ -397,6 +402,7 @@ export default function Header() {
   };
 
   const handleLogout = () => {
+    onLogout?.();
     // 同时通知后端销毁 session（fire-and-forget，失败不阻塞本地登出）
     authApi.logout().catch(() => undefined);
     logout();
@@ -405,123 +411,65 @@ export default function Header() {
   };
 
   const needsProjectAttention = isProjectRequiredPage && !currentProjectId;
+  const userLabel = authRequired ? user?.name || '用户菜单' : user?.name || '本地单机';
 
   return (
     <header
-      ref={headerRef}
-      className={isElectron ? 'bm-titlebar-drag' : undefined}
-      style={{
-        height: 'var(--header-height)',
-        minHeight: 'var(--header-height)',
-        background: 'var(--color-surface)',
-        borderBottom: '1px solid var(--color-border)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        padding: isMobile ? '0 12px' : showWindowControls ? '0 0 0 24px' : '0 24px',
-        position: 'relative',
-        gap: isMobile ? '8px' : '16px',
-        flexShrink: 0,
-      }}
+      className={cn(
+        isElectron && 'bm-titlebar-drag',
+        'relative flex h-(--header-height) min-h-(--header-height) shrink-0 items-center justify-between gap-2 border-b bg-card px-3 md:gap-4 md:px-6',
+        showWindowControls && 'md:pr-0',
+      )}
     >
-      {/* Left: Mobile Hamburger + Clean Breadcrumb + Project Context Capsule */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: isMobile ? '8px' : '16px', minWidth: 0, flex: 1 }}>
-        {isMobile && (
-          <button
-            type="button"
-            onClick={() => {
-              setShowProjectMenu(false);
-              setShowUserMenu(false);
-              toggleMobileSidebar();
-            }}
-            aria-label="打开导航菜单"
-            title="打开导航菜单"
-            className="bm-btn bm-btn-ghost bm-btn-icon"
-            style={{
-              width: '36px',
-              height: '36px',
-              position: 'relative',
-              flexShrink: 0,
-              marginLeft: '-4px',
-              color: 'var(--color-text)',
-            }}
-          >
-            <Menu size={19} />
-            {hasAnyActiveTask && (
-              <span
-                className="animate-pulse"
-                aria-hidden="true"
-                style={{
-                  position: 'absolute',
-                  top: '7px',
-                  right: '7px',
-                  width: '7px',
-                  height: '7px',
-                  borderRadius: '50%',
-                  background: 'var(--color-primary)',
-                  border: '1.5px solid var(--color-surface)',
-                }}
-              />
-            )}
-          </button>
-        )}
-
-        <nav
-          aria-label="页面位置"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '6px',
-            fontSize: '13px',
-            flexShrink: 0,
-            minWidth: 0,
+      {/* 左侧：手机端导航按钮 + 面包屑 + 当前项目胶囊 */}
+      <div className="flex min-w-0 flex-1 items-center gap-2 md:gap-4">
+        <Button
+          variant="ghost"
+          size="icon"
+          type="button"
+          onClick={() => {
+            setShowProjectMenu(false);
+            setShowUserMenu(false);
+            toggleMobileSidebar();
           }}
+          aria-label="打开导航菜单"
+          className="relative -ml-1 shrink-0 text-foreground hover:not-disabled:text-foreground md:hidden"
         >
-          {(!isMobile || (!meta && !subMeta)) && (
-            <button
-              type="button"
-              onClick={() => navigate('/dashboard')}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
-              style={{
-                height: '28px',
-                padding: isMobile ? '0 6px' : '0 8px',
-                fontSize: '13px',
-                fontWeight: !meta && !subMeta ? 600 : 500,
-                color: !meta && !subMeta ? 'var(--color-text)' : 'var(--color-text-secondary)',
-              }}
-            >
-              <LayoutDashboard size={14} />
-              <span>工作台</span>
-            </button>
+          <Menu />
+          {hasAnyActiveTask && (
+            <span
+              className="absolute top-1.75 right-1.75 size-1.75 animate-pulse rounded-full border-[1.5px] border-card bg-primary"
+              aria-hidden="true"
+            />
           )}
+        </Button>
+
+        <nav className="flex min-w-0 shrink-0 items-center gap-1.5 text-sm" aria-label="页面位置">
+          <Button
+            variant="ghost"
+            size="sm"
+            type="button"
+            onClick={() => navigate('/dashboard')}
+            className={cn(
+              'h-7 px-2 py-0 text-sm max-md:px-1.5',
+              !meta && !subMeta
+                ? 'font-semibold text-foreground hover:not-disabled:text-foreground'
+                : 'font-medium text-muted-foreground hover:not-disabled:text-muted-foreground max-md:hidden',
+            )}
+          >
+            <LayoutDashboard />
+            <span>工作台</span>
+          </Button>
 
           {meta && (
             <>
-              {!isMobile && <ChevronRight size={13} color="var(--color-border-strong)" />}
-              <span
-                style={{
-                  color: 'var(--color-text)',
-                  fontWeight: 600,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '5px',
-                  whiteSpace: 'nowrap',
-                }}
-              >
+              <ChevronRight className="size-3.5 text-muted-foreground/50 max-md:hidden" />
+              <span className="inline-flex items-center gap-1.5 font-semibold whitespace-nowrap text-foreground">
                 <span
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    width: '18px',
-                    height: '18px',
-                    borderRadius: '50%',
-                    background: `${meta.color}18`,
-                    color: meta.color,
-                    fontSize: '11px',
-                    fontWeight: 700,
-                    flexShrink: 0,
-                  }}
+                  className={cn(
+                    'inline-flex size-4.5 shrink-0 items-center justify-center rounded-full text-2xs font-bold',
+                    STEP_BADGE_CLASS[meta.tone],
+                  )}
                 >
                   {meta.step}
                 </span>
@@ -532,815 +480,448 @@ export default function Header() {
 
           {subMeta && (
             <>
-              {!isMobile && <ChevronRight size={13} color="var(--color-border-strong)" />}
-              <span
-                style={{
-                  color: 'var(--color-text)',
-                  fontWeight: 600,
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  maxWidth: isMobile ? '168px' : undefined,
-                }}
-              >
-                {subMeta.label}
-              </span>
+              <ChevronRight className="size-3.5 text-muted-foreground/50 max-md:hidden" />
+              <span className="truncate font-semibold text-foreground max-md:max-w-42">{subMeta.label}</span>
             </>
           )}
         </nav>
 
         {showProjectSelector && (
           <>
-            {!isMobile && (
-              <span
-                aria-hidden="true"
-                style={{
-                  width: '1px',
-                  height: '18px',
-                  background: 'var(--color-border)',
-                  flexShrink: 0,
-                }}
-              />
-            )}
+            <span className="h-4.5 w-0.25 shrink-0 bg-border max-md:hidden" aria-hidden="true" />
 
-            <div style={{ position: 'relative', minWidth: 0 }}>
-              <button
-                type="button"
-                onClick={handleToggleProjectMenu}
-                title={
+            <Popover open={showProjectMenu} onOpenChange={handleProjectMenuOpenChange}>
+              {/* 名称会截断，完整项目名与负责人放在悬浮提示里；外层 span 作为顶栏的弹性项，需要 min-w-0 才能随胶囊收缩。
+                  项目面板打开期间不弹出提示（提示朝下弹出，会盖住面板顶部） */}
+              <Tooltip
+                placement="bottom"
+                disabled={showProjectMenu}
+                wrapperClassName="min-w-0"
+                content={
                   currentProject
                     ? `当前项目：${currentProject.name}${currentProjectOwnerTag ? `（负责人：${currentProjectOwnerTag.label}）` : ''}（点击切换或新建）`
                     : '点击选择或新建投标项目'
                 }
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: isMobile ? '6px' : '8px',
-                  height: '32px',
-                  padding: isMobile ? '0 9px' : '0 12px',
-                  borderRadius: 'var(--radius-pill)',
-                  fontSize: '12.5px',
-                  cursor: 'pointer',
-                  maxWidth: isMobile ? 'min(180px, 44vw)' : currentProjectOwnerTag ? '460px' : '380px',
-                  background: needsProjectAttention
-                    ? 'var(--color-warning-light)'
-                    : showProjectMenu
-                      ? 'var(--color-primary-light)'
-                      : currentProject
-                        ? 'var(--color-surface)'
-                        : 'var(--color-surface-subtle)',
-                  border: needsProjectAttention
-                    ? '1px solid #fcd34d'
-                    : showProjectMenu
-                      ? '1px solid var(--color-primary-border)'
-                      : currentProject
-                        ? '1px solid var(--color-border-strong)'
-                        : '1px solid var(--color-border)',
-                  boxShadow: currentProject && !showProjectMenu ? 'var(--shadow-xs)' : 'none',
-                  color: needsProjectAttention ? '#92400e' : 'var(--color-text)',
-                  transition: 'all var(--transition-fast)',
-                }}
               >
-                <FolderOpen
-                  size={14}
-                  color={
-                    needsProjectAttention
-                      ? 'var(--color-warning)'
-                      : currentProject
-                        ? 'var(--color-primary)'
-                        : 'var(--color-text-secondary)'
-                  }
-                  style={{ flexShrink: 0 }}
-                />
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="secondary"
+                    type="button"
+                    className={cn(
+                      // 手机端视觉高度不变，透明外扩把点击区域补到 36px
+                      'relative h-8 max-w-[min(180px,44vw)] min-w-0 shrink gap-1.5 rounded-full px-2.5 text-xs font-normal text-foreground after:absolute after:-inset-y-0.5 after:inset-x-0 md:gap-2 md:px-3 md:pointer-fine:after:hidden',
+                      currentProjectOwnerTag ? 'md:max-w-115' : 'md:max-w-95',
+                      needsProjectAttention
+                        ? 'border-warning/40 bg-warning-soft text-warning-strong shadow-none hover:not-disabled:border-warning/60 hover:not-disabled:bg-warning-soft hover:not-disabled:text-warning-strong'
+                        : showProjectMenu
+                          ? 'border-primary-border bg-primary-soft shadow-none hover:not-disabled:border-primary-border hover:not-disabled:bg-primary-soft hover:not-disabled:text-foreground'
+                          : currentProject
+                            ? 'hover:not-disabled:text-foreground'
+                            : 'border-border bg-muted/50 shadow-none hover:not-disabled:text-foreground',
+                    )}
+                  >
+                    <FolderOpen
+                      className={cn(
+                        'size-3.5 shrink-0',
+                        needsProjectAttention ? 'text-warning' : currentProject ? 'text-primary' : 'text-muted-foreground',
+                      )}
+                    />
 
-                {currentProject ? (
-                  <>
-                    <span
-                      style={{
-                        fontWeight: 600,
-                        color: 'var(--color-text)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                        maxWidth: isMobile ? 'min(120px, 30vw)' : '200px',
-                      }}
-                    >
-                      {currentProject.name}
-                    </span>
-                    {!isMobile && currentProjectOwnerTag && (
-                      <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '3px',
-                          padding: '1px 7px',
-                          borderRadius: '999px',
-                          fontSize: '11px',
-                          fontWeight: 500,
-                          background: currentProjectOwnerTag.isOther ? '#eff6ff' : 'var(--color-surface-muted)',
-                          color: currentProjectOwnerTag.isOther ? '#1d4ed8' : 'var(--color-text-secondary)',
-                          border: currentProjectOwnerTag.isOther
-                            ? '1px solid #bfdbfe'
-                            : '1px solid var(--color-border)',
-                          maxWidth: '104px',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          flexShrink: 0,
-                        }}
-                      >
-                        <User size={10} style={{ flexShrink: 0 }} />
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {currentProjectOwnerTag.label}
+                    {currentProject ? (
+                      <>
+                        <span className="max-w-[min(120px,30vw)] truncate font-semibold text-foreground md:max-w-50">
+                          {currentProject.name}
                         </span>
-                      </span>
-                    )}
-                    {!isMobile && currentStatus && (
+                        {currentProjectOwnerTag && (
+                          <span
+                            className={cn(
+                              'inline-flex max-w-26 shrink-0 items-center gap-1 truncate rounded-full px-2 py-0.5 text-2xs font-medium max-md:hidden',
+                              currentProjectOwnerTag.isOther
+                                ? 'border border-primary-border bg-primary-soft text-primary-strong'
+                                : 'border bg-muted text-muted-foreground',
+                            )}
+                          >
+                            <User className="size-3 shrink-0" />
+                            <span className="truncate">{currentProjectOwnerTag.label}</span>
+                          </span>
+                        )}
+                        {currentStatus && (
+                          <span className="inline-flex shrink-0 items-center gap-1.5 border-l pl-2 text-xs font-medium text-muted-foreground max-md:hidden">
+                            <span
+                              className="size-1.5 shrink-0 rounded-full"
+                              style={{ background: currentStatus.dotColor }}
+                            />
+                            {currentStatus.label}
+                          </span>
+                        )}
+                      </>
+                    ) : (
                       <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '5px',
-                          paddingLeft: '8px',
-                          borderLeft: '1px solid var(--color-border)',
-                          fontSize: '12px',
-                          color: 'var(--color-text-secondary)',
-                          fontWeight: 500,
-                          flexShrink: 0,
-                        }}
+                        className={cn(
+                          'truncate font-medium',
+                          needsProjectAttention ? 'text-warning-strong' : 'text-muted-foreground',
+                        )}
                       >
-                        <span
-                          style={{
-                            width: '6px',
-                            height: '6px',
-                            borderRadius: '50%',
-                            background: currentStatus.dotColor,
-                            flexShrink: 0,
-                          }}
-                        />
-                        {currentStatus.label}
+                        {projects.length === 0 ? (
+                          '新建项目'
+                        ) : (
+                          <>
+                            <span className="md:hidden">选择项目</span>
+                            <span className="max-md:hidden">选择当前投标项目</span>
+                          </>
+                        )}
                       </span>
                     )}
-                  </>
-                ) : (
-                  <span
-                    style={{
-                      fontWeight: 500,
-                      color: needsProjectAttention ? '#92400e' : 'var(--color-text-secondary)',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                    }}
-                  >
-                    {projects.length === 0 ? '新建项目' : isMobile ? '选择项目' : '选择当前投标项目'}
-                  </span>
-                )}
 
-                <ChevronDown
-                  size={13}
-                  color={needsProjectAttention ? 'var(--color-warning)' : 'var(--color-text-muted)'}
-                  style={{
-                    flexShrink: 0,
-                    transform: showProjectMenu ? 'rotate(180deg)' : 'rotate(0)',
-                    transition: 'transform var(--transition-fast)',
-                  }}
-                />
-              </button>
+                    <ChevronDown
+                      className={cn(
+                        'size-3.5 shrink-0 transition-transform',
+                        needsProjectAttention ? 'text-warning' : 'text-muted-foreground/70',
+                        showProjectMenu && 'rotate-180',
+                      )}
+                    />
+                  </Button>
+                </PopoverTrigger>
+              </Tooltip>
 
-              {showProjectMenu && (
-                <div
-                  className="bm-popover"
-                  style={
-                    isMobile
-                      ? {
-                          position: 'fixed',
-                          top: 'calc(var(--header-height) + 6px)',
-                          left: '12px',
-                          right: '12px',
-                          width: 'auto',
-                          maxWidth: 'calc(100vw - 24px)',
-                          zIndex: 120,
-                        }
-                      : {
-                          position: 'absolute',
-                          top: 'calc(100% + 8px)',
-                          left: 0,
-                          width: 'min(396px, calc(100vw - 24px))',
-                          zIndex: 120,
-                        }
-                  }
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '10px 14px',
-                      borderBottom: '1px solid var(--color-border)',
-                      background: 'var(--color-surface-subtle)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                        切换投标项目
-                      </span>
-                      <span className="bm-tab-count">{projects.length}</span>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <button
+              <PopoverContent align="start" sideOffset={8} className="w-[min(396px,calc(100vw-1.5rem))] p-0">
+                <div className="flex items-center justify-between border-b bg-muted/50 px-3.5 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-semibold text-foreground">切换投标项目</span>
+                    <TabsCount>{projects.length}</TabsCount>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Tooltip content="刷新项目列表">
+                      <Button
+                        variant="secondary"
+                        size="icon-sm"
                         type="button"
                         onClick={handleManualRefreshProjects}
                         disabled={projectsLoading}
-                        title="刷新项目列表"
                         aria-label="刷新项目列表"
-                        className="bm-btn bm-btn-secondary bm-btn-sm bm-btn-icon"
                       >
-                        <RefreshCw
-                          size={13}
-                          style={projectsLoading ? { animation: 'spin 1s linear infinite' } : undefined}
-                        />
-                      </button>
-                      {canCreateProject && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowQuickCreate((v) => !v);
-                            setCreateError('');
-                          }}
-                          className={`bm-btn bm-btn-sm ${showQuickCreate ? 'bm-btn-soft' : 'bm-btn-primary'}`}
-                        >
-                          <Plus size={13} />
-                          <span>新建项目</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {canSwitchScope && (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '8px',
-                        padding: '7px 14px',
-                        borderBottom: '1px solid var(--color-border)',
-                        background: 'var(--color-surface)',
-                      }}
-                    >
-                      <span style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)' }}>
-                        项目视角
-                      </span>
-                      <div className="bm-segmented" role="tablist" aria-label="快捷切换项目视角">
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={projectScope === 'mine'}
-                          onClick={() => handleSwitchHeaderScope('mine')}
-                          className={`bm-segmented-item${projectScope === 'mine' ? ' is-active' : ''}`}
-                          style={{ height: '24px', padding: '0 10px', fontSize: '11.5px' }}
-                        >
-                          我的
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={projectScope === 'all'}
-                          onClick={() => handleSwitchHeaderScope('all')}
-                          className={`bm-segmented-item${projectScope === 'all' ? ' is-active' : ''}`}
-                          style={{ height: '24px', padding: '0 10px', fontSize: '11.5px' }}
-                        >
-                          全部
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {showQuickCreate && (
-                    <div
-                      style={{
-                        padding: '10px 14px',
-                        background: 'var(--color-primary-light)',
-                        borderBottom: '1px solid var(--color-primary-border)',
-                      }}
-                    >
-                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                        <input
-                          type="text"
-                          value={newProjectName}
-                          onChange={(e) => setNewProjectName(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              void handleQuickCreateProject();
-                            }
-                          }}
-                          placeholder="输入新投标项目名称..."
-                          autoFocus
-                          className="bm-input bm-input-sm"
-                          style={{ flex: 1 }}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleQuickCreateProject()}
-                          disabled={!newProjectName.trim() || creatingProject}
-                          className="bm-btn bm-btn-primary bm-btn-sm"
-                        >
-                          {creatingProject ? '创建中...' : '创建'}
-                        </button>
-                      </div>
-                      {createError && (
-                        <div style={{ fontSize: '12px', color: 'var(--color-danger)', marginTop: '6px' }}>
-                          {createError}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div style={{ maxHeight: '280px', overflowY: 'auto', padding: '6px' }}>
-                    {projectsLoading && projects.length === 0 ? (
-                      <div
-                        style={{
-                          padding: '22px 12px',
-                          textAlign: 'center',
-                          fontSize: '12.5px',
-                          color: 'var(--color-text-secondary)',
-                        }}
-                      >
-                        正在加载项目列表...
-                      </div>
-                    ) : projectsError && projects.length === 0 ? (
-                      <div
-                        style={{
-                          padding: '22px 12px',
-                          textAlign: 'center',
-                          fontSize: '12.5px',
-                          color: 'var(--color-danger)',
-                        }}
-                      >
-                        加载失败：{projectsError}
-                      </div>
-                    ) : projects.length === 0 ? (
-                      <div
-                        style={{
-                          padding: '22px 12px',
-                          textAlign: 'center',
-                          fontSize: '12.5px',
-                          color: 'var(--color-text-secondary)',
-                        }}
-                      >
-                        暂无投标项目，请在上方输入名称直接创建
-                      </div>
-                    ) : (
-                      projects.map((p) => {
-                        const isSelected = p.id === currentProjectId;
-                        const st = getProjectDisplayStatus(p);
-                        const itemOwnerTag = getProjectOwnerTag(p);
-                        const projTasks = activeTasksByProject.get(p.id) || [];
-                        const primaryTask = pickPrimaryTask(projTasks);
-                        const taskPct = primaryTask ? formatTaskPercent(primaryTask.progress) : 0;
-                        const taskStage = primaryTask ? getTaskStageText(primaryTask) : '';
-                        return (
-                          <button
-                            key={p.id}
-                            type="button"
-                            title={
-                              primaryTask
-                                ? `${p.name}${itemOwnerTag ? `（负责人：${itemOwnerTag.label}）` : ''} · ${taskStage}${taskPct > 0 ? ` (${taskPct}%)` : ''}`
-                                : `${p.name}${itemOwnerTag ? `（负责人：${itemOwnerTag.label}）` : ''}`
-                            }
-                            onClick={() => {
-                              setCurrentProject(p.id);
-                              setShowProjectMenu(false);
-                              const targetWf = getProjectWorkflowState(p);
-                              if ((currentPath === '/generate' || currentPath === '/export') && !targetWf.canAccessPath(currentPath)) {
-                                navigate(targetWf.recommendedPath);
-                              }
-                            }}
-                            className={`bm-menu-item${isSelected ? ' is-selected' : ''}`}
-                            style={{ justifyContent: 'space-between', padding: '8px 10px', alignItems: 'center' }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
-                              <Check
-                                size={14}
-                                color={isSelected ? 'var(--color-primary)' : 'transparent'}
-                                style={{ flexShrink: 0 }}
-                              />
-                              <div style={{ minWidth: 0, flex: 1 }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
-                                  <span
-                                    style={{
-                                      fontSize: '13px',
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
-                                      whiteSpace: 'nowrap',
-                                      minWidth: 0,
-                                    }}
-                                  >
-                                    {p.name}
-                                  </span>
-                                  {itemOwnerTag && (
-                                    <span
-                                      style={{
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: '3px',
-                                        fontSize: '10.5px',
-                                        fontWeight: 500,
-                                        padding: '0 5px',
-                                        height: '18px',
-                                        borderRadius: '999px',
-                                        background: itemOwnerTag.isOther ? '#eff6ff' : 'var(--color-surface-muted)',
-                                        color: itemOwnerTag.isOther ? '#1d4ed8' : 'var(--color-text-secondary)',
-                                        border: itemOwnerTag.isOther
-                                          ? '1px solid #bfdbfe'
-                                          : '1px solid var(--color-border)',
-                                        flexShrink: 0,
-                                        maxWidth: '104px',
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap',
-                                      }}
-                                    >
-                                      {itemOwnerTag.label}
-                                    </span>
-                                  )}
-                                </div>
-                                {primaryTask && (
-                                  <div
-                                    style={{
-                                      fontSize: '11px',
-                                      color: 'var(--color-primary)',
-                                      fontWeight: 400,
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
-                                      whiteSpace: 'nowrap',
-                                      marginTop: '1px',
-                                    }}
-                                  >
-                                    {taskStage}
-                                    {projTasks.length > 1 ? `（+${projTasks.length - 1}）` : ''}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                            {primaryTask ? (
-                              <span
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '4px',
-                                  fontSize: '11px',
-                                  lineHeight: 1,
-                                  padding: '4px 7px',
-                                  borderRadius: '999px',
-                                  background: 'var(--color-primary-light)',
-                                  border: '1px solid var(--color-primary-border)',
-                                  color: 'var(--color-primary-hover)',
-                                  fontWeight: 600,
-                                  flexShrink: 0,
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                <Loader2 size={11} className="animate-spin" style={{ flexShrink: 0 }} />
-                                <span>{taskPct > 0 ? `执行中 ${taskPct}%` : '执行中'}</span>
-                              </span>
-                            ) : (
-                              <span
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '5px',
-                                  fontSize: '11.5px',
-                                  color: 'var(--color-text-secondary)',
-                                  fontWeight: 500,
-                                  flexShrink: 0,
-                                }}
-                              >
-                                <span
-                                  style={{
-                                    width: '6px',
-                                    height: '6px',
-                                    borderRadius: '50%',
-                                    background: st.dotColor,
-                                  }}
-                                />
-                                {st.label}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-
-                  {currentProjectId && (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        padding: '8px 14px',
-                        borderTop: '1px solid var(--color-border)',
-                        background: 'var(--color-surface-subtle)',
-                        fontSize: '12px',
-                      }}
-                    >
-                      <button
+                        <RefreshCw className={cn(projectsLoading && 'animate-spin')} />
+                      </Button>
+                    </Tooltip>
+                    {canCreateProject && (
+                      <Button
+                        variant={showQuickCreate ? 'soft' : 'primary'}
+                        size="sm"
                         type="button"
                         onClick={() => {
-                          setCurrentProject(null);
-                          setShowProjectMenu(false);
-                          if (meta) {
-                            navigate('/dashboard');
+                          setShowQuickCreate((v) => !v);
+                          setCreateError('');
+                        }}
+                      >
+                        <Plus />
+                        <span>新建项目</span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                {canSwitchScope && (
+                  <div className="flex items-center justify-between gap-2 border-b bg-card px-3.5 py-2">
+                    <span className="text-2xs text-muted-foreground">项目视角</span>
+                    <ToggleGroup
+                      type="single"
+                      variant="segmented"
+                      size="sm"
+                      rovingFocus={false}
+                      aria-label="快捷切换项目视角"
+                      value={projectScope}
+                      onValueChange={(next) => {
+                        // 再次点击已选中项时取值为空：按点了当前视角处理（列表未加载时会重新拉取）
+                        handleSwitchHeaderScope((next || projectScope) as ProjectScope);
+                      }}
+                    >
+                      <ToggleGroupItem value="mine">我的</ToggleGroupItem>
+                      <ToggleGroupItem value="all">全部</ToggleGroupItem>
+                    </ToggleGroup>
+                  </div>
+                )}
+
+                {showQuickCreate && (
+                  <div className="border-b border-b-primary-border bg-primary-soft px-3.5 py-2.5">
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        size="sm"
+                        type="text"
+                        value={newProjectName}
+                        onChange={(e) => setNewProjectName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing) return;
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleQuickCreateProject();
                           }
                         }}
-                        className="bm-btn bm-btn-ghost bm-btn-sm"
-                        style={{ height: '26px', padding: '0 6px', fontSize: '12px' }}
+                        placeholder="输入新投标项目名称..."
+                        aria-label="新投标项目名称"
+                        autoFocus
+                        className="flex-1"
+                      />
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        type="button"
+                        onClick={() => void handleQuickCreateProject()}
+                        disabled={!newProjectName.trim() || creatingProject}
                       >
-                        清除当前选择
-                      </button>
-                      {currentPath !== '/dashboard' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowProjectMenu(false);
-                            navigate('/dashboard');
-                          }}
-                          className="bm-btn bm-btn-ghost bm-btn-sm"
-                          style={{
-                            height: '26px',
-                            padding: '0 6px',
-                            fontSize: '12px',
-                            color: 'var(--color-primary)',
-                            fontWeight: 500,
-                          }}
-                        >
-                          返回工作台 →
-                        </button>
-                      )}
+                        {creatingProject ? '创建中...' : '创建'}
+                      </Button>
                     </div>
+                    {createError && <div className="mt-1.5 text-xs text-destructive">{createError}</div>}
+                  </div>
+                )}
+
+                {/* 高度正好放下 8 行（每行 36px + 上下内边距 6px），超出的项目滚动查看，不会露出半行 */}
+                <div className="max-h-75 overflow-y-auto p-1.5">
+                  {projectsLoading && projects.length === 0 ? (
+                    <div className="px-3 py-6 text-center text-xs text-muted-foreground">正在加载项目列表...</div>
+                  ) : projectsError && projects.length === 0 ? (
+                    <div className="px-3 py-6 text-center text-xs text-destructive">加载失败：{projectsError}</div>
+                  ) : projects.length === 0 ? (
+                    <div className="px-3 py-6 text-center text-xs text-muted-foreground">
+                      暂无投标项目，请在上方输入名称直接创建
+                    </div>
+                  ) : (
+                    projects.map((p) => {
+                      const isSelected = p.id === currentProjectId;
+                      const st = getProjectDisplayStatus(p);
+                      const itemOwnerTag = getProjectOwnerTag(p);
+                      const projTasks = activeTasksByProject.get(p.id) || [];
+                      const primaryTask = pickPrimaryTask(projTasks);
+                      const taskPct = primaryTask ? formatTaskPercent(primaryTask.progress) : 0;
+                      const taskStage = primaryTask ? getTaskStageText(primaryTask) : '';
+                      return (
+                        <Button
+                          key={p.id}
+                          variant="ghost"
+                          type="button"
+                          // 行内名称、负责人、任务阶段都会截断，完整内容放在 title
+                          title={
+                            primaryTask
+                              ? `${p.name}${itemOwnerTag ? `（负责人：${itemOwnerTag.label}）` : ''} · ${taskStage}${taskPct > 0 ? ` (${taskPct}%)` : ''}`
+                              : `${p.name}${itemOwnerTag ? `（负责人：${itemOwnerTag.label}）` : ''}`
+                          }
+                          onClick={() => {
+                            setCurrentProject(p.id);
+                            setShowProjectMenu(false);
+                            const targetWf = getProjectWorkflowState(p);
+                            if ((currentPath === '/generate' || currentPath === '/export') && !targetWf.canAccessPath(currentPath)) {
+                              navigate(targetWf.recommendedPath);
+                            }
+                          }}
+                          className={cn(
+                            'h-auto min-h-9 w-full justify-between gap-2 rounded-sm border-0 px-2.5 py-2 text-left text-sm',
+                            isSelected
+                              ? 'bg-primary-soft font-semibold text-primary-strong hover:not-disabled:bg-primary-soft hover:not-disabled:text-primary-strong'
+                              : 'font-normal text-body',
+                          )}
+                        >
+                          <span className="flex min-w-0 flex-1 items-center gap-2">
+                            <Check className={cn('size-3.5 shrink-0 text-primary', !isSelected && 'invisible')} />
+                            <span className="min-w-0 flex-1">
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <span className="min-w-0 truncate">{p.name}</span>
+                                {itemOwnerTag && (
+                                  <span
+                                    className={cn(
+                                      'inline-flex h-4.5 max-w-26 shrink-0 items-center gap-1 truncate rounded-full px-1.5 py-0 text-2xs font-medium',
+                                      itemOwnerTag.isOther
+                                        ? 'border border-primary-border bg-primary-soft text-primary-strong'
+                                        : 'border bg-muted text-muted-foreground',
+                                    )}
+                                  >
+                                    {itemOwnerTag.label}
+                                  </span>
+                                )}
+                              </span>
+                              {primaryTask && (
+                                <span className="mt-0.5 block truncate text-2xs font-normal text-primary">
+                                  {taskStage}
+                                  {projTasks.length > 1 ? `（+${projTasks.length - 1}）` : ''}
+                                </span>
+                              )}
+                            </span>
+                          </span>
+                          {primaryTask ? (
+                            <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-primary-border bg-primary-soft px-2 py-1 text-2xs leading-none font-semibold whitespace-nowrap text-primary-strong">
+                              <Spinner aria-hidden="true" className="size-3 shrink-0" />
+                              <span>{taskPct > 0 ? `执行中 ${taskPct}%` : '执行中'}</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex shrink-0 items-center gap-1.5 text-2xs font-medium text-muted-foreground">
+                              <span className="size-1.5 rounded-full" style={{ background: st.dotColor }} />
+                              {st.label}
+                            </span>
+                          )}
+                        </Button>
+                      );
+                    })
                   )}
                 </div>
-              )}
-            </div>
+
+                {currentProjectId && (
+                  <div className="flex items-center justify-between border-t bg-muted/50 px-3.5 py-2 text-xs">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      onClick={() => {
+                        setCurrentProject(null);
+                        setShowProjectMenu(false);
+                        if (meta) {
+                          navigate('/dashboard');
+                        }
+                      }}
+                      className="h-6.5 px-1.5 py-0 text-xs"
+                    >
+                      清除当前选择
+                    </Button>
+                    {currentPath !== '/dashboard' && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        type="button"
+                        onClick={() => {
+                          setShowProjectMenu(false);
+                          navigate('/dashboard');
+                        }}
+                        className="h-6.5 px-1.5 py-0 text-xs font-medium text-primary hover:not-disabled:text-primary"
+                      >
+                        返回工作台 →
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </PopoverContent>
+            </Popover>
           </>
         )}
 
         {otherProjectActiveTasks.length > 0 && (
-          <button
-            type="button"
-            onClick={handleClickOtherRunningCapsule}
-            title={otherRunningTooltip}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: isMobile ? '4px' : '6px',
-              height: '28px',
-              padding: isMobile ? '0 8px' : '0 10px',
-              borderRadius: 'var(--radius-pill)',
-              fontSize: '12px',
-              fontWeight: 600,
-              cursor: 'pointer',
-              background: 'var(--color-primary-light)',
-              border: '1px solid var(--color-primary-border)',
-              color: 'var(--color-primary-hover)',
-              whiteSpace: 'nowrap',
-              flexShrink: 0,
-              transition: 'all var(--transition-fast)',
-            }}
-          >
-            <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0 }} />
-            <span>{isMobile ? `${otherProjectActiveTasks.length}` : `后台运行中 (${otherProjectActiveTasks.length})`}</span>
-          </button>
+          <Tooltip content={otherRunningTooltip} placement="bottom">
+            <Button
+              variant="soft"
+              type="button"
+              onClick={handleClickOtherRunningCapsule}
+              className="relative h-7 gap-1 rounded-full px-2 text-xs font-semibold text-primary-strong after:absolute after:-inset-y-1 after:inset-x-0 md:gap-1.5 md:px-2.5 md:pointer-fine:after:hidden"
+            >
+              <Spinner aria-hidden="true" className="size-3 shrink-0" />
+              <span className="md:hidden">{otherProjectActiveTasks.length}</span>
+              <span className="max-md:hidden">后台运行中 ({otherProjectActiveTasks.length})</span>
+            </Button>
+          </Tooltip>
         )}
       </div>
 
-      {/* Right: Connection Status (Electron only), User Menu & Window Controls */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: isMobile ? '4px' : '10px',
-          flexShrink: 0,
-          height: '100%',
-        }}
-      >
-        {/* 连接模式不在顶栏常驻展示：用户菜单里已显示当前模式，并提供「服务连接」入口 */}
-
-        {/* User Menu */}
-        <div style={{ position: 'relative' }}>
-          <button
-            type="button"
-            aria-label={authRequired ? user?.name || '用户菜单' : user?.name || '本地单机'}
-            title={authRequired ? user?.name || '用户菜单' : user?.name || '本地单机'}
-            onClick={() => {
-              setShowUserMenu(!showUserMenu);
-              setShowProjectMenu(false);
-            }}
-            className="bm-btn bm-btn-ghost"
-            style={{
-              height: '32px',
-              padding: isMobile ? '0 4px' : '0 8px 0 4px',
-              gap: '8px',
-              background: showUserMenu ? 'var(--color-surface-muted)' : undefined,
-            }}
-          >
-            <span
-              style={{
-                width: '26px',
-                height: '26px',
-                borderRadius: '7px',
-                background: authRequired ? 'var(--color-primary-light)' : 'var(--color-success-light)',
-                border: authRequired
-                  ? '1px solid var(--color-primary-border)'
-                  : '1px solid var(--color-success-border)',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                overflow: 'hidden',
-                flexShrink: 0,
-              }}
-            >
-              {authRequired && user?.avatar ? (
-                <img
-                  src={user.avatar}
-                  alt={user.name || '用户头像'}
-                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                />
-              ) : authRequired ? (
-                <User size={13} color="var(--color-primary)" />
-              ) : (
-                <Laptop size={13} color="var(--color-success)" />
+      {/* 右侧：用户菜单与窗口控制（连接模式不在顶栏常驻展示：用户菜单里已显示当前模式，并提供「服务连接」入口） */}
+      <div className="flex h-full shrink-0 items-center gap-1 md:gap-2.5">
+        <DropdownMenu
+          open={showUserMenu}
+          onOpenChange={(open) => {
+            setShowUserMenu(open);
+            setShowProjectMenu(false);
+          }}
+        >
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              type="button"
+              aria-label={userLabel}
+              className={cn(
+                'min-w-9 gap-2 px-1 py-0 md:h-8 md:pr-2 md:pl-1',
+                showUserMenu && 'bg-muted hover:not-disabled:bg-muted',
               )}
-            </span>
-            {!isMobile && (
+            >
+              <span
+                className={cn(
+                  'inline-flex size-6.5 shrink-0 items-center justify-center overflow-hidden rounded-sm',
+                  authRequired ? 'border border-primary-border bg-primary-soft' : 'border border-success-border bg-success-soft',
+                )}
+              >
+                {authRequired && user?.avatar ? (
+                  <img className="size-full object-cover" src={user.avatar} alt={user.name || '用户头像'} />
+                ) : authRequired ? (
+                  <User className="text-primary" />
+                ) : (
+                  <Laptop className="text-success" />
+                )}
+              </span>
+              <span className="text-sm font-medium text-foreground max-md:hidden">
+                {authRequired ? user?.name || '未登录' : user?.name || '本地单机'}
+              </span>
+              <ChevronDown className="text-muted-foreground/70 max-md:hidden" />
+            </Button>
+          </DropdownMenuTrigger>
+
+          <DropdownMenuContent align="end" sideOffset={8} className="w-56 p-0">
+            {!authRequired ? (
               <>
-                <span style={{ fontSize: '13px', color: 'var(--color-text)', fontWeight: 500 }}>
-                  {authRequired ? user?.name || '未登录' : user?.name || '本地单机'}
-                </span>
-                <ChevronDown size={13} color="var(--color-text-muted)" />
+                <DropdownMenuLabel className="border-b bg-muted/50 px-3.5 py-3 font-normal">
+                  <div className="text-xs font-semibold text-success-strong">本地单机模式（免登录）</div>
+                  <div className="mt-0.5 text-xs text-muted-foreground">数据保存在本机</div>
+                </DropdownMenuLabel>
+                <DropdownMenuGroup className="p-1.5">
+                  <DropdownMenuItem onSelect={() => navigate('/settings')}>
+                    <Settings className="size-3.5" />
+                    <span>平台设置</span>
+                  </DropdownMenuItem>
+                  {isElectron && (
+                    <DropdownMenuItem
+                      onSelect={() => navigate('/settings?tab=connection')}
+                      className="text-primary focus:text-primary"
+                    >
+                      <Server className="size-3.5 text-primary" />
+                      <span>切换远程团队服务器</span>
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuGroup>
               </>
+            ) : user ? (
+              <>
+                <DropdownMenuLabel className="border-b bg-muted/50 px-3.5 py-3 font-normal">
+                  <div className="text-sm font-semibold text-foreground">{user.name}</div>
+                  <div className="mt-0.5 truncate text-xs text-muted-foreground">{user.email}</div>
+                </DropdownMenuLabel>
+                <DropdownMenuGroup className="p-1.5">
+                  <DropdownMenuItem onSelect={() => navigate('/settings')}>
+                    <User className="size-3.5" />
+                    <span>个人设置</span>
+                  </DropdownMenuItem>
+                  {isElectron && (
+                    <DropdownMenuItem onSelect={() => navigate('/settings?tab=connection')}>
+                      <Server className="size-3.5" />
+                      <span>服务连接</span>
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuGroup>
+                <DropdownMenuSeparator className="mx-0 my-0" />
+                <DropdownMenuGroup className="p-1.5">
+                  <DropdownMenuItem variant="danger" onSelect={handleLogout}>
+                    <LogOut className="size-3.5" />
+                    <span>退出登录</span>
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
+              </>
+            ) : (
+              <DropdownMenuGroup className="p-1.5">
+                <DropdownMenuItem
+                  onSelect={() => navigate('/login')}
+                  className="justify-center font-semibold text-primary focus:text-primary"
+                >
+                  前往登录
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
             )}
-          </button>
-
-          {showUserMenu && (
-            <div
-              className="bm-popover"
-              style={
-                isMobile
-                  ? {
-                      position: 'fixed',
-                      top: 'calc(var(--header-height) + 6px)',
-                      right: '12px',
-                      width: 'min(224px, calc(100vw - 24px))',
-                      zIndex: 120,
-                    }
-                  : {
-                      position: 'absolute',
-                      top: 'calc(100% + 8px)',
-                      right: 0,
-                      width: 'min(224px, calc(100vw - 24px))',
-                      zIndex: 110,
-                    }
-              }
-            >
-              {!authRequired ? (
-                <>
-                  <div
-                    style={{
-                      padding: '11px 14px',
-                      borderBottom: '1px solid var(--color-border)',
-                      background: 'var(--color-surface-subtle)',
-                    }}
-                  >
-                    <div style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-success-hover)' }}>
-                      本地单机模式（免登录）
-                    </div>
-                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
-                      数据保存在本机
-                    </div>
-                  </div>
-                  <div style={{ padding: '6px' }}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigate('/settings');
-                        setShowUserMenu(false);
-                      }}
-                      className="bm-menu-item"
-                    >
-                      <Settings size={14} />
-                      <span>平台设置</span>
-                    </button>
-                    {isElectron && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigate('/settings?tab=connection');
-                          setShowUserMenu(false);
-                        }}
-                        className="bm-menu-item"
-                        style={{ color: 'var(--color-primary)' }}
-                      >
-                        <Server size={14} />
-                        <span>切换远程团队服务器</span>
-                      </button>
-                    )}
-                  </div>
-                </>
-              ) : user ? (
-                <>
-                  <div
-                    style={{
-                      padding: '11px 14px',
-                      borderBottom: '1px solid var(--color-border)',
-                      background: 'var(--color-surface-subtle)',
-                    }}
-                  >
-                    <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                      {user.name}
-                    </div>
-                    <div
-                      style={{
-                        fontSize: '12px',
-                        color: 'var(--color-text-secondary)',
-                        marginTop: '2px',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {user.email}
-                    </div>
-                  </div>
-                  <div style={{ padding: '6px' }}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigate('/settings');
-                        setShowUserMenu(false);
-                      }}
-                      className="bm-menu-item"
-                    >
-                      <User size={14} />
-                      <span>个人设置</span>
-                    </button>
-                    {isElectron && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigate('/settings?tab=connection');
-                          setShowUserMenu(false);
-                        }}
-                        className="bm-menu-item"
-                      >
-                        <Server size={14} />
-                        <span>服务连接</span>
-                      </button>
-                    )}
-                  </div>
-                  <div style={{ padding: '6px', borderTop: '1px solid var(--color-border)' }}>
-                    <button
-                      type="button"
-                      onClick={handleLogout}
-                      className="bm-menu-item is-danger"
-                    >
-                      <LogOut size={14} />
-                      <span>退出登录</span>
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <div style={{ padding: '6px' }}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigate('/login');
-                      setShowUserMenu(false);
-                    }}
-                    className="bm-menu-item"
-                    style={{ justifyContent: 'center', color: 'var(--color-primary)', fontWeight: 600 }}
-                  >
-                    前往登录
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+          </DropdownMenuContent>
+        </DropdownMenu>
 
         {showWindowControls && (
           <>
-            <span
-              aria-hidden="true"
-              style={{
-                width: '1px',
-                height: '18px',
-                background: 'var(--color-border)',
-                marginLeft: '4px',
-              }}
-            />
+            <span className="ml-1 h-4.5 w-0.25 bg-border" aria-hidden="true" />
             <WindowControls />
           </>
         )}

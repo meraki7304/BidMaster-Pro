@@ -5,7 +5,6 @@ import {
   ArrowRight,
   ChevronLeft,
   ChevronRight,
-  Loader2,
   PanelRightClose,
   PanelRightOpen,
   RotateCcw,
@@ -31,7 +30,14 @@ import {
   type AssistantInlineToken,
   type OpenGlobalAssistantDetail,
 } from '../../services/companyApi';
+import { useCanHover } from '@/hooks/useCanHover';
 import { useResponsive } from '../../hooks/useResponsive';
+import Tooltip from '@/components/common/Tooltip';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { InputGroup, InputGroupButton, InputGroupTextarea } from '@/components/ui/input-group';
+import { Spinner } from '@/components/ui/spinner';
+import { cn } from '@/lib/utils';
 
 interface ChatMessage {
   id: string;
@@ -87,7 +93,7 @@ function renderInlineTokens(tokens: AssistantInlineToken[], keyPrefix: string) {
     }
     if (token.type === 'code') {
       return (
-        <code key={key} className="bm-assistant-inline-code">
+        <code key={key} className="rounded-xs border bg-muted px-1.5 py-0.5 font-mono text-2xs text-foreground">
           {token.value}
         </code>
       );
@@ -100,15 +106,15 @@ function AssistantMessageContent({ content }: { content: string }) {
   const blocks = useMemo(() => parseAssistantBlocks(content), [content]);
 
   if (blocks.length === 0) {
-    return <p className="bm-assistant-p">{content}</p>;
+    return <p>{content}</p>;
   }
 
   return (
-    <div className="bm-assistant-rich">
+    <div className="flex flex-col gap-1.5">
       {blocks.map((block, blockIdx) => {
         if (block.type === 'ul') {
           return (
-            <ul key={`b-${blockIdx}`} className="bm-assistant-list">
+            <ul key={`b-${blockIdx}`} className="flex list-disc flex-col gap-1 pl-5">
               {block.items.map((tokens, itemIdx) => (
                 <li key={`li-${blockIdx}-${itemIdx}`}>
                   {renderInlineTokens(tokens, `ul-${blockIdx}-${itemIdx}`)}
@@ -119,7 +125,7 @@ function AssistantMessageContent({ content }: { content: string }) {
         }
         if (block.type === 'ol') {
           return (
-            <ol key={`b-${blockIdx}`} className="bm-assistant-list bm-assistant-list-ordered">
+            <ol key={`b-${blockIdx}`} className="flex list-decimal flex-col gap-1 pl-5">
               {block.items.map((tokens, itemIdx) => (
                 <li key={`li-${blockIdx}-${itemIdx}`}>
                   {renderInlineTokens(tokens, `ol-${blockIdx}-${itemIdx}`)}
@@ -129,7 +135,7 @@ function AssistantMessageContent({ content }: { content: string }) {
           );
         }
         return (
-          <p key={`b-${blockIdx}`} className="bm-assistant-p">
+          <p key={`b-${blockIdx}`}>
             {block.lines.map((lineTokens, lineIdx) => (
               <span key={`ln-${blockIdx}-${lineIdx}`}>
                 {lineIdx > 0 && <br />}
@@ -147,6 +153,8 @@ export default function FloatingAssistant() {
   const location = useLocation();
   const navigate = useNavigate();
   const { isMobile } = useResponsive();
+  // 键盘快捷键提示只对有实体键盘的设备有意义；触屏设备上只给短提示，避免占位文字折行
+  const canHover = useCanHover();
 
   const [open, setOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -388,117 +396,162 @@ export default function FloatingAssistant() {
     <>
       {mounted && (
         <aside
-          id="bm-floating-assistant-panel"
+          id="floating-assistant-panel"
           role="dialog"
           aria-modal="false"
           aria-label="AI 助手"
           hidden={!open}
-          className={`bm-advisor-drawer bm-assistant-drawer${effectiveDocked ? ' is-docked-mode' : ''}`}
+          className={cn(
+            'fixed z-floating flex flex-col overflow-hidden rounded-lg border border-input bg-card shadow-xl',
+            // 每次显示（hidden 取消）都会重播进场动画
+            'animate-in fade-in-0 zoom-in-[0.985] slide-in-from-bottom-[10px] duration-180 ease-[cubic-bezier(0.2,0,0,1)]',
+            // 手机端：左右各留 10px 的浮动面板，底部让出安全区；高度用 dvh，不支持时退回 vh
+            'max-md:inset-x-2.5 max-md:bottom-[calc(0.625rem+env(safe-area-inset-bottom,0px))]',
+            'max-md:h-[min(620px,calc(100dvh-76px))] max-md:max-h-[calc(100dvh-76px)]',
+            'max-md:not-supports-[height:100dvh]:h-[min(620px,calc(100vh-76px))] max-md:not-supports-[height:100dvh]:max-h-[calc(100vh-76px)]',
+            'md:w-[min(440px,calc(100vw-2rem))]',
+            // 桌面端：贴边模式下面板贴近右下角；悬浮模式下让出底部的悬浮入口
+            effectiveDocked
+              ? 'md:right-5 md:bottom-5 md:h-[min(640px,calc(100vh-var(--header-height)-48px))] md:max-h-[min(680px,calc(100vh-var(--header-height)-44px))]'
+              : 'md:right-6 md:bottom-17 md:h-[min(620px,calc(100vh-var(--header-height)-96px))] md:max-h-[min(660px,calc(100vh-var(--header-height)-92px))]',
+          )}
           onKeyDown={(e) => {
-            // 仅在焦点位于助手内时响应 Esc，并阻止冒泡，避免连带关闭页面上的弹窗或抽屉
-            if (e.key === 'Escape') {
-              e.stopPropagation();
-              setOpen(false);
-            }
+            // 仅在焦点位于助手内时响应 Esc，并阻止冒泡，避免连带关闭页面上的弹窗或抽屉。
+            // 已被上层浮层（提示气泡、弹窗等）处理过的 Esc 与输入法组合态下的 Esc 不关闭助手
+            if (e.key !== 'Escape') return;
+            e.stopPropagation();
+            if (e.defaultPrevented || e.nativeEvent.isComposing) return;
+            setOpen(false);
           }}
         >
-          <header className="bm-advisor-drawer-header bm-assistant-header">
-            <div className="bm-assistant-header-title">
-              <span className="bm-assistant-brand-icon" aria-hidden="true">
-                <Sparkles size={14} />
+          <header className="flex shrink-0 items-center justify-between gap-2 border-b bg-card py-2.5 pr-3 pl-3.5">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span
+                className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-md border border-primary-border bg-primary-soft text-primary"
+                aria-hidden="true"
+              >
+                <Sparkles className="size-3.5" />
               </span>
-              <span className="bm-assistant-title-text">AI 助手</span>
+              <span className="shrink-0 text-base font-bold whitespace-nowrap text-foreground">AI 助手</span>
             </div>
 
-            <div className="bm-assistant-header-actions">
+            <div className="inline-flex shrink-0 items-center gap-0.5">
               {(messages.length > 0 || errorMsg) && (
-                <button
-                  type="button"
-                  onClick={handleClearChat}
-                  aria-label="清空对话"
-                  title="清空当前对话记录"
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-assistant-clear-btn"
-                >
-                  <Trash2 size={13} />
-                  <span>清空</span>
-                </button>
+                <Tooltip content="清空当前对话记录" placement="bottom">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={handleClearChat}
+                    aria-label="清空对话"
+                    className="h-7 md:px-2"
+                  >
+                    <Trash2 />
+                    <span>清空</span>
+                  </Button>
+                </Tooltip>
               )}
               {!isMobile && (
-                <button
-                  type="button"
-                  onClick={handleToggleDockFromHeader}
-                  aria-label={docked ? '恢复右下角悬浮按钮' : '贴边收起悬浮入口'}
-                  title={docked ? '恢复右下角悬浮按钮' : '贴边收起悬浮入口，避免遮挡底部操作栏'}
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  style={{ width: '28px', height: '28px' }}
+                <Tooltip
+                  content={docked ? '恢复右下角悬浮按钮' : '贴边收起悬浮入口，避免遮挡底部操作栏'}
+                  placement="bottom"
                 >
-                  {docked ? <PanelRightOpen size={14} /> : <PanelRightClose size={14} />}
-                </button>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    type="button"
+                    onClick={handleToggleDockFromHeader}
+                    aria-label={docked ? '恢复右下角悬浮按钮' : '贴边收起悬浮入口'}
+                    className="size-7"
+                  >
+                    {docked ? <PanelRightOpen /> : <PanelRightClose />}
+                  </Button>
+                </Tooltip>
               )}
-              <button
-                type="button"
-                onClick={() => setOpen(false)}
-                aria-label="关闭 AI 助手"
-                title="关闭 (Esc)"
-                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                style={{ width: '28px', height: '28px' }}
-              >
-                <X size={15} />
-              </button>
+              <Tooltip content="关闭 (Esc)" placement="bottom">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  type="button"
+                  onClick={() => setOpen(false)}
+                  aria-label="关闭 AI 助手"
+                  className="size-7"
+                >
+                  <X />
+                </Button>
+              </Tooltip>
             </div>
           </header>
 
-          <div className="bm-assistant-messages" role="log" aria-live="polite">
+          <div className="min-h-0 flex-1 overflow-y-auto bg-muted/50 px-3.5 pt-3.5 pb-3" role="log" aria-live="polite">
             {messages.length === 0 ? (
-              <div className="bm-assistant-welcome">
-                <div className="bm-assistant-starter-section">
-                  <div className="bm-assistant-starter-label">当前页面常见提问</div>
-                  <div className="bm-assistant-starter-list">
+              <div className="flex flex-col gap-3.5 px-0.5 pt-1.5 pb-1">
+                <div className="flex flex-col gap-2">
+                  <div className="pl-0.5 text-2xs font-semibold text-muted-foreground">当前页面常见提问</div>
+                  <div className="flex flex-col gap-1.5">
                     {starterQuestions.map((question) => (
-                      <button
+                      <Button
                         key={question}
                         type="button"
+                        variant="chip"
                         disabled={loading}
                         onClick={() => sendMessage(question)}
-                        className="bm-assistant-starter-chip"
+                        className={cn(
+                          'group/starter h-auto w-full justify-between gap-2 rounded-lg px-3 py-2.5 text-left text-xs leading-snug font-normal whitespace-normal',
+                          'hover:not-disabled:border-primary-border hover:not-disabled:bg-primary-soft hover:not-disabled:text-primary-strong',
+                        )}
                       >
                         <span>{question}</span>
-                        <ArrowRight size={13} className="bm-assistant-starter-arrow" />
-                      </button>
+                        <ArrowRight className="size-3.5 text-muted-foreground/70 transition-[color,transform] group-enabled/starter:group-hover/starter:translate-x-0.5 group-enabled/starter:group-hover/starter:text-primary" />
+                      </Button>
                     ))}
                   </div>
                 </div>
               </div>
             ) : (
-              <div className="bm-assistant-thread">
+              <div className="flex flex-col gap-3">
                 {messages.map((msg) => {
                   const isUser = msg.role === 'user';
                   const isLatestAssistant = !isUser && msg.id === latestAssistantId;
                   return (
                     <div
                       key={msg.id}
-                      className={`bm-assistant-turn ${isUser ? 'is-user' : 'is-assistant'}`}
+                      className={cn(
+                        'flex flex-col gap-2',
+                        isUser ? 'max-w-[92%] items-end self-end' : 'max-w-[96%] items-start self-start',
+                      )}
                     >
-                      <div className={`bm-assistant-bubble ${isUser ? 'is-user' : 'is-assistant'}`}>
+                      <div
+                        className={cn(
+                          'rounded-lg px-3 py-2.5 text-sm leading-relaxed break-words',
+                          isUser
+                            ? 'rounded-br-xs bg-primary text-primary-foreground shadow-sm shadow-primary/20'
+                            : 'rounded-bl-xs border bg-card text-body shadow-xs',
+                        )}
+                      >
                         {isUser ? (
-                          <div className="bm-assistant-user-text">{msg.content}</div>
+                          <div className="whitespace-pre-wrap">{msg.content}</div>
                         ) : (
                           <AssistantMessageContent content={msg.content} />
                         )}
                       </div>
 
                       {!isUser && msg.actions && msg.actions.length > 0 && (
-                        <div className="bm-assistant-actions">
+                        <div className="flex flex-wrap gap-1.5">
                           {msg.actions.map((action) => (
-                            <button
+                            <Button
                               key={`${msg.id}-${action.route}`}
                               type="button"
+                              variant="soft"
                               onClick={() => handleActionNavigate(action.route)}
-                              className="bm-assistant-action-pill"
+                              className={cn(
+                                'h-auto gap-1.5 rounded-full px-2.5 py-1.5 text-xs leading-tight font-semibold whitespace-normal text-primary-strong max-md:min-h-9 pointer-coarse:min-h-9',
+                                'hover:not-disabled:border-primary hover:not-disabled:bg-primary hover:not-disabled:text-primary-foreground hover:not-disabled:shadow-xs',
+                              )}
                             >
                               <span>{action.label}</span>
-                              <ArrowRight size={12} />
-                            </button>
+                              <ArrowRight className="size-3" />
+                            </Button>
                           ))}
                         </div>
                       )}
@@ -507,18 +560,22 @@ export default function FloatingAssistant() {
                         !loading &&
                         msg.suggestedQuestions &&
                         msg.suggestedQuestions.length > 0 && (
-                          <div className="bm-assistant-followups">
-                            <span className="bm-assistant-followups-label">继续追问</span>
-                            <div className="bm-assistant-followups-list">
+                          <div className="mt-0.5 flex w-full flex-col gap-1.5">
+                            <span className="pl-0.5 text-2xs font-medium text-muted-foreground">继续追问</span>
+                            <div className="flex flex-wrap gap-1.5">
                               {msg.suggestedQuestions.map((q) => (
-                                <button
+                                <Button
                                   key={`${msg.id}-q-${q}`}
                                   type="button"
+                                  variant="chip"
                                   onClick={() => sendMessage(q)}
-                                  className="bm-assistant-followup-chip"
+                                  className={cn(
+                                    'h-auto rounded-full px-2.5 py-1 text-left text-2xs leading-snug font-normal whitespace-normal text-muted-foreground max-md:min-h-9 pointer-coarse:min-h-9',
+                                    'hover:not-disabled:border-primary-border hover:not-disabled:bg-primary-soft hover:not-disabled:text-primary-strong',
+                                  )}
                                 >
                                   {q}
-                                </button>
+                                </Button>
                               ))}
                             </div>
                           </div>
@@ -528,41 +585,41 @@ export default function FloatingAssistant() {
                 })}
 
                 {loading && (
-                  <div className="bm-assistant-turn is-assistant">
-                    <div className="bm-assistant-bubble is-assistant bm-assistant-typing">
-                      <Loader2 size={13} className="animate-spin" />
+                  <div className="flex max-w-[96%] flex-col items-start gap-2 self-start">
+                    <div className="inline-flex items-center gap-2 rounded-lg rounded-bl-xs border bg-card px-3 py-2.5 text-xs text-muted-foreground shadow-xs">
+                      <Spinner aria-hidden="true" className="size-3.5" />
                       <span>正在思考中...</span>
                     </div>
                   </div>
                 )}
 
                 {errorMsg && (
-                  <div className="bm-callout bm-callout-danger bm-assistant-error">
-                    <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
-                    <div className="bm-assistant-error-body">
+                  <Alert variant="danger" size="sm">
+                    <AlertCircle />
+                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
                       <span>{errorMsg}</span>
                       {pendingRetry && (
-                        <button
-                          type="button"
-                          onClick={handleRetry}
-                          disabled={loading}
-                          className="bm-btn bm-btn-secondary bm-btn-sm bm-assistant-retry-btn"
-                        >
-                          <RotateCcw size={12} />
+                        <Button type="button" variant="secondary" size="sm" onClick={handleRetry} disabled={loading}>
+                          <RotateCcw />
                           <span>重试</span>
-                        </button>
+                        </Button>
                       )}
-                    </div>
-                  </div>
+                    </AlertDescription>
+                  </Alert>
                 )}
               </div>
             )}
             <div ref={messagesEndRef} />
           </div>
 
-          <div className="bm-assistant-composer">
-            <div className="bm-assistant-input-shell">
-              <textarea
+          <div className="shrink-0 border-t bg-card px-3 pt-2.5 pb-3">
+            <InputGroup
+              className={cn(
+                'items-end gap-1.5 rounded-lg bg-muted/50 py-1.5 pr-1.5 pl-3 shadow-none',
+                'has-[[data-slot=input-group-control]:focus-visible]:bg-card has-[[data-slot=input-group-control]:disabled]:bg-muted/50',
+              )}
+            >
+              <InputGroupTextarea
                 ref={textareaRef}
                 value={inputValue}
                 onChange={(e) => {
@@ -570,64 +627,100 @@ export default function FloatingAssistant() {
                   if (errorMsg) setErrorMsg(null);
                 }}
                 onKeyDown={handleInputKeyDown}
-                placeholder="输入问题，Enter 发送 · Shift+Enter 换行"
+                placeholder={canHover ? '输入问题，Enter 发送 · Shift+Enter 换行' : '输入问题...'}
                 rows={1}
                 disabled={loading}
                 aria-label="向 AI 助手提问"
-                className="bm-assistant-textarea"
+                className="max-h-24 min-h-5.5 px-0 py-1 leading-normal"
               />
-              <button
-                type="button"
-                onClick={() => sendMessage(inputValue)}
-                disabled={loading || !inputValue.trim()}
-                aria-label="发送消息"
-                title="发送 (Enter)"
-                className="bm-assistant-send-btn"
-              >
-                {loading ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}
-              </button>
-            </div>
+              {/* 发送按钮 32px，手机端用透明外扩把点击区域补到 36px（不挤占输入框宽度） */}
+              <Tooltip content="发送 (Enter)">
+                <InputGroupButton
+                  variant="primary"
+                  size="icon-sm"
+                  onClick={() => sendMessage(inputValue)}
+                  disabled={loading || !inputValue.trim()}
+                  aria-label="发送消息"
+                  className="relative rounded-md after:absolute after:-inset-0.5 md:pointer-fine:after:hidden disabled:border-input disabled:bg-input disabled:opacity-65"
+                >
+                  {loading ? <Spinner aria-hidden="true" className="size-4" /> : <Send className="size-4" />}
+                </InputGroupButton>
+              </Tooltip>
+            </InputGroup>
           </div>
         </aside>
       )}
 
       {effectiveDocked ? (
         !open && (
-          <button
-            type="button"
-            onClick={handleExpandFromEdge}
-            aria-expanded={false}
-            aria-controls="bm-floating-assistant-panel"
-            aria-label="展开 AI 助手"
-            title="点击展开 AI 助手"
-            className="bm-advisor-dock-tab"
-          >
-            <ChevronLeft size={12} />
-            <Sparkles size={15} />
-          </button>
+          // 贴边标签：手机端加宽到 36px 保证点击区域，并抬高到底部操作栏之上
+          <div className="fixed right-0 bottom-6 z-floating max-md:bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))]">
+            <Tooltip content="点击展开 AI 助手" placement="left">
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={handleExpandFromEdge}
+                aria-expanded={false}
+                aria-controls="floating-assistant-panel"
+                aria-label="展开 AI 助手"
+                className={cn(
+                  'h-auto min-h-14.5 w-9 flex-col gap-1.5 rounded-none rounded-l-lg border border-r-0 border-input bg-card px-1 py-2 text-primary shadow-md md:min-h-17 md:w-7.5 md:py-2.5',
+                  'transition-[width,background-color,border-color,color,box-shadow] focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring',
+                  'hover:not-disabled:w-9 hover:not-disabled:border-primary-border hover:not-disabled:bg-primary-soft hover:not-disabled:text-primary-strong hover:not-disabled:shadow-lg hover:not-disabled:shadow-primary/20',
+                )}
+              >
+                <ChevronLeft className="size-3" />
+                <Sparkles className="size-4" />
+              </Button>
+            </Tooltip>
+          </div>
         )
       ) : (
-        <div className={`bm-advisor-fab-group${open ? ' is-open' : ''}`}>
-          <button
-            type="button"
-            onClick={handleToggleOpen}
-            aria-expanded={open}
-            aria-controls="bm-floating-assistant-panel"
-            title={open ? '收起 AI 助手' : '打开 AI 助手'}
-            className="bm-advisor-fab-main"
-          >
-            {open ? <X size={15} /> : <Sparkles size={15} />}
-            <span>{open ? '收起助手' : 'AI 助手'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleDockToEdge}
-            aria-label="贴边收起悬浮入口"
-            title="贴边收起至右侧，避免遮挡底部操作按钮"
-            className="bm-advisor-fab-dock-btn"
-          >
-            <ChevronRight size={14} />
-          </button>
+        <div
+          className={cn(
+            'fixed right-6 bottom-5 z-floating inline-flex items-stretch overflow-hidden rounded-full border',
+            'transition-[background-color,border-color,color,box-shadow,transform] hover:-translate-y-px',
+            open
+              ? 'border-input bg-card text-foreground shadow-md hover:border-muted-foreground/70 hover:shadow-lg'
+              : 'border-primary-strong bg-primary text-primary-foreground shadow-lg shadow-primary/25 hover:shadow-primary/35',
+          )}
+        >
+          <Tooltip content={open ? '收起 AI 助手' : '打开 AI 助手'}>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={handleToggleOpen}
+              aria-expanded={open}
+              aria-controls="floating-assistant-panel"
+              className={cn(
+                'h-9.5 gap-2 rounded-none border-0 pr-3 pl-4 text-sm leading-none font-semibold text-inherit',
+                'focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring',
+                open
+                  ? 'hover:not-disabled:bg-muted/50 hover:not-disabled:text-inherit'
+                  : 'hover:not-disabled:bg-foreground/8 hover:not-disabled:text-inherit',
+              )}
+            >
+              {open ? <X className="size-4" /> : <Sparkles className="size-4" />}
+              <span>{open ? '收起助手' : 'AI 助手'}</span>
+            </Button>
+          </Tooltip>
+          <Tooltip content="贴边收起至右侧，避免遮挡底部操作按钮">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={handleDockToEdge}
+              aria-label="贴边收起悬浮入口"
+              className={cn(
+                'h-9.5 w-7.5 rounded-none border-0 border-l p-0 pr-0.5',
+                'focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring',
+                open
+                  ? 'border-l-border text-muted-foreground hover:not-disabled:bg-muted hover:not-disabled:text-foreground'
+                  : 'border-l-primary-foreground/25 text-inherit hover:not-disabled:bg-foreground/15 hover:not-disabled:text-inherit',
+              )}
+            >
+              <ChevronRight className="size-3.5" />
+            </Button>
+          </Tooltip>
         </div>
       )}
     </>

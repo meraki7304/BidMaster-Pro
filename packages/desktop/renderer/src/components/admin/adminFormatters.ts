@@ -1,3 +1,5 @@
+import type { AccentTone, Tone } from '@/lib/tone';
+
 export const SCENE_LABELS: Record<string, string> = {
   interpret: '招标解读',
   generate: '投标生成',
@@ -15,27 +17,38 @@ export const SCENE_LABELS: Record<string, string> = {
   other: '其他调用',
 };
 
-export const CAPABILITY_LABELS: Record<string, { label: string; color: string; bg: string; border: string }> = {
-  llm: { label: '对话模型', color: '#1d4ed8', bg: '#eff6ff', border: '#bfdbfe' },
-  embedding: { label: '检索模型', color: '#047857', bg: '#ecfdf5', border: '#a7f3d0' },
-  image: { label: '配图模型', color: '#6d28d9', bg: '#f5f3ff', border: '#ddd6fe' },
+// 模型类别标签的色调：调用点按 tone 查完整字面量的类名表取色
+export const CAPABILITY_LABELS: Record<string, { label: string; tone: AccentTone }> = {
+  llm: { label: '对话模型', tone: 'primary' },
+  embedding: { label: '检索模型', tone: 'success' },
+  image: { label: '配图模型', tone: 'violet' },
 };
 
-export const PROJECT_STATUS_META: Record<
-  string,
-  { label: string; tone: 'neutral' | 'primary' | 'success' | 'warning' | 'danger'; dot: string }
-> = {
-  created: { label: '已立项', tone: 'neutral', dot: '#64748b' },
-  interpreting: { label: '解读中', tone: 'primary', dot: '#2563eb' },
-  analyzing: { label: '分析中', tone: 'primary', dot: '#2563eb' },
-  interpreted: { label: '已解读', tone: 'primary', dot: '#2563eb' },
-  outlining: { label: '目录编排', tone: 'primary', dot: '#0284c7' },
-  generating: { label: '生成中', tone: 'warning', dot: '#d97706' },
-  generated: { label: '已生成', tone: 'success', dot: '#059669' },
-  checking: { label: '审查中', tone: 'warning', dot: '#d97706' },
-  formatting: { label: '排版中', tone: 'warning', dot: '#0891b2' },
-  completed: { label: '已完成', tone: 'success', dot: '#059669' },
-  archived: { label: '已归档', tone: 'neutral', dot: '#94a3b8' },
+// 状态圆点颜色（dot）的值是设计令牌引用（定义在 styles/globals.css），只能整值使用：
+// 作为 style 的 background 或 BadgeDot 的 color 传入，不要再拼接透明度
+const DOT_COLORS = {
+  neutral: 'var(--muted-foreground)',
+  faint: 'color-mix(in srgb, var(--muted-foreground) 70%, var(--card))',
+  primary: 'var(--primary)',
+  outline: 'var(--chart-3)',
+  success: 'var(--success)',
+  warning: 'var(--warning)',
+  teal: 'var(--teal)',
+  danger: 'var(--destructive)',
+} as const;
+
+export const PROJECT_STATUS_META: Record<string, { label: string; tone: Tone; dot: string }> = {
+  created: { label: '已立项', tone: 'neutral', dot: DOT_COLORS.neutral },
+  interpreting: { label: '解读中', tone: 'primary', dot: DOT_COLORS.primary },
+  analyzing: { label: '分析中', tone: 'primary', dot: DOT_COLORS.primary },
+  interpreted: { label: '已解读', tone: 'primary', dot: DOT_COLORS.primary },
+  outlining: { label: '目录编排', tone: 'primary', dot: DOT_COLORS.outline },
+  generating: { label: '生成中', tone: 'warning', dot: DOT_COLORS.warning },
+  generated: { label: '已生成', tone: 'success', dot: DOT_COLORS.success },
+  checking: { label: '审查中', tone: 'warning', dot: DOT_COLORS.warning },
+  formatting: { label: '排版中', tone: 'warning', dot: DOT_COLORS.teal },
+  completed: { label: '已完成', tone: 'success', dot: DOT_COLORS.success },
+  archived: { label: '已归档', tone: 'neutral', dot: DOT_COLORS.faint },
 };
 
 export const IN_PROGRESS_PROJECT_STATUSES = [
@@ -56,17 +69,17 @@ export const RISK_LEVEL_META: Record<
   string,
   { label: string; tone: 'danger' | 'warning' | 'success' | 'neutral'; dot: string }
 > = {
-  high: { label: '高风险', tone: 'danger', dot: '#dc2626' },
-  critical: { label: '高风险', tone: 'danger', dot: '#dc2626' },
-  medium: { label: '中风险', tone: 'warning', dot: '#d97706' },
-  low: { label: '低风险', tone: 'success', dot: '#059669' },
-  none: { label: '未审查', tone: 'neutral', dot: '#94a3b8' },
+  high: { label: '高风险', tone: 'danger', dot: DOT_COLORS.danger },
+  critical: { label: '高风险', tone: 'danger', dot: DOT_COLORS.danger },
+  medium: { label: '中风险', tone: 'warning', dot: DOT_COLORS.warning },
+  low: { label: '低风险', tone: 'success', dot: DOT_COLORS.success },
+  none: { label: '未审查', tone: 'neutral', dot: DOT_COLORS.faint },
 };
 
 export function getRiskLevelMeta(level?: string | null) {
   const key = String(level || '').trim().toLowerCase();
   if (!key) return RISK_LEVEL_META.none;
-  return RISK_LEVEL_META[key] || { label: level || '未审查', tone: 'neutral' as const, dot: '#94a3b8' };
+  return RISK_LEVEL_META[key] || { label: level || '未审查', tone: 'neutral' as const, dot: DOT_COLORS.faint };
 }
 
 export const CHAPTER_STATUS_META: Record<string, { label: string; tone: 'success' | 'warning' | 'neutral' }> = {
@@ -109,13 +122,25 @@ export function getSceneLabel(scene?: string | null, serverLabel?: string | null
   return SCENE_LABELS[key] || serverLabel || scene || '其他';
 }
 
-export function getProjectStatusMeta(status?: string | null) {
+export function getProjectStatusMeta(
+  status?: string | null,
+  workflow?: { has_parsed_doc?: boolean; interpret_completed?: boolean } | null,
+) {
   const key = String(status || '').trim().toLowerCase();
+  // 后端在招标文件解析成功后就把状态推进到 interpreting，AI 解读并未开始：解读完成前显示“待解读”，
+  // 解读完成后（仍停在 interpreting）显示“已解读”
+  // （与 utils/workflow.ts 的 getProjectDisplayStatus 同一规则；没有 workflow 字段时保持原样）
+  if (key === 'interpreting' && workflow) {
+    if (workflow.interpret_completed) return PROJECT_STATUS_META.interpreted;
+    if (workflow.has_parsed_doc) {
+      return { label: '待解读', tone: 'primary' as const, dot: PROJECT_STATUS_META.interpreting.dot };
+    }
+  }
   return (
     PROJECT_STATUS_META[key] || {
       label: status || '未知',
       tone: 'neutral' as const,
-      dot: '#64748b',
+      dot: DOT_COLORS.neutral,
     }
   );
 }

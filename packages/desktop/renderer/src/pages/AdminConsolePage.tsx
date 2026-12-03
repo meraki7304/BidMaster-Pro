@@ -11,7 +11,6 @@ import {
   Users,
 } from 'lucide-react';
 import { useAppStore } from '../stores/appStore';
-import { useResponsive } from '../hooks/useResponsive';
 import {
   getVisibleAdminTabs,
   hasPermission,
@@ -22,12 +21,18 @@ import OverviewTab from '../components/admin/OverviewTab';
 import ProjectsTab from '../components/admin/ProjectsTab';
 import UsageTab from '../components/admin/UsageTab';
 import MembersAndLogsTab from '../components/admin/MembersAndLogsTab';
+import PageContainer from '@/components/common/PageContainer';
+import PageHeader from '@/components/common/PageHeader';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 const TAB_ICONS: Record<AdminConsoleTabKey, React.ReactNode> = {
-  overview: <Gauge size={14} />,
-  projects: <FolderKanban size={14} />,
-  usage: <Coins size={14} />,
-  members: <Users size={14} />,
+  overview: <Gauge className="size-3.5" />,
+  projects: <FolderKanban className="size-3.5" />,
+  usage: <Coins className="size-3.5" />,
+  members: <Users className="size-3.5" />,
 };
 
 interface PendingCrossTabAction {
@@ -37,7 +42,6 @@ interface PendingCrossTabAction {
 
 export default function AdminConsolePage() {
   const navigate = useNavigate();
-  const { isMobile } = useResponsive();
   const [searchParams, setSearchParams] = useSearchParams();
   const user = useAppStore((s) => s.user);
   const authRequired = useAppStore((s) => s.authRequired);
@@ -114,119 +118,87 @@ export default function AdminConsolePage() {
 
   if (visibleTabs.length === 0 || !activeTab) {
     return (
-      <div className="bm-page">
-        <div className="bm-card bm-empty" style={{ padding: '64px 24px' }}>
-          <div
-            style={{
-              width: '48px',
-              height: '48px',
-              borderRadius: '14px',
-              background: 'var(--color-surface-muted)',
-              color: 'var(--color-text-secondary)',
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              marginBottom: '14px',
-            }}
-          >
-            <Lock size={22} />
-          </div>
-          <h2 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: '0 0 6px' }}>
-            暂无管理中心访问权限
-          </h2>
-          <p
-            style={{
-              fontSize: '13px',
-              color: 'var(--color-text-secondary)',
-              maxWidth: '420px',
-              margin: '0 0 18px',
-              lineHeight: 1.6,
-            }}
-          >
-            当前账号尚未开通管理中心访问权限。如需查看团队项目、AI 用量账单或操作日志，请联系管理员在「平台设置 → 权限管理」中授权。
-          </p>
-          <button
-            type="button"
-            onClick={() => navigate('/dashboard')}
-            className="bm-btn bm-btn-primary"
-          >
-            <ArrowLeft size={14} />
-            <span>返回工作台</span>
-          </button>
-        </div>
-      </div>
+      <PageContainer>
+        <Card className="py-0 md:py-0">
+          <Empty className="px-6 py-16">
+            <EmptyHeader className="max-w-105">
+              <EmptyMedia variant="icon" tone="neutral" className="size-12">
+                <Lock className="size-6" />
+              </EmptyMedia>
+              <EmptyTitle role="heading" aria-level={2} className="text-lg font-bold">
+                暂无管理中心访问权限
+              </EmptyTitle>
+              <EmptyDescription>
+                当前账号尚未开通管理中心访问权限。如需查看团队项目、AI 用量账单或操作日志，请联系管理员在「平台设置 → 权限管理」中授权。
+              </EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>
+              <Button variant="primary" type="button" onClick={() => navigate('/dashboard')}>
+                <ArrowLeft />
+                <span>返回工作台</span>
+              </Button>
+            </EmptyContent>
+          </Empty>
+        </Card>
+      </PageContainer>
     );
   }
 
   return (
-    <div className="bm-page">
-      {/* Clean Page Header */}
-      <div className="bm-page-header">
-        <div className="bm-page-header-main">
-          <h2 className="bm-page-title" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-            <ShieldCheck size={20} color="var(--color-primary)" />
+    <PageContainer>
+      <PageHeader
+        title={
+          <span className="inline-flex items-center gap-2">
+            <ShieldCheck className="size-5 text-primary" />
             <span>管理中心</span>
-          </h2>
-        </div>
-
-        <div className="bm-page-header-actions">
-          {canManageRbac && (
-            <button
-              type="button"
-              onClick={() => navigate('/settings?tab=rbac')}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              <Settings size={13} />
+          </span>
+        }
+        actions={
+          canManageRbac ? (
+            <Button variant="secondary" size="sm" type="button" onClick={() => navigate('/settings?tab=rbac')}>
+              <Settings />
               <span>权限管理</span>
-            </button>
-          )}
-        </div>
-      </div>
+            </Button>
+          ) : undefined
+        }
+      />
 
-      {/* 4-Plate Navigation Strip */}
-      <div
-        className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
-        role="tablist"
-        aria-label="管理中心板块"
-        style={{
-          alignSelf: 'flex-start',
-          maxWidth: '100%',
-          ...(isMobile ? {} : { flexWrap: 'wrap' }),
-        }}
+      {/* 四个板块页签，与 URL ?tab= 同步 */}
+      <Tabs
+        value={activeTab}
+        onValueChange={(value) => handleSelectTab(value as AdminConsoleTabKey)}
+        className="gap-3.5 md:gap-5"
       >
-        {visibleTabs.map((tab) => {
-          const isActive = activeTab === tab.key;
-          return (
-            <button
-              key={tab.key}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => handleSelectTab(tab.key)}
-              className={`bm-segmented-item${isActive ? ' is-active' : ''}`}
-            >
+        <TabsList aria-label="管理中心板块">
+          {visibleTabs.map((tab) => (
+            <TabsTrigger key={tab.key} value={tab.key}>
               {TAB_ICONS[tab.key]}
               <span>{tab.label}</span>
-            </button>
-          );
-        })}
-      </div>
+            </TabsTrigger>
+          ))}
+        </TabsList>
 
-      {/* Active Plate */}
-      {activeTab === 'overview' && <OverviewTab onJumpTab={handleSelectTab} />}
-      {activeTab === 'projects' && (
-        <ProjectsTab
-          initialProjectId={pendingAction.projectId}
-          onConsumedInitialAction={clearPendingAction}
-        />
-      )}
-      {activeTab === 'usage' && <UsageTab />}
-      {activeTab === 'members' && (
-        <MembersAndLogsTab
-          initialSubTab={pendingAction.subTab}
-          onConsumedInitialAction={clearPendingAction}
-        />
-      )}
-    </div>
+        <TabsContent value="overview">
+          {activeTab === 'overview' && <OverviewTab onJumpTab={handleSelectTab} />}
+        </TabsContent>
+        <TabsContent value="projects">
+          {activeTab === 'projects' && (
+            <ProjectsTab
+              initialProjectId={pendingAction.projectId}
+              onConsumedInitialAction={clearPendingAction}
+            />
+          )}
+        </TabsContent>
+        <TabsContent value="usage">{activeTab === 'usage' && <UsageTab />}</TabsContent>
+        <TabsContent value="members">
+          {activeTab === 'members' && (
+            <MembersAndLogsTab
+              initialSubTab={pendingAction.subTab}
+              onConsumedInitialAction={clearPendingAction}
+            />
+          )}
+        </TabsContent>
+      </Tabs>
+    </PageContainer>
   );
 }

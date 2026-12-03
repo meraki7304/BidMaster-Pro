@@ -3,7 +3,6 @@ import {
   Bot,
   Save,
   RotateCcw,
-  Loader2,
   CheckCircle2,
   XCircle,
   SlidersHorizontal,
@@ -30,7 +29,34 @@ import {
   type SkillDetail,
   type SkillSummary,
 } from '../../services/api';
-import { useResponsive } from '../../hooks/useResponsive';
+import SectionHeader from '@/components/common/SectionHeader';
+import Tooltip from '@/components/common/Tooltip';
+import { Spinner } from '@/components/ui/spinner';
+import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Badge, BadgeButton } from '@/components/ui/badge';
+import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Tabs, TabsContent, TabsCount, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Empty, EmptyDescription } from '@/components/ui/empty';
+import { Input } from '@/components/ui/input';
+import {
+  SELECT_EMPTY_VALUE,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  fromSelectValue,
+  toSelectValue,
+} from '@/components/ui/select';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
+import { Slider } from '@/components/ui/slider';
+import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
+import { cn, focusRing } from '@/lib/utils';
 
 export type AgentSkillPanelView = 'agents' | 'skills';
 
@@ -343,7 +369,6 @@ export default function AgentSkillSettingsPanel({
   onNavigateToLlm,
   onDirtyChange,
 }: AgentSkillSettingsPanelProps) {
-  const { isMobile } = useResponsive();
   const [activeView, setActiveView] = useState<AgentSkillPanelView>(initialView);
   const [selectedAgentName, setSelectedAgentName] = useState<string>(() => agents[0]?.name || '');
   const [dirtyDrafts, setDirtyDrafts] = useState<Record<string, NormalizedAgentConfig>>({});
@@ -431,19 +456,6 @@ export default function AgentSkillSettingsPanel({
     if (agents.length === 0) return;
     setSelectedAgentName((prev) => (prev && agents.some((a) => a.name === prev) ? prev : agents[0].name));
   }, [agents]);
-
-  useEffect(() => {
-    if (!viewingSkillSummary) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setViewingSkillSummary(null);
-        setViewingSkillDetail(null);
-        setViewingSkillError(null);
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [viewingSkillSummary]);
 
   const savedAgentMap = useMemo(() => {
     const map = new Map<string, NormalizedAgentConfig>();
@@ -752,40 +764,45 @@ export default function AgentSkillSettingsPanel({
   const renderListPlaceholder = (emptyText: string) => {
     if (loading) {
       return (
-        <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px', gap: '8px' }}>
-          <Loader2 size={20} color="var(--color-primary)" style={{ animation: 'spin 1s linear infinite' }} />
+        <Empty className="gap-2 py-10 text-sm text-muted-foreground">
+          <Spinner className="size-5 text-primary" aria-hidden="true" />
           <span>正在加载...</span>
-        </div>
+        </Empty>
       );
     }
     if (loadError) {
       return (
-        <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px', gap: '10px' }}>
-          <span style={{ color: 'var(--color-danger)' }}>{loadError}</span>
+        <Empty className="gap-2.5 py-10 text-sm">
+          <span className="text-destructive">{loadError}</span>
           {onRefreshAll && (
-            <button
+            <Button
+              variant="secondary"
+              size="sm"
               type="button"
               onClick={() => void handleRefresh()}
               disabled={refreshing}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
-              <RefreshCw size={13} />
+              <RefreshCw />
               <span>{refreshing ? '重试中...' : '重试'}</span>
-            </button>
+            </Button>
           )}
-        </div>
+        </Empty>
       );
     }
     return (
-      <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
+      <Empty className="py-10 text-sm text-muted-foreground">
         {emptyText}
-      </div>
+      </Empty>
     );
   };
 
   const renderAgentConfigView = () => {
     if (agents.length === 0) {
-      return <section className="bm-card bm-card-pad">{renderListPlaceholder('暂无可配置的智能体')}</section>;
+      return (
+        <Card asChild className="px-4 md:px-5">
+          <section>{renderListPlaceholder('暂无可配置的智能体')}</section>
+        </Card>
+      );
     }
 
     const renderSelectedDetail = (agent: NormalizedAgentConfig) => {
@@ -904,44 +921,29 @@ export default function AgentSkillSettingsPanel({
       };
 
       return (
-        <div key={agent.name} style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+        <div className="flex flex-col gap-5" key={agent.name}>
           {/* 顶部智能体标题与保存栏 */}
           <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'flex-start',
-              gap: '12px',
-              flexWrap: 'wrap',
-              paddingBottom: '14px',
-              borderBottom: '1px solid var(--color-border)',
-            }}
+            className="flex flex-wrap justify-between items-start gap-3 border-b border-b-border pb-3.5"
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flex: 1 }}>
+            <div className="flex min-w-0 flex-1 items-center gap-3">
               <div
-                style={{
-                  width: '36px',
-                  height: '36px',
-                  borderRadius: 'var(--radius-md)',
-                  background: agent.enabled ? 'var(--color-primary-light)' : 'var(--color-surface-muted)',
-                  border: `1px solid ${agent.enabled ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexShrink: 0,
-                }}
+                className={cn(
+                  'flex size-9 shrink-0 items-center justify-center rounded-md border',
+                  agent.enabled ? 'border-primary-border bg-primary-soft' : 'border-border bg-muted',
+                )}
               >
-                <Bot size={18} color={agent.enabled ? 'var(--color-primary)' : 'var(--color-text-muted)'} />
+                <Bot className={cn('size-5', agent.enabled ? 'text-primary' : 'text-muted-foreground/70')} />
               </div>
-              <div style={{ minWidth: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="m-0 text-lg font-bold text-foreground">
                     {agent.display_name}
                   </h3>
-                  {!agent.enabled && <span className="bm-badge bm-badge-danger">已停用</span>}
-                  {selectedAgentDirty && <span className="bm-badge bm-badge-warning">未保存修改</span>}
+                  {!agent.enabled && <Badge variant="danger">已停用</Badge>}
+                  {selectedAgentDirty && <Badge variant="warning">未保存修改</Badge>}
                 </div>
-                <p className="bm-section-meta" style={{ marginTop: '3px' }}>
+                <p className="text-xs text-muted-foreground mt-1">
                   {agent.description}
                 </p>
               </div>
@@ -950,96 +952,79 @@ export default function AgentSkillSettingsPanel({
           </div>
 
           {!agent.enabled && (
-            <div
-              className="bm-callout bm-callout-warning"
-              style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
-            >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
-                <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-                <span>该智能体已停用，业务流程调用时会被拦截。点击「恢复启用」后保存即可恢复。</span>
-              </span>
-              <button
-                type="button"
-                onClick={() => updateAgentDraft(agent.name, (prev) => ({ ...prev, enabled: true }))}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                恢复启用
-              </button>
-            </div>
+            <Alert variant="warning">
+              <AlertTriangle />
+              <AlertDescription>该智能体已停用，业务流程调用时会被拦截。点击「恢复启用」后保存即可恢复。</AlertDescription>
+              <AlertAction>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => updateAgentDraft(agent.name, (prev) => ({ ...prev, enabled: true }))}
+                >
+                  恢复启用
+                </Button>
+              </AlertAction>
+            </Alert>
           )}
 
           {/* 主配置 1：该智能体使用的模型 */}
           <div
-            style={{
-              padding: '16px',
-              borderRadius: '10px',
-              border: '1px solid var(--color-border)',
-              background: 'var(--color-surface-subtle)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '14px',
-            }}
+            className="flex flex-col gap-3.5 rounded-lg border bg-muted/50 p-4"
           >
             <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '10px',
-                flexWrap: 'wrap',
-              }}
+              className="flex flex-wrap items-center justify-between gap-2.5"
             >
-              <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
-                <Cpu size={15} color="var(--color-primary)" />
+              <h4 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+                <Cpu className="size-4 text-primary" />
                 <span>一、使用模型</span>
               </h4>
               {recHint && (
-                <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                <span className="text-xs text-muted-foreground">
                   {recHint}
                 </span>
               )}
             </div>
 
             {hubProviders.length === 0 && (
-              <div className="bm-callout bm-callout-info" style={{ fontSize: '12px', padding: '8px 12px', margin: 0 }}>
-                <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-                <span>
+              <Alert variant="info" size="sm">
+                <AlertCircle />
+                <AlertDescription>
                   {onNavigateToLlm
                     ? '尚未在「模型配置」中配置可用模型平台，将跟随全局对话模型运行。'
                     : '当前账号无模型配置权限，或管理员尚未配置可用模型，将跟随全局对话模型运行。'}
-                </span>
-              </div>
+                </AlertDescription>
+              </Alert>
             )}
 
             <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: isMobile
-                  ? 'minmax(0, 1fr)'
-                  : 'repeat(auto-fit, minmax(min(100%, 250px), 1fr))',
-                gap: '14px',
-              }}
+              className="grid grid-cols-1 gap-3.5 md:grid-cols-[repeat(auto-fit,minmax(min(100%,250px),1fr))]"
             >
               <div>
-                <label className="bm-label">模型平台</label>
-                <select
-                  value={selectedProviderId}
-                  onChange={(e) => handleAgentProviderChange(agent, e.target.value)}
-                  className="bm-select"
-                  style={{ background: 'var(--color-surface)' }}
+                <label className="mb-1.5 block text-sm font-medium text-body" htmlFor={`agent-provider-${agent.name}`}>
+                  模型平台
+                </label>
+                <Select
+                  value={toSelectValue(selectedProviderId)}
+                  onValueChange={(next) => handleAgentProviderChange(agent, fromSelectValue(next))}
                 >
-                  <option value="">
-                    跟随全局默认对话平台（推荐）{defaultLlmProvider ? ` · ${defaultLlmProvider.name}` : ''}
-                  </option>
-                  {providerOptions.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                      {p.configured ? '' : '（未配置密钥）'}
-                    </option>
-                  ))}
-                </select>
+                  <SelectTrigger id={`agent-provider-${agent.name}`}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={SELECT_EMPTY_VALUE}>
+                      跟随全局默认对话平台（推荐）{defaultLlmProvider ? ` · ${defaultLlmProvider.name}` : ''}
+                    </SelectItem>
+                    {providerOptions.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.name}
+                        {p.configured ? '' : '（未配置密钥）'}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
                 {selectedProviderId && (
-                  <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                  <div className="mt-1.5 text-xs text-muted-foreground">
                     单独使用「{effectiveProvider?.name || selectedProviderId}」平台
                   </div>
                 )}
@@ -1047,18 +1032,18 @@ export default function AgentSkillSettingsPanel({
 
               <div>
                 <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    marginBottom: '6px',
-                    gap: '8px',
-                  }}
+                  className="mb-1.5 flex justify-between items-center gap-2"
                 >
-                  <label className="bm-label" style={{ marginBottom: 0 }}>
+                  <label
+                    className="block text-sm font-medium text-body mb-0"
+                    htmlFor={customModelAgent === agent.name ? `agent-custom-model-${agent.name}` : `agent-model-${agent.name}`}
+                  >
                     具体模型
                   </label>
-                  <button
+                  <Button
+                    variant="link"
+                    size="sm"
+                    className="text-xs max-md:min-h-9 pointer-coarse:min-h-9"
                     type="button"
                     onClick={() => {
                       if (customModelAgent === agent.name) {
@@ -1068,22 +1053,15 @@ export default function AgentSkillSettingsPanel({
                         setCustomModelInput(agent.model || '');
                       }
                     }}
-                    style={{
-                      fontSize: '12px',
-                      color: 'var(--color-primary)',
-                      background: 'none',
-                      border: 'none',
-                      cursor: 'pointer',
-                      padding: 0,
-                    }}
                   >
                     {customModelAgent === agent.name ? '返回下拉选择' : '手动填写模型名'}
-                  </button>
+                  </Button>
                 </div>
 
                 {customModelAgent === agent.name ? (
-                  <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
-                    <input
+                  <div className="flex gap-2 max-md:flex-wrap">
+                    <Input
+                      id={`agent-custom-model-${agent.name}`}
                       type="text"
                       value={customModelInput}
                       onChange={(e) => {
@@ -1092,103 +1070,87 @@ export default function AgentSkillSettingsPanel({
                         updateAgentDraft(agent.name, (prev) => ({ ...prev, model: val.trim() }));
                       }}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return;
                         if (e.key === 'Enter') {
                           updateAgentDraft(agent.name, (prev) => ({ ...prev, model: customModelInput.trim() }));
                           setCustomModelAgent('');
                         }
                       }}
                       placeholder="输入完整模型名称（留空跟随全局默认）"
-                      className="bm-input"
-                      style={{ flex: 1, background: 'var(--color-surface)' }}
+                      className="flex-1 bg-card"
                     />
-                    <button
+                    <Button
+                      variant="soft"
                       type="button"
                       onClick={() => {
                         updateAgentDraft(agent.name, (prev) => ({ ...prev, model: customModelInput.trim() }));
                         setCustomModelAgent('');
                       }}
-                      className="bm-btn bm-btn-soft"
                     >
                       确认
-                    </button>
+                    </Button>
                   </div>
                 ) : (
-                  <select
-                    value={agent.model}
-                    onChange={(e) =>
-                      updateAgentDraft(agent.name, (prev) => ({ ...prev, model: e.target.value }))
+                  <Select
+                    value={toSelectValue(agent.model)}
+                    onValueChange={(next) =>
+                      updateAgentDraft(agent.name, (prev) => ({ ...prev, model: fromSelectValue(next) }))
                     }
-                    className="bm-select"
-                    style={{ background: 'var(--color-surface)' }}
                   >
-                    <option value="">
-                      {selectedProviderId
-                        ? `使用该平台默认模型${providerModels[0] ? `（${providerModels[0]}）` : ''}`
-                        : `跟随全局默认模型（推荐${defaultLlmModel ? `：${defaultLlmModel}` : ''}）`}
-                    </option>
-                    {!agentModelInList && agent.model && (
-                      <option value={agent.model}>{agent.model}（当前自定义）</option>
-                    )}
-                    {providerModels.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
+                    <SelectTrigger id={`agent-model-${agent.name}`}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={SELECT_EMPTY_VALUE}>
+                        {selectedProviderId
+                          ? `使用该平台默认模型${providerModels[0] ? `（${providerModels[0]}）` : ''}`
+                          : `跟随全局默认模型（推荐${defaultLlmModel ? `：${defaultLlmModel}` : ''}）`}
+                      </SelectItem>
+                      {!agentModelInList && agent.model && (
+                        <SelectItem value={agent.model}>{agent.model}（当前自定义）</SelectItem>
+                      )}
+                      {providerModels.map((m) => (
+                        <SelectItem key={m} value={m}>
+                          {m}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 )}
 
                 <div
-                  style={{
-                    fontSize: '12px',
-                    color: 'var(--color-text-muted)',
-                    marginTop: '5px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: '8px',
-                  }}
+                  className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
                 >
                   {agent.model && (
                     <span>
                       当前生效：
-                      <strong style={{ color: 'var(--color-text-body)', fontWeight: 500 }}>{agent.model}</strong>
+                      <strong className="font-medium text-body">{agent.model}</strong>
                     </span>
                   )}
                   {agent.model && (
-                    <button
+                    <Button
+                      variant="link"
+                      size="sm"
+                      className="text-xs max-md:min-h-9 pointer-coarse:min-h-9"
                       type="button"
                       onClick={() => {
                         updateAgentDraft(agent.name, (prev) => ({ ...prev, model: '' }));
                         if (customModelAgent === agent.name) setCustomModelInput('');
                       }}
-                      style={{
-                        fontSize: '12px',
-                        color: 'var(--color-primary)',
-                        background: 'none',
-                        border: 'none',
-                        cursor: 'pointer',
-                        padding: 0,
-                      }}
                     >
                       恢复跟随默认
-                    </button>
+                    </Button>
                   )}
                   {providerModels.length === 0 && onNavigateToLlm && (
-                    <button
+                    <Button
+                      variant="link"
+                      size="sm"
+                      className="text-xs underline max-md:min-h-9 pointer-coarse:min-h-9"
                       type="button"
                       onClick={onNavigateToLlm}
-                      style={{
-                        fontSize: '12px',
-                        color: 'var(--color-primary)',
-                        background: 'none',
-                        border: 'none',
-                        cursor: 'pointer',
-                        padding: 0,
-                        textDecoration: 'underline',
-                      }}
                     >
                       前往「模型配置」拉取模型
-                    </button>
+                    </Button>
                   )}
                 </div>
               </div>
@@ -1197,55 +1159,36 @@ export default function AgentSkillSettingsPanel({
 
           {/* 主配置 2：企业专属写作要求与禁令（业务员最常用，提至核心主位） */}
           <div
-            style={{
-              padding: '16px',
-              borderRadius: '10px',
-              border: '1px solid var(--color-primary-border)',
-              background: '#f8fbff',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '10px',
-            }}
+            className="flex flex-col gap-2.5 rounded-lg border border-primary-border bg-primary-soft/50 p-4"
           >
             <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '8px',
-                flexWrap: 'wrap',
-              }}
+              className="flex flex-wrap items-center justify-between gap-2"
             >
-              <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
-                <Sparkles size={15} color="var(--color-primary)" />
+              <h4 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+                <Sparkles className="size-4 text-primary" />
                 <span>二、企业专属写作要求与禁令</span>
               </h4>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+              <div className="flex items-center gap-2">
+                <span className="text-2xs text-muted-foreground tabular-nums">
                   {agent.custom_instructions.length} / 4000
                 </span>
                 {agent.custom_instructions && (
-                  <button
+                  <Button
+                    variant="link"
+                    size="sm"
+                    className="text-2xs text-destructive hover:not-disabled:text-destructive-strong max-md:min-h-9 pointer-coarse:min-h-9"
                     type="button"
                     onClick={() =>
                       updateAgentDraft(agent.name, (prev) => ({ ...prev, custom_instructions: '' }))
                     }
-                    style={{
-                      fontSize: '11.5px',
-                      color: 'var(--color-danger)',
-                      background: 'none',
-                      border: 'none',
-                      cursor: 'pointer',
-                      padding: 0,
-                    }}
                   >
                     清空
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>
 
-            <textarea
+            <Textarea
               rows={4}
               maxLength={4000}
               value={agent.custom_instructions}
@@ -1256,87 +1199,68 @@ export default function AgentSkillSettingsPanel({
                 }))
               }
               placeholder="例如：我方为软件研发企业，严禁编造硬件生产资质；所有报价单位统一保留两位小数；技术方案突出本地 2 小时应急响应能力。"
-              className="bm-textarea"
-              style={{ background: 'var(--color-surface)', width: '100%', resize: 'vertical', lineHeight: 1.65 }}
+              className="w-full bg-card leading-relaxed resize-y"
             />
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>常用示例（点击追加）：</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-2xs text-muted-foreground">常用示例（点击追加）：</span>
               {CUSTOM_INSTRUCTION_EXAMPLES.map((ex) => (
-                <button
-                  key={ex.label}
-                  type="button"
-                  onClick={() => handleAppendInstructionExample(ex.text)}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                  style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', background: 'var(--color-surface)' }}
-                  title={ex.text}
-                >
-                  <Plus size={11} />
-                  <span>{ex.label}</span>
-                </button>
+                <Tooltip key={ex.label} content={ex.text}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={() => handleAppendInstructionExample(ex.text)}
+                    className="h-6 bg-card px-2 py-0 text-2xs hover:not-disabled:bg-card"
+                  >
+                    <Plus />
+                    <span>{ex.label}</span>
+                  </Button>
+                </Tooltip>
               ))}
             </div>
           </div>
 
           {/* 默认折叠：高级参数 */}
-          <div
-            style={{
-              border: '1px solid var(--color-border)',
-              borderRadius: '10px',
-              background: 'var(--color-surface)',
-              overflow: 'hidden',
-            }}
+          <Collapsible
+            className="overflow-hidden rounded-lg border bg-card"
+            open={isAdvancedOpen}
+            onOpenChange={() =>
+              setAdvancedExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
+            }
           >
-            <button
+            <CollapsibleTrigger asChild>
+            <Button
               type="button"
-              onClick={() =>
-                setAdvancedExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
-              }
-              style={{
-                width: '100%',
-                padding: '12px 16px',
-                border: 'none',
-                borderBottom: isAdvancedOpen ? '1px solid var(--color-border)' : 'none',
-                background: 'var(--color-surface-subtle)',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '10px',
-                textAlign: 'left',
-              }}
+              variant="ghost"
+              className="h-auto w-full justify-between gap-2.5 rounded-none border-0 border-b-border bg-muted/50 px-4 py-3 text-left font-normal whitespace-normal focus-visible:-outline-offset-2 data-[state=open]:border-b"
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 {isAdvancedOpen ? (
-                  <ChevronDown size={15} color="var(--color-text-secondary)" />
+                  <ChevronDown className="size-4 text-muted-foreground" />
                 ) : (
-                  <ChevronRight size={15} color="var(--color-text-secondary)" />
+                  <ChevronRight className="size-4 text-muted-foreground" />
                 )}
-                <SlidersHorizontal size={14} color="var(--color-text-secondary)" />
-                <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                <SlidersHorizontal className="size-3.5 text-muted-foreground" />
+                <span className="text-sm font-semibold text-foreground">
                   高级参数
                 </span>
-                {isPromptCustomized && <span className="bm-badge bm-badge-primary">自定义提示词</span>}
-                {skillsDiffFromDefault && <span className="bm-badge bm-badge-warning">自定义技能</span>}
+                {isPromptCustomized && <Badge variant="primary">自定义提示词</Badge>}
+                {skillsDiffFromDefault && <Badge variant="warning">自定义技能</Badge>}
               </div>
-              <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', flexShrink: 0 }}>
+              <span className="shrink-0 text-xs text-muted-foreground">
                 {isAdvancedOpen ? '收起' : '展开'}
               </span>
-            </button>
+            </Button>
+            </CollapsibleTrigger>
 
-            {isAdvancedOpen && (
-              <div style={{ padding: '16px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+            <CollapsibleContent>
+              <div className="flex flex-col gap-4 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                   <span>
                     内部标识：
                     <code
-                      style={{
-                        fontFamily: 'var(--font-mono)',
-                        padding: '1px 6px',
-                        borderRadius: '4px',
-                        background: 'var(--color-surface-muted)',
-                        color: 'var(--color-text)',
-                      }}
+                      className="rounded-xs bg-muted px-1.5 py-0.5 font-mono text-foreground"
                     >
                       {agent.name}
                     </code>
@@ -1345,44 +1269,33 @@ export default function AgentSkillSettingsPanel({
 
                 {/* 生成与上下文微调参数 */}
                 <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: isMobile
-                      ? 'minmax(0, 1fr)'
-                      : 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))',
-                    gap: '14px',
-                  }}
+                  className="grid grid-cols-1 gap-3.5 md:grid-cols-[repeat(auto-fit,minmax(min(100%,220px),1fr))]"
                 >
                   <div>
-                    <label className="bm-label">生成灵活度 (Temperature)</label>
+                    <label className="mb-1.5 block text-sm font-medium text-body" id={`agent-temperature-label-${agent.name}`}>
+                      生成灵活度 (Temperature)
+                    </label>
                     <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '8px',
-                        height: 'var(--control-height)',
-                        padding: '0 10px',
-                        border: '1px solid var(--color-border-strong)',
-                        borderRadius: 'var(--radius-md)',
-                        background: 'var(--color-surface)',
-                      }}
+                      className="flex min-h-9 items-center gap-2.5 rounded-md border border-input bg-card px-2.5 py-0.5"
                     >
-                      <input
-                        type="range"
-                        min="0"
-                        max="2"
-                        step="0.1"
-                        value={Math.min(2, Math.max(0, agent.temperature))}
-                        onChange={(e) => {
+                      <Slider
+                        className="flex-1"
+                        min={0}
+                        max={2}
+                        step={0.1}
+                        aria-labelledby={`agent-temperature-label-${agent.name}`}
+                        value={[Math.min(2, Math.max(0, agent.temperature))]}
+                        onValueChange={([next]) => {
                           clearNumInputDraft('temperature');
                           updateAgentDraft(agent.name, (prev) => ({
                             ...prev,
-                            temperature: parseFloat(e.target.value),
+                            temperature: next,
                           }));
                         }}
-                        style={{ flex: 1, cursor: 'pointer', accentColor: 'var(--color-primary)' }}
                       />
-                      <input
+                      <Input
+                        size="sm"
+                        className="w-16 bg-muted/50 px-1.5 text-center tabular-nums"
                         type="number"
                         min={0}
                         max={2}
@@ -1411,53 +1324,47 @@ export default function AgentSkillSettingsPanel({
                             }));
                           }
                         }}
-                        style={{
-                          width: '56px',
-                          border: '1px solid var(--color-border)',
-                          borderRadius: '6px',
-                          padding: '2px 6px',
-                          fontSize: '12.5px',
-                          textAlign: 'center',
-                          fontVariantNumeric: 'tabular-nums',
-                          background: 'var(--color-surface-subtle)',
-                          color: 'var(--color-text)',
-                        }}
                       />
                     </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                    <div className="mt-1.5 text-2xs text-muted-foreground">
                       范围 0~2.0；低值严谨稳定，高值更具创意
                     </div>
                   </div>
 
                   <div>
-                    <label className="bm-label">最大输出长度 (max_tokens)</label>
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
-                      <select
+                    <label className="mb-1.5 block text-sm font-medium text-body" htmlFor={`agent-max-tokens-${agent.name}`}>
+                      最大输出长度 (max_tokens)
+                    </label>
+                    <div className="flex gap-2 max-md:flex-wrap">
+                      <Select
                         value={isMaxTokensCustom ? 'custom' : String(agent.max_tokens)}
-                        onChange={(e) => {
+                        onValueChange={(next) => {
                           clearNumInputDraft('max_tokens');
-                          if (e.target.value === 'custom') {
+                          if (next === 'custom') {
                             setCustomMaxTokensMode((prev) => ({ ...prev, [agent.name]: true }));
                           } else {
                             setCustomMaxTokensMode((prev) => ({ ...prev, [agent.name]: false }));
                             updateAgentDraft(agent.name, (prev) => ({
                               ...prev,
-                              max_tokens: parseInt(e.target.value, 10),
+                              max_tokens: parseInt(next, 10),
                             }));
                           }
                         }}
-                        className="bm-select"
-                        style={{ flex: 1, background: 'var(--color-surface)' }}
                       >
-                        {MAX_TOKENS_PRESETS.map((v) => (
-                          <option key={v} value={String(v)}>
-                            {v.toLocaleString()} Tokens
-                          </option>
-                        ))}
-                        <option value="custom">自定义...</option>
-                      </select>
+                        <SelectTrigger id={`agent-max-tokens-${agent.name}`} className="flex-1">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {MAX_TOKENS_PRESETS.map((v) => (
+                            <SelectItem key={v} value={String(v)}>
+                              {v.toLocaleString()} Tokens
+                            </SelectItem>
+                          ))}
+                          <SelectItem value="custom">自定义...</SelectItem>
+                        </SelectContent>
+                      </Select>
                       {isMaxTokensCustom && (
-                        <input
+                        <Input
                           type="number"
                           min={256}
                           max={200000}
@@ -1485,23 +1392,24 @@ export default function AgentSkillSettingsPanel({
                               }));
                             }
                           }}
-                          className="bm-input"
-                          style={{ width: '108px', background: 'var(--color-surface)' }}
+                          className="w-27 bg-card"
                         />
                       )}
                     </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                    <div className="mt-1.5 text-2xs text-muted-foreground">
                       单次回复最大输出 Token（256 ~ 200,000）
                     </div>
                   </div>
 
                   <div>
-                    <label className="bm-label">核采样 (Top-P，可选)</label>
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
-                      <select
-                        value={isTopPCustom ? 'custom' : agent.top_p === null ? '' : String(agent.top_p)}
-                        onChange={(e) => {
-                          const val = e.target.value;
+                    <label className="mb-1.5 block text-sm font-medium text-body" htmlFor={`agent-top-p-${agent.name}`}>
+                      核采样 (Top-P，可选)
+                    </label>
+                    <div className="flex gap-2 max-md:flex-wrap">
+                      <Select
+                        value={toSelectValue(isTopPCustom ? 'custom' : agent.top_p === null ? '' : String(agent.top_p))}
+                        onValueChange={(next) => {
+                          const val = fromSelectValue(next);
                           clearNumInputDraft('top_p');
                           if (val === 'custom') {
                             setCustomTopPMode((prev) => ({ ...prev, [agent.name]: true }));
@@ -1520,19 +1428,22 @@ export default function AgentSkillSettingsPanel({
                             }));
                           }
                         }}
-                        className="bm-select"
-                        style={{ flex: 1, background: 'var(--color-surface)' }}
                       >
-                        <option value="">跟随模型默认</option>
-                        {TOP_P_PRESETS.map((v) => (
-                          <option key={v} value={String(v)}>
-                            {v}
-                          </option>
-                        ))}
-                        <option value="custom">自定义...</option>
-                      </select>
+                        <SelectTrigger id={`agent-top-p-${agent.name}`} className="flex-1">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value={SELECT_EMPTY_VALUE}>跟随模型默认</SelectItem>
+                          {TOP_P_PRESETS.map((v) => (
+                            <SelectItem key={v} value={String(v)}>
+                              {v}
+                            </SelectItem>
+                          ))}
+                          <SelectItem value="custom">自定义...</SelectItem>
+                        </SelectContent>
+                      </Select>
                       {isTopPCustom && (
-                        <input
+                        <Input
                           type="number"
                           min={0.05}
                           max={1}
@@ -1567,23 +1478,23 @@ export default function AgentSkillSettingsPanel({
                               }));
                             }
                           }}
-                          className="bm-input"
-                          style={{ width: '84px', background: 'var(--color-surface)' }}
+                          className="w-21 bg-card"
                         />
                       )}
                     </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                    <div className="mt-1.5 text-2xs text-muted-foreground">
                       控制候选词概率采样范围（0.05 ~ 1.0），留空跟随默认
                     </div>
                   </div>
 
                   <div>
-                    <label className="bm-label">最大输入上下文窗口 (context_window)</label>
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
-                      <select
+                    <label className="mb-1.5 block text-sm font-medium text-body" htmlFor={`agent-context-window-${agent.name}`}>
+                      最大输入上下文窗口 (context_window)
+                    </label>
+                    <div className="flex gap-2 max-md:flex-wrap">
+                      <Select
                         value={isContextCustom ? 'custom' : String(agent.context_window)}
-                        onChange={(e) => {
-                          const val = e.target.value;
+                        onValueChange={(val) => {
                           clearNumInputDraft('context_window');
                           if (val === 'custom') {
                             setCustomContextMode((prev) => ({ ...prev, [agent.name]: true }));
@@ -1599,18 +1510,21 @@ export default function AgentSkillSettingsPanel({
                             }));
                           }
                         }}
-                        className="bm-select"
-                        style={{ flex: 1, background: 'var(--color-surface)' }}
                       >
-                        {CONTEXT_WINDOW_PRESETS.map((opt) => (
-                          <option key={opt.value} value={String(opt.value)}>
-                            {opt.label}
-                          </option>
-                        ))}
-                        <option value="custom">自定义 Tokens...</option>
-                      </select>
+                        <SelectTrigger id={`agent-context-window-${agent.name}`} className="flex-1">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {CONTEXT_WINDOW_PRESETS.map((opt) => (
+                            <SelectItem key={opt.value} value={String(opt.value)}>
+                              {opt.label}
+                            </SelectItem>
+                          ))}
+                          <SelectItem value="custom">自定义 Tokens...</SelectItem>
+                        </SelectContent>
+                      </Select>
                       {isContextCustom && (
-                        <input
+                        <Input
                           type="number"
                           min={4096}
                           max={1000000}
@@ -1645,46 +1559,40 @@ export default function AgentSkillSettingsPanel({
                               }));
                             }
                           }}
-                          className="bm-input"
-                          style={{ width: '116px', background: 'var(--color-surface)' }}
+                          className="w-29 bg-card"
                         />
                       )}
                     </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
+                    <div className="mt-1.5 text-2xs leading-normal text-muted-foreground">
                       超限时自动头尾精简中间长文本，防止小窗口模型超长报错（0 = 不额外裁剪）
                     </div>
                   </div>
 
                   <div>
-                    <label className="bm-label">多轮对话记忆轮数 (memory_window)</label>
+                    <label className="mb-1.5 block text-sm font-medium text-body" id={`agent-memory-window-label-${agent.name}`}>
+                      多轮对话记忆轮数 (memory_window)
+                    </label>
                     <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '8px',
-                        height: 'var(--control-height)',
-                        padding: '0 10px',
-                        border: '1px solid var(--color-border-strong)',
-                        borderRadius: 'var(--radius-md)',
-                        background: 'var(--color-surface)',
-                      }}
+                      className="flex min-h-9 items-center gap-2.5 rounded-md border border-input bg-card px-2.5 py-0.5"
                     >
-                      <input
-                        type="range"
+                      <Slider
+                        className="flex-1"
                         min={0}
                         max={50}
                         step={1}
-                        value={agent.memory_window}
-                        onChange={(e) => {
+                        aria-labelledby={`agent-memory-window-label-${agent.name}`}
+                        value={[agent.memory_window]}
+                        onValueChange={([next]) => {
                           clearNumInputDraft('memory_window');
                           updateAgentDraft(agent.name, (prev) => ({
                             ...prev,
-                            memory_window: parseInt(e.target.value, 10),
+                            memory_window: next,
                           }));
                         }}
-                        style={{ flex: 1, cursor: 'pointer', accentColor: 'var(--color-primary)' }}
                       />
-                      <input
+                      <Input
+                        size="sm"
+                        className="w-16 bg-muted/50 px-1.5 text-center tabular-nums"
                         type="number"
                         min={0}
                         max={50}
@@ -1711,29 +1619,18 @@ export default function AgentSkillSettingsPanel({
                             memory_window: raw === '' || !Number.isFinite(parsed) ? 0 : Math.round(clampNumber(parsed, 0, 50)),
                           }));
                         }}
-                        style={{
-                          width: '56px',
-                          border: '1px solid var(--color-border)',
-                          borderRadius: '6px',
-                          padding: '2px 6px',
-                          fontSize: '12.5px',
-                          textAlign: 'center',
-                          fontVariantNumeric: 'tabular-nums',
-                          background: 'var(--color-surface-subtle)',
-                          color: 'var(--color-text)',
-                        }}
                       />
-                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', flexShrink: 0 }}>轮</span>
+                      <span className="shrink-0 text-xs text-muted-foreground">轮</span>
                     </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
+                    <div className="mt-1.5 text-2xs leading-normal text-muted-foreground">
                       0 ~ 50 轮（默认 10 轮）；设为 0 表示单轮无记忆
                     </div>
                   </div>
 
                   <div>
-                    <label className="bm-label">最大推理与调用步数 (max_iterations)</label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <input
+                    <label className="mb-1.5 block text-sm font-medium text-body">最大推理与调用步数 (max_iterations)</label>
+                    <div className="flex items-center gap-2">
+                      <Input
                         type="number"
                         min={1}
                         max={30}
@@ -1759,109 +1656,79 @@ export default function AgentSkillSettingsPanel({
                             max_iterations: raw === '' || !Number.isFinite(parsed) ? defaultIter : Math.round(clampNumber(parsed, 1, 30)),
                           }));
                         }}
-                        className="bm-input"
-                        style={{ width: '110px', background: 'var(--color-surface)' }}
+                        className="w-27.5 bg-card"
                       />
-                      <span className="bm-badge bm-badge-neutral" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      <Badge variant="neutral" className="tabular-nums">
                         默认 {defaultIter} 步
-                      </span>
+                      </Badge>
                     </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
+                    <div className="mt-1.5 text-2xs leading-normal text-muted-foreground">
                       控制智能体自主分析与调用工具的最大步数（1 ~ 30 步）
                     </div>
                   </div>
 
                   <div>
-                    <label className="bm-label">自动带入项目背景信息</label>
+                    <label className="mb-1.5 block text-sm font-medium text-body">自动带入项目背景信息</label>
                     <label
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '10px',
-                        minHeight: 'var(--control-height)',
-                        padding: '6px 12px',
-                        borderRadius: 'var(--radius-md)',
-                        border: `1px solid ${
-                          agent.enable_project_context ? 'var(--color-primary-border)' : 'var(--color-border-strong)'
-                        }`,
-                        background: agent.enable_project_context ? '#f8fbff' : 'var(--color-surface)',
-                        cursor: 'pointer',
-                      }}
+                      htmlFor={`agent-project-context-${agent.name}`}
+                      className={cn(
+                        'flex min-h-9 cursor-pointer items-center justify-between gap-2.5 rounded-md border px-3 py-1.5',
+                        agent.enable_project_context ? 'border-primary-border bg-primary-soft/50' : 'border-input bg-card',
+                      )}
                     >
-                      <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-body)' }}>
+                      <span className="text-sm font-medium text-body">
                         {agent.enable_project_context ? '已开启自动带入项目摘要' : '已关闭项目摘要自动带入'}
                       </span>
-                      <input
-                        type="checkbox"
+                      <Switch
+                        id={`agent-project-context-${agent.name}`}
                         checked={agent.enable_project_context}
-                        onChange={(e) =>
+                        onCheckedChange={(checked) =>
                           updateAgentDraft(agent.name, (prev) => ({
                             ...prev,
-                            enable_project_context: e.target.checked,
+                            enable_project_context: checked,
                           }))
                         }
-                        style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--color-primary)', flexShrink: 0 }}
                       />
                     </label>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px', lineHeight: 1.45 }}>
+                    <div className="mt-1.5 text-2xs leading-normal text-muted-foreground">
                       开启后执行任务时自动带入当前项目的招标解读摘要与目录结构
                     </div>
                   </div>
                 </div>
 
                 {/* 系统角色提示词 (可展开编辑 + 一键恢复默认) */}
-                <div
-                  style={{
-                    border: '1px solid var(--color-border)',
-                    borderRadius: '8px',
-                    background: 'var(--color-surface)',
-                    overflow: 'hidden',
-                  }}
+                <Collapsible
+                  className="overflow-hidden rounded-md border bg-card"
+                  open={isPromptOpen}
+                  onOpenChange={() =>
+                    setPromptExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
+                  }
                 >
                   <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '10px',
-                      padding: '9px 12px',
-                      background: isPromptOpen ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
-                      borderBottom: isPromptOpen ? '1px solid var(--color-border)' : 'none',
-                      flexWrap: 'wrap',
-                    }}
+                    className={cn('flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5', isPromptOpen ? 'border-b border-b-border bg-muted/50' : 'border-b-0 bg-card')}
                   >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPromptExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
-                      }
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '7px',
-                        background: 'none',
-                        border: 'none',
-                        padding: 0,
-                        cursor: 'pointer',
-                        color: 'var(--color-text)',
-                        fontSize: '13px',
-                        fontWeight: 600,
-                      }}
-                    >
-                      {isPromptOpen ? (
-                        <ChevronDown size={14} color="var(--color-text-secondary)" />
-                      ) : (
-                        <ChevronRight size={14} color="var(--color-text-secondary)" />
-                      )}
-                      <FileText size={13} color="var(--color-primary)" />
-                      <span>底层系统提示词 (system_prompt)</span>
-                      {isPromptCustomized && <span className="bm-badge bm-badge-primary">已自定义</span>}
-                    </button>
+                    <CollapsibleTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className="h-auto gap-2 rounded-xs p-0 text-left text-sm font-semibold whitespace-normal text-foreground hover:not-disabled:bg-transparent hover:not-disabled:text-foreground max-md:min-h-9 pointer-coarse:min-h-9"
+                      >
+                        {isPromptOpen ? (
+                          <ChevronDown className="size-3.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronRight className="size-3.5 text-muted-foreground" />
+                        )}
+                        <FileText className="size-3.5 text-primary" />
+                        <span>底层系统提示词 (system_prompt)</span>
+                        {isPromptCustomized && <Badge variant="primary">已自定义</Badge>}
+                      </Button>
+                    </CollapsibleTrigger>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div className="flex items-center gap-2">
                       {isPromptCustomized && (
-                        <button
+                        <Button
+                          variant="ghost"
+                          size="sm"
                           type="button"
                           onClick={() =>
                             updateAgentDraft(agent.name, (prev) => ({
@@ -1869,29 +1736,28 @@ export default function AgentSkillSettingsPanel({
                               system_prompt: prev.default_system_prompt,
                             }))
                           }
-                          className="bm-btn bm-btn-ghost bm-btn-sm"
-                          style={{ height: '24px', padding: '0 8px', color: 'var(--color-primary)' }}
+                          className="h-6 px-2 py-0 text-primary hover:not-disabled:text-primary"
                         >
-                          <RotateCcw size={12} />
+                          <RotateCcw />
                           <span>恢复默认提示词</span>
-                        </button>
+                        </Button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPromptExpanded((prev) => ({ ...prev, [agent.name]: !prev[agent.name] }))
-                        }
-                        className="bm-btn bm-btn-ghost bm-btn-sm"
-                        style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
-                      >
-                        {isPromptOpen ? '收起' : '展开查看 / 编辑'}
-                      </button>
+                      <CollapsibleTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          type="button"
+                          className="h-6 px-2 py-0 text-xs"
+                        >
+                          {isPromptOpen ? '收起' : '展开查看 / 编辑'}
+                        </Button>
+                      </CollapsibleTrigger>
                     </div>
                   </div>
 
-                  {isPromptOpen && (
-                    <div style={{ padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                      <textarea
+                  <CollapsibleContent>
+                    <div className="flex flex-col gap-2 p-3">
+                      <Textarea
                         rows={7}
                         value={agent.system_prompt}
                         onChange={(e) =>
@@ -1901,151 +1767,114 @@ export default function AgentSkillSettingsPanel({
                           }))
                         }
                         placeholder="输入该智能体的系统角色 Prompt（清空并保存将恢复内置默认提示词）"
-                        className="bm-textarea"
-                        style={{
-                          width: '100%',
-                          fontFamily: 'var(--font-sans)',
-                          fontSize: '12.5px',
-                          lineHeight: 1.65,
-                          resize: 'vertical',
-                        }}
+                        className="w-full font-sans leading-relaxed resize-y md:text-xs"
                       />
-                      <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
+                      <div className="text-2xs text-muted-foreground">
                         定义底层系统角色指令；普通业务要求建议优先填写在上方的「企业专属写作要求与禁令」中。
                       </div>
                     </div>
-                  )}
-                </div>
+                  </CollapsibleContent>
+                </Collapsible>
 
                 {/* 技能模块绑定（Skill） */}
                 <div
-                  style={{
-                    padding: '14px',
-                    borderRadius: '8px',
-                    border: '1px solid var(--color-border)',
-                    background: 'var(--color-surface-subtle)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '12px',
-                  }}
+                  className="flex flex-col gap-3 rounded-md border bg-muted/50 p-3.5"
                 >
-                  <div className="bm-head">
-                    <div className="bm-head-row">
-                      <div className="bm-head-title">
-                        <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
-                          <Layers size={14} color="var(--color-primary)" />
-                          <span>已绑定的技能</span>
-                        </h4>
-                      </div>
-
-                      <div className="bm-head-actions">
+                  <SectionHeader
+                    as="h4"
+                    icon={<Layers />}
+                    title="已绑定的技能"
+                    meta={
+                      <Badge variant="primary" className="tabular-nums">
+                        已启用 {enabledCount} / {unionSkillNames.length}
+                      </Badge>
+                    }
+                    actions={
+                      <>
                         {skillsDiffFromDefault && (
-                          <button
+                          <Button
+                            variant="secondary"
+                            size="sm"
                             type="button"
                             onClick={handleRestoreDefaultSkills}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
                           >
-                            <RotateCcw size={12} />
+                            <RotateCcw />
                             <span>恢复默认技能</span>
-                          </button>
+                          </Button>
                         )}
-                        <button
+                        <Button
+                          variant={showSkillPicker ? 'secondary' : 'soft'}
+                          size="sm"
                           type="button"
                           onClick={() => {
                             setShowSkillPicker((prev) => !prev);
                             setSkillPickerQuery('');
                           }}
-                          className={`bm-btn bm-btn-sm ${showSkillPicker ? 'bm-btn-secondary' : 'bm-btn-soft'}`}
                           aria-expanded={showSkillPicker}
                         >
-                          <Plus size={13} />
+                          <Plus />
                           <span>{showSkillPicker ? '收起技能库' : '挂载其他技能'}</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="bm-head-meta">
-                      <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
-                        已启用 {enabledCount} / {unionSkillNames.length}
-                      </span>
-                    </div>
-                  </div>
+                        </Button>
+                      </>
+                    }
+                  />
 
                   {showSkillPicker && (
                     <div
-                      style={{
-                        padding: '12px',
-                        borderRadius: '9px',
-                        border: '1px solid var(--color-primary-border)',
-                        background: 'var(--color-surface)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '10px',
-                      }}
+                      className="flex flex-col gap-2.5 rounded-md border border-primary-border bg-card p-3"
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                        <div
-                          className="bm-search-box"
-                          style={{
-                            flex: isMobile ? '1 1 100%' : '1 1 240px',
-                            maxWidth: isMobile ? '100%' : '380px',
-                            position: 'relative',
-                          }}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <InputGroup
+                          size="sm"
+                          className="max-w-full flex-[1_1_100%] md:max-w-95 md:flex-[1_1_240px]"
                         >
-                          <span className="bm-search-icon">
-                            <Search size={13} />
-                          </span>
-                          <input
+                          <InputGroupAddon>
+                            <Search />
+                          </InputGroupAddon>
+                          <InputGroupInput
                             type="text"
                             value={skillPickerQuery}
                             onChange={(e) => setSkillPickerQuery(e.target.value)}
                             placeholder="搜索技能中文名、功能说明或标识..."
-                            className="bm-input bm-input-sm"
-                            style={{ paddingRight: skillPickerQuery ? '28px' : undefined }}
                           />
                           {skillPickerQuery && (
-                            <button
-                              type="button"
-                              onClick={() => setSkillPickerQuery('')}
-                              aria-label="清空技能搜索"
-                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                              style={{ position: 'absolute', right: '3px', top: '50%', transform: 'translateY(-50%)', width: '22px', height: '22px' }}
-                            >
-                              <X size={12} />
-                            </button>
+                            <InputGroupAddon align="inline-end">
+                              <InputGroupButton
+                                size="icon-xs"
+                                type="button"
+                                onClick={() => setSkillPickerQuery('')}
+                                aria-label="清空技能搜索"
+                              >
+                                <X />
+                              </InputGroupButton>
+                            </InputGroupAddon>
                           )}
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                        </InputGroup>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs text-muted-foreground">
                             可挂载 {candidateExtraSkills.length} 项
                           </span>
-                          <button
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
                             type="button"
                             onClick={() => setShowSkillPicker(false)}
-                            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
                             aria-label="关闭技能选择器"
                           >
-                            <X size={14} />
-                          </button>
+                            <X />
+                          </Button>
                         </div>
                       </div>
 
                       {candidateExtraSkills.length === 0 ? (
-                        <div style={{ padding: '16px', textAlign: 'center', fontSize: '12.5px', color: 'var(--color-text-muted)' }}>
+                        <div className="p-4 text-center text-xs text-muted-foreground">
                           {skillPickerQuery.trim()
                             ? `未找到匹配「${skillPickerQuery}」的可挂载技能`
                             : '平台全部技能均已挂载到当前智能体'}
                         </div>
                       ) : (
                         <div
-                          style={{
-                            maxHeight: '240px',
-                            overflowY: 'auto',
-                            display: 'grid',
-                            gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 1fr))',
-                            gap: '8px',
-                            paddingRight: '2px',
-                          }}
+                          className="grid max-h-60 grid-cols-[repeat(auto-fill,minmax(min(100%,240px),1fr))] gap-2 overflow-y-auto pr-0.5"
                         >
                           {candidateExtraSkills.map((skill) => {
                             const ownerKey = resolveSkillAgentKey(skill);
@@ -2053,71 +1882,48 @@ export default function AgentSkillSettingsPanel({
                             const cnName = getSkillCnName(skill.name);
                             return (
                               <div
+                                className="flex flex-col justify-between gap-1.5 rounded-md border bg-muted/50 px-3 py-2.5"
                                 key={skill.name}
-                                style={{
-                                  padding: '9px 11px',
-                                  borderRadius: '8px',
-                                  border: '1px solid var(--color-border)',
-                                  background: 'var(--color-surface-subtle)',
-                                  display: 'flex',
-                                  flexDirection: 'column',
-                                  justifyContent: 'space-between',
-                                  gap: '6px',
-                                }}
                               >
                                 <div>
-                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                                  <div className="flex items-center justify-between gap-1.5">
                                     <span
-                                      style={{
-                                        fontSize: '12.5px',
-                                        fontWeight: 600,
-                                        color: 'var(--color-text)',
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap',
-                                      }}
+                                      className="truncate text-xs font-semibold text-foreground"
                                       title={`${cnName} (${skill.name})`}
                                     >
                                       {cnName}
                                     </span>
-                                    <span className="bm-badge bm-badge-neutral" style={{ fontSize: '10.5px', height: '18px', flexShrink: 0 }}>
+                                    <Badge variant="neutral" className="h-4.5 shrink-0 text-2xs">
                                       {ownerLabel}
-                                    </span>
+                                    </Badge>
                                   </div>
                                   <div
-                                    style={{
-                                      fontSize: '11.5px',
-                                      color: 'var(--color-text-secondary)',
-                                      marginTop: '3px',
-                                      lineHeight: 1.45,
-                                      display: '-webkit-box',
-                                      WebkitLineClamp: 2,
-                                      WebkitBoxOrient: 'vertical',
-                                      overflow: 'hidden',
-                                    }}
+                                    className="mt-1 line-clamp-2 text-2xs leading-normal text-muted-foreground"
                                   >
                                     {skill.description || '暂无说明'}
                                   </div>
                                 </div>
-                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
-                                  <button
+                                <div className="flex justify-end gap-1.5">
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
                                     type="button"
                                     onClick={() => void handleViewSkillDetail(skill)}
-                                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                                    style={{ height: '24px', padding: '0 7px', fontSize: '11.5px' }}
+                                    className="h-6 px-2 py-0 text-2xs"
                                   >
-                                    <Eye size={11} />
+                                    <Eye />
                                     <span>详情</span>
-                                  </button>
-                                  <button
+                                  </Button>
+                                  <Button
+                                    variant="soft"
+                                    size="sm"
                                     type="button"
                                     onClick={() => handleBindExtraSkill(skill.name)}
-                                    className="bm-btn bm-btn-soft bm-btn-sm"
-                                    style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                                    className="h-6 px-2 py-0 text-2xs"
                                   >
-                                    <Plus size={11} />
+                                    <Plus />
                                     <span>挂载</span>
-                                  </button>
+                                  </Button>
                                 </div>
                               </div>
                             );
@@ -2128,25 +1934,14 @@ export default function AgentSkillSettingsPanel({
                   )}
 
                   {unionSkillNames.length === 0 ? (
-                    <div
-                      className="bm-empty"
-                      style={{
-                        padding: '20px 16px',
-                        fontSize: '12.5px',
-                        background: 'var(--color-surface)',
-                        borderRadius: '8px',
-                        border: '1px dashed var(--color-border-strong)',
-                      }}
-                    >
-                      该智能体暂未关联技能，可点击「挂载其他技能」按需添加。
-                    </div>
+                    <Empty className="rounded-md border border-dashed border-input bg-card px-4 py-5">
+                      <EmptyDescription className="text-xs">
+                        该智能体暂未关联技能，可点击「挂载其他技能」按需添加。
+                      </EmptyDescription>
+                    </Empty>
                   ) : (
                     <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 250px), 1fr))',
-                        gap: '10px',
-                      }}
+                      className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,250px),1fr))] gap-2.5"
                     >
                       {unionSkillNames.map((skillName) => {
                         const meta: SkillSummary = skillByName.get(skillName) || {
@@ -2160,81 +1955,50 @@ export default function AgentSkillSettingsPanel({
 
                         return (
                           <div
+                            className={cn(
+                              'flex flex-col justify-between gap-2 rounded-md border px-3.5 py-3 transition-[border-color,opacity]',
+                              isChecked ? 'border-primary-border bg-card opacity-100' : 'border-border bg-muted opacity-72',
+                            )}
                             key={skillName}
-                            style={{
-                              padding: '11px 13px',
-                              borderRadius: '9px',
-                              border: `1px solid ${isChecked ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
-                              background: isChecked ? 'var(--color-surface)' : 'var(--color-surface-muted)',
-                              opacity: isChecked ? 1 : 0.72,
-                              display: 'flex',
-                              flexDirection: 'column',
-                              justifyContent: 'space-between',
-                              gap: '8px',
-                              transition: 'border-color var(--transition-fast), opacity var(--transition-fast)',
-                            }}
                           >
-                            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '9px' }}>
-                              <input
-                                type="checkbox"
+                            <div className="flex items-start gap-2.5">
+                              <Checkbox
+                                className="mt-0.5"
                                 checked={isChecked}
                                 aria-label={`启用技能 ${cnName}`}
-                                onChange={(e) => handleToggleSkill(skillName, e.target.checked)}
-                                style={{
-                                  width: '15px',
-                                  height: '15px',
-                                  marginTop: '2px',
-                                  cursor: 'pointer',
-                                  accentColor: 'var(--color-primary)',
-                                  flexShrink: 0,
-                                }}
+                                onCheckedChange={(checked) => handleToggleSkill(skillName, checked === true)}
                               />
-                              <div style={{ minWidth: 0, flex: 1 }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <span
-                                    style={{
-                                      fontSize: '13px',
-                                      fontWeight: 600,
-                                      color: 'var(--color-text)',
-                                      wordBreak: 'break-word',
-                                    }}
+                                    className="text-sm font-semibold break-words text-foreground"
                                   >
                                     {cnName}
                                   </span>
-                                  <span
-                                    className={`bm-badge ${isDefault ? 'bm-badge-neutral' : 'bm-badge-primary'}`}
-                                    style={{ height: '18px', fontSize: '10.5px' }}
+                                  <Badge
+                                    variant={isDefault ? 'neutral' : 'primary'}
+                                    className="h-4.5 text-2xs"
                                   >
                                     {isDefault ? '默认归属' : '额外挂载'}
-                                  </span>
+                                  </Badge>
                                   {typeof meta.requires_llm === 'boolean' && (
-                                    <span
-                                      className={`bm-badge ${meta.requires_llm ? 'bm-badge-warning' : 'bm-badge-success'}`}
-                                      style={{ height: '18px', fontSize: '10.5px' }}
+                                    <Badge
+                                      variant={meta.requires_llm ? 'warning' : 'success'}
+                                      className="h-4.5 text-2xs"
                                     >
                                       {meta.requires_llm ? 'AI 模型' : '本地规则'}
-                                    </span>
+                                    </Badge>
                                   )}
                                 </div>
                                 {cnName !== skillName && (
                                   <div
-                                    style={{
-                                      fontSize: '11px',
-                                      fontFamily: 'var(--font-mono)',
-                                      color: 'var(--color-text-muted)',
-                                      marginTop: '2px',
-                                    }}
+                                    className="mt-0.5 font-mono text-2xs text-muted-foreground"
                                   >
                                     {skillName}
                                   </div>
                                 )}
                                 <div
-                                  style={{
-                                    fontSize: '12px',
-                                    color: 'var(--color-text-secondary)',
-                                    lineHeight: 1.5,
-                                    marginTop: '4px',
-                                  }}
+                                  className="mt-1 text-xs leading-normal text-muted-foreground"
                                 >
                                   {meta.description || '暂无说明'}
                                 </div>
@@ -2242,24 +2006,18 @@ export default function AgentSkillSettingsPanel({
                             </div>
 
                             <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'flex-end',
-                                gap: '8px',
-                                paddingTop: '6px',
-                                borderTop: '1px solid var(--color-surface-muted)',
-                              }}
+                              className="flex items-center justify-end gap-2 border-t border-t-muted pt-1.5"
                             >
-                              <button
+                              <Button
+                                variant="secondary"
+                                size="sm"
                                 type="button"
                                 onClick={() => void handleViewSkillDetail(meta)}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                                style={{ height: '24px', padding: '0 8px', fontSize: '11.5px' }}
+                                className="h-6 px-2 py-0 text-2xs"
                               >
-                                <Eye size={12} />
+                                <Eye />
                                 <span>查看详情</span>
-                              </button>
+                              </Button>
                             </div>
                           </div>
                         );
@@ -2271,99 +2029,83 @@ export default function AgentSkillSettingsPanel({
                 {/* 停用开关（带二次确认，防止误停核心智能体导致业务报错）；已停用时由顶部警示条恢复启用 */}
                 {agent.enabled && (
                 <div
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: '8px',
-                    border: `1px solid ${agent.enabled ? 'var(--color-border)' : 'var(--color-warning-border)'}`,
-                    background: agent.enabled ? 'var(--color-surface-subtle)' : '#fffbeb',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '10px',
-                  }}
+                  className={cn(
+                    'flex flex-col gap-2.5 rounded-md border px-3.5 py-3',
+                    agent.enabled ? 'border-border bg-muted/50' : 'border-warning-border bg-warning-soft',
+                  )}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
-                    <div style={{ flex: '1 1 240px', minWidth: 0 }}>
-                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-[1_1_240px]">
+                      <div className="text-sm font-semibold text-foreground">
                         停用智能体
                       </div>
-                      <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
+                      <div className="mt-0.5 text-xs text-muted-foreground">
                         停用后标书流程中「{agent.display_name}」相关功能将被阻断，请谨慎操作。
                       </div>
                     </div>
 
                     {confirmDisableAgentName === agent.name ? (
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                          <button
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            variant="danger"
+                            size="sm"
                             type="button"
                             onClick={() => {
                               updateAgentDraft(agent.name, (prev) => ({ ...prev, enabled: false }));
                               setConfirmDisableAgentName('');
                             }}
-                            className="bm-btn bm-btn-danger bm-btn-sm"
                           >
                             确认停用
-                          </button>
-                          <button
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
                             type="button"
                             onClick={() => setConfirmDisableAgentName('')}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
                           >
                             取消
-                          </button>
+                          </Button>
                         </div>
                       ) : (
-                        <button
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           type="button"
                           onClick={() => setConfirmDisableAgentName(agent.name)}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                          style={{ color: 'var(--color-danger)', borderColor: 'var(--color-danger)' }}
+                          className="border-destructive text-destructive hover:not-disabled:border-destructive hover:not-disabled:text-destructive"
                         >
                           停用此智能体
-                        </button>
+                        </Button>
                       )}
                   </div>
                   {confirmDisableAgentName === agent.name && (
-                    <div style={{ fontSize: '12px', color: 'var(--color-danger)', lineHeight: 1.5 }}>
+                    <div className="text-xs leading-normal text-destructive">
                       确认要停用「{agent.display_name}」吗？停用并保存后，所有成员使用该功能时都会收到「智能体已停用」拦截提示。
                     </div>
                   )}
                 </div>
                 )}
               </div>
-            )}
-          </div>
+            </CollapsibleContent>
+          </Collapsible>
 
           {/* 底部保存条：固定在可视区底部，保存结果就近显示 */}
           <div
-            style={{
-              position: 'sticky',
-              bottom: 0,
-              zIndex: 2,
-              background: 'var(--color-surface)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '12px',
-              flexWrap: 'wrap',
-              padding: '12px 0',
-              borderTop: '1px solid var(--color-border)',
-            }}
+            className="sticky bottom-0 z-raised flex flex-wrap items-center justify-between gap-3 border-t border-t-border bg-card px-0 py-3"
           >
             <div
+              className="flex min-w-0 flex-[1_1_240px] items-center gap-1.5 text-xs"
               role="status"
-              style={{ display: 'flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0, fontSize: '12.5px' }}
             >
               {agentSaveFeedback && agentSaveFeedback.agentName === agent.name && (
                 <>
                   {agentSaveFeedback.type === 'success' ? (
-                    <CheckCircle2 size={14} color="var(--color-success)" style={{ flexShrink: 0 }} />
+                    <CheckCircle2 className="size-3.5 shrink-0 text-success" />
                   ) : (
-                    <XCircle size={14} color="var(--color-danger)" style={{ flexShrink: 0 }} />
+                    <XCircle className="size-3.5 shrink-0 text-destructive" />
                   )}
                   <span
-                    style={{
-                      color: agentSaveFeedback.type === 'success' ? 'var(--color-success)' : 'var(--color-danger)',
-                    }}
+                    className={cn(agentSaveFeedback.type === 'success' ? 'text-success-strong' : 'text-destructive')}
                   >
                     {agentSaveFeedback.text}
                   </span>
@@ -2371,38 +2113,33 @@ export default function AgentSkillSettingsPanel({
               )}
             </div>
             <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                flexWrap: 'wrap',
-                width: isMobile ? '100%' : undefined,
-              }}
+              className="flex flex-wrap items-center gap-2 max-md:w-full"
             >
               {selectedAgentDirty && (
-                <button
+                <Button
+                  variant="secondary"
+                  size="sm"
                   type="button"
                   onClick={() => discardAgentDraft(agent.name)}
                   disabled={isAnySaving}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
                   放弃修改
-                </button>
+                </Button>
               )}
-              <button
+              <Button
+                variant="primary"
                 type="button"
                 onClick={() => void handleSaveAgent(agent)}
                 disabled={isAnySaving}
-                className="bm-btn bm-btn-primary"
-                style={isMobile ? { flex: 1, justifyContent: 'center' } : undefined}
+                className="max-md:flex-1 max-md:justify-center"
               >
                 {savingAgentName === agent.name ? (
-                  <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  <Spinner className="size-3.5" aria-hidden="true" />
                 ) : (
-                  <Save size={14} />
+                  <Save />
                 )}
                 <span>{savingAgentName === agent.name ? '保存中...' : '保存配置'}</span>
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -2411,33 +2148,15 @@ export default function AgentSkillSettingsPanel({
 
     return (
       <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '280px minmax(0, 1fr)',
-          gap: isMobile ? '14px' : '18px',
-          alignItems: 'start',
-        }}
+        className="grid grid-cols-1 items-start gap-3.5 md:grid-cols-[280px_minmax(0,1fr)] md:gap-5"
       >
         {/* 左侧智能体列表（移动端为顶部紧凑横向选择器） */}
-        <div className="bm-card bm-card-pad-sm" style={{ minWidth: 0 }}>
-          <div className="bm-card-header" style={{ marginBottom: '10px' }}>
-            <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
-              <span>智能体列表</span>
-            </h4>
-          </div>
+        <Card size="sm" className="min-w-0 px-3.5 data-[size=sm]:gap-2.5 md:px-4.5">
+          <h4 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+            <span>智能体列表</span>
+          </h4>
           <div
-            style={
-              isMobile
-                ? {
-                    display: 'flex',
-                    flexDirection: 'row',
-                    gap: '8px',
-                    overflowX: 'auto',
-                    paddingBottom: '4px',
-                    WebkitOverflowScrolling: 'touch',
-                  }
-                : { display: 'flex', flexDirection: 'column', gap: '7px' }
-            }
+            className="flex flex-row gap-2 max-md:overflow-x-auto max-md:pb-1 md:flex-col"
           >
             {agents.map((rawAgent) => {
               const effective = getEffectiveAgent(rawAgent.name);
@@ -2461,63 +2180,41 @@ export default function AgentSkillSettingsPanel({
                       handleSelectAgent(effective.name);
                     }
                   }}
-                  style={{
-                    padding: isMobile ? '8px 10px' : '10px 12px',
-                    borderRadius: 'var(--radius-md)',
-                    cursor: 'pointer',
-                    border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
-                    borderLeft: isSelected ? '3px solid var(--color-primary)' : '1px solid var(--color-border)',
-                    background: isSelected ? '#f8fbff' : 'var(--color-surface)',
-                    opacity: effective.enabled ? 1 : 0.62,
-                    transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-                    ...(isMobile ? { minWidth: '196px', maxWidth: '230px', flexShrink: 0 } : {}),
-                  }}
+                  className={cn(
+                    'cursor-pointer rounded-md border px-2.5 py-2 transition-[border-color,background-color] outline-none md:px-3 md:py-2.5',
+                    focusRing,
+                    'max-md:max-w-57.5 max-md:min-w-49 max-md:shrink-0',
+                    isSelected ? 'border-primary-border border-l-3 border-l-primary bg-primary-soft/50' : 'border-border bg-card',
+                    !effective.enabled && 'opacity-62',
+                  )}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                  <div className="flex justify-between items-center gap-1.5">
                     <div
-                      style={{
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        color: isSelected ? 'var(--color-primary-hover)' : 'var(--color-text)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        minWidth: 0,
-                      }}
+                      className={cn('flex min-w-0 items-center gap-1.5 text-sm font-semibold', isSelected ? 'text-primary-strong' : 'text-foreground')}
                     >
                       <Bot
-                        size={14}
-                        color={effective.enabled ? 'var(--color-primary)' : 'var(--color-text-muted)'}
-                        style={{ flexShrink: 0 }}
+                        className={cn('size-3.5 shrink-0', effective.enabled ? 'text-primary' : 'text-muted-foreground/70')}
                       />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <span className="truncate">
                         {effective.display_name}
                       </span>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                    <div className="flex shrink-0 items-center gap-1">
                       {dirty && (
-                        <span className="bm-badge bm-badge-warning" style={{ height: '18px', fontSize: '10.5px' }}>
+                        <Badge variant="warning" className="h-4.5 text-2xs">
                           未保存
-                        </span>
+                        </Badge>
                       )}
                       {!effective.enabled && (
-                        <span className="bm-badge bm-badge-neutral" style={{ height: '18px', fontSize: '10.5px' }}>
+                        <Badge variant="neutral" className="h-4.5 text-2xs">
                           停用
-                        </span>
+                        </Badge>
                       )}
                     </div>
                   </div>
 
                   <div
-                    style={{
-                      fontSize: '12px',
-                      color: 'var(--color-text-secondary)',
-                      marginTop: '4px',
-                      paddingLeft: isMobile ? 0 : '20px',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
+                    className="mt-1 truncate pl-0 text-xs text-muted-foreground md:pl-5"
                   >
                     {agentProvider ? `${agentProvider.name} · ` : ''}
                     {effective.model || '跟随全局默认模型'}
@@ -2525,33 +2222,26 @@ export default function AgentSkillSettingsPanel({
 
                   {ctxBadge && (
                     <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                        flexWrap: 'wrap',
-                        marginTop: '6px',
-                        paddingLeft: isMobile ? 0 : '20px',
-                      }}
+                      className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-0 md:pl-5"
                     >
-                      <span
-                        className="bm-badge bm-badge-neutral"
-                        style={{ height: '19px', fontSize: '10.5px', fontVariantNumeric: 'tabular-nums' }}
+                      <Badge
+                        variant="neutral"
+                        className="h-4.75 text-2xs tabular-nums"
                       >
                         {ctxBadge}
-                      </span>
+                      </Badge>
                     </div>
                   )}
                 </div>
               );
             })}
           </div>
-        </div>
+        </Card>
 
         {/* 右侧当前智能体详细配置卡片 */}
-        <div className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
+        <Card className="min-w-0 px-4 md:px-5">
           {selectedAgent ? renderSelectedDetail(selectedAgent) : null}
-        </div>
+        </Card>
       </div>
     );
   };
@@ -2590,90 +2280,78 @@ export default function AgentSkillSettingsPanel({
     });
 
     return (
-      <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-        <div className="bm-card-header" style={{ marginBottom: 0, alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <h3 className="bm-section-title">
-              <Layers size={15} color="var(--color-primary)" />
+      <Card asChild className="gap-3.5 px-4 md:px-5">
+      <section>
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+              <Layers className="size-4 text-primary" />
               <span>平台技能库</span>
-              <span className="bm-tab-count">
+              <TabsCount>
                 {filteredSkills.length === skills.length
                   ? skills.length
                   : `${filteredSkills.length} / ${skills.length}`}
-              </span>
+              </TabsCount>
             </h3>
           </div>
 
           <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              flexWrap: 'wrap',
-              width: isMobile ? '100%' : undefined,
-            }}
+            className="flex flex-wrap items-center gap-2 max-md:w-full"
           >
-            <select
-              aria-label="按所属智能体筛选技能"
-              value={libraryAgentFilter}
-              onChange={(e) => setLibraryAgentFilter(e.target.value)}
-              className="bm-select bm-select-sm"
-              style={{
-                width: isMobile ? '100%' : 'auto',
-                minWidth: isMobile ? 0 : '175px',
-                maxWidth: '100%',
-              }}
-            >
-              <option value="all">全部智能体与公共技能 ({skills.length})</option>
-              {agents.map((a) => (
-                <option key={a.name} value={a.name}>
-                  {a.display_name}
-                </option>
-              ))}
-              <option value="__public__">公共平台技能 ({publicSkillsCount})</option>
-            </select>
+            <Select value={libraryAgentFilter} onValueChange={setLibraryAgentFilter}>
+              <SelectTrigger
+                aria-label="按所属智能体筛选技能"
+                size="sm"
+                className="w-full max-w-full md:w-auto md:min-w-43.75"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部智能体与公共技能 ({skills.length})</SelectItem>
+                {agents.map((a) => (
+                  <SelectItem key={a.name} value={a.name}>
+                    {a.display_name}
+                  </SelectItem>
+                ))}
+                <SelectItem value="__public__">公共平台技能 ({publicSkillsCount})</SelectItem>
+              </SelectContent>
+            </Select>
 
-            <div className="bm-search-box" style={{ width: isMobile ? '100%' : '240px', maxWidth: '100%', position: 'relative' }}>
-              <span className="bm-search-icon">
-                <Search size={13} />
-              </span>
-              <input
+            <InputGroup size="sm" className="w-full max-w-full md:w-60">
+              <InputGroupAddon>
+                <Search />
+              </InputGroupAddon>
+              <InputGroupInput
                 type="text"
                 value={libraryQuery}
                 onChange={(e) => setLibraryQuery(e.target.value)}
                 placeholder="筛选技能中文名、分类或触发词..."
-                className="bm-input bm-input-sm"
-                style={{ paddingRight: libraryQuery ? '28px' : undefined }}
               />
               {libraryQuery && (
-                <button
-                  type="button"
-                  onClick={() => setLibraryQuery('')}
-                  aria-label="清空技能库搜索"
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  style={{ position: 'absolute', right: '3px', top: '50%', transform: 'translateY(-50%)', width: '22px', height: '22px' }}
-                >
-                  <X size={12} />
-                </button>
+                <InputGroupAddon align="inline-end">
+                  <InputGroupButton
+                    size="icon-xs"
+                    type="button"
+                    onClick={() => setLibraryQuery('')}
+                    aria-label="清空技能库搜索"
+                  >
+                    <X />
+                  </InputGroupButton>
+                </InputGroupAddon>
               )}
-            </div>
+            </InputGroup>
           </div>
         </div>
 
         {skills.length === 0 ? (
           renderListPlaceholder('暂无注册的技能')
         ) : filteredSkills.length === 0 ? (
-          <div className="bm-empty" style={{ padding: '32px 20px', fontSize: '13px' }}>
+          <Empty className="py-8 text-sm text-muted-foreground">
             未找到符合当前筛选条件的技能
-          </div>
+          </Empty>
         ) : (
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 280px), 1fr))',
-              gap: '12px',
-              alignItems: 'stretch',
-            }}
+            className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] items-stretch gap-3"
           >
             {filteredSkills.map((skill, i) => {
               const name = skill.name || '-';
@@ -2688,93 +2366,66 @@ export default function AgentSkillSettingsPanel({
 
               return (
                 <div
+                  className="flex h-full flex-col justify-between gap-2.5 rounded-lg border bg-card px-4 py-3.5"
                   key={`${name}-${i}`}
-                  style={{
-                    padding: '14px 16px',
-                    border: '1px solid var(--color-border)',
-                    borderRadius: '10px',
-                    background: 'var(--color-surface)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    height: '100%',
-                  }}
                 >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
-                      <div style={{ minWidth: 0 }}>
+                  <div className="flex flex-col gap-2">
+                    <div className="flex justify-between items-start gap-2">
+                      <div className="min-w-0">
                         <div
-                          style={{
-                            fontSize: '14px',
-                            fontWeight: 600,
-                            color: 'var(--color-text)',
-                            lineHeight: 1.4,
-                            wordBreak: 'break-word',
-                          }}
+                          className="text-base leading-snug font-semibold break-words text-foreground"
                         >
                           {getSkillCnName(name)}
                         </div>
                         {getSkillCnName(name) !== name && (
                           <div
-                            style={{
-                              fontSize: '11px',
-                              fontFamily: 'var(--font-mono)',
-                              color: 'var(--color-text-muted)',
-                              marginTop: '1px',
-                            }}
+                            className="mt-0.5 font-mono text-2xs text-muted-foreground"
                           >
                             {name}
                           </div>
                         )}
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                        <span className="bm-badge bm-badge-primary">{category}</span>
+                      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                        <Badge variant="primary">{category}</Badge>
                         {typeof skill.requires_llm === 'boolean' && (
-                          <span
-                            className={`bm-badge ${skill.requires_llm ? 'bm-badge-warning' : 'bm-badge-success'}`}
+                          <Badge
+                            variant={skill.requires_llm ? 'warning' : 'success'}
                           >
                             {skill.requires_llm ? 'AI 模型' : '本地规则'}
-                          </span>
+                          </Badge>
                         )}
                       </div>
                     </div>
 
-                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+                    <div className="text-xs leading-normal text-muted-foreground">
                       {desc}
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>启用智能体：</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-2xs text-muted-foreground">启用智能体：</span>
                       {enabledAgents.length > 0 ? (
                         enabledAgents.map((a) => (
-                          <button
-                            key={a.name}
-                            type="button"
-                            onClick={() => {
-                              setSelectedAgentName(a.name);
-                              handleSwitchView('agents');
-                            }}
-                            title={`前往配置「${a.display_name}」`}
-                            className="bm-badge bm-badge-neutral"
-                            style={{
-                              cursor: 'pointer',
-                              border: '1px solid var(--color-border-strong)',
-                              background: 'var(--color-surface-subtle)',
-                              height: '20px',
-                              fontSize: '11px',
-                            }}
-                          >
-                            <Bot size={11} />
-                            <span>{a.display_name}</span>
-                          </button>
+                          <Tooltip key={a.name} content={`前往配置「${a.display_name}」`}>
+                            <BadgeButton
+                              variant="neutral"
+                              size="sm"
+                              onClick={() => {
+                                setSelectedAgentName(a.name);
+                                handleSwitchView('agents');
+                              }}
+                              className="border-input bg-muted/50 hover:not-disabled:bg-muted"
+                            >
+                              <Bot className="size-3" />
+                              <span>{a.display_name}</span>
+                            </BadgeButton>
+                          </Tooltip>
                         ))
                       ) : ownerKey === null ? (
-                        <span className="bm-badge bm-badge-neutral" style={{ height: '20px', fontSize: '11px' }}>
+                        <Badge variant="neutral" size="sm">
                           公共平台技能
-                        </span>
+                        </Badge>
                       ) : (
-                        <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
+                        <span className="text-2xs text-muted-foreground">
                           暂未被智能体启用
                         </span>
                       )}
@@ -2782,36 +2433,30 @@ export default function AgentSkillSettingsPanel({
                   </div>
 
                   <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '8px',
-                      paddingTop: '8px',
-                      borderTop: '1px solid var(--color-surface-muted)',
-                    }}
+                    className="flex items-center justify-between gap-2 border-t border-t-muted pt-2"
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' }}>
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       {version && (
-                        <span className="bm-badge bm-badge-neutral" style={{ fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                        <Badge variant="neutral" className="font-mono text-2xs">
                           v{version}
-                        </span>
+                        </Badge>
                       )}
                       {triggers.length > 0 && (
-                        <span style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                        <span className="text-2xs text-muted-foreground">
                           {triggers.length} 个触发词
                         </span>
                       )}
                     </div>
-                    <button
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       type="button"
                       onClick={() => void handleViewSkillDetail(skill)}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
-                      style={{ flexShrink: 0 }}
+                      className="shrink-0"
                     >
-                      <Eye size={13} />
+                      <Eye />
                       <span>查看详情</span>
-                    </button>
+                    </Button>
                   </div>
                 </div>
               );
@@ -2819,6 +2464,7 @@ export default function AgentSkillSettingsPanel({
           </div>
         )}
       </section>
+      </Card>
     );
   };
 
@@ -2840,132 +2486,76 @@ export default function AgentSkillSettingsPanel({
       viewingSkillDetail?.requires_llm ?? viewingSkillSummary.requires_llm;
 
     return (
-      <div
-        onClick={(e) => {
-          if (e.target === e.currentTarget) closeSkillDetailModal();
-        }}
-        style={{
-          position: 'fixed',
-          inset: 0,
-          background: 'rgba(15, 23, 42, 0.42)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          zIndex: 1000,
-          padding: isMobile ? '12px' : '16px',
+      <Dialog
+        open
+        onOpenChange={(next) => {
+          if (!next) closeSkillDetailModal();
         }}
       >
-        <div
-          className="bm-card bm-card-pad"
-          style={{
-            width: 'min(660px, calc(100vw - 24px))',
-            maxWidth: 'calc(100vw - 24px)',
-            maxHeight: '88dvh',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '16px',
-            boxShadow: 'var(--shadow-popover)',
-            overflow: 'hidden',
-          }}
+        <DialogContent
+          className="md:w-[min(660px,94vw)]"
+          closeLabel="关闭技能详情"
         >
-          <div className="bm-head" style={{ marginBottom: 0, flexShrink: 0 }}>
-            <div className="bm-head-row">
-              <div className="bm-head-title">
-                <h3 className="bm-section-title" style={{ fontSize: '16px' }}>
-                  <Layers size={16} color="var(--color-primary)" />
-                  <span style={{ wordBreak: 'break-word' }}>{getSkillCnName(modalName)}</span>
-                </h3>
-              </div>
-              <div className="bm-head-actions">
-                <button
-                  type="button"
-                  onClick={closeSkillDetailModal}
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  aria-label="关闭技能详情"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-            <div className="bm-head-meta">
+          <DialogHeader className="gap-2">
+            <DialogTitle className="inline-flex min-w-0 items-center gap-2">
+              <Layers className="size-4 shrink-0 text-primary" />
+              <span className="break-words">{getSkillCnName(modalName)}</span>
+            </DialogTitle>
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               {getSkillCnName(modalName) !== modalName && (
                 <code
-                  style={{
-                    fontSize: '11.5px',
-                    fontFamily: 'var(--font-mono)',
-                    padding: '1px 6px',
-                    borderRadius: '4px',
-                    background: 'var(--color-surface-muted)',
-                    color: 'var(--color-text-secondary)',
-                  }}
+                  className="rounded-xs bg-muted px-1.5 py-0.5 font-mono text-2xs text-muted-foreground"
                 >
                   {modalName}
                 </code>
               )}
-              <span className="bm-badge bm-badge-primary">{modalCategory}</span>
+              <Badge variant="primary">{modalCategory}</Badge>
               {modalVersion && (
-                <span className="bm-badge bm-badge-neutral" style={{ fontFamily: 'var(--font-mono)' }}>
+                <Badge variant="neutral" className="font-mono">
                   v{modalVersion}
-                </span>
+                </Badge>
               )}
               {typeof effectiveRequiresLlm === 'boolean' && (
-                <span
-                  className={`bm-badge ${effectiveRequiresLlm ? 'bm-badge-warning' : 'bm-badge-success'}`}
+                <Badge
+                  variant={effectiveRequiresLlm ? 'warning' : 'success'}
                 >
                   {effectiveRequiresLlm ? 'AI 模型处理' : '本地规则处理'}
-                </span>
+                </Badge>
               )}
             </div>
-          </div>
+          </DialogHeader>
 
-          <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '14px', paddingRight: '2px' }}>
+          <DialogBody className="flex flex-col gap-3.5">
             <div
-              style={{
-                padding: '12px 14px',
-                borderRadius: 'var(--radius-md)',
-                background: 'var(--color-surface-subtle)',
-                border: '1px solid var(--color-border)',
-                fontSize: '13px',
-                color: 'var(--color-text-body)',
-                lineHeight: 1.6,
-              }}
+              className="rounded-md border bg-muted/50 px-3.5 py-3 text-sm leading-relaxed text-body"
             >
               {modalDesc}
             </div>
 
             {viewingSkillLoading && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
-                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+              <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                <Spinner className="size-3.5" aria-hidden="true" />
                 <span>正在加载技能详细配置与说明...</span>
               </div>
             )}
 
             {viewingSkillError && (
-              <div className="bm-callout bm-callout-danger" style={{ fontSize: '12px', padding: '9px 12px' }}>
-                <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
-                <span>{viewingSkillError}</span>
-              </div>
+              <Alert variant="danger" size="sm">
+                <AlertCircle />
+                <AlertDescription>{viewingSkillError}</AlertDescription>
+              </Alert>
             )}
 
             <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))',
-                gap: '10px',
-              }}
+              className="grid grid-cols-1 gap-2.5 md:grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))]"
             >
               <div
-                style={{
-                  padding: '10px 12px',
-                  borderRadius: 'var(--radius-md)',
-                  border: '1px solid var(--color-border)',
-                  background: 'var(--color-surface)',
-                }}
+                className="rounded-md border bg-card px-3 py-2.5"
               >
-                <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginBottom: '4px' }}>
+                <div className="mb-1 text-2xs text-muted-foreground">
                   默认归属智能体
                 </div>
-                <div style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text)' }}>
+                <div className="text-sm font-medium text-foreground">
                   {matchedAgent
                     ? matchedAgent.display_name
                     : effectiveRequiresLlm === false
@@ -2975,25 +2565,20 @@ export default function AgentSkillSettingsPanel({
               </div>
 
               <div
-                style={{
-                  padding: '10px 12px',
-                  borderRadius: 'var(--radius-md)',
-                  border: '1px solid var(--color-border)',
-                  background: 'var(--color-surface)',
-                }}
+                className="rounded-md border bg-card px-3 py-2.5"
               >
-                <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginBottom: '4px' }}>
+                <div className="mb-1 text-2xs text-muted-foreground">
                   当前已启用的智能体
                 </div>
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                <div className="flex flex-wrap gap-1.5">
                   {enabledOnAgents.length > 0 ? (
                     enabledOnAgents.map((a) => (
-                      <span key={a.name} className="bm-badge bm-badge-primary">
+                      <Badge variant="primary" key={a.name}>
                         {a.display_name}
-                      </span>
+                      </Badge>
                     ))
                   ) : (
-                    <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+                    <span className="text-xs text-muted-foreground">
                       {modalAgentKey ? '暂未在智能体中启用' : '由对应业务模块直接调用'}
                     </span>
                   )}
@@ -3004,19 +2589,19 @@ export default function AgentSkillSettingsPanel({
             {viewingSkillDetail && (
               <>
                 <div>
-                  <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+                  <div className="mb-1.5 text-xs font-semibold text-foreground">
                     触发关键词
                   </div>
                   {modalTriggers.length > 0 ? (
-                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    <div className="flex flex-wrap gap-1.5">
                       {modalTriggers.map((t) => (
-                        <span key={t} className="bm-badge bm-badge-neutral">
+                        <Badge variant="neutral" key={t}>
                           {t}
-                        </span>
+                        </Badge>
                       ))}
                     </div>
                   ) : (
-                    <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                    <div className="text-xs text-muted-foreground">
                       无特定自然语言触发词（由业务流程或 Agent 显式调用）
                     </div>
                   )}
@@ -3024,22 +2609,14 @@ export default function AgentSkillSettingsPanel({
 
                 {Array.isArray(viewingSkillDetail.parameters) && viewingSkillDetail.parameters.length > 0 && (
                   <div>
-                    <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+                    <div className="mb-1.5 text-xs font-semibold text-foreground">
                       输入参数
                     </div>
-                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    <div className="flex flex-wrap gap-1.5">
                       {viewingSkillDetail.parameters.map((param) => (
                         <code
+                          className="rounded-sm border bg-muted px-2 py-0.5 font-mono text-xs text-body"
                           key={param}
-                          style={{
-                            fontSize: '12px',
-                            fontFamily: 'var(--font-mono)',
-                            padding: '2px 8px',
-                            borderRadius: 'var(--radius-sm)',
-                            background: 'var(--color-surface-muted)',
-                            border: '1px solid var(--color-border)',
-                            color: 'var(--color-text-body)',
-                          }}
                         >
                           {param}
                         </code>
@@ -3050,23 +2627,11 @@ export default function AgentSkillSettingsPanel({
 
                 {(viewingSkillDetail.skill_doc || viewingSkillDetail.docstring) && (
                   <div>
-                    <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
+                    <div className="mb-1.5 text-xs font-semibold text-foreground">
                       {viewingSkillDetail.skill_doc ? '技能说明文档 (SKILL.md)' : '实现说明'}
                     </div>
                     <pre
-                      style={{
-                        margin: 0,
-                        padding: '12px 14px',
-                        borderRadius: 'var(--radius-md)',
-                        border: '1px solid var(--color-border)',
-                        background: 'var(--color-surface-subtle)',
-                        fontSize: '12px',
-                        lineHeight: 1.65,
-                        color: 'var(--color-text-body)',
-                        whiteSpace: 'pre-wrap',
-                        wordBreak: 'break-word',
-                        fontFamily: 'var(--font-sans)',
-                      }}
+                      className="m-0 rounded-md border bg-muted/50 px-3.5 py-3 font-sans text-xs leading-relaxed whitespace-pre-wrap break-words text-body"
                     >
                       {viewingSkillDetail.skill_doc || viewingSkillDetail.docstring}
                     </pre>
@@ -3074,104 +2639,95 @@ export default function AgentSkillSettingsPanel({
                 )}
               </>
             )}
-          </div>
+          </DialogBody>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end', flexShrink: 0, paddingTop: '4px' }}>
-            <button type="button" onClick={closeSkillDetailModal} className="bm-btn bm-btn-secondary">
+          <DialogFooter>
+            <Button variant="secondary" type="button" onClick={closeSkillDetailModal}>
               关闭
-            </button>
-          </div>
-        </div>
-      </div>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     );
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <Tabs
+      value={activeView}
+      onValueChange={(next) => handleSwitchView(next as AgentSkillPanelView)}
+      className="gap-4"
+    >
       {/* 顶部工具栏：标题 + 视图切换器 + 恢复全部默认 */}
-      <div className="bm-toolbar" style={{ flexWrap: 'wrap', gap: '12px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-          <h3 className="bm-section-title">
-            <Bot size={15} color="var(--color-primary)" />
+      <div className="flex flex-wrap items-center justify-between md:gap-3 gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
+          <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+            <Bot className="size-4 text-primary" />
             <span>智能体模型与技能配置</span>
           </h3>
 
-          <div
-            className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
-            role="tablist"
-            aria-label="智能体与技能视图切换"
-            style={isMobile ? { maxWidth: '100%' } : undefined}
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === 'agents'}
-              onClick={() => handleSwitchView('agents')}
-              className={`bm-segmented-item${activeView === 'agents' ? ' is-active' : ''}`}
-            >
-              <Bot size={13} />
+          <TabsList aria-label="智能体与技能视图切换">
+            <TabsTrigger value="agents">
+              <Bot />
               <span>按智能体配置</span>
-              <span className="bm-tab-count">{agents.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === 'skills'}
-              onClick={() => handleSwitchView('skills')}
-              className={`bm-segmented-item${activeView === 'skills' ? ' is-active' : ''}`}
-            >
-              <Layers size={13} />
+              <TabsCount>{agents.length}</TabsCount>
+            </TabsTrigger>
+            <TabsTrigger value="skills">
+              <Layers />
               <span>全部技能库</span>
-              <span className="bm-tab-count">{skills.length}</span>
-            </button>
-          </div>
+              <TabsCount>{skills.length}</TabsCount>
+            </TabsTrigger>
+          </TabsList>
         </div>
 
-        <div className="bm-filter-bar">
+        <div className="flex flex-wrap items-center gap-2.5 md:gap-2">
           {onRefreshAll && (
-            <button
+            <Button
+              variant="secondary"
+              size="sm"
               type="button"
               onClick={() => void handleRefresh()}
               disabled={refreshing || resettingAll}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
-              <RefreshCw size={13} />
+              <RefreshCw />
               <span>{refreshing ? '刷新中...' : '刷新'}</span>
-            </button>
+            </Button>
           )}
           {!confirmResetAll ? (
-            <button
+            <Button
+              variant="secondary"
+              size="sm"
               type="button"
               onClick={() => setConfirmResetAll(true)}
               disabled={resettingAll}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
-              <RotateCcw size={13} />
+              <RotateCcw />
               <span>恢复全部默认</span>
-            </button>
+            </Button>
           ) : (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-              <button
+            <div className="inline-flex items-center gap-1.5">
+              <Button
+                variant="danger"
+                size="sm"
                 type="button"
                 onClick={() => void handleResetAllAgents()}
                 disabled={resettingAll}
-                className="bm-btn bm-btn-danger bm-btn-sm"
               >
                 {resettingAll ? (
-                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                  <Spinner className="size-3.5" aria-hidden="true" />
                 ) : (
-                  <RotateCcw size={13} />
+                  <RotateCcw />
                 )}
                 <span>{resettingAll ? '重置中...' : '确认恢复全部默认'}</span>
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
                 type="button"
                 onClick={() => setConfirmResetAll(false)}
                 disabled={resettingAll}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 取消
-              </button>
+              </Button>
             </div>
           )}
         </div>
@@ -3179,29 +2735,22 @@ export default function AgentSkillSettingsPanel({
 
       {/* 列表已有数据时刷新失败：保留旧数据并明确提示 */}
       {loadError && (agents.length > 0 || skills.length > 0) && (
-        <div className="bm-callout bm-callout-danger" role="alert">
-          <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <span>{loadError}</span>
-        </div>
+        <Alert variant="danger" role="alert">
+          <XCircle />
+          <AlertDescription>{loadError}</AlertDescription>
+        </Alert>
       )}
 
       {feedback && (
-        <div
-          className={`bm-callout ${
-            feedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
-          }`}
-        >
-          {feedback.type === 'success' ? (
-            <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          ) : (
-            <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          )}
-          <span>{feedback.text}</span>
-        </div>
+        <Alert variant={feedback.type === 'success' ? 'success' : 'danger'}>
+          {feedback.type === 'success' ? <CheckCircle2 /> : <XCircle />}
+          <AlertDescription>{feedback.text}</AlertDescription>
+        </Alert>
       )}
 
-      {activeView === 'agents' ? renderAgentConfigView() : renderAllSkillsView()}
+      <TabsContent value="agents">{renderAgentConfigView()}</TabsContent>
+      <TabsContent value="skills">{renderAllSkillsView()}</TabsContent>
       {renderSkillDetailModal()}
-    </div>
+    </Tabs>
   );
 }

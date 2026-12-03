@@ -5,6 +5,24 @@ export type WorkflowStepPath = '/interpret' | '/generate' | '/export';
 export type WorkflowTargetPath = '/dashboard' | WorkflowStepPath;
 export type ProjectBadgeTone = 'neutral' | 'primary' | 'success' | 'warning';
 
+// 颜色字段（color / tint / dotColor）的值是设计令牌引用（var(--…)，定义在 styles/globals.css），
+// 供调用方按数据取色写进内联 style；不要再在这里写十六进制色值，也不要对它们做 `${color}55` 式的透明度拼接
+// （需要半透明时用 color-mix(in srgb, <color> 33%, transparent)）。新代码优先按 tone 查 lib/tone.ts 的类名。
+const STEP_COLORS = {
+  interpret: { color: 'var(--primary)', tint: 'var(--primary-soft)' },
+  generate: { color: 'var(--success)', tint: 'var(--success-soft)' },
+  export: { color: 'var(--teal)', tint: 'var(--teal-soft)' },
+} as const;
+
+const DOT_COLORS = {
+  neutral: 'var(--muted-foreground)',
+  neutralStrong: 'var(--body)',
+  primary: 'var(--primary)',
+  success: 'var(--success)',
+  warning: 'var(--warning)',
+  teal: 'var(--teal)',
+} as const;
+
 export interface WorkflowStepAccess {
   step: WorkflowStepNumber;
   path: WorkflowStepPath;
@@ -72,8 +90,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
         path: '/interpret',
         label: '招标解读',
         shortLabel: '解读',
-        color: '#2563eb',
-        tint: '#eff6ff',
+        ...STEP_COLORS.interpret,
         unlocked: false,
         completed: false,
         disabledReason: '请先在「工作台」新建或选择一个投标项目后再进入招标解读',
@@ -84,8 +101,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
         path: '/generate',
         label: '投标生成',
         shortLabel: '生成',
-        color: '#059669',
-        tint: '#ecfdf5',
+        ...STEP_COLORS.generate,
         unlocked: false,
         completed: false,
         disabledReason: '请先新建或选择一个投标项目，并完成第 1 步「招标解读」后解锁',
@@ -96,8 +112,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
         path: '/export',
         label: '标书导出',
         shortLabel: '导出',
-        color: '#0f766e',
-        tint: '#f0fdfa',
+        ...STEP_COLORS.export,
         unlocked: false,
         completed: false,
         disabledReason: '请先新建或选择一个投标项目，并完成前序步骤后解锁',
@@ -172,8 +187,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
       path: '/interpret',
       label: '招标解读',
       shortLabel: '解读',
-      color: '#2563eb',
-      tint: '#eff6ff',
+      ...STEP_COLORS.interpret,
       unlocked: true,
       completed: step1Completed,
       disabledReason: '',
@@ -184,8 +198,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
       path: '/generate',
       label: '投标生成',
       shortLabel: '生成',
-      color: '#059669',
-      tint: '#ecfdf5',
+      ...STEP_COLORS.generate,
       unlocked: step2Unlocked,
       completed: step2Completed,
       disabledReason: step2DisabledReason,
@@ -196,8 +209,7 @@ export function getProjectWorkflowState(project: Project | null): ProjectWorkflo
       path: '/export',
       label: '标书导出',
       shortLabel: '导出',
-      color: '#0f766e',
-      tint: '#f0fdfa',
+      ...STEP_COLORS.export,
       unlocked: step3Unlocked,
       completed: step3Completed,
       disabledReason: step3DisabledReason,
@@ -255,31 +267,41 @@ export function getProjectDisplayStatus(project: Project): {
   if (project.status === 'archived') {
     const wf = resolveProjectWorkflow(project);
     if (wf.can_enter_export) {
-      return { label: '已完成 · 已归档', tone: 'neutral', dotColor: '#475569' };
+      return { label: '已完成 · 已归档', tone: 'neutral', dotColor: DOT_COLORS.neutralStrong };
     }
-    return { label: '已归档', tone: 'neutral', dotColor: '#64748b' };
+    return { label: '已归档', tone: 'neutral', dotColor: DOT_COLORS.neutral };
   }
   if (project.status === 'created' && project.workflow) {
     if (project.workflow.has_parsed_doc) {
-      return { label: '待解读', tone: 'primary', dotColor: '#2563eb' };
+      return { label: '待解读', tone: 'primary', dotColor: DOT_COLORS.primary };
     }
     if (project.workflow.has_tender_doc) {
-      return { label: '待解析', tone: 'primary', dotColor: '#2563eb' };
+      return { label: '待解析', tone: 'primary', dotColor: DOT_COLORS.primary };
     }
   }
+  // 后端在招标文件解析成功后就把状态推进到 interpreting，AI 解读并未开始；解读完成前按“待解读”展示
+  // （真正在跑解读任务时，界面另有任务进度胶囊表达“进行中”）。没有 workflow 字段的旧数据走下方原有兜底。
+  if (
+    project.status === 'interpreting' &&
+    project.workflow &&
+    !project.workflow.interpret_completed &&
+    project.workflow.has_parsed_doc
+  ) {
+    return { label: '待解读', tone: 'primary', dotColor: DOT_COLORS.primary };
+  }
   if (project.status === 'interpreting' && project.workflow?.interpret_completed) {
-    return { label: '已解读', tone: 'primary', dotColor: '#2563eb' };
+    return { label: '已解读', tone: 'primary', dotColor: DOT_COLORS.primary };
   }
   const map: Record<string, { label: string; tone: ProjectBadgeTone; dotColor: string }> = {
-    created: { label: '待启动', tone: 'neutral', dotColor: '#64748b' },
-    interpreting: { label: '解读中', tone: 'primary', dotColor: '#2563eb' },
-    analyzing: { label: '分析中', tone: 'primary', dotColor: '#2563eb' },
-    outlining: { label: '编排目录', tone: 'success', dotColor: '#059669' },
-    generating: { label: '生成中', tone: 'success', dotColor: '#059669' },
-    checking: { label: '检查中', tone: 'warning', dotColor: '#d97706' },
-    formatting: { label: '导出排版中', tone: 'success', dotColor: '#0f766e' },
-    completed: { label: '已完成', tone: 'success', dotColor: '#059669' },
-    archived: { label: '已归档', tone: 'neutral', dotColor: '#64748b' },
+    created: { label: '待启动', tone: 'neutral', dotColor: DOT_COLORS.neutral },
+    interpreting: { label: '解读中', tone: 'primary', dotColor: DOT_COLORS.primary },
+    analyzing: { label: '分析中', tone: 'primary', dotColor: DOT_COLORS.primary },
+    outlining: { label: '编排目录', tone: 'success', dotColor: DOT_COLORS.success },
+    generating: { label: '生成中', tone: 'success', dotColor: DOT_COLORS.success },
+    checking: { label: '检查中', tone: 'warning', dotColor: DOT_COLORS.warning },
+    formatting: { label: '导出排版中', tone: 'success', dotColor: DOT_COLORS.teal },
+    completed: { label: '已完成', tone: 'success', dotColor: DOT_COLORS.success },
+    archived: { label: '已归档', tone: 'neutral', dotColor: DOT_COLORS.neutral },
   };
-  return map[project.status] || { label: project.status, tone: 'neutral', dotColor: '#64748b' };
+  return map[project.status] || { label: project.status, tone: 'neutral', dotColor: DOT_COLORS.neutral };
 }

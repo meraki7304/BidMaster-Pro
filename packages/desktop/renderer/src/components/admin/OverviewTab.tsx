@@ -8,7 +8,6 @@ import {
   Coins,
   FileText,
   FolderKanban,
-  Loader2,
   RefreshCw,
   TrendingUp,
   Users,
@@ -22,7 +21,7 @@ import {
 } from '../../services/api';
 import { ADMIN_PERMISSIONS, hasPermission, type AdminConsoleTabKey } from '../../utils/permissions';
 import { useAppStore } from '../../stores/appStore';
-import { useResponsive } from '../../hooks/useResponsive';
+import { useViewportBelow } from '../../hooks/useResponsive';
 import { HorizontalShareBars, StageDistributionBars, TrendDualAxisChart } from './AdminCharts';
 import {
   formatCompactNumber,
@@ -32,6 +31,16 @@ import {
   formatExactNumber,
   formatWords,
 } from './adminFormatters';
+import KpiCard from '@/components/common/KpiCard';
+import SectionHeader from '@/components/common/SectionHeader';
+import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent } from '@/components/ui/card';
+import { Empty } from '@/components/ui/empty';
+import { Spinner } from '@/components/ui/spinner';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { cn, focusRing } from '@/lib/utils';
 
 interface OverviewTabProps {
   onJumpTab: (tab: AdminConsoleTabKey, opts?: { subTab?: string; projectId?: string }) => void;
@@ -60,8 +69,7 @@ const RANGE_OPTIONS: Array<{ value: AdminOverviewRange; label: string }> = [
 ];
 
 export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
-  const { width } = useResponsive();
-  const isNarrowOverview = width < 900;
+  const isNarrowOverview = useViewportBelow(900);
   const user = useAppStore((s) => s.user);
   const authRequired = useAppStore((s) => s.authRequired);
 
@@ -108,57 +116,63 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
   }));
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+    <div className="flex flex-col gap-5">
       {/* Top Toolbar */}
-      <div className="bm-toolbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-          <div className="bm-segmented" role="tablist" aria-label="统计时间范围">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <ToggleGroup
+            type="single"
+            variant="segmented"
+            rovingFocus={false}
+            aria-label="统计时间范围"
+            value={range}
+            onValueChange={(next) => {
+              // 再次点击已选中项时 Radix 给出空值，统计范围始终保持一个取值
+              if (next) setRange(next as AdminOverviewRange);
+            }}
+          >
             {RANGE_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                role="tab"
-                aria-selected={range === opt.value}
-                onClick={() => setRange(opt.value)}
-                className={`bm-segmented-item${range === opt.value ? ' is-active' : ''}`}
-              >
+              <ToggleGroupItem key={opt.value} value={opt.value}>
                 {opt.label}
-              </button>
+              </ToggleGroupItem>
             ))}
-          </div>
+          </ToggleGroup>
           {data?.generated_at && (
-            <span className="bm-section-meta">更新于 {formatDateTime(data.generated_at, true)}</span>
+            <span className="text-xs text-muted-foreground">更新于 {formatDateTime(data.generated_at, true)}</span>
           )}
         </div>
 
-        <button
+        <Button
+          variant="secondary"
+          size="sm"
           type="button"
           onClick={() => void loadOverview(range)}
           disabled={loading}
-          className="bm-btn bm-btn-secondary bm-btn-sm"
         >
-          <RefreshCw size={13} style={loading ? { animation: 'spin 1s linear infinite' } : undefined} />
+          <RefreshCw className={cn(loading && 'animate-spin')} />
           <span>刷新</span>
-        </button>
+        </Button>
       </div>
 
       {error && (
-        <div className="bm-callout bm-callout-danger" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <AlertCircle size={15} />
-            <span>{error}</span>
-          </div>
-          <button type="button" onClick={() => void loadOverview(range)} className="bm-btn bm-btn-secondary bm-btn-sm">
-            重试
-          </button>
-        </div>
+        <Alert variant="danger">
+          <AlertCircle />
+          <AlertDescription>{error}</AlertDescription>
+          <AlertAction>
+            <Button variant="secondary" size="sm" type="button" onClick={() => void loadOverview(range)}>
+              重试
+            </Button>
+          </AlertAction>
+        </Alert>
       )}
 
       {loading && !data ? (
-        <div className="bm-card bm-empty" style={{ padding: '72px 20px' }}>
-          <Loader2 size={24} color="var(--color-primary)" className="animate-spin" style={{ marginBottom: '10px' }} />
-          <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)' }}>正在汇总团队数据总览...</span>
-        </div>
+        <Card className="py-0 md:py-0">
+          <Empty className="gap-2.5 px-5 py-18">
+            <Spinner aria-hidden="true" className="size-6 text-primary" />
+            <span className="text-sm text-muted-foreground">正在汇总团队数据总览...</span>
+          </Empty>
+        </Card>
       ) : (
         <>
           {/* KPI 卡：手机上两列排布 */}
@@ -166,318 +180,263 @@ export default function OverviewTab({ onJumpTab }: OverviewTabProps) {
             className={`grid grid-cols-2 lg:grid-cols-3 ${isTeamMode ? '2xl:grid-cols-6' : '2xl:grid-cols-5'} gap-3.5`}
           >
             {isTeamMode && (
-              <div
-                className={`bm-kpi-card bm-kpi-accent-primary${canJumpMembers ? ' is-interactive' : ''}`}
-                {...clickableProps(canJumpMembers ? () => onJumpTab('members') : undefined)}
-              >
-                <div className="bm-kpi-head">
-                  <span className="bm-kpi-label">活跃 / 总成员</span>
-                  <span className="bm-kpi-icon" style={{ background: '#eff6ff', color: '#2563eb' }}>
-                    <Users size={15} />
-                  </span>
-                </div>
-                <div className="bm-kpi-value">
-                  {formatExactNumber(membersActive)}
-                  <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-muted)' }}>
-                    {' '}
-                    / {formatExactNumber(membersTotal)}
-                  </span>
-                </div>
-                <div className="bm-kpi-meta">区间内有编写或调用行为</div>
-              </div>
+              <KpiCard
+                tone="primary"
+                icon={<Users />}
+                label="活跃 / 总成员"
+                value={formatExactNumber(membersActive)}
+                unit={`/ ${formatExactNumber(membersTotal)}`}
+                meta="区间内有编写或调用行为"
+                onClick={canJumpMembers ? () => onJumpTab('members') : undefined}
+              />
             )}
 
-            <div
-              className={`bm-kpi-card bm-kpi-accent-success${canJumpProjects ? ' is-interactive' : ''}`}
-              {...clickableProps(canJumpProjects ? () => onJumpTab('projects') : undefined)}
-            >
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">进行中 / 总项目</span>
-                <span className="bm-kpi-icon" style={{ background: '#ecfdf5', color: '#059669' }}>
-                  <FolderKanban size={15} />
-                </span>
-              </div>
-              <div className="bm-kpi-value">
-                {formatExactNumber(kpi?.projects_in_progress)}
-                <span style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-muted)' }}>
-                  {' '}
-                  / {formatExactNumber(kpi?.projects_total)}
-                </span>
-              </div>
-            </div>
+            <KpiCard
+              tone="success"
+              icon={<FolderKanban />}
+              label="进行中 / 总项目"
+              value={formatExactNumber(kpi?.projects_in_progress)}
+              unit={`/ ${formatExactNumber(kpi?.projects_total)}`}
+              onClick={canJumpProjects ? () => onJumpTab('projects') : undefined}
+            />
 
-            <div
-              className={`bm-kpi-card bm-kpi-accent-primary${canJumpProjects ? ' is-interactive' : ''}`}
-              {...clickableProps(canJumpProjects ? () => onJumpTab('projects') : undefined)}
-            >
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">本期新增项目</span>
-                <span className="bm-kpi-icon" style={{ background: '#f0f9ff', color: '#0284c7' }}>
-                  <CheckCircle2 size={15} />
-                </span>
-              </div>
-              <div className="bm-kpi-value">+{formatExactNumber(kpi?.projects_new)}</div>
-              <div className="bm-kpi-meta">累计已完结 {formatExactNumber(kpi?.projects_completed)} 个项目</div>
-            </div>
+            <KpiCard
+              tone="primary"
+              icon={<CheckCircle2 />}
+              label="本期新增项目"
+              value={`+${formatExactNumber(kpi?.projects_new)}`}
+              meta={`累计已完结 ${formatExactNumber(kpi?.projects_completed)} 个项目`}
+              onClick={canJumpProjects ? () => onJumpTab('projects') : undefined}
+            />
 
-            <div className="bm-kpi-card bm-kpi-accent-neutral">
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">产出总字数</span>
-                <span className="bm-kpi-icon" style={{ background: '#f0fdfa', color: '#0f766e' }}>
-                  <FileText size={15} />
-                </span>
-              </div>
-              <div className="bm-kpi-value">{formatWords(kpi?.words_total)}</div>
-            </div>
+            <KpiCard
+              tone="neutral"
+              iconTone="teal"
+              icon={<FileText />}
+              label="产出总字数"
+              value={formatWords(kpi?.words_total)}
+            />
 
-            <div
-              className={`bm-kpi-card bm-kpi-accent-warning${canJumpUsage ? ' is-interactive' : ''}`}
-              {...clickableProps(canJumpUsage ? () => onJumpTab('usage') : undefined)}
-            >
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">Token 总消耗</span>
-                <span className="bm-kpi-icon" style={{ background: '#fffbeb', color: '#d97706' }}>
-                  <Coins size={15} />
-                </span>
-              </div>
-              <div className="bm-kpi-value">{formatCompactNumber(kpi?.tokens_total)}</div>
-            </div>
+            <KpiCard
+              tone="warning"
+              icon={<Coins />}
+              label="Token 总消耗"
+              value={formatCompactNumber(kpi?.tokens_total)}
+              onClick={canJumpUsage ? () => onJumpTab('usage') : undefined}
+            />
 
-            <div
-              className={`bm-kpi-card bm-kpi-accent-success${canJumpUsage ? ' is-interactive' : ''}`}
-              {...clickableProps(canJumpUsage ? () => onJumpTab('usage') : undefined)}
-            >
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">参考总费用</span>
-                <span className="bm-kpi-icon" style={{ background: '#ecfdf5', color: '#0f766e' }}>
-                  <Wallet size={15} />
-                </span>
-              </div>
-              <div className="bm-kpi-value" style={{ color: kpi?.cost_total != null ? '#0f766e' : 'var(--color-text-secondary)' }}>
-                {formatCost(kpi?.cost_total, '未配置单价')}
-              </div>
-              {kpi?.cost_total == null ? (
-                <div className="bm-kpi-meta">可在「Token 用量」配置模型单价</div>
-              ) : (kpi?.unpriced_tokens || 0) > 0 ? (
-                <div className="bm-kpi-meta">另有 {formatCompactNumber(kpi?.unpriced_tokens)} Token 未定价</div>
-              ) : null}
-            </div>
+            <KpiCard
+              tone="success"
+              iconTone="teal"
+              icon={<Wallet />}
+              label="参考总费用"
+              value={formatCost(kpi?.cost_total, '未配置单价')}
+              valueTone={kpi?.cost_total != null ? 'teal' : 'neutral'}
+              meta={
+                kpi?.cost_total == null
+                  ? '可在「Token 用量」配置模型单价'
+                  : (kpi?.unpriced_tokens || 0) > 0
+                    ? `另有 ${formatCompactNumber(kpi?.unpriced_tokens)} Token 未定价`
+                    : undefined
+              }
+              onClick={canJumpUsage ? () => onJumpTab('usage') : undefined}
+            />
           </div>
 
           {/* Middle Row: Daily Trend + Stage Distribution */}
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isNarrowOverview ? 'minmax(0, 1fr)' : 'minmax(0, 1.65fr) minmax(300px, 1fr)',
-              gap: '18px',
-              alignItems: 'stretch',
-            }}
+            className={cn('grid items-stretch gap-5', isNarrowOverview ? 'grid-cols-1' : 'grid-cols-[minmax(0,1.65fr)_minmax(300px,1fr)]')}
           >
-            <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-              <div className="bm-card-header">
-                <h3 className="bm-section-title">
-                  <TrendingUp size={15} color="var(--color-primary)" />
-                  <span>每日 Token 与新建项目趋势</span>
-                </h3>
-                {canJumpUsage && (
-                  <button
-                    type="button"
-                    onClick={() => onJumpTab('usage')}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ color: 'var(--color-primary)' }}
-                  >
-                    <span>用量明细</span>
-                    <ArrowRight size={12} />
-                  </button>
-                )}
-              </div>
-              <TrendDualAxisChart
-                points={trendPoints}
-                secondaryLabel="新建项目数"
-                secondaryFormat="number"
-                secondaryColor="#059669"
-              />
-            </section>
+            <Card asChild className="min-w-0">
+              <section>
+                <CardContent className="flex flex-col gap-3.5">
+                  <SectionHeader
+                    icon={<TrendingUp />}
+                    title="每日 Token 与新建项目趋势"
+                    actions={
+                      canJumpUsage && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          type="button"
+                          onClick={() => onJumpTab('usage')}
+                          className="text-primary hover:not-disabled:text-primary"
+                        >
+                          <span>用量明细</span>
+                          <ArrowRight />
+                        </Button>
+                      )
+                    }
+                  />
+                  <TrendDualAxisChart
+                    points={trendPoints}
+                    secondaryLabel="新建项目数"
+                    secondaryFormat="number"
+                    secondaryColor="var(--success)"
+                  />
+                </CardContent>
+              </section>
+            </Card>
 
-            <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-              <div className="bm-card-header">
-                <h3 className="bm-section-title">
-                  <Activity size={15} color="#059669" />
-                  <span>项目阶段分布</span>
-                </h3>
-                {canJumpProjects && (
-                  <button
-                    type="button"
-                    onClick={() => onJumpTab('projects')}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ color: 'var(--color-primary)' }}
-                  >
-                    <span>全部项目</span>
-                    <ArrowRight size={12} />
-                  </button>
-                )}
-              </div>
-              <StageDistributionBars stages={stages} />
-            </section>
+            <Card asChild className="min-w-0">
+              <section>
+                <CardContent className="flex flex-col gap-3.5">
+                  <SectionHeader
+                    icon={<Activity />}
+                    iconTone="success"
+                    title="项目阶段分布"
+                    actions={
+                      canJumpProjects && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          type="button"
+                          onClick={() => onJumpTab('projects')}
+                          className="text-primary hover:not-disabled:text-primary"
+                        >
+                          <span>全部项目</span>
+                          <ArrowRight />
+                        </Button>
+                      )
+                    }
+                  />
+                  <StageDistributionBars stages={stages} />
+                </CardContent>
+              </section>
+            </Card>
           </div>
 
           {/* Bottom Row: Team Top 5 + Upcoming 7-Day Deadlines */}
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isNarrowOverview
-                ? 'minmax(0, 1fr)'
-                : 'repeat(auto-fit, minmax(min(100%, 360px), 1fr))',
-              gap: '18px',
-            }}
+            className={cn('grid gap-5', isNarrowOverview ? 'grid-cols-1' : 'grid-cols-[repeat(auto-fit,minmax(min(100%,360px),1fr))]')}
           >
             {/* Top 5 Members */}
             {isTeamMode && (
-              <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-                <div className="bm-card-header">
-                  <h3 className="bm-section-title">
-                    <Users size={15} color="var(--color-primary)" />
-                    <span>成员产出与消耗排行 Top 5</span>
-                  </h3>
-                  {canJumpMembers && (
-                    <button
-                      type="button"
-                      onClick={() => onJumpTab('members')}
-                      className="bm-btn bm-btn-ghost bm-btn-sm"
-                      style={{ color: 'var(--color-primary)' }}
-                    >
-                      <span>团队成员</span>
-                      <ArrowRight size={12} />
-                    </button>
-                  )}
-                </div>
-                <HorizontalShareBars
-                  emptyText="当前周期暂无成员产出记录"
-                  items={(data?.top_members || []).map((m, idx) => ({
-                    key: m.user_id || String(idx),
-                    label: m.name || '未命名成员',
-                    sublabel: `${m.projects} 项目 · ${formatWords(m.words)}`,
-                    value: m.tokens || 0,
-                    displayValue: `${formatCompactNumber(m.tokens)} Token`,
-                    secondaryValue: m.cost != null ? formatCost(m.cost) : undefined,
-                  }))}
-                />
-              </section>
+              <Card asChild className="min-w-0">
+                <section>
+                  <CardContent className="flex flex-col gap-3.5">
+                    <SectionHeader
+                      icon={<Users />}
+                      title="成员产出与消耗排行 Top 5"
+                      actions={
+                        canJumpMembers && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            onClick={() => onJumpTab('members')}
+                            className="text-primary hover:not-disabled:text-primary"
+                          >
+                            <span>团队成员</span>
+                            <ArrowRight />
+                          </Button>
+                        )
+                      }
+                    />
+                    <HorizontalShareBars
+                      emptyText="当前周期暂无成员产出记录"
+                      items={(data?.top_members || []).map((m, idx) => ({
+                        key: m.user_id || String(idx),
+                        label: m.name || '未命名成员',
+                        sublabel: `${m.projects} 项目 · ${formatWords(m.words)}`,
+                        value: m.tokens || 0,
+                        displayValue: `${formatCompactNumber(m.tokens)} Token`,
+                        secondaryValue: m.cost != null ? formatCost(m.cost) : undefined,
+                      }))}
+                    />
+                  </CardContent>
+                </section>
+              </Card>
             )}
 
             {/* Upcoming 7-Day Deadlines */}
-            <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-              <div className="bm-card-header">
-                <h3 className="bm-section-title">
-                  <CalendarClock size={15} color="#d97706" />
-                  <span>近期截标提醒</span>
-                  <span className="bm-section-meta" style={{ fontWeight: 400 }}>
-                    （7 天内截止）
-                  </span>
-                </h3>
-                {canJumpProjects && (
-                  <button
-                    type="button"
-                    onClick={() => onJumpTab('projects')}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ color: 'var(--color-primary)' }}
-                  >
-                    <span>查看全部</span>
-                    <ArrowRight size={12} />
-                  </button>
-                )}
-              </div>
+            <Card asChild className="min-w-0">
+              <section>
+                <CardContent className="flex flex-col gap-3.5">
+                  <SectionHeader
+                    icon={<CalendarClock />}
+                    iconTone="warning"
+                    title="近期截标提醒"
+                    titleExtra={<span className="text-xs text-muted-foreground">（7 天内截止）</span>}
+                    actions={
+                      canJumpProjects && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          type="button"
+                          onClick={() => onJumpTab('projects')}
+                          className="text-primary hover:not-disabled:text-primary"
+                        >
+                          <span>查看全部</span>
+                          <ArrowRight />
+                        </Button>
+                      )
+                    }
+                  />
 
-              {deadlines.length === 0 ? (
-                <div
-                  className="bm-empty"
-                  style={{
-                    padding: '32px 16px',
-                    background: 'var(--color-surface-subtle)',
-                    borderRadius: '10px',
-                    border: '1px dashed var(--color-border)',
-                  }}
-                >
-                  <CalendarClock size={22} color="var(--color-border-strong)" style={{ marginBottom: '8px' }} />
-                  <div style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
-                    近 7 天内暂无即将截标的在编项目
-                  </div>
-                  <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '3px' }}>
-                    项目完成招标解读并提取截标日期后将自动纳入提醒
-                  </div>
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '9px' }}>
-                  {deadlines.map((item) => {
-                    const countdown = formatDeadlineCountdown(item.days_left);
-                    return (
-                      <div
-                        key={item.project_id}
-                        {...clickableProps(
-                          canJumpProjects
-                            ? () => onJumpTab('projects', { projectId: item.project_id })
-                            : undefined,
-                        )}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '12px',
-                          padding: '10px 12px',
-                          borderRadius: '9px',
-                          border: '1px solid var(--color-border)',
-                          background: 'var(--color-surface-subtle)',
-                          cursor: canJumpProjects ? 'pointer' : 'default',
-                          transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-                        }}
-                      >
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div
-                            style={{
-                              fontSize: '13px',
-                              fontWeight: 600,
-                              color: 'var(--color-text)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                            title={item.name}
-                          >
-                            {item.name}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: '11.5px',
-                              color: 'var(--color-text-secondary)',
-                              marginTop: '3px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '8px',
-                              flexWrap: 'wrap',
-                            }}
-                          >
-                            {item.owner_name && <span>负责人：{item.owner_name}</span>}
-                            {item.procurement_unit && <span>· {item.procurement_unit}</span>}
-                            {item.budget_display && <span>· {item.budget_display}</span>}
-                          </div>
-                        </div>
-
-                        <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                          {countdown && (
-                            <span className={`bm-badge bm-badge-${countdown.tone}`}>
-                              {countdown.label}
-                            </span>
-                          )}
-                          <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '3px', fontVariantNumeric: 'tabular-nums' }}>
-                            {item.bid_deadline_date || item.bid_deadline || '—'}
-                          </div>
-                        </div>
+                  {deadlines.length === 0 ? (
+                    <Empty className="gap-0 rounded-lg border border-dashed bg-muted/50 px-4 py-8">
+                      <CalendarClock className="mb-2 size-6 text-muted-foreground/50" />
+                      <div className="text-sm font-medium text-muted-foreground">
+                        近 7 天内暂无即将截标的在编项目
                       </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+                      <div className="mt-1 text-xs text-muted-foreground">
+                        项目完成招标解读并提取截标日期后将自动纳入提醒
+                      </div>
+                    </Empty>
+                  ) : (
+                    <div className="flex flex-col gap-2.5">
+                      {deadlines.map((item) => {
+                        const countdown = formatDeadlineCountdown(item.days_left);
+                        return (
+                          <div
+                            className={cn(
+                              'flex items-center justify-between gap-3 rounded-md border bg-muted/50 px-3 py-2.5 transition-[background-color,border-color,box-shadow] outline-none',
+                              canJumpProjects
+                                ? cn('cursor-pointer hover:border-input hover:bg-muted', focusRing)
+                                : 'cursor-default',
+                            )}
+                            key={item.project_id}
+                            {...clickableProps(
+                              canJumpProjects
+                                ? () => onJumpTab('projects', { projectId: item.project_id })
+                                : undefined,
+                            )}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className="truncate text-sm font-semibold text-foreground"
+                                title={item.name}
+                              >
+                                {item.name}
+                              </div>
+                              <div
+                                className="mt-1 flex flex-wrap items-center gap-2 text-2xs text-muted-foreground"
+                              >
+                                {item.owner_name && <span>负责人：{item.owner_name}</span>}
+                                {item.procurement_unit && <span>· {item.procurement_unit}</span>}
+                                {item.budget_display && <span>· {item.budget_display}</span>}
+                              </div>
+                            </div>
+
+                            <div className="shrink-0 text-right">
+                              {countdown && (
+                                <Badge variant={countdown.tone}>
+                                  {countdown.label}
+                                </Badge>
+                              )}
+                              <div className="mt-1 text-2xs text-muted-foreground tabular-nums">
+                                {item.bid_deadline_date || item.bid_deadline || '—'}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </CardContent>
+              </section>
+            </Card>
           </div>
         </>
       )}

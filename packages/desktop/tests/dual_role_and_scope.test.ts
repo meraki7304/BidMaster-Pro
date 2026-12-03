@@ -6,6 +6,7 @@ import axios from 'axios';
 import {
   getApiErrorMessage,
   isLlmConfigErrorMessage,
+  summarizeErrorText,
   knowledgeApi,
   llmApi,
   projectApi,
@@ -505,6 +506,39 @@ describe('Phase 2 统一错误处理与 API 契约（api.ts）', () => {
     );
     assert.ok(agentDisabledMsg.includes('智能体配置'));
     assert.strictEqual(agentDisabledMsg.includes('Agent 模型配置'), false);
+  });
+
+  it('后端错误里的 Python 堆栈与服务器路径不上屏，只留可读摘要', () => {
+    const traced = [
+      '尚未配置对话模型 API Key，请先在「平台设置 → 模型配置」中配置',
+      'Traceback (most recent call last):',
+      '  File "/Users/dev/BidMaster-Pro/backend/core/skill_engine/base.py", line 48, in run',
+      '    raise LLMConfigError(msg)',
+      'core.errors.LLMConfigError: 尚未配置对话模型 API Key',
+    ].join('\n');
+    const summary = summarizeErrorText(traced);
+    assert.strictEqual(summary, '尚未配置对话模型 API Key，请先在「平台设置 → 模型配置」中配置');
+
+    // 只有堆栈时取最后一行的异常消息；带堆栈的文本里行内的服务器路径一并去掉；网址不动
+    const onlyTrace = 'Traceback (most recent call last):\n  File "/srv/app/x.py", line 3, in f\nValueError: 招标文件解析失败';
+    assert.strictEqual(summarizeErrorText(onlyTrace), '招标文件解析失败');
+    assert.strictEqual(
+      summarizeErrorText(`读取 /srv/app/data/a.docx 失败\n${onlyTrace}`),
+      '读取 失败',
+    );
+    // 不带堆栈的普通错误说明原样返回（不截断、不删路径）
+    assert.strictEqual(summarizeErrorText('读取 /srv/app/data/a.docx 失败'), '读取 /srv/app/data/a.docx 失败');
+    const longPlain = '导入失败：'.padEnd(400, '第 3 行金额格式不正确；');
+    assert.strictEqual(summarizeErrorText(longPlain), longPlain);
+    assert.strictEqual(
+      summarizeErrorText('请求 https://api.example.com/v1/chat.json 超出配额'),
+      '请求 https://api.example.com/v1/chat.json 超出配额',
+    );
+
+    // 经 getApiErrorMessage 转出的 detail 同样清洗
+    const apiErr = makeAxiosErr({ status: 500, data: { detail: traced } });
+    assert.strictEqual(getApiErrorMessage(apiErr).includes('Traceback'), false);
+    assert.strictEqual(getApiErrorMessage(apiErr).includes('/Users/'), false);
   });
 
   it('准确识别 AI 模型密钥配置错误并暴露 readiness 与知识库文档管理契约', () => {

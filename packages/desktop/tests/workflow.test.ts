@@ -79,6 +79,25 @@ describe('getProjectWorkflowState & getProjectDisplayStatus', () => {
     assert.strictEqual(getProjectDisplayStatus(p).label, '待解读');
   });
 
+  it('解析成功后后端已把状态推进到 interpreting、但尚未完成 AI 解读时显示待解读', () => {
+    const p = makeProject({
+      status: 'interpreting',
+      workflow: { has_tender_doc: true, has_parsed_doc: true, interpret_completed: false },
+    });
+    const wf = getProjectWorkflowState(p);
+    assert.strictEqual(wf.getStep(1).completed, false);
+    assert.strictEqual(wf.getStep(1).statusLabel, '待 AI 解读');
+    assert.strictEqual(wf.getStep(2).unlocked, false);
+    assert.strictEqual(wf.recommendedPath, '/interpret');
+    assert.strictEqual(getProjectDisplayStatus(p).label, '待解读');
+    assert.strictEqual(getProjectDisplayStatus(p).tone, 'primary');
+  });
+
+  it('旧服务端未返回 workflow 字段时 interpreting 仍按原有兜底显示解读中', () => {
+    const p = makeProject({ status: 'interpreting', workflow: undefined });
+    assert.strictEqual(getProjectDisplayStatus(p).label, '解读中');
+  });
+
   it('完成有效招标解读后解锁 Step 2 并推荐进入 /generate', () => {
     const p = makeProject({
       status: 'interpreting',

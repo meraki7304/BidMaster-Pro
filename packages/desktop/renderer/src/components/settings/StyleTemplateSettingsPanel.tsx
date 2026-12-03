@@ -11,13 +11,23 @@ import {
   CheckCircle,
   AlertTriangle,
   RefreshCw,
-  Loader2,
   SlidersHorizontal,
 } from 'lucide-react';
 import { formatApi, getApiErrorMessage } from '../../services/api';
 import { useAppStore } from '../../stores/appStore';
 import { hasPermission } from '../../utils/permissions';
-import { useResponsive } from '../../hooks/useResponsive';
+import { confirmDialog } from '@/components/common/ConfirmDialog';
+import Tooltip from '@/components/common/Tooltip';
+import { Input } from '@/components/ui/input';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Spinner } from '@/components/ui/spinner';
+import { cn } from '@/lib/utils';
 
 export interface StyleTemplateItem {
   name: string;
@@ -366,7 +376,6 @@ export default function StyleTemplateSettingsPanel({
   onTemplateCountChange,
   onDirtyChange,
 }: StyleTemplateSettingsPanelProps) {
-  const { isMobile } = useResponsive();
   const user = useAppStore((s) => s.user);
   const authRequired = useAppStore((s) => s.authRequired);
   const canManageTemplates = hasPermission(user, 'format.template', authRequired);
@@ -544,10 +553,13 @@ export default function StyleTemplateSettingsPanel({
     });
   };
 
-  const handleSelectTemplate = (nextName: string) => {
+  const handleSelectTemplate = async (nextName: string) => {
     if (nextName === configTemplate) return;
     if (canManageTemplates && !isBuiltinTemplate && isConfigModified) {
-      const ok = window.confirm('当前自定义模板有尚未保存的修改，切换模板将丢失未保存更改，确定继续吗？');
+      const ok = await confirmDialog({
+        description: '当前自定义模板有尚未保存的修改，切换模板将丢失未保存更改，确定继续吗？',
+        tone: 'danger',
+      });
       if (!ok) return;
     }
     setConfigTemplate(nextName);
@@ -557,7 +569,10 @@ export default function StyleTemplateSettingsPanel({
 
   const handleRefresh = async () => {
     if (canManageTemplates && !isBuiltinTemplate && isConfigModified) {
-      const ok = window.confirm('当前自定义模板有尚未保存的修改，刷新将丢弃未保存更改，确定继续吗？');
+      const ok = await confirmDialog({
+        description: '当前自定义模板有尚未保存的修改，刷新将丢弃未保存更改，确定继续吗？',
+        tone: 'danger',
+      });
       if (!ok) return;
     }
     setConfigMessage(null);
@@ -798,39 +813,25 @@ export default function StyleTemplateSettingsPanel({
   const renderConfigField = (field: ConfigField) => {
     const value = configData[field.key];
     const errorMsg = fieldErrors[field.key];
+    const fieldId = `style-template-field-${field.key}`;
+    // 字段外层 fieldset 在只读 / 加载中时整体禁用；Radix 控件另外显式传 disabled，保证不可展开、不可切换
+    const fieldDisabled = isReadOnlyForm || configLoading;
 
     if (field.type === 'checkbox') {
       return (
-        <div key={field.key} style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
+        <div className="flex flex-col justify-end" key={field.key}>
           <label
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              minHeight: 'var(--control-height)',
-              padding: '6px 12px',
-              borderRadius: 'var(--radius-md)',
-              border: '1px solid var(--color-border)',
-              background: value ? '#f8fbff' : 'var(--color-surface-subtle)',
-              cursor: isReadOnlyForm ? 'not-allowed' : 'pointer',
-              transition: 'background-color var(--transition-fast), border-color var(--transition-fast)',
-            }}
+            htmlFor={fieldId}
+            className={cn('flex min-h-9 items-center justify-between gap-2.5 rounded-md border px-3 py-1.5 transition-colors', value ? 'bg-primary-soft/50' : 'bg-muted/50', isReadOnlyForm ? 'cursor-not-allowed' : 'cursor-pointer')}
           >
-            <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-body)' }}>
+            <span className="text-sm font-medium text-body">
               {field.label}
             </span>
-            <input
-              type="checkbox"
+            <Checkbox
+              id={fieldId}
               checked={!!value}
-              onChange={(e) => handleConfigChange(field.key, e.target.checked)}
-              style={{
-                width: '16px',
-                height: '16px',
-                cursor: isReadOnlyForm ? 'not-allowed' : 'pointer',
-                accentColor: 'var(--color-primary)',
-                flexShrink: 0,
-              }}
+              disabled={fieldDisabled}
+              onCheckedChange={(checked) => handleConfigChange(field.key, checked === true)}
             />
           </label>
         </div>
@@ -844,18 +845,23 @@ export default function StyleTemplateSettingsPanel({
         strVal && !baseOptions.includes(strVal) ? [strVal, ...baseOptions] : baseOptions;
       return (
         <div key={field.key}>
-          <label className="bm-label">{field.label}</label>
-          <select
+          <label className="mb-1.5 block text-sm font-medium text-body" htmlFor={fieldId}>{field.label}</label>
+          <Select
             value={strVal}
-            onChange={(e) => handleConfigChange(field.key, e.target.value)}
-            className="bm-select"
+            onValueChange={(next) => handleConfigChange(field.key, next)}
+            disabled={fieldDisabled}
           >
-            {selectOptions.map((opt) => (
-              <option key={opt} value={opt}>
-                {field.optionLabels?.[opt] || opt}
-              </option>
-            ))}
-          </select>
+            <SelectTrigger id={fieldId}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {selectOptions.map((opt) => (
+                <SelectItem key={opt} value={opt}>
+                  {field.optionLabels?.[opt] || opt}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
       );
     }
@@ -870,15 +876,14 @@ export default function StyleTemplateSettingsPanel({
 
       return (
         <div key={field.key}>
-          <label className="bm-label">{field.label}</label>
-          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+          <label className="mb-1.5 block text-sm font-medium text-body" htmlFor={fieldId}>{field.label}</label>
+          <div className="flex items-center gap-1.5">
             {field.isFontSize && (
-              <select
-                aria-label={`${field.label} 常用中文字号`}
+              <Select
                 value={matchedPreset ? String(matchedPreset.pt) : 'custom'}
-                onChange={(e) => {
-                  if (e.target.value === 'custom') return;
-                  const chosen = parseFloat(e.target.value);
+                onValueChange={(next) => {
+                  if (next === 'custom') return;
+                  const chosen = parseFloat(next);
                   if (Number.isFinite(chosen)) {
                     setNumberDrafts((prev) => {
                       if (!(field.key in prev)) return prev;
@@ -889,22 +894,27 @@ export default function StyleTemplateSettingsPanel({
                     handleConfigChange(field.key, chosen);
                   }
                 }}
-                className="bm-select"
-                style={{ flex: '1.15 1 0', minWidth: 0 }}
+                disabled={fieldDisabled}
               >
-                {CHINESE_FONT_SIZE_PRESETS.filter(
-                  (p) =>
-                    (field.min === undefined || p.pt >= field.min) &&
-                    (field.max === undefined || p.pt <= field.max),
-                ).map((p) => (
-                  <option key={p.pt} value={String(p.pt)}>
-                    {p.label}
-                  </option>
-                ))}
-                <option value="custom">自定义磅值</option>
-              </select>
+                <SelectTrigger aria-label={`${field.label} 常用中文字号`} className="min-w-0 flex-[1.15_1_0]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {CHINESE_FONT_SIZE_PRESETS.filter(
+                    (p) =>
+                      (field.min === undefined || p.pt >= field.min) &&
+                      (field.max === undefined || p.pt <= field.max),
+                  ).map((p) => (
+                    <SelectItem key={p.pt} value={String(p.pt)}>
+                      {p.label}
+                    </SelectItem>
+                  ))}
+                  <SelectItem value="custom">自定义磅值</SelectItem>
+                </SelectContent>
+              </Select>
             )}
-            <input
+            <Input
+              id={fieldId}
               type="number"
               value={draftStr}
               step={field.step || 1}
@@ -945,20 +955,15 @@ export default function StyleTemplateSettingsPanel({
                   });
                 }
               }}
-              className="bm-input"
-              style={{
-                flex: field.isFontSize ? '0.85 1 0' : 1,
-                minWidth: field.isFontSize ? '76px' : 0,
-                borderColor: errorMsg ? 'var(--color-danger)' : undefined,
-              }}
+              className={cn(field.isFontSize ? 'min-w-19 flex-[0.85_1_0]' : 'min-w-0 flex-1', errorMsg && 'border-destructive')}
             />
           </div>
           {errorMsg ? (
-            <div style={{ fontSize: '11.5px', color: 'var(--color-danger)', marginTop: '4px' }}>
+            <div className="mt-1 text-2xs text-destructive">
               {errorMsg}
             </div>
           ) : field.hint ? (
-            <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '4px', lineHeight: 1.4 }}>
+            <div className="mt-1 text-2xs leading-snug text-muted-foreground">
               {field.hint}
             </div>
           ) : null}
@@ -968,12 +973,12 @@ export default function StyleTemplateSettingsPanel({
 
     return (
       <div key={field.key}>
-        <label className="bm-label">{field.label}</label>
-        <input
+        <label className="mb-1.5 block text-sm font-medium text-body" htmlFor={fieldId}>{field.label}</label>
+        <Input
+          id={fieldId}
           type="text"
           value={String(value || '')}
           onChange={(e) => handleConfigChange(field.key, e.target.value)}
-          className="bm-input"
         />
       </div>
     );
@@ -982,147 +987,118 @@ export default function StyleTemplateSettingsPanel({
   const renderGroupCard = (group: ConfigGroup) => {
     const isOpen = !!expandedGroups[group.key];
     return (
-      <div
+      <Collapsible
+        className="overflow-hidden rounded-lg border bg-card"
         key={group.key}
         id={`settings-template-group-${group.key}`}
-        style={{
-          border: '1px solid var(--color-border)',
-          borderRadius: '10px',
-          overflow: 'hidden',
-          background: 'var(--color-surface)',
-        }}
+        open={isOpen}
+        onOpenChange={() => toggleGroup(group.key)}
       >
-        <button
-          type="button"
-          onClick={() => toggleGroup(group.key)}
-          style={{
-            width: '100%',
-            padding: isMobile ? '10px 12px' : '11px 16px',
-            background: 'var(--color-surface-subtle)',
-            border: 'none',
-            borderBottom: isOpen ? '1px solid var(--color-border)' : 'none',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '12px',
-            textAlign: 'left',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap' }}>
-            {isOpen ? (
-              <ChevronDown size={15} color="var(--color-text-secondary)" />
-            ) : (
-              <ChevronRight size={15} color="var(--color-text-secondary)" />
-            )}
-            <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-              {group.label}
-            </span>
-            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-              {group.description}
-            </span>
-          </div>
-        </button>
+        <CollapsibleTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            className="h-auto w-full justify-between gap-3 rounded-none border-0 border-b-border bg-muted/50 px-3 py-2.5 text-left font-normal whitespace-normal focus-visible:-outline-offset-2 data-[state=open]:border-b md:px-4 md:py-3"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {isOpen ? (
+                <ChevronDown className="size-4 text-muted-foreground" />
+              ) : (
+                <ChevronRight className="size-4 text-muted-foreground" />
+              )}
+              <span className="text-base font-semibold text-foreground">
+                {group.label}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                {group.description}
+              </span>
+            </div>
+          </Button>
+        </CollapsibleTrigger>
 
-        {isOpen && (
+        <CollapsibleContent asChild>
           <fieldset
+            className={cn('m-0 flex flex-col gap-5 border-0 p-3 md:px-5 md:py-4', isReadOnlyForm ? 'opacity-78' : 'opacity-100')}
             disabled={isReadOnlyForm || configLoading}
-            style={{
-              border: 'none',
-              margin: 0,
-              padding: isMobile ? '12px' : '16px 18px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '18px',
-              opacity: isReadOnlyForm ? 0.78 : 1,
-            }}
           >
             {group.sections.map((section, sIdx) => (
               <div key={sIdx}>
                 {section.title && (
                   <div
-                    style={{
-                      fontSize: '12.5px',
-                      fontWeight: 600,
-                      color: 'var(--color-text-secondary)',
-                      marginBottom: '12px',
-                      paddingBottom: '6px',
-                      borderBottom: '1px dashed var(--color-border)',
-                    }}
+                    className="mb-3 border-b border-dashed border-b-border pb-1.5 text-xs font-semibold text-muted-foreground"
                   >
                     {section.title}
                   </div>
                 )}
                 <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: isMobile
-                      ? 'minmax(0, 1fr)'
-                      : 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
-                    gap: '12px 18px',
-                  }}
+                  className="grid grid-cols-1 gap-x-5 gap-y-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))]"
                 >
                   {section.fields.map((field) => renderConfigField(field))}
                 </div>
               </div>
             ))}
           </fieldset>
-        )}
-      </div>
+        </CollapsibleContent>
+      </Collapsible>
     );
   };
 
 
   return (
-    <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+    <Card asChild className="gap-3.5 px-4 md:px-5">
+    <section>
       {/* 顶部标题与保存操作栏 */}
-      <div className="bm-card-header" style={{ marginBottom: 0, alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', flex: '1 1 240px', minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <h3 className="bm-section-title">
-              <BookOpen size={16} color="var(--color-primary)" />
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 flex-col flex-[1_1_240px] gap-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+              <BookOpen className="size-4 text-primary" />
               <span>样式模板</span>
             </h3>
             {canManageTemplates && !isBuiltinTemplate && isConfigModified && (
-              <span className="bm-badge bm-badge-warning">有未保存修改</span>
+              <Badge variant="warning">有未保存修改</Badge>
             )}
           </div>
-          <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+          <p className="m-0 text-xs leading-normal text-muted-foreground">
             保存后用于「标书导出」与「Word 排版」
           </p>
         </div>
 
-        <div className="bm-filter-bar">
-          <button
-            type="button"
-            onClick={() => void handleRefresh()}
-            disabled={templatesLoading || configLoading || configSaving}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-            title="刷新模板列表与参数"
-          >
-            <RefreshCw size={13} />
-            <span>刷新</span>
-          </button>
+        <div className="flex flex-wrap items-center gap-2.5 md:gap-2">
+          <Tooltip content="刷新模板列表与参数">
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              onClick={() => void handleRefresh()}
+              disabled={templatesLoading || configLoading || configSaving}
+            >
+              <RefreshCw />
+              <span>刷新</span>
+            </Button>
+          </Tooltip>
           {canManageTemplates && !isBuiltinTemplate && (
             <>
-              <button
+              <Button
+                variant="secondary"
+                size="sm"
                 type="button"
                 onClick={handleResetConfig}
                 disabled={!isConfigModified || configSaving}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                <RotateCcw size={13} />
+                <RotateCcw />
                 <span>重置修改</span>
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
                 type="button"
                 onClick={() => void handleSaveConfig()}
                 disabled={configSaving || configLoading || !isConfigModified}
-                className="bm-btn bm-btn-primary bm-btn-sm"
               >
-                <Save size={13} />
+                <Save />
                 <span>{configSaving ? '保存中...' : '保存配置'}</span>
-              </button>
+              </Button>
             </>
           )}
         </div>
@@ -1130,64 +1106,44 @@ export default function StyleTemplateSettingsPanel({
 
       {/* 模板选择与增删复制工具条 */}
       <div
-        style={{
-          padding: '12px 14px',
-          borderRadius: '10px',
-          border: '1px solid var(--color-border)',
-          background: 'var(--color-surface-subtle)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '10px',
-        }}
+        className="flex flex-col gap-2.5 rounded-lg border bg-muted/50 px-3.5 py-3"
       >
         <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '10px',
-            flexWrap: 'wrap',
-          }}
+          className="flex flex-wrap items-center justify-between gap-2.5"
         >
           <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              flexWrap: 'wrap',
-              width: isMobile ? '100%' : undefined,
-            }}
+            className="flex flex-wrap items-center gap-2 max-md:w-full"
           >
             <label
+              className="text-xs font-semibold text-foreground"
               htmlFor="style-template-select"
-              style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)' }}
             >
               当前模板：
             </label>
-            <select
-              id="style-template-select"
-              aria-label="当前编辑模板"
-              value={configTemplate}
-              onChange={(e) => handleSelectTemplate(e.target.value)}
-              className="bm-select bm-select-sm"
-              style={{
-                width: isMobile ? '100%' : 'auto',
-                minWidth: isMobile ? 0 : '210px',
-                maxWidth: '100%',
-                background: 'var(--color-surface)',
-              }}
-            >
-              {templates.map((t) => (
-                <option key={t.name} value={t.name}>
-                  {BUILTIN_TEMPLATES.includes(t.name) ? `${t.name}（内置）` : `${t.name}（自定义）`}
-                </option>
-              ))}
-            </select>
+            <Select value={configTemplate} onValueChange={(next) => void handleSelectTemplate(next)}>
+              <SelectTrigger
+                id="style-template-select"
+                aria-label="当前编辑模板"
+                size="sm"
+                className="w-full max-w-full md:w-auto md:min-w-52.5"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {templates.map((t) => (
+                  <SelectItem key={t.name} value={t.name}>
+                    {BUILTIN_TEMPLATES.includes(t.name) ? `${t.name}（内置）` : `${t.name}（自定义）`}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
           {canManageTemplates && (
-            <div className="bm-filter-bar">
-              <button
+            <div className="flex flex-wrap items-center gap-2.5 md:gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
                 type="button"
                 onClick={() => {
                   if (showNewTemplate) {
@@ -1197,42 +1153,44 @@ export default function StyleTemplateSettingsPanel({
                   }
                 }}
                 disabled={configSaving}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                <Copy size={13} />
+                <Copy />
                 <span>另存为自定义模板</span>
-              </button>
+              </Button>
               {!isBuiltinTemplate && !confirmDelete && (
-                <button
+                <Button
+                  variant="ghost"
+                  size="sm"
                   type="button"
                   onClick={() => setConfirmDelete(true)}
                   disabled={configSaving}
-                  className="bm-btn bm-btn-ghost bm-btn-sm"
-                  style={{ color: 'var(--color-danger)' }}
+                  className="text-destructive hover:not-disabled:text-destructive"
                 >
-                  <Trash2 size={13} />
+                  <Trash2 />
                   <span>删除</span>
-                </button>
+                </Button>
               )}
               {!isBuiltinTemplate && confirmDelete && (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                  <button
+                <div className="inline-flex items-center gap-1.5">
+                  <Button
+                    variant="danger"
+                    size="sm"
                     type="button"
                     onClick={() => void handleDeleteTemplate()}
                     disabled={configSaving}
-                    className="bm-btn bm-btn-danger bm-btn-sm"
                   >
-                    <Trash2 size={13} />
+                    <Trash2 />
                     <span>确认删除</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     type="button"
                     onClick={() => setConfirmDelete(false)}
                     disabled={configSaving}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
                   >
                     取消
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>
@@ -1240,10 +1198,7 @@ export default function StyleTemplateSettingsPanel({
         </div>
 
         <div
-          style={{
-            fontSize: '12px',
-            color: 'var(--color-text-secondary)',
-          }}
+          className="text-xs text-muted-foreground"
         >
           {activeTemplateInfo?.description ? `模板说明：${activeTemplateInfo.description}` : ''}
         </div>
@@ -1251,49 +1206,36 @@ export default function StyleTemplateSettingsPanel({
 
       {/* 只读提示：无管理权限时整页只读；内置模板需另存为自定义模板后才能修改 */}
       {!canManageTemplates ? (
-        <div className="bm-callout bm-callout-info" style={{ padding: '9px 12px' }}>
-          <Info size={14} style={{ flexShrink: 0 }} />
-          <span>
+        <Alert variant="info">
+          <Info />
+          <AlertDescription>
             样式模板为只读，可在「标书导出」和「Word 排版」中直接选用；如需新增或调整请联系管理员。
-          </span>
-        </div>
+          </AlertDescription>
+        </Alert>
       ) : isBuiltinTemplate && !showNewTemplate ? (
-        <div className="bm-callout bm-callout-info" style={{ padding: '9px 12px', alignItems: 'center' }}>
-          <Info size={14} style={{ flexShrink: 0 }} />
-          <span>内置模板不能直接修改，可「另存为自定义模板」后调整。</span>
-        </div>
+        <Alert variant="info">
+          <Info />
+          <AlertDescription>内置模板不能直接修改，可「另存为自定义模板」后调整。</AlertDescription>
+        </Alert>
       ) : null}
 
       {canManageTemplates && showNewTemplate && (
         <div
-          style={{
-            padding: '12px 14px',
-            border: '1px solid var(--color-primary-border)',
-            borderRadius: '10px',
-            background: 'var(--color-primary-light)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '10px',
-            flexWrap: 'wrap',
-          }}
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-primary-border bg-primary-soft px-3.5 py-3"
         >
           <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              flexWrap: 'wrap',
-              width: isMobile ? '100%' : undefined,
-            }}
+            className="flex flex-wrap items-center gap-2 max-md:w-full"
           >
-            <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)' }}>新模板名称：</span>
-            <input
+            <span className="text-xs font-semibold text-foreground">新模板名称：</span>
+            <Input
+              size="sm"
               ref={newTemplateInputRef}
               type="text"
               value={newTemplateName}
               onChange={(e) => setNewTemplateName(e.target.value)}
               onKeyDown={(e) => {
+                // 中文输入法选词时的回车 / Esc 交给输入法
+                if (e.nativeEvent.isComposing) return;
                 if (e.key === 'Enter' && newTemplateName.trim() && !configSaving) {
                   void handleCreateTemplate();
                 } else if (e.key === 'Escape') {
@@ -1302,115 +1244,88 @@ export default function StyleTemplateSettingsPanel({
                 }
               }}
               placeholder="如：集团商务标标准版"
-              className="bm-input bm-input-sm"
-              style={{ background: 'var(--color-surface)', width: isMobile ? '100%' : '240px', maxWidth: '100%' }}
+              className="w-full max-w-full bg-card md:w-60"
             />
-            <button
+            <Button
+              variant="primary"
+              size="sm"
               type="button"
               onClick={() => void handleCreateTemplate()}
               disabled={!newTemplateName.trim() || configSaving}
-              className="bm-btn bm-btn-primary bm-btn-sm"
             >
               创建模板
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               type="button"
               onClick={() => {
                 setShowNewTemplate(false);
                 setNewTemplateName('');
               }}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
               取消
-            </button>
+            </Button>
           </div>
-          <span style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)' }}>
+          <span className="text-2xs text-muted-foreground">
             将复制「{configTemplate}」的全部参数作为初始底稿
           </span>
         </div>
       )}
 
       {configMessage && (
-        <div
-          className={`bm-callout ${configMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-        >
-          {configMessage.type === 'success' ? (
-            <CheckCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          ) : (
-            <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          )}
-          <span>{configMessage.text}</span>
-        </div>
+        <Alert variant={configMessage.type === 'success' ? 'success' : 'danger'}>
+          {configMessage.type === 'success' ? <CheckCircle /> : <AlertTriangle />}
+          <AlertDescription>{configMessage.text}</AlertDescription>
+        </Alert>
       )}
 
       {configLoading && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
-          <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Spinner className="size-3.5" aria-hidden="true" />
           <span>正在加载模板「{configTemplate}」的参数配置...</span>
         </div>
       )}
 
       {/* 常用版式速调（默认展开） */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+      <div className="flex flex-col gap-3">
         {COMMON_GROUPS.map((group) => renderGroupCard(group))}
       </div>
 
       {/* 默认折叠：更多精细排版参数（四至八级标题、段间距、表格边框与图表附件） */}
-      <div
-        style={{
-          border: '1px solid var(--color-border)',
-          borderRadius: '10px',
-          background: 'var(--color-surface-subtle)',
-          overflow: 'hidden',
-        }}
+      <Collapsible
+        className="overflow-hidden rounded-lg border bg-muted/50"
+        open={showAdvancedSection}
+        onOpenChange={setShowAdvancedSection}
       >
-        <button
-          type="button"
-          onClick={() => setShowAdvancedSection((prev) => !prev)}
-          style={{
-            width: '100%',
-            padding: isMobile ? '11px 12px' : '12px 16px',
-            border: 'none',
-            borderBottom: showAdvancedSection ? '1px solid var(--color-border)' : 'none',
-            background: 'var(--color-surface-subtle)',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '10px',
-            textAlign: 'left',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
-            {showAdvancedSection ? (
-              <ChevronDown size={15} color="var(--color-text-secondary)" />
-            ) : (
-              <ChevronRight size={15} color="var(--color-text-secondary)" />
-            )}
-            <SlidersHorizontal size={14} color="var(--color-primary)" />
-            <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-              更多排版参数
-            </span>
-          </div>
-          <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', flexShrink: 0 }}>
-            {showAdvancedSection ? '收起' : '展开'}
-          </span>
-        </button>
-
-        {showAdvancedSection && (
-          <div
-            style={{
-              padding: isMobile ? '10px' : '14px',
-              background: 'var(--color-surface)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '12px',
-            }}
+        <CollapsibleTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            className="h-auto w-full justify-between gap-2.5 rounded-none border-0 border-b-border bg-muted/50 p-3 text-left font-normal whitespace-normal focus-visible:-outline-offset-2 data-[state=open]:border-b md:px-4 md:py-3"
           >
-            {ADVANCED_GROUPS.map((group) => renderGroupCard(group))}
-          </div>
-        )}
-      </div>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {showAdvancedSection ? (
+                <ChevronDown className="size-4 text-muted-foreground" />
+              ) : (
+                <ChevronRight className="size-4 text-muted-foreground" />
+              )}
+              <SlidersHorizontal className="size-3.5 text-primary" />
+              <span className="text-sm font-semibold text-foreground">
+                更多排版参数
+              </span>
+            </div>
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {showAdvancedSection ? '收起' : '展开'}
+            </span>
+          </Button>
+        </CollapsibleTrigger>
+
+        <CollapsibleContent className="flex flex-col gap-3 bg-card p-2.5 md:p-3.5">
+          {ADVANCED_GROUPS.map((group) => renderGroupCard(group))}
+        </CollapsibleContent>
+      </Collapsible>
     </section>
+    </Card>
   );
 }

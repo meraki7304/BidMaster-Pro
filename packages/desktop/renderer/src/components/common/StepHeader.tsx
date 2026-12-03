@@ -1,8 +1,10 @@
 import { useNavigate } from 'react-router-dom';
 import { ArrowRight, Check, ChevronRight, Lock } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { useAppStore } from '../../stores/appStore';
-import { useResponsive } from '../../hooks/useResponsive';
 import { getProjectWorkflowState } from '../../utils/workflow';
+import { toneSolidBg, type AccentTone } from '@/lib/tone';
+import { cn } from '@/lib/utils';
 import Tooltip from './Tooltip';
 import PageHelpGuide, { type ModuleHelpKey } from './PageHelpGuide';
 
@@ -10,105 +12,55 @@ export interface StepHeaderProps {
   step: number;
   title: string;
   subtitle?: string;
-  color: string;
   nextPath?: string;
   nextLabel?: string;
   /** 页头「使用说明」对应的帮助内容 */
   helpKey?: ModuleHelpKey;
 }
 
-const pipelineSteps = [
-  { path: '/interpret', label: '解读', fullLabel: '招标解读', color: '#2563eb' },
-  { path: '/generate', label: '生成', fullLabel: '投标生成', color: '#059669' },
-  { path: '/export', label: '导出', fullLabel: '标书导出', color: '#0f766e' },
+const pipelineSteps: Array<{ path: string; label: string; tone: AccentTone }> = [
+  { path: '/interpret', label: '解读', tone: 'primary' },
+  { path: '/generate', label: '生成', tone: 'success' },
+  { path: '/export', label: '导出', tone: 'teal' },
 ];
 
-export default function StepHeader({ step, title, subtitle, color, nextPath, nextLabel, helpKey }: StepHeaderProps) {
+// 已完成环节的序号圆点：环节色的淡底 + 环节色数字（静态类名，供 Tailwind 扫描）
+const COMPLETED_DOT: Partial<Record<AccentTone, string>> = {
+  primary: 'bg-primary/10 text-primary',
+  success: 'bg-success/10 text-success',
+  teal: 'bg-teal/10 text-teal',
+};
+
+export default function StepHeader({ step, title, subtitle, nextPath, nextLabel, helpKey }: StepHeaderProps) {
   const navigate = useNavigate();
-  const { isMobile } = useResponsive();
   const currentProjectId = useAppStore((s) => s.currentProjectId);
   const projects = useAppStore((s) => s.projects);
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
   const workflowState = getProjectWorkflowState(currentProject);
   const nextAccess = nextPath ? workflowState.getStepByPath(nextPath) : null;
   const isNextLocked = Boolean(nextAccess && !nextAccess.unlocked);
+  const accentTone = pipelineSteps[Math.min(Math.max(step, 1), pipelineSteps.length) - 1].tone;
 
   return (
-    <div
-      className="bm-card step-slide-in"
-      style={{
-        position: 'relative',
-        // 左侧 3px 语义色条用内阴影绘制，可随卡片圆角裁切，同时不必设置 overflow:hidden 以免裁掉「使用说明」弹层
-        boxShadow: `inset 3px 0 0 ${color}, var(--shadow-xs)`,
-        padding: isMobile ? '12px 14px' : '14px 20px',
-        marginBottom: isMobile ? '12px' : '16px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: isMobile ? '10px' : '16px',
-        flexWrap: 'wrap',
-      }}
-    >
-      {/* 左侧：页面标题与一句话说明（当前处于第几步由右侧流程胶囊表示） */}
-      <div style={{ flex: '1 1 240px', minWidth: 0 }}>
-        <h2
-          style={{
-            fontSize: isMobile ? '15.5px' : '17px',
-            fontWeight: 700,
-            lineHeight: 1.3,
-            color: 'var(--color-text)',
-            margin: 0,
-          }}
-        >
-          {title}
-        </h2>
+    <div className="relative mb-3 flex flex-wrap items-center justify-between gap-2.5 overflow-hidden rounded-lg border bg-card px-3.5 py-3 shadow-xs animate-in fade-in-0 slide-in-from-left-2 duration-200 md:mb-4 md:gap-4 md:px-5 md:py-3.5">
+      {/* 左侧 3px 环节色条（按 step 取流程环节色：解读主色 / 生成绿色 / 导出青色） */}
+      <span aria-hidden="true" className={cn('absolute inset-y-0 left-0 w-0.75', toneSolidBg[accentTone])} />
+
+      {/* 左侧：页面标题与一句话说明（当前处于第几步由右侧流程胶囊表示）；手机端右上角留给「使用说明」 */}
+      <div className={cn('min-w-0 flex-[1_1_240px]', helpKey && 'max-md:pr-24')}>
+        <h2 className="text-lg font-bold text-foreground md:text-xl">{title}</h2>
         {subtitle && (
-          <p
-            title={subtitle}
-            style={{
-              fontSize: isMobile ? '12px' : '13px',
-              lineHeight: 1.45,
-              color: 'var(--color-text-secondary)',
-              margin: '2px 0 0',
-              ...(isMobile
-                ? {}
-                : {
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }),
-            }}
-          >
+          <p title={subtitle} className="mt-0.5 text-xs text-muted-foreground md:truncate md:text-sm">
             {subtitle}
           </p>
         )}
       </div>
 
       {/* 右侧：可点击的流程胶囊、使用说明与下一步主按钮 */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: isMobile ? 'space-between' : 'flex-end',
-          gap: isMobile ? '8px' : '10px',
-          flexShrink: 0,
-          flexWrap: 'wrap',
-          width: isMobile ? '100%' : undefined,
-          maxWidth: '100%',
-        }}
-      >
+      <div className="flex max-w-full shrink-0 flex-wrap items-center justify-between gap-2 max-md:w-full md:justify-end md:gap-2.5">
         <nav
           aria-label="投标流程步骤"
-          className="bm-scroll-tabs"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '2px',
-            padding: '3px',
-            background: 'var(--color-surface-subtle)',
-            border: '1px solid var(--color-border)',
-            borderRadius: '999px',
-          }}
+          className="inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-full border bg-muted/50 p-0.75 no-scrollbar"
         >
           {pipelineSteps.map((s, idx) => {
             const stepAccess = workflowState.steps[idx];
@@ -117,105 +69,80 @@ export default function StepHeader({ step, title, subtitle, color, nextPath, nex
             const isLocked = !stepAccess.unlocked && !isCurrent;
 
             return (
-              <div key={s.path} style={{ display: 'inline-flex', alignItems: 'center' }}>
-                <Tooltip
-                  disabled={!isLocked}
-                  content={isLocked ? stepAccess.disabledReason : ''}
-                >
-                  <button
+              <div key={s.path} className="inline-flex shrink-0 items-center">
+                <Tooltip disabled={!isLocked} content={isLocked ? stepAccess.disabledReason : ''}>
+                  <Button
                     type="button"
+                    variant="ghost"
                     disabled={isLocked}
+                    aria-current={isCurrent ? 'step' : undefined}
                     onClick={() => {
                       if (!isLocked && !isCurrent) {
                         navigate(s.path);
                       }
                     }}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '5px',
-                      height: '26px',
-                      padding: '0 10px',
-                      borderRadius: '999px',
-                      border: 'none',
-                      cursor: isLocked ? 'not-allowed' : isCurrent ? 'default' : 'pointer',
-                      opacity: isLocked ? 0.52 : 1,
-                      fontSize: '12px',
-                      fontWeight: isCurrent ? 600 : 500,
-                      background: isCurrent ? 'var(--color-surface)' : 'transparent',
-                      color: isCurrent
-                        ? 'var(--color-text)'
+                    className={cn(
+                      'h-6.5 gap-1.25 rounded-full px-2.5 text-xs max-md:min-h-9 pointer-coarse:min-h-9',
+                      isCurrent
+                        ? 'cursor-default bg-card font-semibold text-foreground shadow-xs hover:not-disabled:bg-card'
                         : isCompleted
-                          ? 'var(--color-text-body)'
-                          : 'var(--color-text-secondary)',
-                      boxShadow: isCurrent ? 'var(--shadow-xs)' : 'none',
-                      transition: 'all var(--transition-fast)',
-                      whiteSpace: 'nowrap',
-                    }}
+                          ? 'text-body'
+                          : 'text-muted-foreground',
+                    )}
                   >
                     <span
-                      style={{
-                        width: '16px',
-                        height: '16px',
-                        borderRadius: '50%',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        fontSize: '11px',
-                        fontWeight: 700,
-                        background: isCurrent
-                          ? s.color
+                      className={cn(
+                        'inline-flex size-4 shrink-0 items-center justify-center rounded-full text-2xs font-bold',
+                        isCurrent
+                          ? cn(toneSolidBg[s.tone], 'text-primary-foreground')
                           : isCompleted
-                            ? `${s.color}18`
-                            : 'var(--color-surface-muted)',
-                        color: isCurrent ? '#ffffff' : isCompleted ? s.color : 'var(--color-text-muted)',
-                        flexShrink: 0,
-                      }}
+                            ? COMPLETED_DOT[s.tone]
+                            : 'bg-muted text-muted-foreground',
+                      )}
                     >
-                      {!isCurrent && isCompleted ? <Check size={10} strokeWidth={2.8} /> : idx + 1}
+                      {!isCurrent && isCompleted ? <Check className="size-2.5" strokeWidth={2.8} /> : idx + 1}
                     </span>
                     <span>{s.label}</span>
-                    {isLocked && <Lock size={10} color="var(--color-text-muted)" style={{ flexShrink: 0 }} />}
-                  </button>
+                    {isLocked && <Lock className="size-2.5 text-muted-foreground" />}
+                  </Button>
                 </Tooltip>
                 {idx < pipelineSteps.length - 1 && (
-                  <ChevronRight
-                    size={12}
-                    color="var(--color-border-strong)"
-                    style={{ flexShrink: 0, margin: '0 1px' }}
-                  />
+                  <ChevronRight aria-hidden="true" className="mx-px size-3 shrink-0 text-muted-foreground/50" />
                 )}
               </div>
             );
           })}
         </nav>
 
-        {helpKey && <PageHelpGuide moduleKey={helpKey} />}
+        {/* 手机端「使用说明」放到标题行右上角，流程胶囊与「下一步」同一行，不会单独掉成一行 */}
+        {helpKey && (
+          <div className="max-md:absolute max-md:top-2.5 max-md:right-2">
+            <PageHelpGuide moduleKey={helpKey} />
+          </div>
+        )}
 
         {nextPath && nextLabel && (
           <Tooltip
             disabled={!isNextLocked}
-            content={isNextLocked ? (nextAccess?.disabledReason || '请先完成当前步骤') : ''}
+            content={isNextLocked ? nextAccess?.disabledReason || '请先完成当前步骤' : ''}
+            // 放不下与流程胶囊同一行时换到下一行并靠右
+            wrapperClassName="ml-auto"
           >
-            <button
+            <Button
               type="button"
+              variant="primary"
+              size="sm"
               disabled={isNextLocked}
               onClick={() => {
                 if (!isNextLocked) {
                   navigate(nextPath);
                 }
               }}
-              className="bm-btn bm-btn-primary bm-btn-sm"
-              style={{
-                height: '32px',
-                padding: '0 13px',
-                fontSize: '12.5px',
-                cursor: isNextLocked ? 'not-allowed' : 'pointer',
-              }}
+              className="h-8 px-3.25"
             >
               <span>{nextLabel}</span>
-              {isNextLocked ? <Lock size={12} /> : <ArrowRight size={13} />}
-            </button>
+              {isNextLocked ? <Lock className="size-3" /> : <ArrowRight />}
+            </Button>
           </Tooltip>
         )}
       </div>

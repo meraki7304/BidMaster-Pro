@@ -1,7 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Loader2,
   CheckCircle2,
   XCircle,
   Bot,
@@ -90,15 +89,54 @@ import {
   usePreferencesStore,
   type DefaultGenMode,
 } from '../stores/preferencesStore';
-import { useResponsive } from '../hooks/useResponsive';
 import SearchableModelSelect, { type ModelOptionGroup } from '../components/common/SearchableModelSelect';
 import Tooltip from '../components/common/Tooltip';
+import { confirmDialog } from '@/components/common/ConfirmDialog';
 import StyleTemplateSettingsPanel from '../components/settings/StyleTemplateSettingsPanel';
 import AgentSkillSettingsPanel, {
   type AgentSkillPanelView,
 } from '../components/settings/AgentSkillSettingsPanel';
+import { Button } from '@/components/ui/button';
+import { Spinner } from '@/components/ui/spinner';
+import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
+import { Alert, AlertAction, AlertClose, AlertDescription } from '@/components/ui/alert';
+import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { Tabs, TabsContent, TabsCount, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Slider } from '@/components/ui/slider';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Empty } from '@/components/ui/empty';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import { Item, ItemActions, ItemButton, ItemGroup } from '@/components/ui/item';
+import { useResponsive } from '@/hooks/useResponsive';
+import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
+import IconTile from '@/components/common/IconTile';
+import SectionHeader from '@/components/common/SectionHeader';
+import PageContainer from '@/components/common/PageContainer';
+import PageHeader from '@/components/common/PageHeader';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { cn } from '@/lib/utils';
+import { toneBorder, type AccentTone, type Tone } from '@/lib/tone';
 
 type SettingsTab = SettingsTabKey;
+
+// 用量明细表的紧凑单元格：保持原有密度（不随 Table 默认在桌面端放宽内边距）
+const USAGE_TH = 'p-2.5 md:p-2.5';
+const USAGE_TD = 'p-2.5 md:p-2.5';
+// 最近调用流水表：首尾列左右稍宽
+const RECENT_CALL_CELL = 'p-2 text-2xs md:p-2';
+const RECENT_CALL_EDGE_CELL = 'px-2.5 py-2 text-2xs md:px-2.5 md:py-2';
+
+// 服务连接页签里“本地单机 / 远程服务器”二选一的卡片式按钮
+const CONN_MODE_OPTION_CLASS =
+  'h-auto flex-col items-stretch justify-start gap-0 rounded-lg bg-card px-3.5 py-3 text-left font-normal whitespace-normal shadow-none hover:not-disabled:bg-card';
+
 
 const DEFAULT_LLM_PROTOCOLS: LlmProtocolInfo[] = [
   {
@@ -137,33 +175,37 @@ const IMAGE_SIZE_OPTIONS = [
   { value: 'square', label: '方形' },
 ];
 
-const CAPABILITY_META: Record<
+const CAPABILITY_META: Record<ModelCapability, { label: string; shortLabel: string }> = {
+  llm: { label: '对话模型', shortLabel: '对话' },
+  embedding: { label: '检索模型', shortLabel: '检索' },
+  image: { label: '配图模型', shortLabel: '配图' },
+};
+
+/** 各能力的取色（对话 = 主色、检索 = 绿、配图 = 紫），类名写完整字面量供 Tailwind 扫描 */
+const CAPABILITY_CLASS: Record<
   ModelCapability,
-  { label: string; shortLabel: string; bg: string; color: string; border: string; activeBg: string }
+  { pill: string; text: string; solid: string; border: string; borderTop: string }
 > = {
   llm: {
-    label: '对话模型',
-    shortLabel: '对话',
-    bg: '#eff6ff',
-    color: '#1d4ed8',
-    border: '#bfdbfe',
-    activeBg: '#2563eb',
+    pill: 'border-primary-border bg-primary-soft text-primary-strong',
+    text: 'text-primary-strong',
+    solid: 'border-primary bg-primary text-primary-foreground',
+    border: 'border-primary-border',
+    borderTop: 'border-t-primary',
   },
   embedding: {
-    label: '检索模型',
-    shortLabel: '检索',
-    bg: '#ecfdf5',
-    color: '#047857',
-    border: '#a7f3d0',
-    activeBg: '#059669',
+    pill: 'border-success-border bg-success-soft text-success-strong',
+    text: 'text-success-strong',
+    solid: 'border-success bg-success text-success-foreground',
+    border: 'border-success-border',
+    borderTop: 'border-t-success',
   },
   image: {
-    label: '配图模型',
-    shortLabel: '配图',
-    bg: '#f5f3ff',
-    color: '#6d28d9',
-    border: '#ddd6fe',
-    activeBg: '#7c3aed',
+    pill: 'border-violet-border bg-violet-soft text-violet-strong',
+    text: 'text-violet-strong',
+    solid: 'border-violet bg-violet text-primary-foreground',
+    border: 'border-violet-border',
+    borderTop: 'border-t-violet',
   },
 };
 
@@ -395,6 +437,60 @@ function formatImageSizeSummary(sizes?: Record<string, number>): string {
   return entries.map(([size, count]) => `${size} ×${count}张`).join(' · ');
 }
 
+/**
+ * 模型平台图标的配色。前五个是第三方品牌标识的品牌色，不随界面主题变化；
+ * 最后两个（内置的其他平台、自定义平台）是本项目的通用图标，引用设计令牌。
+ * bg / border 是图标底块，其余是图形各部分的填充或描边色。
+ */
+const PROVIDER_BRAND_COLORS = {
+  siliconflow: {
+    bg: 'linear-gradient(135deg, #eef2ff 0%, #e0e7ff 100%)', // ui-gate-allow: 品牌色
+    border: '#c7d2fe', // ui-gate-allow: 品牌色
+    wave1: '#4f46e5', // ui-gate-allow: 品牌色
+    wave2: '#6366f1', // ui-gate-allow: 品牌色
+    wave3: '#818cf8', // ui-gate-allow: 品牌色
+  },
+  deepseek: {
+    bg: 'linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)', // ui-gate-allow: 品牌色
+    border: '#93c5fd', // ui-gate-allow: 品牌色
+    body: '#2563eb', // ui-gate-allow: 品牌色
+    tail: '#1d4ed8', // ui-gate-allow: 品牌色
+    eye: 'white',
+  },
+  dashscope: {
+    bg: 'linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%)', // ui-gate-allow: 品牌色
+    border: '#fdba74', // ui-gate-allow: 品牌色
+    top: '#f97316', // ui-gate-allow: 品牌色
+    middle: '#ea580c', // ui-gate-allow: 品牌色
+    bottom: '#fb923c', // ui-gate-allow: 品牌色
+  },
+  volcengine: {
+    bg: 'linear-gradient(135deg, #eff6ff 0%, #e0f2fe 100%)', // ui-gate-allow: 品牌色
+    border: '#7dd3fc', // ui-gate-allow: 品牌色
+    mountain: '#0284c7', // ui-gate-allow: 品牌色
+    peak: '#38bdf8', // ui-gate-allow: 品牌色
+    sun: '#f97316', // ui-gate-allow: 品牌色
+  },
+  openai: {
+    bg: 'linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%)', // ui-gate-allow: 品牌色
+    border: '#6ee7b7', // ui-gate-allow: 品牌色
+    node: '#0f766e', // ui-gate-allow: 品牌色
+    spoke: '#0d9488', // ui-gate-allow: 品牌色
+  },
+  /** 内置的其他平台（通用图标：主色浅底） */
+  builtinGateway: {
+    bg: 'linear-gradient(135deg, var(--primary-soft) 0%, color-mix(in srgb, var(--primary-border) 40%, var(--primary-soft)) 100%)',
+    border: 'var(--primary-border)',
+  },
+  /** 自定义平台 / 通用网关（通用图标：teal 类别色） */
+  customGateway: {
+    bg: 'linear-gradient(135deg, var(--teal-soft) 0%, color-mix(in srgb, var(--teal-border) 45%, var(--teal-soft)) 100%)',
+    border: 'var(--teal-border)',
+    node: 'var(--teal)',
+    link: 'color-mix(in srgb, var(--teal) 55%, var(--teal-border))',
+  },
+} as const;
+
 function ProviderIcon({
   providerId,
   isBuiltin = true,
@@ -408,103 +504,100 @@ function ProviderIcon({
   const radius = Math.max(5, Math.round(size * 0.28));
   const innerSize = Math.round(size * 0.62);
 
-  const badgeStyle = (bg: string, border: string): React.CSSProperties => ({
-    width: `${size}px`,
-    height: `${size}px`,
-    borderRadius: `${radius}px`,
-    background: bg,
-    border: `1px solid ${border}`,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  });
+  // 图标尺寸由调用方按场景传入，底块的宽高、圆角随之计算
+  const badge = (colors: { bg: string; border: string }, svg: React.ReactNode) => (
+    <span
+      className="inline-flex shrink-0 items-center justify-center border"
+      style={{
+        width: `${size}px`,
+        height: `${size}px`,
+        borderRadius: `${radius}px`,
+        background: colors.bg,
+        borderColor: colors.border,
+      }}
+    >
+      {svg}
+    </span>
+  );
 
   if (id === 'siliconflow') {
-    return (
-      <span style={badgeStyle('linear-gradient(135deg, #eef2ff 0%, #e0e7ff 100%)', '#c7d2fe')}>
-        <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M5 8.5C7.2 5.8 11.2 5.2 14.5 6.8C16.8 7.9 18.4 7.7 19.5 6.5" stroke="#4f46e5" strokeWidth="2.3" strokeLinecap="round" />
-          <path d="M4.5 12.5C7.5 10.2 11.5 10.2 14.5 12C16.8 13.4 18.5 13 19.8 11.6" stroke="#6366f1" strokeWidth="2.3" strokeLinecap="round" />
-          <path d="M5.5 16.8C8.1 15 11.7 15.2 14.4 16.9C16.4 18.1 18.2 17.8 19.5 16.5" stroke="#818cf8" strokeWidth="2.3" strokeLinecap="round" />
-        </svg>
-      </span>
+    const c = PROVIDER_BRAND_COLORS.siliconflow;
+    return badge(
+      c,
+      <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M5 8.5C7.2 5.8 11.2 5.2 14.5 6.8C16.8 7.9 18.4 7.7 19.5 6.5" stroke={c.wave1} strokeWidth="2.3" strokeLinecap="round" />
+        <path d="M4.5 12.5C7.5 10.2 11.5 10.2 14.5 12C16.8 13.4 18.5 13 19.8 11.6" stroke={c.wave2} strokeWidth="2.3" strokeLinecap="round" />
+        <path d="M5.5 16.8C8.1 15 11.7 15.2 14.4 16.9C16.4 18.1 18.2 17.8 19.5 16.5" stroke={c.wave3} strokeWidth="2.3" strokeLinecap="round" />
+      </svg>,
     );
   }
 
   if (id === 'deepseek') {
-    return (
-      <span style={badgeStyle('linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%)', '#93c5fd')}>
-        <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M4.5 14.5C5.2 9.5 9.2 6.5 13.8 6.8C16.8 7 19.2 8.8 20 11.5C17.8 11.3 16.2 12.2 15.2 13.8C13.9 16 11.5 17.5 8.5 17.5C6.5 17.5 5 16.3 4.5 14.5Z"
-            fill="#2563eb"
-          />
-          <path d="M16.5 10.5C17.6 8.3 19.4 7 21 6.5C20.5 8.5 20.1 10.1 18.8 11.6" stroke="#1d4ed8" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-          <circle cx="10.2" cy="11.6" r="1.2" fill="white" />
-        </svg>
-      </span>
+    const c = PROVIDER_BRAND_COLORS.deepseek;
+    return badge(
+      c,
+      <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path
+          d="M4.5 14.5C5.2 9.5 9.2 6.5 13.8 6.8C16.8 7 19.2 8.8 20 11.5C17.8 11.3 16.2 12.2 15.2 13.8C13.9 16 11.5 17.5 8.5 17.5C6.5 17.5 5 16.3 4.5 14.5Z"
+          fill={c.body}
+        />
+        <path d="M16.5 10.5C17.6 8.3 19.4 7 21 6.5C20.5 8.5 20.1 10.1 18.8 11.6" stroke={c.tail} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+        <circle cx="10.2" cy="11.6" r="1.2" fill={c.eye} />
+      </svg>,
     );
   }
 
   if (id === 'dashscope') {
-    return (
-      <span style={badgeStyle('linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%)', '#fdba74')}>
-        <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M12 3.5L20 9L12 14.5L4 9L12 3.5Z" fill="#f97316" />
-          <path d="M4.5 13.5L12 18.5L19.5 13.5" stroke="#ea580c" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-          <path d="M7.5 17.2L12 20.2L16.5 17.2" stroke="#fb923c" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      </span>
+    const c = PROVIDER_BRAND_COLORS.dashscope;
+    return badge(
+      c,
+      <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 3.5L20 9L12 14.5L4 9L12 3.5Z" fill={c.top} />
+        <path d="M4.5 13.5L12 18.5L19.5 13.5" stroke={c.middle} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M7.5 17.2L12 20.2L16.5 17.2" stroke={c.bottom} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>,
     );
   }
 
   if (id === 'volcengine') {
-    return (
-      <span style={badgeStyle('linear-gradient(135deg, #eff6ff 0%, #e0f2fe 100%)', '#7dd3fc')}>
-        <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M3.5 18L10 6.5L14.8 15L17.2 11.2L20.8 18H3.5Z" fill="#0284c7" />
-          <path d="M10 6.5L12.5 10.8L9.8 12.2L8.2 9.8L10 6.5Z" fill="#38bdf8" />
-          <circle cx="16.8" cy="6.8" r="2" fill="#f97316" />
-        </svg>
-      </span>
+    const c = PROVIDER_BRAND_COLORS.volcengine;
+    return badge(
+      c,
+      <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M3.5 18L10 6.5L14.8 15L17.2 11.2L20.8 18H3.5Z" fill={c.mountain} />
+        <path d="M10 6.5L12.5 10.8L9.8 12.2L8.2 9.8L10 6.5Z" fill={c.peak} />
+        <circle cx="16.8" cy="6.8" r="2" fill={c.sun} />
+      </svg>,
     );
   }
 
   if (id === 'openai') {
-    return (
-      <span style={badgeStyle('linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%)', '#6ee7b7')}>
-        <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="3" stroke="#0f766e" strokeWidth="1.9" />
-          <path d="M12 4.2V9M12 15V19.8M5.2 8.1L9.4 10.5M14.6 13.5L18.8 15.9M18.8 8.1L14.6 10.5M9.4 13.5L5.2 15.9" stroke="#0d9488" strokeWidth="1.9" strokeLinecap="round" />
-          <circle cx="12" cy="4.2" r="1.5" fill="#0f766e" />
-          <circle cx="18.8" cy="8.1" r="1.5" fill="#0f766e" />
-          <circle cx="18.8" cy="15.9" r="1.5" fill="#0f766e" />
-          <circle cx="12" cy="19.8" r="1.5" fill="#0f766e" />
-          <circle cx="5.2" cy="15.9" r="1.5" fill="#0f766e" />
-          <circle cx="5.2" cy="8.1" r="1.5" fill="#0f766e" />
-        </svg>
-      </span>
+    const c = PROVIDER_BRAND_COLORS.openai;
+    return badge(
+      c,
+      <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" stroke={c.node} strokeWidth="1.9" />
+        <path d="M12 4.2V9M12 15V19.8M5.2 8.1L9.4 10.5M14.6 13.5L18.8 15.9M18.8 8.1L14.6 10.5M9.4 13.5L5.2 15.9" stroke={c.spoke} strokeWidth="1.9" strokeLinecap="round" />
+        <circle cx="12" cy="4.2" r="1.5" fill={c.node} />
+        <circle cx="18.8" cy="8.1" r="1.5" fill={c.node} />
+        <circle cx="18.8" cy="15.9" r="1.5" fill={c.node} />
+        <circle cx="12" cy="19.8" r="1.5" fill={c.node} />
+        <circle cx="5.2" cy="15.9" r="1.5" fill={c.node} />
+        <circle cx="5.2" cy="8.1" r="1.5" fill={c.node} />
+      </svg>,
     );
   }
 
   // 自定义供应商 / 通用网关图标
-  return (
-    <span
-      style={badgeStyle(
-        isBuiltin
-          ? 'linear-gradient(135deg, #f0f9ff 0%, #e0f2fe 100%)'
-          : 'linear-gradient(135deg, #f0fdfa 0%, #ccfbf1 100%)',
-        isBuiltin ? '#bae6fd' : '#99f6e4',
-      )}
-    >
-      <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <circle cx="6.5" cy="12" r="2.3" stroke="#0f766e" strokeWidth="2" />
-        <circle cx="17.5" cy="7" r="2.3" stroke="#0f766e" strokeWidth="2" />
-        <circle cx="17.5" cy="17" r="2.3" stroke="#0f766e" strokeWidth="2" />
-        <path d="M8.7 11L15.3 8M8.7 13L15.3 16" stroke="#14b8a6" strokeWidth="1.9" strokeLinecap="round" />
-      </svg>
-    </span>
+  const gateway = PROVIDER_BRAND_COLORS.customGateway;
+  return badge(
+    isBuiltin ? PROVIDER_BRAND_COLORS.builtinGateway : gateway,
+    <svg width={innerSize} height={innerSize} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="6.5" cy="12" r="2.3" stroke={gateway.node} strokeWidth="2" />
+      <circle cx="17.5" cy="7" r="2.3" stroke={gateway.node} strokeWidth="2" />
+      <circle cx="17.5" cy="17" r="2.3" stroke={gateway.node} strokeWidth="2" />
+      <path d="M8.7 11L15.3 8M8.7 13L15.3 16" stroke={gateway.link} strokeWidth="1.9" strokeLinecap="round" />
+    </svg>,
   );
 }
 
@@ -711,8 +804,8 @@ interface RbacUser {
 
 export default function SettingsPage() {
   const navigate = useNavigate();
-  const { isMobile } = useResponsive();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { isMobile } = useResponsive();
   const {
     user: currentUser,
     authRequired,
@@ -796,6 +889,8 @@ export default function SettingsPage() {
   );
   const [connActiveAllowLan, setConnActiveAllowLan] = useState(false);
   const [connDraftAllowLan, setConnDraftAllowLan] = useState(false);
+  // 「高级网络设置」折叠区：用户未手动展开 / 收起时（null），已自定义端口或开启局域网访问就自动展开
+  const [connAdvancedOpen, setConnAdvancedOpen] = useState<boolean | null>(null);
   const [connLanAddresses, setConnLanAddresses] = useState<string[]>([]);
   const [copiedBrowserUrl, setCopiedBrowserUrl] = useState<string | null>(null);
   const [connBackendStatus, setConnBackendStatus] = useState<BackendStatus | null>(null);
@@ -1509,19 +1604,29 @@ export default function SettingsPage() {
     setBindFeedback({ llm: null, embedding: null, image: null });
   };
 
-  const handleSelectTab = (tab: SettingsTab) => {
+  // 确认框等待期间异步数据可能刷新（平台列表、已保存的默认绑定），确认后经此读取最新状态
+  const latestForConfirmRef = useRef({ activeTab, hubProviders, hasDirtyBindingDraft, resetBindingDrafts });
+  useEffect(() => {
+    latestForConfirmRef.current = { activeTab, hubProviders, hasDirtyBindingDraft, resetBindingDrafts };
+  });
+
+  const handleSelectTab = async (tab: SettingsTab) => {
     if (tab === activeTab) return;
     if (
       (activeTab === 'agents' && agentsDirty) ||
       (activeTab === 'templates' && templatesDirty) ||
       (activeTab === 'llm' && (isProviderEditorDirty() || hasDirtyBindingDraft()))
     ) {
-      const ok = window.confirm('当前页面有尚未保存的修改，切换页签将丢失未保存内容，确定继续吗？');
+      const ok = await confirmDialog({
+        description: '当前页面有尚未保存的修改，切换页签将丢失未保存内容，确定继续吗？',
+        tone: 'danger',
+      });
       if (!ok) return;
     }
-    if (activeTab === 'agents') setAgentsDirty(false);
-    if (activeTab === 'templates') setTemplatesDirty(false);
-    if (activeTab === 'llm' && hasDirtyBindingDraft()) resetBindingDrafts();
+    const latest = latestForConfirmRef.current;
+    if (latest.activeTab === 'agents') setAgentsDirty(false);
+    if (latest.activeTab === 'templates') setTemplatesDirty(false);
+    if (latest.activeTab === 'llm' && latest.hasDirtyBindingDraft()) latest.resetBindingDrafts();
     setActiveTab(tab);
     if (tab === 'agents') {
       setAgentsInitialView('agents');
@@ -1964,16 +2069,21 @@ export default function SettingsPage() {
   };
 
   // ========== Model Hub 第一层：能力默认路由操作 ==========
-  const handleSelectProviderInPool = (providerId: string) => {
-    const target = hubProviders.find((p) => p.id === providerId);
+  const handleSelectProviderInPool = async (providerId: string) => {
+    let target = hubProviders.find((p) => p.id === providerId);
     if (!target) return;
     // 防止重复点击当前已选中的同一供应商把未保存的草稿冲掉
     if (!isCreatingProvider && selectedProviderIdRef.current === target.id) {
       return;
     }
     if (isProviderEditorDirty()) {
-      const ok = window.confirm('当前平台配置有尚未保存的修改，切换平台将丢失这些修改，确定继续吗？');
+      const ok = await confirmDialog({
+        description: '当前平台配置有尚未保存的修改，切换平台将丢失这些修改，确定继续吗？',
+        tone: 'danger',
+      });
       if (!ok) return;
+      target = latestForConfirmRef.current.hubProviders.find((p) => p.id === providerId);
+      if (!target) return;
     }
     setIsCreatingProvider(false);
     selectedProviderIdRef.current = target.id;
@@ -1990,9 +2100,12 @@ export default function SettingsPage() {
     setProviderModelTab((cur) => (target.capabilities.includes(cur) ? cur : (target.capabilities[0] || 'llm')));
   };
 
-  const handleStartCreateProvider = () => {
+  const handleStartCreateProvider = async () => {
     if (!isCreatingProvider && isProviderEditorDirty()) {
-      const ok = window.confirm('当前平台配置有尚未保存的修改，新建自定义平台将丢失这些修改，确定继续吗？');
+      const ok = await confirmDialog({
+        description: '当前平台配置有尚未保存的修改，新建自定义平台将丢失这些修改，确定继续吗？',
+        tone: 'danger',
+      });
       if (!ok) return;
     }
     setIsCreatingProvider(true);
@@ -2723,6 +2836,25 @@ export default function SettingsPage() {
     setUserDialogError('');
   }, []);
 
+  // 新建用户弹窗里已填了内容（或改了默认角色）时，关闭前先确认放弃；没有改动时照常直接关
+  const defaultNewUserRoleId = memberRoleObj?.id ?? userDialogRoles[0]?.id;
+  const createUserDirty =
+    Boolean(newUserName.trim() || newUserEmail.trim() || newUserPassword) ||
+    (newUserRoleIds.length > 0 && !(newUserRoleIds.length === 1 && newUserRoleIds[0] === defaultNewUserRoleId));
+  const requestCloseCreateUserDialog = async () => {
+    if (userSaving) return;
+    if (createUserDirty) {
+      const ok = await confirmDialog({
+        title: '放弃未保存的内容？',
+        description: '新建用户的表单已填写了内容，关闭后这些内容将丢失。',
+        confirmText: '放弃并关闭',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
+    resetCreateUserDialog();
+  };
+
   const closeEditUserDialog = useCallback(() => {
     setEditingUserId('');
     setEditUserName('');
@@ -2734,18 +2866,6 @@ export default function SettingsPage() {
     setUserDialogError('');
     setUserDialogNotice('');
   }, []);
-
-  useEffect(() => {
-    if (!showCreateUserDialog && !editingUserId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !userSaving) {
-        if (showCreateUserDialog) resetCreateUserDialog();
-        if (editingUserId) closeEditUserDialog();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [showCreateUserDialog, editingUserId, userSaving, resetCreateUserDialog, closeEditUserDialog]);
 
   const handleCreateUser = async () => {
     const email = newUserEmail.trim();
@@ -2945,8 +3065,7 @@ export default function SettingsPage() {
       title: string;
       subtitle: string;
       icon: React.ReactNode;
-      accentBg: string;
-      accentBorder: string;
+      accentTone: AccentTone;
       testLabel: string;
       providerId: string;
       modelValue: string;
@@ -2976,22 +3095,22 @@ export default function SettingsPage() {
       const isDraftDirty = isBindingDraftDirty(cap);
 
       // 状态徽标按已保存的绑定计算；草稿未保存时优先提示「未保存」，避免把下拉里的选择误当成已生效
-      const statusBadge = (() => {
+      const statusBadge = ((): { text: string; tone: Tone } => {
         if (isDraftDirty) {
-          return { text: '未保存', cls: 'bm-badge bm-badge-warning' };
+          return { text: '未保存', tone: 'warning' };
         }
         const savedBinding = hubBindings[cap];
         const savedProvider = hubProviders.find((p) => p.id === savedBinding.provider_id) || null;
         if (!savedProvider || (cap !== 'image' && !savedBinding.model)) {
-          return { text: '未配置', cls: 'bm-badge bm-badge-neutral' };
+          return { text: '未配置', tone: 'neutral' };
         }
         if (!savedProvider.enabled) {
-          return { text: '平台已停用', cls: 'bm-badge bm-badge-danger' };
+          return { text: '平台已停用', tone: 'danger' };
         }
         if (savedProvider.configured) {
-          return { text: '已就绪', cls: 'bm-badge bm-badge-success' };
+          return { text: '已就绪', tone: 'success' };
         }
-        return { text: '待填写密钥', cls: 'bm-badge bm-badge-warning' };
+        return { text: '待填写密钥', tone: 'warning' };
       })();
 
       const isInvalidSelection = Boolean(
@@ -2999,89 +3118,38 @@ export default function SettingsPage() {
       );
 
       return (
-        <div
-          className="bm-card"
-          style={{
-            padding: '18px 20px',
-            display: 'flex',
-            flexDirection: 'column',
-            height: '100%',
-          }}
-        >
+        <Card className="h-full gap-0 px-4 md:px-5">
           {/* 卡片头部：三列严格同高单行对齐 */}
           <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: '10px',
-              minHeight: '42px',
-              marginBottom: '14px',
-            }}
+            className="mb-3.5 flex min-h-10.5 justify-between items-center gap-2.5"
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
-              <div
-                style={{
-                  width: '32px',
-                  height: '32px',
-                  borderRadius: 'var(--radius-md)',
-                  background: opts.accentBg,
-                  border: `1px solid ${opts.accentBorder}`,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexShrink: 0,
-                }}
-              >
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <IconTile tone={opts.accentTone} className={cn('border', toneBorder[opts.accentTone])}>
                 {opts.icon}
-              </div>
-              <div style={{ minWidth: 0, flex: 1 }}>
+              </IconTile>
+              <div className="min-w-0 flex-1">
                 <h4
-                  style={{
-                    fontSize: '14px',
-                    fontWeight: 600,
-                    color: 'var(--color-text)',
-                    margin: 0,
-                    lineHeight: 1.35,
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                  }}
+                  className="m-0 truncate text-base leading-snug font-semibold text-foreground"
                 >
                   {opts.title}
                 </h4>
                 <p
-                  style={{
-                    fontSize: '12px',
-                    color: 'var(--color-text-secondary)',
-                    margin: '2px 0 0 0',
-                    lineHeight: 1.35,
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                  }}
+                  className="mx-0 mt-0.5 mb-0 truncate text-xs leading-snug text-muted-foreground"
                   title={opts.subtitle}
                 >
                   {opts.subtitle}
                 </p>
               </div>
             </div>
-            <span className={statusBadge.cls} style={{ flexShrink: 0 }}>
-              {statusBadge.text}
-            </span>
+            <Badge variant={statusBadge.tone}>{statusBadge.text}</Badge>
           </div>
 
           {/* 统一可用模型选择器（下拉内置输入筛选）：三列同 Y 轴起点 */}
           <div>
             <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                minHeight: '22px',
-                marginBottom: '6px',
-              }}
+              className="mb-1.5 flex min-h-5.5 items-center"
             >
-              <label className="bm-label" style={{ marginBottom: 0, fontSize: '12px' }}>
+              <label className="block font-medium text-body mb-0 text-xs">
                 可用模型
               </label>
             </div>
@@ -3108,76 +3176,59 @@ export default function SettingsPage() {
 
           {/* 统一高度单行辅助区：紧贴模型选择器且三列严格同水平线对齐 */}
           <div
-            style={{
-              minHeight: 'var(--control-height-sm)',
-              display: 'flex',
-              alignItems: 'center',
-              marginTop: '10px',
-              marginBottom: '14px',
-            }}
+            className="mt-2.5 mb-3.5 flex min-h-7.5 items-center"
           >
             {opts.middleExtra}
           </div>
 
           {/* 底部按钮行 + 反馈（严格单一主按钮层级） */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <button
+          <div className="flex flex-col gap-2.5">
+            <div className="flex gap-2">
+              <Button
+                variant="secondary"
                 type="button"
                 onClick={() => void handleTestBinding(cap)}
                 disabled={testingCap || savingCap}
-                className="bm-btn bm-btn-secondary"
-                style={{ flex: 1 }}
+                className="flex-1"
               >
-                {testingCap ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : null}
+                {testingCap ? <Spinner className="size-3.5" aria-hidden="true" /> : null}
                 <span>{testingCap ? '测试中...' : opts.testLabel}</span>
-              </button>
-              <button
+              </Button>
+              <Button
+                variant={isDraftDirty ? 'primary' : 'secondary'}
                 type="button"
                 onClick={() => void handleSaveBinding(cap)}
                 disabled={savingCap || testingCap || !isDraftDirty}
-                className={`bm-btn ${isDraftDirty ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
-                style={{ flex: 1 }}
+                className="flex-1"
               >
-                {savingCap ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : <Save size={13} />}
+                {savingCap ? <Spinner className="size-3.5" aria-hidden="true" /> : <Save />}
                 <span>{savingCap ? '保存中...' : '保存配置'}</span>
-              </button>
+              </Button>
             </div>
 
             {feedback && (
-              <div
-                className={`bm-callout ${feedback.success ? 'bm-callout-success' : 'bm-callout-danger'}`}
-                style={{ padding: '8px 10px', fontSize: '12px', flexDirection: 'column', gap: '8px' }}
+              <Alert
+                variant={feedback.success ? 'success' : 'danger'}
+                size="sm"
               >
-                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
-                  {feedback.success ? (
-                    <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-                  ) : (
-                    <XCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                {feedback.success ? <CheckCircle2 /> : <XCircle />}
+                <AlertDescription className="flex flex-col gap-2">
+                  <span>{feedback.message}</span>
+                  {feedback.imagePreviewUrl && (
+                    <div className="flex items-center gap-2">
+                      <img
+                        className="w-24 h-16 rounded-sm border border-success-border bg-card object-cover"
+                        src={feedback.imagePreviewUrl}
+                        alt="测试配图预览"
+                      />
+                      <span className="text-xs">配图通道正常，已返回测试样图</span>
+                    </div>
                   )}
-                  <span style={{ wordBreak: 'break-word', lineHeight: 1.45 }}>{feedback.message}</span>
-                </div>
-                {feedback.imagePreviewUrl && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <img
-                      src={feedback.imagePreviewUrl}
-                      alt="测试配图预览"
-                      style={{
-                        width: '96px',
-                        height: '64px',
-                        objectFit: 'cover',
-                        borderRadius: 'var(--radius-sm)',
-                        border: '1px solid var(--color-success-border)',
-                        background: 'var(--color-surface)',
-                      }}
-                    />
-                    <span style={{ fontSize: '12px' }}>配图通道正常，已返回测试样图</span>
-                  </div>
-                )}
-              </div>
+                </AlertDescription>
+              </Alert>
             )}
           </div>
-        </div>
+        </Card>
       );
     };
 
@@ -3218,125 +3269,101 @@ export default function SettingsPage() {
       : undefined;
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+      <div className="flex flex-col gap-5">
         {hubError && (
-          <div
-            className="bm-callout bm-callout-danger"
-            style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
-              <AlertCircle size={15} /> {hubError}
-            </span>
-            <button
-              type="button"
-              onClick={() => void loadModelHub({ forceSyncBindings: true, syncEditorDraft: true })}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              重试
-            </button>
-          </div>
+          <Alert variant="danger">
+            <AlertCircle />
+            <AlertDescription>{hubError}</AlertDescription>
+            <AlertAction>
+              <Button
+                variant="secondary"
+                size="sm"
+                type="button"
+                onClick={() => void loadModelHub({ forceSyncBindings: true, syncEditorDraft: true })}
+              >
+                重试
+              </Button>
+            </AlertAction>
+          </Alert>
         )}
 
         {/* 新手快速开始引导卡：尚未配置任何可用对话模型时置顶展示，一步配通即可开写 */}
         {!hubLoading && !hasReadyLlm && activeQuickStartProvider && (
-          <section
-            className="bm-card bm-card-pad"
-            style={{
-              background: 'linear-gradient(135deg, #f8fbff 0%, #eff6ff 100%)',
-              border: '1px solid var(--color-primary-border)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '14px',
-            }}
+          <Card
+            asChild
+            className="gap-3.5 border-primary-border bg-linear-135 from-primary-soft/50 to-primary-soft px-4 md:px-5"
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: '1 1 320px' }}>
+            <section>
+            <div className="flex flex-wrap justify-between items-start gap-3">
+              <div className="flex flex-[1_1_320px] items-start gap-2.5">
                 <div
-                  style={{
-                    width: '34px',
-                    height: '34px',
-                    borderRadius: '10px',
-                    background: 'var(--color-primary)',
-                    color: '#ffffff',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                  }}
+                  className="inline-flex size-8.5 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground"
                 >
-                  <Sparkles size={17} />
+                  <Sparkles className="size-5" />
                 </div>
-                <h3 style={{ margin: '7px 0 0', fontSize: '15px', fontWeight: 700, color: 'var(--color-text)' }}>
+                <h3 className="mx-0 mt-2 mb-0 text-base font-bold text-foreground">
                   快速开始：只需配置 1 个对话模型即可开始写标书
                 </h3>
               </div>
-              <button
+              <Button
+                variant="ghost"
+                size="sm"
                 type="button"
-                onClick={() => {
-                  handleStartCreateProvider();
+                onClick={async () => {
+                  await handleStartCreateProvider();
                   providerPoolSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                 }}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-                style={{ color: 'var(--color-primary)', flexShrink: 0 }}
+                className="shrink-0 text-primary hover:not-disabled:text-primary"
               >
-                <Plus size={13} />
+                <Plus />
                 <span>使用自建中转站</span>
-              </button>
+              </Button>
             </div>
 
             <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(3, minmax(0, 1fr))',
-                gap: '10px',
-              }}
+              className="grid grid-cols-1 gap-2.5 md:grid-cols-3"
             >
               {quickStartOptions.map((p) => {
                 const isPicked = activeQuickStartProvider.id === p.id;
                 const guide = BUILTIN_PROVIDER_GUIDES[p.id];
                 return (
-                  <button
+                  <Button
+                    variant="secondary"
+                    className={cn(
+                      'h-auto flex-col items-stretch justify-start gap-1.5 rounded-lg px-3.5 py-3 text-left font-normal whitespace-normal',
+                      isPicked
+                        ? 'border-[1.5px] border-primary bg-card shadow-sm shadow-primary/10 hover:not-disabled:border-primary hover:not-disabled:bg-card'
+                        : 'border-border bg-card/70 shadow-none hover:not-disabled:border-input hover:not-disabled:bg-card',
+                    )}
                     key={p.id}
                     type="button"
                     onClick={() => {
                       setQuickStartProviderId(p.id);
                       setQuickStartFeedback(null);
                     }}
-                    style={{
-                      textAlign: 'left',
-                      padding: '11px 13px',
-                      borderRadius: '10px',
-                      cursor: 'pointer',
-                      border: isPicked ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
-                      background: isPicked ? '#ffffff' : 'rgba(255,255,255,0.72)',
-                      boxShadow: isPicked ? '0 2px 8px rgba(37, 99, 235, 0.1)' : 'none',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '5px',
-                    }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-2 text-sm font-semibold text-foreground">
                         <ProviderIcon providerId={p.id} isBuiltin={true} size={20} />
                         <span>{p.name}</span>
                       </span>
                       {p.id === 'siliconflow' && (
-                        <span className="bm-badge bm-badge-primary" style={{ height: '18px', fontSize: '10.5px' }}>
+                        <Badge variant="primary" className="h-4.5 text-2xs">
                           推荐
-                        </span>
+                        </Badge>
                       )}
                     </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
+                    <div className="text-2xs leading-normal text-muted-foreground">
                       {guide?.tagline || (typeof p.extra?.description === 'string' ? p.extra.description : '预置主流平台')}
                     </div>
-                  </button>
+                  </Button>
                 );
               })}
             </div>
 
-            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-              <div style={{ position: 'relative', flex: '1 1 280px', minWidth: 0 }}>
-                <input
+            <div className="flex flex-wrap items-center gap-2.5">
+              <InputGroup className="min-w-0 flex-[1_1_280px]">
+                <InputGroupInput
                   type={showQuickStartKey ? 'text' : 'password'}
                   value={quickStartApiKey}
                   onChange={(e) => {
@@ -3344,6 +3371,7 @@ export default function SettingsPage() {
                     if (quickStartFeedback) setQuickStartFeedback(null);
                   }}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
                     if (e.key === 'Enter' && !quickStartBusy) {
                       e.preventDefault();
                       void handleQuickStartSetup();
@@ -3355,133 +3383,112 @@ export default function SettingsPage() {
                       : `粘贴「${activeQuickStartProvider.name}」的 API Key（sk-...）`
                   }
                   aria-label="快速配置 API Key"
-                  className="bm-input"
-                  style={{ background: '#ffffff', paddingRight: '36px' }}
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowQuickStartKey((prev) => !prev)}
-                  aria-label={showQuickStartKey ? '隐藏密钥' : '显示密钥'}
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  style={{ position: 'absolute', right: '4px', top: '50%', transform: 'translateY(-50%)', width: '28px', height: '28px' }}
-                >
-                  {showQuickStartKey ? <EyeOff size={14} /> : <Eye size={14} />}
-                </button>
-              </div>
-              <button
+                <InputGroupAddon align="inline-end">
+                  <InputGroupButton
+                    size="icon-xs"
+                    onClick={() => setShowQuickStartKey((prev) => !prev)}
+                    aria-label={showQuickStartKey ? '隐藏密钥' : '显示密钥'}
+                  >
+                    {showQuickStartKey ? <EyeOff /> : <Eye />}
+                  </InputGroupButton>
+                </InputGroupAddon>
+              </InputGroup>
+              <Button
+                variant="primary"
                 type="button"
                 onClick={() => void handleQuickStartSetup()}
                 disabled={quickStartBusy || (!quickStartApiKey.trim() && !activeQuickStartProvider.has_api_key)}
-                className="bm-btn bm-btn-primary"
-                style={{ flexShrink: 0 }}
+                className="shrink-0"
               >
                 {quickStartBusy ? (
-                  <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  <Spinner className="size-3.5" aria-hidden="true" />
                 ) : (
-                  <Zap size={14} />
+                  <Zap />
                 )}
                 <span>{quickStartBusy ? '正在验证并自动配置...' : '一键保存并启用 AI'}</span>
-              </button>
+              </Button>
               {activeQuickStartGuide?.keyUrl && (
-                <button
+                <Button
+                  variant="secondary"
+                  size="sm"
                   type="button"
                   onClick={() => handleOpenBrowserUrl(activeQuickStartGuide.keyUrl)}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                  style={{ flexShrink: 0 }}
+                  className="shrink-0"
                 >
-                  <ExternalLink size={12} />
+                  <ExternalLink />
                   <span>获取密钥</span>
-                </button>
+                </Button>
               )}
             </div>
 
             {quickStartFeedback && (
-              <div
-                className={`bm-callout ${
-                  quickStartFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
-                }`}
-                style={{ margin: 0, padding: '8px 12px', fontSize: '12px' }}
+              <Alert
+                variant={quickStartFeedback.type === 'success' ? 'success' : 'danger'}
+                size="sm"
               >
-                {quickStartFeedback.type === 'success' ? (
-                  <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-                ) : (
-                  <XCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-                )}
-                <span>{quickStartFeedback.text}</span>
-              </div>
+                {quickStartFeedback.type === 'success' ? <CheckCircle2 /> : <XCircle />}
+                <AlertDescription>{quickStartFeedback.text}</AlertDescription>
+              </Alert>
             )}
-          </section>
+            </section>
+          </Card>
         )}
 
         {quickStartFeedback?.type === 'success' && hasReadyLlm && (
-          <div
-            className="bm-callout bm-callout-success"
-            style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
-              <CheckCircle2 size={15} /> {quickStartFeedback.text}
-            </span>
-            <button
-              type="button"
-              onClick={() => setQuickStartFeedback(null)}
-              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-              aria-label="关闭提示"
-            >
-              <X size={14} />
-            </button>
-          </div>
+          <Alert variant="success">
+            <CheckCircle2 />
+            <AlertDescription>{quickStartFeedback.text}</AlertDescription>
+            <AlertClose onClick={() => setQuickStartFeedback(null)} />
+          </Alert>
         )}
 
         {/* 第一层：默认能力模型分配（3 列严格等高对齐纯白卡片） */}
         <section>
-          <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-            <h3 className="bm-section-title">
-              <Layers size={15} color="var(--color-primary)" />
+          <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3 mb-3">
+            <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+              <Layers className="size-4 text-primary" />
               <span>默认模型</span>
             </h3>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <button
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
                 type="button"
                 onClick={() => void loadModelHub({ forceSyncBindings: false, syncEditorDraft: false })}
                 disabled={hubLoading}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                <RefreshCw size={12} style={hubLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
+                <RefreshCw className={cn(hubLoading && 'animate-spin')} />
                 <span>{hubLoading ? '刷新中...' : '刷新状态'}</span>
-              </button>
+              </Button>
             </div>
           </div>
 
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
-              gap: '16px',
-              alignItems: 'stretch',
-            }}
+            className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))] items-stretch gap-4"
           >
             {renderBindingCard({
               cap: 'llm',
               title: CAPABILITY_META.llm.label,
               subtitle: '招标解读、目录、正文与合规审查',
-              icon: <Cpu size={16} color="var(--color-primary)" />,
-              accentBg: 'var(--color-primary-light)',
-              accentBorder: 'var(--color-primary-border)',
+              icon: <Cpu />,
+              accentTone: 'primary',
               testLabel: '测试连接',
               providerId: llmBindDraft.provider_id,
               modelValue: llmBindDraft.model,
               middleExtra: canManageAgents ? (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', width: '100%' }}>
-                  <button
+                <div className="flex w-full items-center justify-end">
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     type="button"
-                    onClick={() => handleSelectTab('agents')}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ padding: '0 8px', color: 'var(--color-primary)' }}
+                    onClick={() => void handleSelectTab('agents')}
+                    className="px-2 py-0 text-primary hover:not-disabled:text-primary"
                   >
-                    <Bot size={12} />
+                    <Bot />
                     <span>按智能体指定模型</span>
-                    <ArrowRight size={11} />
-                  </button>
+                    <ArrowRight />
+                  </Button>
                 </div>
               ) : null,
             })}
@@ -3490,24 +3497,24 @@ export default function SettingsPage() {
               cap: 'embedding',
               title: `${CAPABILITY_META.embedding.label}（可选）`,
               subtitle: '企业知识库资料检索与匹配',
-              icon: <Database size={16} color="var(--color-success)" />,
-              accentBg: 'var(--color-success-light)',
-              accentBorder: 'var(--color-success-border)',
+              icon: <Database />,
+              accentTone: 'success',
               testLabel: '测试检索',
               providerId: embBindDraft.provider_id,
               modelValue: embBindDraft.model,
               middleExtra: canAccessKnowledge ? (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', width: '100%' }}>
-                  <button
+                <div className="flex w-full items-center justify-end">
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     type="button"
                     onClick={() => navigate('/knowledge')}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ padding: '0 8px', color: 'var(--color-primary)' }}
+                    className="px-2 py-0 text-primary hover:not-disabled:text-primary"
                   >
-                    <BookOpen size={12} />
+                    <BookOpen />
                     <span>前往知识库</span>
-                    <ArrowRight size={11} />
-                  </button>
+                    <ArrowRight />
+                  </Button>
                 </div>
               ) : null,
             })}
@@ -3516,25 +3523,25 @@ export default function SettingsPage() {
               cap: 'image',
               title: `${CAPABILITY_META.image.label}（可选）`,
               subtitle: '正文章节 AI 配图',
-              icon: <ImageIcon size={16} color="var(--color-text-body)" />,
-              accentBg: 'var(--color-surface-muted)',
-              accentBorder: 'var(--color-border)',
+              icon: <ImageIcon className="text-body" />,
+              accentTone: 'neutral',
               testLabel: '测试配图',
               providerId: imgBindDraft.provider_id,
               modelValue: imgBindDraft.model,
               // 配图尺寸与去水印只在「运行参数设置」中维护，这里仅提供跳转
               middleExtra: (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', width: '100%' }}>
-                  <button
+                <div className="flex w-full items-center justify-end">
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     type="button"
-                    onClick={() => handleSelectTab('preferences')}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ padding: '0 8px', color: 'var(--color-primary)' }}
+                    onClick={() => void handleSelectTab('preferences')}
+                    className="px-2 py-0 text-primary hover:not-disabled:text-primary"
                   >
-                    <SlidersHorizontal size={12} />
+                    <SlidersHorizontal />
                     <span>配图尺寸与去水印</span>
-                    <ArrowRight size={11} />
-                  </button>
+                    <ArrowRight />
+                  </Button>
                 </div>
               ),
             })}
@@ -3543,144 +3550,94 @@ export default function SettingsPage() {
 
         {/* 第二层：模型供应商管理（左右分栏） */}
         <section ref={providerPoolSectionRef}>
-          <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-            <h3 className="bm-section-title">
-              <KeyRound size={15} color="var(--color-primary)" />
+          <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3 mb-3">
+            <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+              <KeyRound className="size-4 text-primary" />
               <span>模型平台与密钥管理</span>
             </h3>
           </div>
 
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '296px minmax(0, 1fr)',
-              gap: isMobile ? '14px' : '18px',
-              alignItems: 'start',
-            }}
+            className="grid grid-cols-1 items-start gap-3.5 md:grid-cols-[296px_minmax(0,1fr)] md:gap-5"
           >
             {/* 左侧：供应商列表 + 新增自定义供应商（移动端为顶部紧凑横向选择器） */}
-            <div className="bm-card bm-card-pad-sm" style={{ minWidth: 0 }}>
-              <div className="bm-card-header" style={{ marginBottom: '12px' }}>
-                <span className="bm-section-title" style={{ fontSize: '14px' }}>
+            <Card size="sm" className="min-w-0 px-3.5 md:px-4.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
                   <span>平台列表</span>
                 </span>
-                <button
+                <Button
+                  variant="soft"
+                  size="sm"
                   type="button"
                   onClick={handleStartCreateProvider}
-                  className="bm-btn bm-btn-soft bm-btn-sm"
                 >
-                  <Plus size={13} />
+                  <Plus />
                   <span>新增平台</span>
-                </button>
+                </Button>
               </div>
 
               <div
-                style={
-                  isMobile
-                    ? {
-                        display: 'flex',
-                        flexDirection: 'row',
-                        gap: '8px',
-                        overflowX: 'auto',
-                        paddingBottom: '4px',
-                        WebkitOverflowScrolling: 'touch',
-                      }
-                    : { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '860px', overflowY: 'auto' }
-                }
+                className="flex flex-row gap-2 max-md:overflow-x-auto max-md:pb-1 md:max-h-215 md:flex-col md:gap-1.5 md:overflow-y-auto"
               >
                 {hubProviders.map((p) => {
                   const isSelected = !isCreatingProvider && p.id === selectedProviderId;
                   const isBoundLlm = hubBindings.llm.provider_id === p.id;
                   const isBoundEmb = hubBindings.embedding.provider_id === p.id;
                   const isBoundImg = hubBindings.image.provider_id === p.id;
-                  const dotColor = !p.enabled
-                    ? 'var(--color-border-strong)'
-                    : p.configured
-                    ? 'var(--color-success)'
-                    : 'var(--color-text-muted)';
 
                   return (
-                    <div
+                    <Item
                       key={p.id}
-                      role="button"
-                      tabIndex={0}
-                      aria-current={isSelected ? 'true' : undefined}
-                      onClick={() => handleSelectProviderInPool(p.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          handleSelectProviderInPool(p.id);
-                        }
-                      }}
-                      style={{
-                        padding: isMobile ? '8px 10px' : '10px 12px',
-                        borderRadius: 'var(--radius-md)',
-                        cursor: 'pointer',
-                        border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
-                        borderLeft: isSelected
-                          ? '3px solid var(--color-primary)'
-                          : '1px solid var(--color-border)',
-                        background: isSelected ? '#f8fbff' : 'var(--color-surface)',
-                        opacity: p.enabled ? 1 : 0.65,
-                        transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-                        ...(isMobile ? { minWidth: '196px', maxWidth: '230px', flexShrink: 0 } : {}),
-                      }}
+                      variant="outline"
+                      data-active={isSelected || undefined}
+                      className={cn(
+                        'flex-col flex-nowrap items-stretch gap-0 rounded-md px-2.5 py-2 md:gap-0 md:px-3 md:py-2.5',
+                        'data-[active=true]:border-l-3 data-[active=true]:border-l-primary data-[active=true]:ring-0',
+                        'max-md:max-w-57.5 max-md:min-w-49 max-md:shrink-0',
+                        // 已停用的平台用灰底区分（不整体调低透明度，文字对比度不受影响）
+                        !p.enabled && 'bg-muted/50',
+                      )}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                      <div className="flex justify-between items-center gap-1.5">
+                        <div className="flex min-w-0 items-center gap-2">
                           <ProviderIcon providerId={p.id} isBuiltin={p.is_builtin} size={24} />
-                          <span
-                            style={{
-                              fontSize: '13px',
-                              fontWeight: 600,
-                              color: isSelected ? 'var(--color-primary-hover)' : 'var(--color-text)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
+                          <ItemButton
+                            aria-current={isSelected ? 'true' : undefined}
+                            onClick={() => void handleSelectProviderInPool(p.id)}
+                            className={cn('truncate text-sm font-semibold', isSelected ? 'text-primary-strong' : 'text-foreground')}
                           >
                             {p.name}
-                          </span>
+                          </ItemButton>
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0 }}>
+                        <div className="flex shrink-0 items-center gap-1.5">
                           {!p.is_builtin && (
-                            <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px' }}>
+                            <Badge variant="neutral" className="h-4.75 text-2xs">
                               自定义
-                            </span>
+                            </Badge>
                           )}
                           {!p.enabled ? (
-                            <span className="bm-badge bm-badge-danger" style={{ height: '19px', fontSize: '11px' }}>
+                            <Badge variant="danger" className="h-4.75 text-2xs">
                               停用
-                            </span>
+                            </Badge>
                           ) : p.configured ? (
-                            <span className="bm-badge bm-badge-success" style={{ height: '19px', fontSize: '11px' }}>
+                            <Badge variant="success" className="h-4.75 text-2xs">
                               已配置
-                            </span>
+                            </Badge>
                           ) : (
-                            <span
-                              role="img"
-                              aria-label="未配置密钥"
-                              title="未配置密钥"
-                              style={{
-                                width: '8px',
-                                height: '8px',
-                                borderRadius: '50%',
-                                background: dotColor,
-                                flexShrink: 0,
-                              }}
-                            />
+                            <Tooltip content="未配置密钥">
+                              <span
+                                className="block size-2 shrink-0 rounded-full bg-muted-foreground/70"
+                                role="img"
+                                aria-label="未配置密钥"
+                              />
+                            </Tooltip>
                           )}
                         </div>
                       </div>
 
                       <div
-                        style={{
-                          display: 'flex',
-                          gap: '4px',
-                          flexWrap: 'wrap',
-                          marginTop: '7px',
-                          paddingLeft: isMobile ? 0 : '32px',
-                        }}
+                        className="mt-2 flex flex-wrap gap-1 pl-0 md:pl-8"
                       >
                         {p.capabilities.map((cap) => {
                           const meta = CAPABILITY_META[cap];
@@ -3689,79 +3646,72 @@ export default function SettingsPage() {
                             (cap === 'embedding' && isBoundEmb) ||
                             (cap === 'image' && isBoundImg);
                           return (
-                            <span
+                            <Badge
+                              variant={isDefaultBound ? 'primary' : 'neutral'}
+                              size="sm"
                               key={cap}
-                              className={`bm-badge ${isDefaultBound ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                              style={{ height: '20px', fontSize: '11px', padding: '0 7px' }}
+                              className="px-2 py-0"
                             >
                               {meta.shortLabel}
                               {isDefaultBound ? ' · 默认' : ''}
-                            </span>
+                            </Badge>
                           );
                         })}
                       </div>
-                    </div>
+                    </Item>
                   );
                 })}
                 {hubProviders.length === 0 && (hubLoading || !hubError) && (
-                  <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '12px' }}>
+                  <Empty className="px-3 py-6 text-xs text-muted-foreground">
                     {hubLoading ? '正在加载平台...' : '暂无平台，可点击「新增平台」添加'}
-                  </div>
+                  </Empty>
                 )}
               </div>
-            </div>
+            </Card>
 
             {/* 右侧：当前选中供应商详情编辑区 / 新建自定义供应商 */}
-            <div className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
+            <Card className="min-w-0 px-4 md:px-5">
               {!isCreatingProvider && !selectedProvider ? (
-                <div className="bm-empty" style={{ padding: '56px 20px', fontSize: '13px' }}>
+                <Empty className="py-14 text-sm text-muted-foreground">
                   {hubLoading ? '正在加载平台...' : '请选择一个平台进行配置，或点击「新增平台」'}
-                </div>
+                </Empty>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+                <div className="flex flex-col gap-5">
                   {/* 顶部名称 + 启用开关 + 删除按钮 */}
                   <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'flex-start',
-                      gap: '12px',
-                      flexWrap: 'wrap',
-                      borderBottom: '1px solid var(--color-border)',
-                      paddingBottom: '14px',
-                    }}
+                    className="flex flex-wrap justify-between items-start gap-3 border-b border-b-border pb-3.5"
                   >
-                    <div style={{ flex: 1, minWidth: isMobile ? 0 : '220px' }}>
+                    {/* 内置平台（只展示名称）时，「启用此平台」开关在手机上也留在标题行右侧；新建 / 自定义平台要编辑名称，输入区占满整行 */}
+                    <div
+                      className={cn(
+                        'min-w-0 flex-1 md:min-w-55',
+                        (isCreatingProvider || !selectedProvider?.is_builtin) && 'max-md:basis-full',
+                      )}
+                    >
                       {isCreatingProvider ? (
                         <div
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1.2fr 1fr',
-                            gap: '12px',
-                            alignItems: 'start',
-                          }}
+                          className="grid grid-cols-1 items-start gap-3 md:grid-cols-[1.2fr_1fr]"
                         >
                           <div>
-                            <label className="bm-label" style={{ fontSize: '12px' }}>
+                            <label className="mb-1.5 block font-medium text-body text-xs">
                               自定义平台名称
                             </label>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                            <div className="flex items-center gap-2.5">
                               <ProviderIcon providerId="custom" isBuiltin={false} size={28} />
-                              <input
+                              <Input
                                 type="text"
                                 value={providerDraft.name}
                                 onChange={(e) => setProviderDraft((prev) => ({ ...prev, name: e.target.value }))}
                                 placeholder="例如：OpenRouter / NewAPI / 公司中转站"
-                                className="bm-input"
-                                style={{ fontWeight: 600 }}
+                                className="font-semibold"
                               />
                             </div>
                           </div>
                           <div>
-                            <label className="bm-label" style={{ fontSize: '12px' }}>
+                            <label className="mb-1.5 block font-medium text-body text-xs">
                               平台标识 ID（可选）
                             </label>
-                            <input
+                            <Input
                               type="text"
                               value={providerDraft.id}
                               onChange={(e) =>
@@ -3771,15 +3721,14 @@ export default function SettingsPage() {
                                 }))
                               }
                               placeholder="留空自动生成，如 openrouter / corp-gw"
-                              className="bm-input"
-                              style={{ fontFamily: 'var(--font-mono)', fontSize: '12.5px' }}
+                              className="font-mono md:text-xs"
                             />
                             {customIdError ? (
-                              <div style={{ fontSize: '11.5px', color: 'var(--color-danger)', marginTop: '4px' }}>
+                              <div className="mt-1 text-2xs text-destructive">
                                 {customIdError}
                               </div>
                             ) : (
-                              <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '4px' }}>
+                              <div className="mt-1 text-2xs text-muted-foreground">
                                 仅支持小写字母、数字、- 与 _，创建后不可修改
                               </div>
                             )}
@@ -3787,52 +3736,52 @@ export default function SettingsPage() {
                         </div>
                       ) : !selectedProvider?.is_builtin ? (
                         <div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-                            <label className="bm-label" style={{ fontSize: '12px', marginBottom: 0 }}>
+                          <div className="mb-1.5 flex items-center gap-2">
+                            <label className="block font-medium text-body mb-0 text-xs">
                               平台名称
                             </label>
-                            <span className="bm-badge bm-badge-neutral">自定义</span>
+                            <Badge variant="neutral">自定义</Badge>
                           </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', maxWidth: '420px' }}>
+                          <div className="flex max-w-105 items-center gap-2.5">
                             <ProviderIcon
                               providerId={selectedProvider?.id || 'custom'}
                               isBuiltin={false}
                               size={28}
                             />
-                            <input
+                            <Input
                               type="text"
                               value={providerDraft.name}
                               onChange={(e) => setProviderDraft((prev) => ({ ...prev, name: e.target.value }))}
                               placeholder="例如：公司自建中转站 / OpenRouter / NewAPI"
-                              className="bm-input"
-                              style={{ fontWeight: 600 }}
+                              className="font-semibold"
                             />
                           </div>
                         </div>
                       ) : (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                        <div className="flex items-center gap-3">
                           <ProviderIcon providerId={selectedProvider.id} isBuiltin={true} size={32} />
                           <div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                              <h4 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h4 className="m-0 text-lg font-bold text-foreground">
                                 {selectedProvider.name}
                               </h4>
                               {BUILTIN_PROVIDER_GUIDES[selectedProvider.id]?.keyUrl && (
-                                <button
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
                                   type="button"
                                   onClick={() =>
                                     handleOpenBrowserUrl(BUILTIN_PROVIDER_GUIDES[selectedProvider.id].keyUrl)
                                   }
-                                  className="bm-btn bm-btn-ghost bm-btn-sm"
-                                  style={{ height: '22px', padding: '0 6px', fontSize: '11.5px', color: 'var(--color-primary)' }}
+                                  className="h-5.5 px-1.5 py-0 text-2xs text-primary hover:not-disabled:text-primary"
                                 >
-                                  <ExternalLink size={11} />
+                                  <ExternalLink />
                                   <span>官网获取密钥</span>
-                                </button>
+                                </Button>
                               )}
                             </div>
                             {(!selectedProvider.enabled || !selectedProvider.configured) && (
-                              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px', lineHeight: 1.45 }}>
+                              <div className="mt-1 text-xs leading-normal text-muted-foreground">
                                 {!selectedProvider.enabled
                                   ? '已停用，启用后才能在默认模型中选用'
                                   : BUILTIN_PROVIDER_GUIDES[selectedProvider.id]?.tagline ||
@@ -3845,34 +3794,24 @@ export default function SettingsPage() {
                       )}
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                    <div className="flex shrink-0 items-center gap-2">
                       {/* 已有平台切换后立即生效（不随下方「保存」提交），因此用开关样式而非状态标签 */}
                       <div
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '8px',
-                          fontSize: '12px',
-                          color: 'var(--color-text-body)',
-                          height: 'var(--control-height-sm)',
-                        }}
+                        className="inline-flex h-7.5 items-center gap-2 text-xs text-body"
                       >
                         <span>{providerTogglingEnabled ? '更新中...' : '启用此平台'}</span>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={providerDraft.enabled}
+                        <Switch
+                          checked={providerDraft.enabled}
                           aria-label="启用此平台"
                           disabled={providerTogglingEnabled}
-                          onClick={() => void handleToggleProviderEnabled(!providerDraft.enabled)}
-                          className={`bm-switch${providerDraft.enabled ? ' is-checked' : ''}`}
-                        >
-                          <span className="bm-switch-thumb" />
-                        </button>
+                          onCheckedChange={(next) => void handleToggleProviderEnabled(next)}
+                        />
                       </div>
 
                       {isCreatingProvider && (
-                        <button
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           type="button"
                           onClick={() => {
                             setIsCreatingProvider(false);
@@ -3891,40 +3830,42 @@ export default function SettingsPage() {
                               }
                             }
                           }}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
                           取消新建
-                        </button>
+                        </Button>
                       )}
 
                       {!isCreatingProvider && selectedProvider && !selectedProvider.is_builtin && (
                         confirmDeleteProviderId === selectedProvider.id ? (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <button
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              variant="danger"
+                              size="sm"
                               type="button"
                               onClick={() => void handleDeleteProvider(selectedProvider.id)}
                               disabled={providerDeleting}
-                              className="bm-btn bm-btn-danger bm-btn-sm"
                             >
                               {providerDeleting ? '删除中...' : '确认删除'}
-                            </button>
-                            <button
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
                               type="button"
                               onClick={() => setConfirmDeleteProviderId('')}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
                             >
                               取消
-                            </button>
+                            </Button>
                           </div>
                         ) : (
-                          <button
+                          <Button
+                            variant="danger"
+                            size="sm"
                             type="button"
                             onClick={() => setConfirmDeleteProviderId(selectedProvider.id)}
-                            className="bm-btn bm-btn-danger bm-btn-sm"
                           >
-                            <Trash2 size={13} />
+                            <Trash2 />
                             <span>删除</span>
-                          </button>
+                          </Button>
                         )
                       )}
                     </div>
@@ -3936,11 +3877,11 @@ export default function SettingsPage() {
 
                     const renderApiKeyField = () => (
                       <div>
-                        <label className="bm-label" style={{ fontSize: '12px' }}>
+                        <label className="mb-1.5 block font-medium text-body text-xs">
                           API Key（平台密钥）
                         </label>
-                        <div style={{ position: 'relative' }}>
-                          <input
+                        <InputGroup>
+                          <InputGroupInput
                             type={showProviderApiKey ? 'text' : 'password'}
                             value={providerDraft.api_key}
                             onChange={(e) => {
@@ -3958,75 +3899,49 @@ export default function SettingsPage() {
                                 ? 'sk-ant-...'
                                 : '粘贴平台生成的 API Key（sk-...）'
                             }
-                            className="bm-input"
-                            style={{ paddingRight: '36px' }}
                           />
-                          <button
-                            type="button"
-                            onClick={() => setShowProviderApiKey((prev) => !prev)}
-                            aria-label={showProviderApiKey ? '隐藏密钥' : '显示密钥'}
-                            title={showProviderApiKey ? '隐藏密钥' : '显示密钥'}
-                            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                            style={{
-                              position: 'absolute',
-                              right: '4px',
-                              top: '50%',
-                              transform: 'translateY(-50%)',
-                              width: '28px',
-                              height: '28px',
-                            }}
-                          >
-                            {showProviderApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
-                          </button>
-                        </div>
+                          <InputGroupAddon align="inline-end">
+                            <Tooltip content={showProviderApiKey ? '隐藏密钥' : '显示密钥'}>
+                              <InputGroupButton
+                                size="icon-xs"
+                                onClick={() => setShowProviderApiKey((prev) => !prev)}
+                                aria-label={showProviderApiKey ? '隐藏密钥' : '显示密钥'}
+                              >
+                                {showProviderApiKey ? <EyeOff /> : <Eye />}
+                              </InputGroupButton>
+                            </Tooltip>
+                          </InputGroupAddon>
+                        </InputGroup>
 
                         {/* API Key 下方操作栏：已保存密钥状态由占位文案说明，这里只放清空/撤销 */}
                         {!isCreatingProvider && selectedProvider?.has_api_key && !providerDraft.clear_api_key ? (
-                          <div style={{ marginTop: '6px', minHeight: '22px', display: 'flex', alignItems: 'center' }}>
-                            <button
+                          <div className="mt-1.5 flex min-h-5.5 items-center">
+                            <Button
+                              variant="link"
+                              size="sm"
                               type="button"
                               onClick={() =>
                                 setProviderDraft((prev) => ({ ...prev, api_key: '', clear_api_key: true }))
                               }
-                              style={{
-                                fontSize: '12px',
-                                color: 'var(--color-danger)',
-                                background: 'none',
-                                border: 'none',
-                                cursor: 'pointer',
-                                padding: 0,
-                                whiteSpace: 'nowrap',
-                              }}
+                              className="text-destructive max-md:min-h-9 pointer-coarse:min-h-9 hover:not-disabled:text-destructive-strong"
                             >
                               清空密钥
-                            </button>
+                            </Button>
                           </div>
                         ) : providerDraft.clear_api_key ? (
                           <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              marginTop: '6px',
-                              minHeight: '22px',
-                              gap: '8px',
-                            }}
+                            className="mt-1.5 flex min-h-5.5 items-center gap-2"
                           >
-                            <span className="bm-badge bm-badge-warning">保存后将清空已保存密钥</span>
-                            <button
+                            <Badge variant="warning">保存后将清空已保存密钥</Badge>
+                            <Button
+                              variant="link"
+                              size="sm"
                               type="button"
                               onClick={() => setProviderDraft((prev) => ({ ...prev, clear_api_key: false }))}
-                              style={{
-                                fontSize: '12px',
-                                color: 'var(--color-primary)',
-                                background: 'none',
-                                border: 'none',
-                                cursor: 'pointer',
-                                padding: 0,
-                                whiteSpace: 'nowrap',
-                              }}
+                              className="max-md:min-h-9 pointer-coarse:min-h-9"
                             >
                               撤销
-                            </button>
+                            </Button>
                           </div>
                         ) : null}
                       </div>
@@ -4034,63 +3949,37 @@ export default function SettingsPage() {
 
                     const renderApiBaseField = () => (
                       <div>
-                        <label className="bm-label" style={{ fontSize: '12px' }}>
+                        <label className="mb-1.5 block font-medium text-body text-xs">
                           接口地址（Base URL）
                         </label>
-                        <input
+                        <Input
                           type="text"
                           value={providerDraft.api_base}
                           onChange={(e) => setProviderDraft((prev) => ({ ...prev, api_base: e.target.value }))}
                           placeholder={urlGuide.placeholder || activeLlmProtoInfo.default_base}
-                          className="bm-input"
                         />
                         <div
-                          style={{
-                            fontSize: '11.5px',
-                            color: 'var(--color-text-muted)',
-                            marginTop: '5px',
-                            lineHeight: 1.45,
-                          }}
+                          className="mt-1.5 text-2xs leading-normal text-muted-foreground"
                         >
                           {urlGuide.hint}
                         </div>
                         {urlGuide.warning && (
                           <div
-                            style={{
-                              marginTop: '6px',
-                              padding: '6px 9px',
-                              borderRadius: 'var(--radius-sm)',
-                              background: 'var(--color-warning-light)',
-                              border: '1px solid var(--color-warning-border)',
-                              color: 'var(--color-warning-hover)',
-                              fontSize: '11.5px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: '8px',
-                            }}
+                            className="mt-1.5 flex items-center justify-between gap-2 rounded-sm border border-warning-border bg-warning-soft px-2.5 py-1.5 text-2xs text-warning-strong"
                           >
                             <span>{urlGuide.warning}</span>
                             {urlGuide.suggestedFix && (
-                              <button
+                              <Button
+                                variant="link"
+                                size="sm"
                                 type="button"
                                 onClick={() =>
                                   setProviderDraft((prev) => ({ ...prev, api_base: urlGuide.suggestedFix || prev.api_base }))
                                 }
-                                style={{
-                                  fontSize: '11.5px',
-                                  fontWeight: 600,
-                                  color: 'var(--color-primary)',
-                                  background: 'none',
-                                  border: 'none',
-                                  cursor: 'pointer',
-                                  padding: 0,
-                                  whiteSpace: 'nowrap',
-                                  flexShrink: 0,
-                                }}
+                                className="text-2xs font-semibold max-md:min-h-9 pointer-coarse:min-h-9"
                               >
                                 自动修正
-                              </button>
+                              </Button>
                             )}
                           </div>
                         )}
@@ -4099,43 +3988,29 @@ export default function SettingsPage() {
 
                     const renderCapabilitiesCheckboxes = () => (
                       <div>
-                        <label className="bm-label" style={{ fontSize: '12px' }}>
+                        <label className="mb-1.5 block font-medium text-body text-xs">
                           支持的能力
                         </label>
-                        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                        <div className="flex flex-wrap gap-2.5">
                           {(['llm', 'embedding', 'image'] as ModelCapability[]).map((cap) => {
                             const checked = providerDraft.capabilities.includes(cap);
                             const meta = CAPABILITY_META[cap];
                             return (
-                              <label
+                              <Label
+                                className={cn(
+                                  'h-9 cursor-pointer gap-2 rounded-md border px-3 text-xs transition-colors md:h-7.5',
+                                  checked
+                                    ? 'border-primary-border bg-primary-soft font-semibold text-primary-strong'
+                                    : 'border-input bg-card font-medium text-body',
+                                )}
                                 key={cap}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '7px',
-                                  height: 'var(--control-height-sm)',
-                                  padding: '0 12px',
-                                  borderRadius: 'var(--radius-md)',
-                                  cursor: 'pointer',
-                                  fontSize: '12.5px',
-                                  fontWeight: checked ? 600 : 500,
-                                  border: `1px solid ${
-                                    checked ? 'var(--color-primary-border)' : 'var(--color-border-strong)'
-                                  }`,
-                                  background: checked ? 'var(--color-primary-light)' : 'var(--color-surface)',
-                                  color: checked ? 'var(--color-primary-hover)' : 'var(--color-text-body)',
-                                  userSelect: 'none',
-                                  transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-                                }}
                               >
-                                <input
-                                  type="checkbox"
+                                <Checkbox
                                   checked={checked}
-                                  onChange={() => handleToggleProviderCapability(cap)}
-                                  style={{ width: '14px', height: '14px', cursor: 'pointer' }}
+                                  onCheckedChange={() => handleToggleProviderCapability(cap)}
                                 />
                                 {meta.label}
-                              </label>
+                              </Label>
                             );
                           })}
                         </div>
@@ -4150,12 +4025,7 @@ export default function SettingsPage() {
                           <>
                             {renderCapabilitiesCheckboxes()}
                             <div
-                              style={{
-                                display: 'grid',
-                                gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
-                                gap: '14px',
-                                alignItems: 'start',
-                              }}
+                              className="grid grid-cols-1 items-start gap-3.5 md:grid-cols-[1fr_1fr]"
                             >
                               {renderApiBaseField()}
                               {renderApiKeyField()}
@@ -4164,9 +4034,10 @@ export default function SettingsPage() {
                         )}
 
                         {/* 主操作按钮行：内置平台主打「保存并测试」，自定义平台主打「保存/创建」+「测试连接」 */}
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                            <button
+                        <div className="flex flex-col gap-2.5">
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <Button
+                              variant={isCreatingProvider || isProviderEditorDirty() ? 'primary' : 'secondary'}
                               type="button"
                               onClick={() =>
                                 void handleSaveProvider({
@@ -4174,12 +4045,11 @@ export default function SettingsPage() {
                                 })
                               }
                               disabled={providerSaving || providerTesting || Boolean(customIdError)}
-                              className={`bm-btn ${isCreatingProvider || isProviderEditorDirty() ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
                             >
                               {providerSaving || (isBuiltinView && providerTesting) ? (
-                                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                                <Spinner className="size-3.5" aria-hidden="true" />
                               ) : (
-                                <Save size={14} />
+                                <Save />
                               )}
                               <span>
                                 {providerSaving
@@ -4192,116 +4062,79 @@ export default function SettingsPage() {
                                     : '保存并测试'
                                   : '保存配置'}
                               </span>
-                            </button>
+                            </Button>
 
                             {(!isBuiltinView || !providerDraft.clear_api_key) && (
-                              <button
+                              <Button
+                                variant="secondary"
                                 type="button"
                                 onClick={() => void handleTestProviderConnection()}
                                 disabled={providerTesting || providerSaving}
-                                className="bm-btn bm-btn-secondary"
                               >
                                 {providerTesting ? (
-                                  <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                                  <Spinner className="size-3.5" aria-hidden="true" />
                                 ) : (
-                                  <Zap size={14} />
+                                  <Zap />
                                 )}
                                 <span>{providerTesting ? '测试中...' : '仅测试连接'}</span>
-                              </button>
+                              </Button>
                             )}
 
                             {providerFeedback && (
-                              <div
-                                className={`bm-callout ${
-                                  providerFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
-                                }`}
-                                style={{
-                                  flex: 1,
-                                  minWidth: isMobile ? 0 : '220px',
-                                  padding: '7px 12px',
-                                  fontSize: '12px',
-                                  alignItems: 'center',
-                                }}
+                              <Alert
+                                variant={providerFeedback.type === 'success' ? 'success' : 'danger'}
+                                size="sm"
+                                className="min-w-0 flex-1 max-md:basis-full md:min-w-55"
                               >
-                                {providerFeedback.type === 'success' ? (
-                                  <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
-                                ) : (
-                                  <XCircle size={14} style={{ flexShrink: 0 }} />
-                                )}
-                                <span>{providerFeedback.text}</span>
-                              </div>
+                                {providerFeedback.type === 'success' ? <CheckCircle2 /> : <XCircle />}
+                                <AlertDescription>{providerFeedback.text}</AlertDescription>
+                              </Alert>
                             )}
                           </div>
 
                           {providerTestFeedback && (
-                            <div
-                              className={`bm-callout ${
-                                providerTestFeedback.success ? 'bm-callout-success' : 'bm-callout-danger'
-                              }`}
-                              style={{
-                                padding: '8px 12px',
-                                fontSize: '12px',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                gap: '10px',
-                              }}
+                            <Alert
+                              variant={providerTestFeedback.success ? 'success' : 'danger'}
+                              size="sm"
                             >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
-                                {providerTestFeedback.success ? (
-                                  <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
-                                ) : (
-                                  <XCircle size={14} style={{ flexShrink: 0 }} />
-                                )}
-                                <span style={{ wordBreak: 'break-word' }}>{providerTestFeedback.message}</span>
-                              </div>
+                              {providerTestFeedback.success ? <CheckCircle2 /> : <XCircle />}
+                              <AlertDescription>{providerTestFeedback.message}</AlertDescription>
                               {typeof providerTestFeedback.latencyMs === 'number' && (
-                                <span
-                                  className={`bm-badge ${
-                                    providerTestFeedback.success ? 'bm-badge-success' : 'bm-badge-danger'
-                                  }`}
-                                  style={{ fontFamily: 'var(--font-mono)', flexShrink: 0 }}
+                                <Badge
+                                  variant={providerTestFeedback.success ? 'success' : 'danger'}
+                                  className="col-start-3 row-start-1 ml-2.5 font-mono"
                                 >
                                   {providerTestFeedback.latencyMs} ms
-                                </span>
+                                </Badge>
                               )}
-                            </div>
+                            </Alert>
                           )}
                         </div>
 
                         {/* 高级接口设置：内置平台默认全部折叠（含接口地址、支持能力、接口协议、自定义请求头） */}
-                        <details
+                        <Collapsible
+                          className="rounded-md border bg-muted/50 px-3 py-0.5 md:py-2.5"
                           key={`adv-proto-${isCreatingProvider ? 'new' : selectedProvider?.id || 'none'}`}
-                          open={!isBuiltinView && (activeHeaderCount > 0 || providerDraft.llm_protocol !== 'openai')}
-                          style={{
-                            border: '1px solid var(--color-border)',
-                            borderRadius: 'var(--radius-md)',
-                            background: 'var(--color-surface-subtle)',
-                            padding: '10px 12px',
-                          }}
+                          defaultOpen={!isBuiltinView && (activeHeaderCount > 0 || providerDraft.llm_protocol !== 'openai')}
                         >
-                          <summary
-                            style={{
-                              fontSize: '12.5px',
-                              fontWeight: 600,
-                              color: 'var(--color-text-secondary)',
-                              cursor: 'pointer',
-                              userSelect: 'none',
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '6px',
-                              flexWrap: 'wrap',
-                            }}
-                          >
-                            <SlidersHorizontal size={13} color="var(--color-primary)" />
-                            <span>高级接口设置</span>
-                            {activeHeaderCount > 0 && (
-                              <span className="bm-badge bm-badge-primary" style={{ height: '19px', fontSize: '11px' }}>
-                                自定义请求头 {activeHeaderCount} 项
-                              </span>
-                            )}
-                          </summary>
+                          <CollapsibleTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              className="h-auto w-full flex-wrap justify-start min-h-5 gap-1.5 py-0 text-xs font-semibold whitespace-normal text-muted-foreground px-0 hover:not-disabled:bg-transparent"
+                            >
+                              <SlidersHorizontal className="text-primary" />
+                              <span>高级接口设置</span>
+                              {activeHeaderCount > 0 && (
+                                <Badge variant="primary" className="h-4.75 text-2xs">
+                                  自定义请求头 {activeHeaderCount} 项
+                                </Badge>
+                              )}
+                            </Button>
+                          </CollapsibleTrigger>
 
-                          <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                          <CollapsibleContent className="mt-1.5 mb-2 flex flex-col gap-3 md:mt-3 md:mb-0">
                             {isBuiltinView && (
                               <>
                                 {renderApiBaseField()}
@@ -4311,177 +4144,149 @@ export default function SettingsPage() {
 
                             {(providerDraft.capabilities.includes('llm') || providerDraft.capabilities.includes('image')) && (
                               <div
-                                style={{
-                                  display: 'grid',
-                                  gridTemplateColumns:
-                                    !isMobile &&
-                                    providerDraft.capabilities.includes('llm') &&
-                                    providerDraft.capabilities.includes('image')
-                                      ? '1fr 1fr'
-                                      : 'minmax(0, 1fr)',
-                                  gap: '12px',
-                                }}
+                                className={cn(
+                                  'grid grid-cols-1 gap-3',
+                                  providerDraft.capabilities.includes('llm') &&
+                                    providerDraft.capabilities.includes('image') &&
+                                    'md:grid-cols-2',
+                                )}
                               >
                                 {providerDraft.capabilities.includes('llm') && (
                                   <div>
-                                    <label className="bm-label" style={{ fontSize: '12px' }}>
+                                    <label htmlFor="provider-llm-protocol" className="mb-1.5 block font-medium text-body text-xs">
                                       对话接口协议
                                     </label>
-                                    <select
+                                    <Select
                                       value={providerDraft.llm_protocol}
-                                      onChange={(e) =>
+                                      onValueChange={(value) =>
                                         setProviderDraft((prev) => ({
                                           ...prev,
-                                          llm_protocol: normalizeLlmProtocol(e.target.value),
+                                          llm_protocol: normalizeLlmProtocol(value),
                                         }))
                                       }
-                                      className="bm-select bm-select-sm"
                                     >
-                                      {llmProtocols.map((proto) => (
-                                        <option key={proto.id} value={proto.id}>
-                                          {proto.name}
-                                        </option>
-                                      ))}
-                                    </select>
+                                      <SelectTrigger id="provider-llm-protocol" size="sm" className="bg-card">
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        {llmProtocols.map((proto) => (
+                                          <SelectItem key={proto.id} value={proto.id}>
+                                            {proto.name}
+                                          </SelectItem>
+                                        ))}
+                                      </SelectContent>
+                                    </Select>
                                   </div>
                                 )}
 
                                 {providerDraft.capabilities.includes('image') && (
                                   <div>
-                                    <label className="bm-label" style={{ fontSize: '12px' }}>
+                                    <label htmlFor="provider-image-protocol" className="mb-1.5 block font-medium text-body text-xs">
                                       配图接口协议
                                     </label>
-                                    <select
+                                    <Select
                                       value={providerDraft.image_protocol || 'openai_image'}
-                                      onChange={(e) =>
+                                      onValueChange={(value) =>
                                         setProviderDraft((prev) => ({
                                           ...prev,
-                                          image_protocol: e.target.value,
+                                          image_protocol: value,
                                         }))
                                       }
-                                      className="bm-select bm-select-sm"
                                     >
-                                      {imageProtocols.map((proto) => (
-                                        <option key={proto.id} value={proto.id}>
-                                          {proto.name}
-                                        </option>
-                                      ))}
-                                    </select>
+                                      <SelectTrigger id="provider-image-protocol" size="sm" className="bg-card">
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        {imageProtocols.map((proto) => (
+                                          <SelectItem key={proto.id} value={proto.id}>
+                                            {proto.name}
+                                          </SelectItem>
+                                        ))}
+                                      </SelectContent>
+                                    </Select>
                                   </div>
                                 )}
                               </div>
                             )}
 
-                            <div
-                              style={{
-                                paddingTop: '10px',
-                                borderTop: '1px solid var(--color-border)',
-                              }}
+                            <Collapsible
+                              open={customHeadersExpanded}
+                              onOpenChange={setCustomHeadersExpanded}
+                              className="border-t border-t-border pt-2.5"
                             >
                               <div
-                                style={{
-                                  display: 'flex',
-                                  justifyContent: 'space-between',
-                                  alignItems: 'center',
-                                  gap: '8px',
-                                }}
+                                className="flex justify-between items-center gap-2"
                               >
-                                <button
-                                  type="button"
-                                  onClick={() => setCustomHeadersExpanded((prev) => !prev)}
-                                  aria-expanded={customHeadersExpanded}
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    background: 'none',
-                                    border: 'none',
-                                    padding: 0,
-                                    cursor: 'pointer',
-                                    fontSize: '12px',
-                                    fontWeight: 600,
-                                    color: 'var(--color-text)',
-                                  }}
-                                >
-                                  {customHeadersExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                                  <span>自定义请求头</span>
-                                </button>
+                                <CollapsibleTrigger asChild>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    type="button"
+                                    className="-ml-1.5 font-semibold px-1.5 text-foreground"
+                                  >
+                                    {customHeadersExpanded ? <ChevronDown /> : <ChevronRight />}
+                                    <span>自定义请求头</span>
+                                  </Button>
+                                </CollapsibleTrigger>
 
-                                <button
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
                                   type="button"
                                   onClick={handleAddCustomHeaderRow}
-                                  className="bm-btn bm-btn-ghost bm-btn-sm"
-                                  style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', color: 'var(--color-primary)' }}
+                                  className="h-6 px-2 py-0 text-2xs text-primary hover:not-disabled:text-primary"
                                 >
-                                  <Plus size={12} />
+                                  <Plus />
                                   <span>添加请求头</span>
-                                </button>
+                                </Button>
                               </div>
 
-                              {customHeadersExpanded && (
-                                <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                              <CollapsibleContent className="mt-2 flex flex-col gap-2">
                                   {providerDraft.custom_headers.length === 0 ? (
-                                    <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                                    <div className="text-xs text-muted-foreground">
                                       暂未添加，仅代理或中转站要求附加额外鉴权头时才需填写。
                                     </div>
                                   ) : (
                                     providerDraft.custom_headers.map((entry) => (
                                       <div
                                         key={entry.id}
-                                        style={{
-                                          display: 'grid',
-                                          gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1.4fr auto',
-                                          gap: '8px',
-                                          alignItems: 'center',
-                                          ...(isMobile
-                                            ? {
-                                                padding: '8px',
-                                                borderRadius: 'var(--radius-sm)',
-                                                background: 'var(--color-surface)',
-                                                border: '1px solid var(--color-border)',
-                                              }
-                                            : {}),
-                                        }}
+                                        className="grid grid-cols-[minmax(0,1fr)] items-center gap-2 max-md:rounded-sm max-md:border max-md:bg-card max-md:p-2 md:grid-cols-[1fr_1.4fr_auto]"
                                       >
-                                        <input
+                                        <Input
+                                          size="sm"
                                           type="text"
                                           value={entry.key}
                                           onChange={(e) => handleUpdateCustomHeaderRow(entry.id, 'key', e.target.value)}
                                           placeholder="请求头名称，如 X-Title"
-                                          className="bm-input bm-input-sm"
-                                          style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}
+                                          className="font-mono"
                                         />
-                                        <input
+                                        <Input
+                                          size="sm"
                                           type="text"
                                           value={entry.value}
                                           onChange={(e) => handleUpdateCustomHeaderRow(entry.id, 'value', e.target.value)}
                                           placeholder="请求头内容"
-                                          className="bm-input bm-input-sm"
-                                          style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}
+                                          className="font-mono"
                                         />
-                                        <button
-                                          type="button"
-                                          onClick={() => handleRemoveCustomHeaderRow(entry.id)}
-                                          aria-label="移除该请求头"
-                                          title="移除该请求头"
-                                          className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                                          style={{
-                                            width: '28px',
-                                            height: '28px',
-                                            color: 'var(--color-danger)',
-                                            justifySelf: isMobile ? 'end' : undefined,
-                                          }}
-                                        >
-                                          <Trash2 size={13} />
-                                        </button>
+                                        <Tooltip content="移除该请求头" wrapperClassName="max-md:justify-self-end">
+                                          <Button
+                                            variant="ghost"
+                                            size="icon-sm"
+                                            type="button"
+                                            onClick={() => handleRemoveCustomHeaderRow(entry.id)}
+                                            aria-label="移除该请求头"
+                                            className="size-7 text-destructive hover:not-disabled:text-destructive"
+                                          >
+                                            <Trash2 />
+                                          </Button>
+                                        </Tooltip>
                                       </div>
                                     ))
                                   )}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        </details>
+                              </CollapsibleContent>
+                            </Collapsible>
+                          </CollapsibleContent>
+                        </Collapsible>
                       </>
                     );
                   })()}
@@ -4497,182 +4302,141 @@ export default function SettingsPage() {
 
                     return (
                     <div
-                      style={{
-                        borderTop: '1px solid var(--color-border)',
-                        paddingTop: '16px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '12px',
-                      }}
+                      className="flex flex-col gap-3 border-t border-t-border pt-4"
                     >
-                      <div className="bm-toolbar">
-                        <div style={{ flex: '1 1 240px', minWidth: 0 }}>
-                          <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+                        <div className="min-w-0 flex-[1_1_240px]">
+                          <div className="text-base font-semibold text-foreground">
                             可用模型
                           </div>
                           {/* 展开后分类按钮上已有各类数量，这里只在折叠时显示摘要 */}
                           {!isModelsPanelOpen && (
-                            <div className="bm-section-meta" style={{ marginTop: '2px' }}>
+                            <div className="text-xs text-muted-foreground mt-0.5">
                               对话 {llmCount} · 检索 {embCount} · 配图 {imgCount}
                             </div>
                           )}
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          <button
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            variant="soft"
+                            size="sm"
                             type="button"
                             onClick={() => {
                               setShowProviderModelsPanel(true);
                               void handleFetchProviderModels();
                             }}
                             disabled={fetchingProviderModels}
-                            className="bm-btn bm-btn-soft bm-btn-sm"
                           >
                             <RefreshCw
-                              size={13}
-                              style={fetchingProviderModels ? { animation: 'spin 1s linear infinite' } : undefined}
+                              className={cn(fetchingProviderModels && 'animate-spin')}
                             />
                             <span>{fetchingProviderModels ? '拉取并分类中...' : '拉取并分类模型'}</span>
-                          </button>
+                          </Button>
                           {!isCreatingProvider && totalProviderModels > 0 && (
-                            <button
+                            <Button
+                              variant="secondary"
+                              size="sm"
                               type="button"
                               onClick={() => setShowProviderModelsPanel((prev) => !prev)}
                               aria-expanded={isModelsPanelOpen}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
                             >
-                              {isModelsPanelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                              {isModelsPanelOpen ? <ChevronUp /> : <ChevronDown />}
                               <span>{isModelsPanelOpen ? '收起' : '展开拉取或增删模型'}</span>
-                            </button>
+                            </Button>
                           )}
                         </div>
                       </div>
 
                       {providerFetchFeedback && (
-                        <div
-                          className={`bm-callout ${
-                            providerFetchFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'
-                          }`}
-                          style={{ padding: '8px 12px', fontSize: '12px' }}
+                        <Alert
+                          variant={providerFetchFeedback.type === 'success' ? 'success' : 'danger'}
+                          size="sm"
                         >
-                          <span>{providerFetchFeedback.text}</span>
-                        </div>
+                          <AlertDescription>{providerFetchFeedback.text}</AlertDescription>
+                        </Alert>
                       )}
 
                       {isModelsPanelOpen && (
                         <>
-                      {/* 分类子标签页：统一 .bm-segmented + 筛选框 */}
-                      <div className="bm-toolbar">
-                        <div
-                          className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
-                          role="tablist"
-                          aria-label="模型能力分类"
-                          style={isMobile ? { maxWidth: '100%' } : undefined}
-                        >
-                          {(['llm', 'embedding', 'image'] as ModelCapability[]).map((cap) => {
-                            const active = providerModelTab === cap;
-                            const meta = CAPABILITY_META[cap];
-                            const count = (currentProviderModels[cap] || []).length;
-                            return (
-                              <button
-                                key={cap}
-                                type="button"
-                                role="tab"
-                                aria-selected={active}
-                                onClick={() => {
-                                  setProviderModelTab(cap);
-                                  setProviderModelFilter('');
-                                }}
-                                className={`bm-segmented-item${active ? ' is-active' : ''}`}
-                              >
-                                <span>{meta.shortLabel}</span>
-                                <span className="bm-tab-count">{count}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-
-                        <div
-                          className="bm-search-box"
-                          style={{
-                            minWidth: isMobile ? 0 : '180px',
-                            flex: isMobile ? '1 1 100%' : '0 1 240px',
-                            position: 'relative',
+                      {/* 分类子标签页 + 筛选框 */}
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+                        <Tabs
+                          value={providerModelTab}
+                          onValueChange={(next) => {
+                            setProviderModelTab(next as ModelCapability);
+                            setProviderModelFilter('');
                           }}
+                          className="max-w-full"
                         >
-                          <span className="bm-search-icon">
-                            <Search size={13} />
-                          </span>
-                          <input
+                          <TabsList aria-label="模型能力分类">
+                            {(['llm', 'embedding', 'image'] as ModelCapability[]).map((cap) => (
+                              <TabsTrigger key={cap} value={cap}>
+                                <span>{CAPABILITY_META[cap].shortLabel}</span>
+                                <TabsCount>{(currentProviderModels[cap] || []).length}</TabsCount>
+                              </TabsTrigger>
+                            ))}
+                          </TabsList>
+                        </Tabs>
+
+                        <InputGroup size="sm" className="min-w-0 flex-[1_1_100%] md:w-auto md:min-w-45 md:flex-[0_1_240px]">
+                          <InputGroupAddon>
+                            <Search />
+                          </InputGroupAddon>
+                          <InputGroupInput
                             type="text"
                             value={providerModelFilter}
                             onChange={(e) => setProviderModelFilter(e.target.value)}
                             placeholder={`筛选${CAPABILITY_META[providerModelTab].shortLabel}模型...`}
-                            className="bm-input bm-input-sm"
-                            style={{ paddingRight: providerModelFilter ? '28px' : undefined }}
                           />
                           {providerModelFilter && (
-                            <button
-                              type="button"
-                              onClick={() => setProviderModelFilter('')}
-                              aria-label="清空筛选"
-                              title="清空筛选"
-                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                              style={{
-                                position: 'absolute',
-                                right: '3px',
-                                top: '50%',
-                                transform: 'translateY(-50%)',
-                                width: '22px',
-                                height: '22px',
-                              }}
-                            >
-                              <X size={12} />
-                            </button>
+                            <InputGroupAddon align="inline-end">
+                              <Tooltip content="清空筛选">
+                                <InputGroupButton
+                                  size="icon-xs"
+                                  onClick={() => setProviderModelFilter('')}
+                                  aria-label="清空筛选"
+                                >
+                                  <X />
+                                </InputGroupButton>
+                              </Tooltip>
+                            </InputGroupAddon>
                           )}
-                        </div>
+                        </InputGroup>
                       </div>
 
                       {/* 手动添加自定义模型 ID 到当前分类 */}
-                      <div style={{ display: 'flex', gap: '8px', flexWrap: isMobile ? 'wrap' : undefined }}>
-                        <input
+                      <div className="flex gap-2 max-md:flex-wrap">
+                        <Input
+                          size="sm"
                           type="text"
                           value={newCustomModelInput}
                           onChange={(e) => setNewCustomModelInput(e.target.value)}
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing) return;
                             if (e.key === 'Enter') {
                               e.preventDefault();
                               void handleAddManualModelToProvider();
                             }
                           }}
                           placeholder={`手动添加自定义模型 ID 到「${CAPABILITY_META[providerModelTab].shortLabel}」分类`}
-                          className="bm-input bm-input-sm"
-                          style={{ flex: 1, minWidth: isMobile ? '160px' : 0 }}
+                          className="min-w-40 flex-1 md:min-w-0"
                         />
-                        <button
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           type="button"
                           onClick={() => void handleAddManualModelToProvider()}
                           disabled={mutatingModelList || !newCustomModelInput.trim()}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
-                          <Plus size={13} />
+                          <Plus />
                           <span>添加模型</span>
-                        </button>
+                        </Button>
                       </div>
 
                       {/* 模型列表 */}
                       {filteredProviderCategoryModels.length > 0 ? (
                         <div
-                          style={{
-                            maxHeight: '250px',
-                            overflowY: 'auto',
-                            border: '1px solid var(--color-border)',
-                            borderRadius: 'var(--radius-md)',
-                            background: 'var(--color-surface-subtle)',
-                            padding: '6px',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: '4px',
-                          }}
+                          className="flex max-h-62.5 flex-col gap-1 overflow-y-auto rounded-md border bg-muted/50 p-1.5"
                         >
                           {filteredProviderCategoryModels.map((modelId) => {
                             const currentBinding = hubBindings[providerModelTab];
@@ -4685,85 +4449,62 @@ export default function SettingsPage() {
 
                             return (
                               <div
+                                className={cn(
+                                  'flex justify-between items-center gap-2 rounded-sm border bg-card px-2.5 py-1.5',
+                                  isCurrentDefault ? 'border-primary-border' : 'border-border',
+                                )}
                                 key={modelId}
-                                style={{
-                                  display: 'flex',
-                                  justifyContent: 'space-between',
-                                  alignItems: 'center',
-                                  gap: '8px',
-                                  padding: '6px 10px',
-                                  borderRadius: 'var(--radius-sm)',
-                                  background: 'var(--color-surface)',
-                                  border: `1px solid ${
-                                    isCurrentDefault ? 'var(--color-primary-border)' : 'var(--color-border)'
-                                  }`,
-                                }}
                               >
                                 <code
-                                  style={{
-                                    fontSize: '12px',
-                                    color: 'var(--color-text)',
-                                    fontFamily: 'var(--font-mono)',
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap',
-                                    flex: 1,
-                                    minWidth: 0,
-                                  }}
+                                  className="min-w-0 flex-1 truncate font-mono text-xs text-foreground"
                                   title={modelId}
                                 >
                                   {modelId}
                                 </code>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                                <div className="flex shrink-0 items-center gap-1.5">
                                   {!isCreatingProvider && (
                                     isCurrentDefault ? (
-                                      <span className="bm-badge bm-badge-primary">
-                                        <Check size={11} /> 当前默认
-                                      </span>
+                                      <Badge variant="primary">
+                                        <Check /> 当前默认
+                                      </Badge>
                                     ) : (
-                                      <button
+                                      <Button
+                                        variant="secondary"
+                                        size="sm"
                                         type="button"
                                         onClick={() => void handleQuickBindModel(providerModelTab, modelId)}
                                         disabled={Boolean(quickBindingKey)}
-                                        className="bm-btn bm-btn-secondary bm-btn-sm"
-                                        style={{ height: '26px', padding: '0 8px' }}
+                                        className="h-6.5 px-2 py-0"
                                       >
-                                        <Star size={11} />
+                                        <Star />
                                         <span>{isBindingThis ? '设置中...' : '设为默认'}</span>
-                                      </button>
+                                      </Button>
                                     )
                                   )}
-                                  <button
-                                    type="button"
-                                    title="从列表移除"
-                                    aria-label={`从列表移除 ${modelId}`}
-                                    onClick={() => void handleRemoveModelFromProvider(providerModelTab, modelId)}
-                                    disabled={mutatingModelList}
-                                    className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                                    style={{ width: '26px', height: '26px' }}
-                                  >
-                                    <X size={13} />
-                                  </button>
+                                  <Tooltip content="从列表移除">
+                                    <Button
+                                      variant="ghost"
+                                      size="icon-sm"
+                                      type="button"
+                                      aria-label={`从列表移除 ${modelId}`}
+                                      onClick={() => void handleRemoveModelFromProvider(providerModelTab, modelId)}
+                                      disabled={mutatingModelList}
+                                      className="size-6.5"
+                                    >
+                                      <X />
+                                    </Button>
+                                  </Tooltip>
                                 </div>
                               </div>
                             );
                           })}
                         </div>
                       ) : (
-                        <div
-                          className="bm-empty"
-                          style={{
-                            padding: '22px 12px',
-                            background: 'var(--color-surface-subtle)',
-                            border: '1px dashed var(--color-border-strong)',
-                            borderRadius: 'var(--radius-md)',
-                            fontSize: '12px',
-                          }}
-                        >
+                        <Empty className="rounded-md border border-dashed border-input bg-muted/50 px-3 py-6 text-xs text-muted-foreground">
                           {providerCategoryModels.length === 0
                             ? `暂无${CAPABILITY_META[providerModelTab].shortLabel}模型，可拉取或手动添加`
                             : `未找到包含「${providerModelFilter}」的${CAPABILITY_META[providerModelTab].shortLabel}模型`}
-                        </div>
+                        </Empty>
                       )}
                         </>
                       )}
@@ -4772,7 +4513,7 @@ export default function SettingsPage() {
                   })()}
                 </div>
               )}
-            </div>
+            </Card>
           </div>
         </section>
       </div>
@@ -4842,234 +4583,190 @@ export default function SettingsPage() {
           ];
 
           return (
-            <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <Card asChild className="gap-4 px-4 md:px-5">
+            <section>
               {usageError && (
-                <div
-                  className="bm-callout bm-callout-danger"
-                  style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
-                >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
-                    <AlertCircle size={15} /> {usageError}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void refreshTokenUsage()}
-                    disabled={usageLoading}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                  >
-                    重试
-                  </button>
-                </div>
-              )}
-
-              {/* 顶部标题与操作栏 */}
-              <div className="bm-head">
-                <div className="bm-head-row">
-                  <div className="bm-head-title">
-                    <h3 className="bm-section-title" style={{ margin: 0 }}>
-                      <BarChart3 size={15} color="var(--color-primary)" />
-                      <span>模型调用与用量统计</span>
-                    </h3>
-                  </div>
-
-                  <div className="bm-head-actions">
-                    <button
+                <Alert variant="danger">
+                  <AlertCircle />
+                  <AlertDescription>{usageError}</AlertDescription>
+                  <AlertAction>
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       type="button"
                       onClick={() => void refreshTokenUsage()}
                       disabled={usageLoading}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
+                    >
+                      重试
+                    </Button>
+                  </AlertAction>
+                </Alert>
+              )}
+
+              {/* 顶部标题与操作栏 */}
+              <SectionHeader
+                icon={<BarChart3 />}
+                title="模型调用与用量统计"
+                actions={
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      type="button"
+                      onClick={() => void refreshTokenUsage()}
+                      disabled={usageLoading}
                     >
                       {usageLoading ? (
-                        <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                        <Spinner className="size-3.5" aria-hidden="true" />
                       ) : (
-                        <RefreshCw size={13} />
+                        <RefreshCw />
                       )}
                       <span>刷新统计</span>
-                    </button>
+                    </Button>
                     {canManageLlm && (confirmResetUsage ? (
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                        <button
+                      <div className="inline-flex items-center gap-1.5">
+                        <Button
+                          variant="danger"
+                          size="sm"
                           type="button"
                           onClick={() => void handleResetTokenUsage()}
                           disabled={usageResetting}
-                          className="bm-btn bm-btn-danger bm-btn-sm"
                         >
                           {usageResetting ? (
-                            <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                            <Spinner className="size-3.5" aria-hidden="true" />
                           ) : (
-                            <Trash2 size={13} />
+                            <Trash2 />
                           )}
                           <span>确认清空</span>
-                        </button>
-                        <button
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
                           type="button"
                           onClick={() => setConfirmResetUsage(false)}
                           disabled={usageResetting}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
                         >
                           取消
-                        </button>
+                        </Button>
                       </div>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmResetUsage(true)}
-                        disabled={usageResetting || totalCalls === 0}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
-                        title={totalCalls === 0 ? '当前无统计数据可清空' : undefined}
-                      >
-                        <Trash2 size={13} />
-                        <span>清空统计</span>
-                      </button>
+                      <Tooltip content="当前无统计数据可清空" disabled={totalCalls !== 0}>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          type="button"
+                          onClick={() => setConfirmResetUsage(true)}
+                          disabled={usageResetting || totalCalls === 0}
+                        >
+                          <Trash2 />
+                          <span>清空统计</span>
+                        </Button>
+                      </Tooltip>
                     ))}
-                  </div>
-                </div>
-
-                {tokenUsage && (
-                  <div className="bm-head-meta">
-                    <span
-                      style={{
-                        fontSize: '11.5px',
-                        padding: '2px 8px',
-                        borderRadius: '999px',
-                        background: 'var(--color-surface-subtle)',
-                        border: '1px solid var(--color-border)',
-                        color: 'var(--color-text-secondary)',
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
-                    >
-                      累计调用 {totalCalls.toLocaleString()} 次
-                    </span>
-                    {tokenUsage.since_at && (
+                  </>
+                }
+                meta={
+                  tokenUsage ? (
+                    <>
                       <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '4px',
-                          fontSize: '12px',
-                          color: 'var(--color-text-muted)',
-                          fontVariantNumeric: 'tabular-nums',
-                        }}
+                        className="rounded-full border bg-muted/50 px-2 py-0.5 text-2xs text-muted-foreground tabular-nums"
                       >
-                        <Clock size={12} />
-                        统计起始：{formatUsageTime(tokenUsage.since_at)}
+                        累计调用 {totalCalls.toLocaleString()} 次
                       </span>
-                    )}
-                  </div>
-                )}
-              </div>
+                      {tokenUsage.since_at && (
+                        <span
+                          className="inline-flex items-center gap-1 text-xs text-muted-foreground tabular-nums"
+                        >
+                          <Clock className="size-3" />
+                          统计起始：{formatUsageTime(tokenUsage.since_at)}
+                        </span>
+                      )}
+                    </>
+                  ) : undefined
+                }
+              />
 
               {/* 尚未拿到统计数据时区分加载中与加载失败，不把它们显示成全 0 */}
               {!tokenUsage ? (
                 usageLoading ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--color-text-secondary)' }}>
-                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> 正在加载用量统计...
+                  <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <Spinner className="size-3.5" aria-hidden="true" /> 正在加载用量统计...
                   </div>
                 ) : null
               ) : (
               <>
               {/* 第一层：三大能力分类卡片（大语言 / 向量 / AI 生图） */}
               <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
-                  gap: '12px',
-                }}
+                className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))] gap-3"
               >
                 {/* 卡片 1：大语言模型 (LLM) */}
                 <div
-                  style={{
-                    padding: '14px 16px',
-                    borderRadius: 'var(--radius-md)',
-                    background: 'var(--color-surface-subtle)',
-                    border: `1px solid ${CAPABILITY_META.llm.border}`,
-                    borderTop: `3px solid ${CAPABILITY_META.llm.activeBg}`,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '10px',
-                  }}
+                  className={cn(
+                    'flex flex-col gap-2.5 rounded-md border border-t-3 bg-muted/50 px-4 py-3.5',
+                    CAPABILITY_CLASS.llm.border,
+                    CAPABILITY_CLASS.llm.borderTop,
+                  )}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                  <div className="flex items-center justify-between gap-2">
                     <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        color: CAPABILITY_META.llm.color,
-                      }}
+                      className={cn('inline-flex items-center gap-1.5 text-sm font-semibold', CAPABILITY_CLASS.llm.text)}
                     >
-                      <Bot size={15} />
+                      <Bot className="size-4" />
                       <span>{CAPABILITY_META.llm.label}</span>
                     </span>
                   </div>
 
                   <div>
                     <div
-                      style={{
-                        fontSize: '20px',
-                        fontWeight: 700,
-                        color: 'var(--color-text)',
-                        fontVariantNumeric: 'tabular-nums',
-                        lineHeight: 1.25,
-                      }}
+                      className="text-2xl leading-tight font-bold text-foreground tabular-nums"
                     >
                       {llmStats.total_tokens.toLocaleString()}{' '}
-                      <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
+                      <span className="text-xs font-medium text-muted-foreground">
                         Tokens
                       </span>
                     </div>
                     {llmWanHint && (
-                      <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                      <div className="mt-0.5 text-2xs text-muted-foreground">
                         {llmWanHint}
                       </div>
                     )}
                   </div>
 
                   <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
-                      gap: '6px 12px',
-                      paddingTop: '8px',
-                      borderTop: '1px solid var(--color-border)',
-                      fontSize: '12px',
-                      fontVariantNumeric: 'tabular-nums',
-                    }}
+                    className="grid grid-cols-1 gap-x-3 gap-y-1.5 border-t border-t-border pt-2 text-xs tabular-nums md:grid-cols-[1fr_1fr]"
                   >
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>调用次数</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">调用次数</div>
+                      <div className="font-semibold text-foreground">
                         {llmStats.requests.toLocaleString()} 次
                         {llmStats.stream_requests > 0 && (
-                          <span style={{ fontWeight: 400, color: 'var(--color-text-muted)', fontSize: '11px' }}>
+                          <span className="text-2xs font-normal text-muted-foreground">
                             {' '}（流式 {llmStats.stream_requests.toLocaleString()} 次）
                           </span>
                         )}
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>平均耗时</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">平均耗时</div>
+                      <div className="font-semibold text-foreground">
                         {formatAvgLatency(llmStats.avg_latency_ms, '次')}
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>输入 (Prompt)</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">输入 (Prompt)</div>
+                      <div className="font-semibold text-foreground">
                         {llmStats.prompt_tokens.toLocaleString()} Tokens
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>输出 (Completion)</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">输出 (Completion)</div>
+                      <div className="font-semibold text-foreground">
                         {llmStats.completion_tokens.toLocaleString()} Tokens
                       </div>
                     </div>
                   </div>
                   {llmStats.estimated_requests > 0 && (
-                    <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                    <div className="text-2xs text-muted-foreground">
                       注：其中 {llmStats.estimated_requests} 次接口未返回原生 usage，已按文本长度估算
                     </div>
                   )}
@@ -5077,93 +4774,67 @@ export default function SettingsPage() {
 
                 {/* 卡片 2：向量模型 (Embedding) */}
                 <div
-                  style={{
-                    padding: '14px 16px',
-                    borderRadius: 'var(--radius-md)',
-                    background: 'var(--color-surface-subtle)',
-                    border: `1px solid ${CAPABILITY_META.embedding.border}`,
-                    borderTop: `3px solid ${CAPABILITY_META.embedding.activeBg}`,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '10px',
-                  }}
+                  className={cn(
+                    'flex flex-col gap-2.5 rounded-md border border-t-3 bg-muted/50 px-4 py-3.5',
+                    CAPABILITY_CLASS.embedding.border,
+                    CAPABILITY_CLASS.embedding.borderTop,
+                  )}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                  <div className="flex items-center justify-between gap-2">
                     <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        color: CAPABILITY_META.embedding.color,
-                      }}
+                      className={cn('inline-flex items-center gap-1.5 text-sm font-semibold', CAPABILITY_CLASS.embedding.text)}
                     >
-                      <Database size={15} />
+                      <Database className="size-4" />
                       <span>{CAPABILITY_META.embedding.label}</span>
                     </span>
                   </div>
 
                   <div>
                     <div
-                      style={{
-                        fontSize: '20px',
-                        fontWeight: 700,
-                        color: 'var(--color-text)',
-                        fontVariantNumeric: 'tabular-nums',
-                        lineHeight: 1.25,
-                      }}
+                      className="text-2xl leading-tight font-bold text-foreground tabular-nums"
                     >
                       {embStats.total_tokens.toLocaleString()}{' '}
-                      <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
+                      <span className="text-xs font-medium text-muted-foreground">
                         Tokens
                       </span>
                     </div>
                     {embWanHint && (
-                      <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                      <div className="mt-0.5 text-2xs text-muted-foreground">
                         {embWanHint}
                       </div>
                     )}
                   </div>
 
                   <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
-                      gap: '6px 12px',
-                      paddingTop: '8px',
-                      borderTop: '1px solid var(--color-border)',
-                      fontSize: '12px',
-                      fontVariantNumeric: 'tabular-nums',
-                    }}
+                    className="grid grid-cols-1 gap-x-3 gap-y-1.5 border-t border-t-border pt-2 text-xs tabular-nums md:grid-cols-[1fr_1fr]"
                   >
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>请求批次</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">请求批次</div>
+                      <div className="font-semibold text-foreground">
                         {embStats.requests.toLocaleString()} 次
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>向量化文本</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">向量化文本</div>
+                      <div className="font-semibold text-foreground">
                         {embStats.input_texts.toLocaleString()} 段
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>向量维度</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">向量维度</div>
+                      <div className="font-semibold text-foreground">
                         {embDims.length > 0 ? embDims.map((d) => `${d} 维`).join(' / ') : '—'}
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>平均耗时</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">平均耗时</div>
+                      <div className="font-semibold text-foreground">
                         {formatAvgLatency(embStats.avg_latency_ms, '次')}
                       </div>
                     </div>
                   </div>
                   {embStats.estimated_requests > 0 && (
-                    <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                    <div className="text-2xs text-muted-foreground">
                       注：其中 {embStats.estimated_requests} 批接口未返回原生 usage，已按文本长度估算
                     </div>
                   )}
@@ -5171,86 +4842,56 @@ export default function SettingsPage() {
 
                 {/* 卡片 3：AI 生图模型 (文生图) */}
                 <div
-                  style={{
-                    padding: '14px 16px',
-                    borderRadius: 'var(--radius-md)',
-                    background: 'var(--color-surface-subtle)',
-                    border: `1px solid ${CAPABILITY_META.image.border}`,
-                    borderTop: `3px solid ${CAPABILITY_META.image.activeBg}`,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '10px',
-                  }}
+                  className={cn(
+                    'flex flex-col gap-2.5 rounded-md border border-t-3 bg-muted/50 px-4 py-3.5',
+                    CAPABILITY_CLASS.image.border,
+                    CAPABILITY_CLASS.image.borderTop,
+                  )}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                  <div className="flex items-center justify-between gap-2">
                     <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        color: CAPABILITY_META.image.color,
-                      }}
+                      className={cn('inline-flex items-center gap-1.5 text-sm font-semibold', CAPABILITY_CLASS.image.text)}
                     >
-                      <ImageIcon size={15} />
+                      <ImageIcon className="size-4" />
                       <span>{CAPABILITY_META.image.label}</span>
                     </span>
                   </div>
 
                   <div>
                     <div
-                      style={{
-                        fontSize: '20px',
-                        fontWeight: 700,
-                        color: 'var(--color-text)',
-                        fontVariantNumeric: 'tabular-nums',
-                        lineHeight: 1.25,
-                      }}
+                      className="text-2xl leading-tight font-bold text-foreground tabular-nums"
                     >
                       {imgStats.images_generated.toLocaleString()}{' '}
-                      <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>
+                      <span className="text-xs font-medium text-muted-foreground">
                         张
                       </span>
                     </div>
                     {imgStats.total_tokens > 0 && (
-                      <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                      <div className="mt-0.5 text-2xs text-muted-foreground">
                         附带图像 Token：{imgStats.total_tokens.toLocaleString()} Tokens
                       </div>
                     )}
                   </div>
 
                   <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
-                      gap: '6px 12px',
-                      paddingTop: '8px',
-                      borderTop: '1px solid var(--color-border)',
-                      fontSize: '12px',
-                      fontVariantNumeric: 'tabular-nums',
-                    }}
+                    className="grid grid-cols-1 gap-x-3 gap-y-1.5 border-t border-t-border pt-2 text-xs tabular-nums md:grid-cols-[1fr_1fr]"
                   >
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>配图调用</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">配图调用</div>
+                      <div className="font-semibold text-foreground">
                         {imgStats.requests.toLocaleString()} 次
                       </div>
                     </div>
                     <div>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>平均耗时</div>
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <div className="text-2xs text-muted-foreground">平均耗时</div>
+                      <div className="font-semibold text-foreground">
                         {formatAvgLatency(imgStats.avg_latency_ms, '张')}
                       </div>
                     </div>
-                    <div style={{ gridColumn: '1 / -1' }}>
-                      <div style={{ color: 'var(--color-text-muted)', fontSize: '11px' }}>生成尺寸分布</div>
+                    <div className="col-span-full">
+                      <div className="text-2xs text-muted-foreground">生成尺寸分布</div>
                       <div
-                        style={{
-                          fontWeight: 500,
-                          color: imgSizesText ? 'var(--color-text)' : 'var(--color-text-muted)',
-                          wordBreak: 'break-word',
-                        }}
+                        className={cn('font-medium break-words', imgSizesText ? 'text-foreground' : 'text-muted-foreground')}
                       >
                         {imgSizesText || '暂无配图记录'}
                       </div>
@@ -5260,143 +4901,88 @@ export default function SettingsPage() {
               </div>
 
               {/* 第二层：按具体模型与平台明细 */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div className="flex flex-col gap-2.5">
                 <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    flexWrap: 'wrap',
-                  }}
+                  className="flex flex-wrap items-center justify-between gap-2.5"
                 >
-                  <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                  <div className="text-sm font-semibold text-foreground">
                     按模型与平台明细
                   </div>
-                  <div
-                    className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
-                    role="tablist"
+                  <ToggleGroup
+                    type="single"
+                    variant="segmented"
+                    rovingFocus={false}
                     aria-label="按模型类型筛选"
-                    style={isMobile ? { maxWidth: '100%' } : undefined}
+                    value={usageCapabilityFilter}
+                    onValueChange={(next) => {
+                      // 再次点击已选中项时 Radix 给出空值，筛选始终保持一个取值
+                      if (next) setUsageCapabilityFilter(next as 'all' | ModelCapability);
+                    }}
                   >
-                    {usageCapTabs.map((tab) => {
-                      const active = usageCapabilityFilter === tab.id;
-                      return (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          onClick={() => setUsageCapabilityFilter(tab.id)}
-                          className={`bm-segmented-item${active ? ' is-active' : ''}`}
-                        >
-                          <span>{tab.label}</span>
-                          <span className="bm-tab-count">{tab.count}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                    {usageCapTabs.map((tab) => (
+                      <ToggleGroupItem key={tab.id} value={tab.id}>
+                        <span>{tab.label}</span>
+                        <TabsCount>{tab.count}</TabsCount>
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
                 </div>
 
                 {filteredModels.length > 0 ? (
-                  <div
-                    style={{
-                      overflowX: 'auto',
-                      maxWidth: '100%',
-                      WebkitOverflowScrolling: 'touch',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: 'var(--radius-md)',
-                    }}
-                  >
-                    <table
-                      style={{
-                        width: '100%',
-                        borderCollapse: 'collapse',
-                        fontSize: '12px',
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
-                    >
-                      <thead>
-                        <tr
-                          style={{
-                            background: 'var(--color-surface-subtle)',
-                            borderBottom: '1px solid var(--color-border)',
-                            color: 'var(--color-text-secondary)',
-                            textAlign: 'left',
-                          }}
-                        >
-                          <th style={{ padding: '9px 12px', fontWeight: 600, whiteSpace: 'nowrap' }}>模型名称 / 平台</th>
-                          <th style={{ padding: '9px 10px', fontWeight: 600, whiteSpace: 'nowrap' }}>类型</th>
-                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>调用次数</th>
-                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>输入 / 处理量</th>
-                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>输出 / 产出量</th>
-                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>累计总量</th>
-                          <th style={{ padding: '9px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>平均耗时</th>
-                          <th style={{ padding: '9px 12px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>最近调用</th>
-                        </tr>
-                      </thead>
-                      <tbody>
+                  <Table className="text-xs tabular-nums">
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="px-3 py-2.5 md:px-3 md:py-2.5">模型名称 / 平台</TableHead>
+                        <TableHead className={USAGE_TH}>类型</TableHead>
+                        <TableHead className={cn(USAGE_TH, 'text-right')}>调用次数</TableHead>
+                        <TableHead className={cn(USAGE_TH, 'text-right')}>输入 / 处理量</TableHead>
+                        <TableHead className={cn(USAGE_TH, 'text-right')}>输出 / 产出量</TableHead>
+                        <TableHead className={cn(USAGE_TH, 'text-right')}>累计总量</TableHead>
+                        <TableHead className={cn(USAGE_TH, 'text-right')}>平均耗时</TableHead>
+                        <TableHead className="px-3 py-2.5 text-right md:px-3 md:py-2.5">最近调用</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
                         {filteredModels.map((item) => {
                           const meta = CAPABILITY_META[item.capability] || CAPABILITY_META.llm;
+                          const capClass = CAPABILITY_CLASS[item.capability] || CAPABILITY_CLASS.llm;
                           const sizeSummary = item.capability === 'image' ? formatImageSizeSummary(item.sizes) : '';
                           const wanHint =
                             item.capability !== 'image' ? formatTokenWanHint(item.total_tokens) : null;
                           return (
-                            <tr
-                              key={item.key}
-                              style={{
-                                borderBottom: '1px solid var(--color-border)',
-                                background: 'var(--color-surface)',
-                              }}
-                            >
-                              <td style={{ padding: '10px 12px', minWidth: '220px' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <TableRow key={item.key}>
+                              <TableCell className="min-w-55 px-3 py-2.5 md:px-3 md:py-2.5">
+                                <div className="flex items-center gap-2">
                                   <ProviderIcon providerId={item.provider_id} size={20} />
-                                  <div style={{ minWidth: 0 }}>
-                                    <div
-                                      style={{
-                                        fontFamily: 'var(--font-mono, monospace)',
-                                        fontWeight: 600,
-                                        color: 'var(--color-text)',
-                                        wordBreak: 'break-all',
-                                      }}
-                                    >
+                                  <div className="min-w-0">
+                                    <div className="font-mono font-semibold break-all text-foreground">
                                       {item.model}
                                     </div>
-                                    <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                    <div className="text-2xs text-muted-foreground">
                                       {item.provider_name || item.provider_id}
                                       {item.protocol ? ` · ${item.protocol}` : ''}
                                     </div>
                                   </div>
                                 </div>
-                              </td>
-                              <td style={{ padding: '10px 10px', whiteSpace: 'nowrap' }}>
+                              </TableCell>
+                              <TableCell className={cn(USAGE_TD, 'whitespace-nowrap')}>
                                 <span
-                                  style={{
-                                    display: 'inline-block',
-                                    padding: '2px 8px',
-                                    borderRadius: '999px',
-                                    fontSize: '11px',
-                                    fontWeight: 600,
-                                    background: meta.bg,
-                                    color: meta.color,
-                                    border: `1px solid ${meta.border}`,
-                                  }}
+                                  className={cn('inline-block rounded-full border px-2 py-0.5 text-2xs font-semibold', capClass.pill)}
                                 >
                                   {meta.label}
                                 </span>
-                              </td>
-                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                                <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                              </TableCell>
+                              <TableCell className={cn(USAGE_TD, 'text-right whitespace-nowrap')}>
+                                <div className="font-semibold text-foreground">
                                   {item.requests.toLocaleString()} 次
                                 </div>
                                 {item.capability === 'llm' && item.stream_requests > 0 && (
-                                  <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                  <div className="text-2xs text-muted-foreground">
                                     流式 {item.stream_requests.toLocaleString()} 次
                                   </div>
                                 )}
-                              </td>
-                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              </TableCell>
+                              <TableCell className={cn(USAGE_TD, 'text-right whitespace-nowrap')}>
                                 {item.capability === 'llm' && (
                                   <span>{item.prompt_tokens.toLocaleString()} Tokens</span>
                                 )}
@@ -5404,202 +4990,139 @@ export default function SettingsPage() {
                                   <div>
                                     <div>{item.input_texts.toLocaleString()} 段</div>
                                     {item.dimension > 0 && (
-                                      <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                      <div className="text-2xs text-muted-foreground">
                                         {item.dimension} 维
                                       </div>
                                     )}
                                   </div>
                                 )}
                                 {item.capability === 'image' && (
-                                  <span style={{ color: 'var(--color-text-muted)' }}>—</span>
+                                  <span className="text-muted-foreground">—</span>
                                 )}
-                              </td>
-                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              </TableCell>
+                              <TableCell className={cn(USAGE_TD, 'text-right whitespace-nowrap')}>
                                 {item.capability === 'llm' && (
                                   <span>{item.completion_tokens.toLocaleString()} Tokens</span>
                                 )}
                                 {item.capability === 'embedding' && (
-                                  <span style={{ color: 'var(--color-text-muted)' }}>—</span>
+                                  <span className="text-muted-foreground">—</span>
                                 )}
                                 {item.capability === 'image' && (
                                   <div
-                                    style={{
-                                      fontSize: '11px',
-                                      color: 'var(--color-text-muted)',
-                                      maxWidth: '180px',
-                                      whiteSpace: 'normal',
-                                      marginLeft: 'auto',
-                                    }}
+                                    className="ml-auto max-w-45 text-2xs whitespace-normal text-muted-foreground"
                                   >
                                     {sizeSummary || '—'}
                                   </div>
                                 )}
-                              </td>
-                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              </TableCell>
+                              <TableCell className={cn(USAGE_TD, 'text-right whitespace-nowrap')}>
                                 {item.capability === 'image' ? (
                                   <div>
-                                    <div style={{ fontWeight: 700, color: meta.color }}>
+                                    <div className={cn('font-bold', capClass.text)}>
                                       {item.images_generated.toLocaleString()} 张
                                     </div>
                                     {item.total_tokens > 0 && (
-                                      <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                      <div className="text-2xs text-muted-foreground">
                                         {item.total_tokens.toLocaleString()} Tokens
                                       </div>
                                     )}
                                   </div>
                                 ) : (
                                   <div>
-                                    <div style={{ fontWeight: 700, color: meta.color }}>
+                                    <div className={cn('font-bold', capClass.text)}>
                                       {item.total_tokens.toLocaleString()} Tokens
                                     </div>
                                     {wanHint && (
-                                      <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
+                                      <div className="text-2xs text-muted-foreground">
                                         {wanHint}
                                       </div>
                                     )}
                                   </div>
                                 )}
-                              </td>
-                              <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              </TableCell>
+                              <TableCell className={cn(USAGE_TD, 'text-right whitespace-nowrap')}>
                                 {formatAvgLatency(item.avg_latency_ms, item.capability === 'image' ? '张' : '次')}
-                              </td>
-                              <td
-                                style={{
-                                  padding: '10px 12px',
-                                  textAlign: 'right',
-                                  whiteSpace: 'nowrap',
-                                  color: 'var(--color-text-muted)',
-                                }}
+                              </TableCell>
+                              <TableCell
+                                className="px-3 py-2.5 text-right whitespace-nowrap text-muted-foreground md:px-3 md:py-2.5"
                               >
                                 {formatUsageTime(item.last_used_at, true)}
-                              </td>
-                            </tr>
+                              </TableCell>
+                            </TableRow>
                           );
                         })}
-                      </tbody>
-                    </table>
-                  </div>
+                    </TableBody>
+                  </Table>
                 ) : (
-                  <div
-                    className="bm-empty"
-                    style={{
-                      padding: '22px 14px',
-                      background: 'var(--color-surface-subtle)',
-                      border: '1px dashed var(--color-border-strong)',
-                      borderRadius: 'var(--radius-md)',
-                      fontSize: '12.5px',
-                    }}
-                  >
+                  <Empty className="rounded-md border border-dashed border-input bg-muted/50 px-3.5 py-6 text-xs text-muted-foreground">
                     {allModels.length === 0 ? '暂无模型调用记录' : '当前筛选类型下暂无调用记录'}
-                  </div>
+                  </Empty>
                 )}
               </div>
 
               {/* 第三层：可折叠最近调用流水 */}
               {recentCalls.length > 0 && (
-                <details
-                  style={{
-                    borderTop: '1px solid var(--color-border)',
-                    paddingTop: '12px',
-                  }}
-                >
-                  <summary
-                    style={{
-                      fontSize: '12.5px',
-                      fontWeight: 600,
-                      color: 'var(--color-text-secondary)',
-                      cursor: 'pointer',
-                      userSelect: 'none',
-                    }}
-                  >
-                    最近调用流水（保留最近 {recentCalls.length} 条）
-                  </summary>
-                  <div
-                    style={{
-                      marginTop: '10px',
-                      maxHeight: '260px',
-                      overflowY: 'auto',
-                      overflowX: 'auto',
-                      maxWidth: '100%',
-                      WebkitOverflowScrolling: 'touch',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: 'var(--radius-md)',
-                    }}
-                  >
-                    <table
-                      style={{
-                        width: '100%',
-                        borderCollapse: 'collapse',
-                        fontSize: '11.5px',
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
+                <Collapsible className="border-t border-t-border pt-3">
+                  <CollapsibleTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="-ml-1.5 font-semibold px-1.5 [&[data-state=open]>svg]:rotate-90"
                     >
-                      <thead>
-                        <tr
-                          style={{
-                            background: 'var(--color-surface-subtle)',
-                            borderBottom: '1px solid var(--color-border)',
-                            color: 'var(--color-text-secondary)',
-                            textAlign: 'left',
-                          }}
-                        >
-                          <th style={{ padding: '7px 10px', fontWeight: 600, whiteSpace: 'nowrap' }}>时间</th>
-                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>类型</th>
-                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>平台 / 模型</th>
-                          <th style={{ padding: '7px 8px', fontWeight: 600, whiteSpace: 'nowrap' }}>用量明细</th>
-                          <th style={{ padding: '7px 10px', fontWeight: 600, textAlign: 'right', whiteSpace: 'nowrap' }}>耗时</th>
-                        </tr>
-                      </thead>
-                      <tbody>
+                      <ChevronRight className="transition-transform" />
+                      <span>最近调用流水（保留最近 {recentCalls.length} 条）</span>
+                    </Button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent>
+                    <Table className="text-2xs tabular-nums" containerClassName="mt-2.5 max-h-65 overflow-y-auto">
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className={RECENT_CALL_EDGE_CELL}>时间</TableHead>
+                          <TableHead className={RECENT_CALL_CELL}>类型</TableHead>
+                          <TableHead className={RECENT_CALL_CELL}>平台 / 模型</TableHead>
+                          <TableHead className={RECENT_CALL_CELL}>用量明细</TableHead>
+                          <TableHead className={cn(RECENT_CALL_EDGE_CELL, 'text-right')}>耗时</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
                         {recentCalls.map((call, idx) => {
                           const meta = CAPABILITY_META[call.capability] || CAPABILITY_META.llm;
+                          const capClass = CAPABILITY_CLASS[call.capability] || CAPABILITY_CLASS.llm;
                           return (
-                            <tr
-                              key={`${call.timestamp}-${call.model}-${idx}`}
-                              style={{
-                                borderBottom: '1px solid var(--color-border)',
-                                background: 'var(--color-surface)',
-                              }}
-                            >
-                              <td style={{ padding: '7px 10px', whiteSpace: 'nowrap', color: 'var(--color-text-muted)' }}>
+                            <TableRow key={`${call.timestamp}-${call.model}-${idx}`}>
+                              <TableCell className={cn(RECENT_CALL_EDGE_CELL, 'whitespace-nowrap text-muted-foreground')}>
                                 {formatUsageTime(call.timestamp, true)}
-                              </td>
-                              <td style={{ padding: '7px 8px', whiteSpace: 'nowrap' }}>
+                              </TableCell>
+                              <TableCell className={cn(RECENT_CALL_CELL, 'whitespace-nowrap')}>
                                 <span
-                                  style={{
-                                    padding: '1px 6px',
-                                    borderRadius: '999px',
-                                    fontSize: '11px',
-                                    fontWeight: 600,
-                                    background: meta.bg,
-                                    color: meta.color,
-                                  }}
+                                  className={cn('rounded-full px-1.5 py-0.5 text-2xs font-semibold', capClass.pill)}
                                 >
                                   {meta.shortLabel}
                                 </span>
-                              </td>
-                              <td style={{ padding: '7px 8px' }}>
-                                <span style={{ color: 'var(--color-text-secondary)' }}>
+                              </TableCell>
+                              <TableCell className={RECENT_CALL_CELL}>
+                                <span className="text-muted-foreground">
                                   {call.provider_name || call.provider_id}
                                 </span>
-                                <span style={{ color: 'var(--color-text-muted)', margin: '0 4px' }}>/</span>
-                                <span style={{ fontFamily: 'var(--font-mono, monospace)', color: 'var(--color-text)' }}>
+                                <span className="mx-1 my-0 text-muted-foreground">/</span>
+                                <span className="font-mono text-foreground">
                                   {call.model}
                                 </span>
-                              </td>
-                              <td style={{ padding: '7px 8px', color: 'var(--color-text)' }}>
+                              </TableCell>
+                              <TableCell className={cn(RECENT_CALL_CELL, 'text-foreground')}>
                                 {call.capability === 'llm' && (
                                   <span>
                                     输入 {call.prompt_tokens.toLocaleString()} + 输出{' '}
                                     {call.completion_tokens.toLocaleString()} ={' '}
                                     <strong>{call.total_tokens.toLocaleString()} Tokens</strong>
                                     {call.is_stream && (
-                                      <span style={{ marginLeft: '6px', color: 'var(--color-primary)', fontSize: '10.5px' }}>
+                                      <span className="ml-1.5 text-2xs text-primary">
                                         [流式]
                                       </span>
                                     )}
                                     {call.estimated && (
-                                      <span style={{ marginLeft: '6px', color: 'var(--color-text-muted)', fontSize: '10.5px' }}>
+                                      <span className="ml-1.5 text-2xs text-muted-foreground">
                                         [估算]
                                       </span>
                                     )}
@@ -5610,10 +5133,10 @@ export default function SettingsPage() {
                                     向量化 <strong>{call.input_texts.toLocaleString()} 段</strong> ·{' '}
                                     <strong>{call.total_tokens.toLocaleString()} Tokens</strong>
                                     {call.dimension > 0 && (
-                                      <span style={{ color: 'var(--color-text-muted)' }}> · {call.dimension} 维</span>
+                                      <span className="text-muted-foreground"> · {call.dimension} 维</span>
                                     )}
                                     {call.estimated && (
-                                      <span style={{ marginLeft: '6px', color: 'var(--color-text-muted)', fontSize: '10.5px' }}>
+                                      <span className="ml-1.5 text-2xs text-muted-foreground">
                                         [估算]
                                       </span>
                                     )}
@@ -5623,37 +5146,33 @@ export default function SettingsPage() {
                                   <span>
                                     生成 <strong>{call.images_generated.toLocaleString()} 张</strong>
                                     {call.image_size && (
-                                      <span style={{ color: 'var(--color-text-muted)' }}> · {call.image_size}</span>
+                                      <span className="text-muted-foreground"> · {call.image_size}</span>
                                     )}
                                     {call.total_tokens > 0 && (
-                                      <span style={{ color: 'var(--color-text-muted)' }}>
+                                      <span className="text-muted-foreground">
                                         {' '}· {call.total_tokens.toLocaleString()} Tokens
                                       </span>
                                     )}
                                   </span>
                                 )}
-                              </td>
-                              <td
-                                style={{
-                                  padding: '7px 10px',
-                                  textAlign: 'right',
-                                  whiteSpace: 'nowrap',
-                                  color: 'var(--color-text-muted)',
-                                }}
+                              </TableCell>
+                              <TableCell
+                                className={cn(RECENT_CALL_EDGE_CELL, 'text-right whitespace-nowrap text-muted-foreground')}
                               >
                                 {formatCallDuration(call.latency_ms)}
-                              </td>
-                            </tr>
+                              </TableCell>
+                            </TableRow>
                           );
                         })}
-                      </tbody>
-                    </table>
-                  </div>
-                </details>
+                      </TableBody>
+                    </Table>
+                  </CollapsibleContent>
+                </Collapsible>
               )}
               </>
               )}
             </section>
+            </Card>
           );
   };
 
@@ -5661,39 +5180,27 @@ export default function SettingsPage() {
   const renderRbacNotices = () => (
     <>
       {rbacLoadError && !rbacLoading && (
-        <div
-          className="bm-callout bm-callout-danger"
-          style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
-        >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
-            <AlertCircle size={15} style={{ flexShrink: 0 }} /> {rbacLoadError}
-          </span>
-          <button
-            type="button"
-            onClick={() => void loadRbacData()}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-          >
-            重试
-          </button>
-        </div>
+        <Alert variant="danger">
+          <AlertCircle />
+          <AlertDescription>{rbacLoadError}</AlertDescription>
+          <AlertAction>
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              onClick={() => void loadRbacData()}
+            >
+              重试
+            </Button>
+          </AlertAction>
+        </Alert>
       )}
 
       {rbacMessage && (
-        <div
-          className={`bm-callout ${rbacMessage.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-          style={{ alignItems: 'center', justifyContent: 'space-between' }}
-        >
-          <span>{rbacMessage.text}</span>
-          <button
-            type="button"
-            onClick={() => setRbacMessage(null)}
-            aria-label="关闭提示"
-            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-            style={{ width: '24px', height: '24px' }}
-          >
-            <X size={14} />
-          </button>
-        </div>
+        <Alert variant={rbacMessage.type === 'success' ? 'success' : 'danger'}>
+          <AlertDescription>{rbacMessage.text}</AlertDescription>
+          <AlertClose onClick={() => setRbacMessage(null)} />
+        </Alert>
       )}
     </>
   );
@@ -5712,36 +5219,18 @@ export default function SettingsPage() {
     const canInitRoles = rbacRoles.length === 0 && !rbacLoading && !rbacLoadError;
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+      <div className="flex flex-col gap-5">
         {renderRbacNotices()}
 
         <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '280px minmax(0, 1fr)',
-            gap: isMobile ? '14px' : '18px',
-            alignItems: 'start',
-          }}
+          className="grid grid-cols-1 items-start gap-3.5 md:grid-cols-[280px_minmax(0,1fr)] md:gap-5"
         >
-          <div className="bm-card bm-card-pad-sm" style={{ minWidth: 0 }}>
-            <div className="bm-card-header" style={{ marginBottom: '10px' }}>
-              <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
-                <span>角色</span>
-              </h4>
-            </div>
+          <Card size="sm" className="min-w-0 px-3.5 data-[size=sm]:gap-2.5 md:px-4.5">
+            <h4 className="inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+              <span>角色</span>
+            </h4>
             <div
-              style={
-                isMobile
-                  ? {
-                      display: 'flex',
-                      flexDirection: 'row',
-                      gap: '8px',
-                      overflowX: 'auto',
-                      paddingBottom: '4px',
-                      WebkitOverflowScrolling: 'touch',
-                    }
-                  : { display: 'flex', flexDirection: 'column', gap: '8px' }
-              }
+              className="flex flex-row gap-2 max-md:overflow-x-auto max-md:pb-1 md:flex-col"
             >
               {rbacRoles.map((role) => {
                 const isSelected = selectedRoleId === role.id;
@@ -5751,126 +5240,96 @@ export default function SettingsPage() {
                 ).length;
                 const roleLabel = role.display_name || getRoleDisplayLabel(role.name);
                 return (
-                  <div
+                  <Item
                     key={role.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-current={isSelected ? 'true' : undefined}
-                    onClick={() => setSelectedRoleId(role.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setSelectedRoleId(role.id);
-                      }
-                    }}
-                    style={{
-                      padding: isMobile ? '9px 11px' : '11px 12px',
-                      borderRadius: 'var(--radius-md)',
-                      cursor: 'pointer',
-                      border: `1px solid ${isSelected ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
-                      borderLeft: isSelected
-                        ? '3px solid var(--color-primary)'
-                        : '1px solid var(--color-border)',
-                      background: isSelected ? '#f8fbff' : 'var(--color-surface)',
-                      transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-                      ...(isMobile ? { minWidth: '200px', maxWidth: '240px', flexShrink: 0 } : {}),
-                    }}
+                    variant="outline"
+                    data-active={isSelected || undefined}
+                    className={cn(
+                      'flex-col flex-nowrap items-stretch gap-0 rounded-md px-3 py-2.5 md:gap-0 md:px-3 md:py-3',
+                      'data-[active=true]:border-l-3 data-[active=true]:border-l-primary data-[active=true]:ring-0',
+                      'max-md:max-w-60 max-md:min-w-50 max-md:shrink-0',
+                    )}
                   >
                     <div
-                      style={{
-                        fontSize: '13.5px',
-                        fontWeight: 600,
-                        color: isSelected ? 'var(--color-primary-hover)' : 'var(--color-text)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '6px',
-                      }}
+                      className={cn('flex items-center justify-between gap-1.5 text-sm font-semibold', isSelected ? 'text-primary-strong' : 'text-foreground')}
                     >
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                        <Shield size={13} color={isSelected ? 'var(--color-primary)' : 'var(--color-text-secondary)'} />
+                      <ItemButton
+                        aria-current={isSelected ? 'true' : undefined}
+                        onClick={() => setSelectedRoleId(role.id)}
+                        className="inline-flex items-center gap-1.5"
+                      >
+                        <Shield className={cn('size-3.5', isSelected ? 'text-primary' : 'text-muted-foreground')} />
                         <span>{roleLabel}</span>
-                      </span>
-                      <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px' }}>
+                      </ItemButton>
+                      <Badge variant="neutral" className="h-4.75 text-2xs">
                         {roleMemberCount} 人
-                      </span>
+                      </Badge>
                     </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginTop: '5px' }}>
+                    <div className="mt-1.5 text-2xs text-muted-foreground">
                       {isRoleAdmin ? '拥有全部系统权限' : `已开启 ${(role.permissions || []).length} 项权限`}
                     </div>
-                  </div>
+                  </Item>
                 );
               })}
               {rbacRoles.length === 0 && rbacLoading && (
-                <div className="bm-empty" style={{ padding: '24px 12px', width: '100%', fontSize: '13px' }}>
+                <Empty className="w-full px-3 py-6 text-sm text-muted-foreground">
                   正在加载角色...
-                </div>
+                </Empty>
               )}
               {/* 仅在加载成功且确实没有角色时才提供初始化入口 */}
               {canInitRoles && (
-                <div className="bm-empty" style={{ padding: '24px 12px', width: '100%' }}>
-                  <div style={{ fontSize: '13px', marginBottom: '10px' }}>暂无角色</div>
-                  <button
+                <Empty className="w-full gap-2.5 px-3 py-6 text-muted-foreground">
+                  <div className="text-sm">暂无角色</div>
+                  <Button
+                    variant="primary"
+                    size="sm"
                     type="button"
                     onClick={() => void handleInitRbac()}
                     disabled={rbacIniting}
-                    className="bm-btn bm-btn-primary bm-btn-sm"
                   >
-                    {rbacIniting ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : null}
+                    {rbacIniting ? <Spinner className="size-3.5" aria-hidden="true" /> : null}
                     <span>{rbacIniting ? '初始化中...' : '初始化默认角色'}</span>
-                  </button>
-                </div>
+                  </Button>
+                </Empty>
               )}
             </div>
-          </div>
+          </Card>
 
           {rbacRoles.length > 0 && (
-          <div className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
+          <Card className="min-w-0 px-4 md:px-5">
             {selectedRole ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+              <div className="flex flex-col gap-5">
                 <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'flex-start',
-                    gap: '12px',
-                    flexWrap: 'wrap',
-                    paddingBottom: '14px',
-                    borderBottom: '1px solid var(--color-border)',
-                  }}
+                  className="flex flex-wrap justify-between items-start gap-3 border-b border-b-border pb-3.5"
                 >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700, color: 'var(--color-text)' }}>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="m-0 text-lg font-bold text-foreground">
                       {selectedRoleDisplayName}
                     </h3>
-                    <p style={{ margin: '6px 0 0', fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+                    <p className="mx-0 mt-1.5 mb-0 text-sm leading-normal text-muted-foreground">
                       {selectedRoleDescription}
                     </p>
                   </div>
                 </div>
 
                 {isAdminSelected ? (
-                  <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
-                    <Shield size={15} style={{ flexShrink: 0 }} />
-                    <span>管理员固定拥有全部权限，不可调整</span>
-                  </div>
+                  <Alert variant="info">
+                    <Shield />
+                    <AlertDescription>管理员固定拥有全部权限，不可调整</AlertDescription>
+                  </Alert>
                 ) : (
-                  <div className="bm-callout bm-callout-info" style={{ alignItems: 'center' }}>
-                    <Shield size={15} style={{ flexShrink: 0 }} />
-                    <span>勾选或取消立即生效</span>
-                  </div>
+                  <Alert variant="info">
+                    <Shield />
+                    <AlertDescription>勾选或取消立即生效</AlertDescription>
+                  </Alert>
                 )}
 
                 <div>
-                  <h4 className="bm-section-title" style={{ fontSize: '14px', marginBottom: '10px' }}>
+                  <h4 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground mb-2.5">
                     权限范围配置
                   </h4>
                   <div
-                    style={{
-                      border: '1px solid var(--color-border)',
-                      borderRadius: 'var(--radius-md)',
-                      overflow: 'hidden',
-                    }}
+                    className="overflow-hidden rounded-md border"
                   >
                     {Object.entries(permissionsByCategory)
                       .sort(([catA], [catB]) => getPermissionCategoryMeta(catA).order - getPermissionCategoryMeta(catB).order)
@@ -5884,105 +5343,81 @@ export default function SettingsPage() {
                         const isCategoryOpen = expandedCategories.has(category);
                         return (
                           <div key={category}>
+                            {/* 折叠头：展开 / 收起按钮的点击区域撑满整行，「全选本组」与它并列（叠在上面），不嵌套 */}
                             <div
-                              role="button"
-                              tabIndex={0}
-                              aria-expanded={isCategoryOpen}
-                              onClick={() => toggleCategory(category)}
-                              onKeyDown={(e) => {
-                                // 只响应折叠头自身的按键，避免与内部「全选本组」按钮冲突
-                                if (e.target !== e.currentTarget) return;
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault();
-                                  toggleCategory(category);
-                                }
-                              }}
-                              style={{
-                                padding: '10px 12px',
-                                background: isAdminCategory ? '#f0f7ff' : 'var(--color-surface-subtle)',
-                                borderBottom: '1px solid var(--color-border)',
-                                cursor: 'pointer',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                flexWrap: isMobile ? 'wrap' : undefined,
-                                gap: '10px',
-                                fontSize: '13px',
-                                fontWeight: 600,
-                                color: 'var(--color-text)',
-                              }}
+                              className={cn(
+                                'relative flex cursor-pointer items-center justify-between gap-2.5 border-b border-b-border px-3 py-2.5 text-sm font-semibold text-foreground max-md:flex-wrap',
+                                'has-[[data-slot=category-toggle]:focus-visible]:outline-2 has-[[data-slot=category-toggle]:focus-visible]:outline-solid has-[[data-slot=category-toggle]:focus-visible]:-outline-offset-2 has-[[data-slot=category-toggle]:focus-visible]:outline-ring',
+                                isAdminCategory ? 'bg-primary-soft' : 'bg-muted/50',
+                              )}
                             >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                                {isCategoryOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                                <div style={{ minWidth: 0 }}>
-                                  <div>{catMeta.label}</div>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                data-slot="category-toggle"
+                                aria-expanded={isCategoryOpen}
+                                onClick={() => toggleCategory(category)}
+                                className="h-auto min-w-0 shrink justify-start gap-2 rounded-none p-0 text-left text-sm font-semibold whitespace-normal text-foreground after:absolute after:inset-0 hover:not-disabled:bg-transparent hover:not-disabled:text-foreground focus-visible:outline-none"
+                              >
+                                {isCategoryOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                                <span className="min-w-0">
+                                  <span className="block">{catMeta.label}</span>
                                   {catMeta.description && (
-                                    <div style={{ fontSize: '11.5px', fontWeight: 400, color: 'var(--color-text-secondary)', marginTop: '1px' }}>
+                                    <span
+                                      className={cn(
+                                        'mt-0.5 block text-2xs font-normal',
+                                        // 管理类分组头是主色浅底，次要文字取 body 档才达到 4.5:1
+                                        isAdminCategory ? 'text-body' : 'text-muted-foreground',
+                                      )}
+                                    >
                                       {catMeta.description}
-                                    </div>
+                                    </span>
                                   )}
-                                </div>
-                              </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                                </span>
+                              </Button>
+                              <div className="flex shrink-0 items-center gap-2">
                                 {!isAdminSelected && (
-                                  <button
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
                                     type="button"
                                     disabled={permMutationBusy}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       void handleToggleCategoryPermissions(selectedRole.id, perms, allSelected);
                                     }}
-                                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                                    style={{ height: '24px', padding: '0 8px', fontSize: '11.5px', color: 'var(--color-primary)' }}
+                                    className="relative h-6 px-2 py-0 text-2xs text-primary hover:not-disabled:text-primary"
                                   >
                                     {allSelected ? '取消全选' : '全选本组'}
-                                  </button>
+                                  </Button>
                                 )}
-                                <span className={`bm-badge ${assignedCount > 0 ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
+                                <Badge variant={assignedCount > 0 ? 'primary' : 'neutral'}>
                                   {assignedCount}/{perms.length}
-                                </span>
+                                </Badge>
                               </div>
                             </div>
                             {isCategoryOpen && (
                               <div
-                                style={{
-                                  padding: isMobile ? '10px 12px' : '10px 14px 12px 26px',
-                                  borderBottom: '1px solid var(--color-border)',
-                                  background: 'var(--color-surface)',
-                                  display: 'grid',
-                                  gridTemplateColumns: isMobile
-                                    ? 'minmax(0, 1fr)'
-                                    : 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
-                                  gap: '8px 16px',
-                                }}
+                                className="grid grid-cols-1 gap-x-4 gap-y-2 border-b border-b-border bg-card px-3 py-2.5 md:grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))] md:pr-3.5 md:pl-6 md:pt-2.5 md:pb-3"
                               >
                                 {perms.map((perm) => {
                                   const checked = isAdminSelected || selectedRolePermissionIds.has(perm.id);
                                   const adminMeta = ADMIN_PERMISSION_META[perm.code as AdminPermissionCode];
                                   const descText = perm.description || adminMeta?.description || '';
                                   return (
+                                    <Tooltip key={perm.id} content={perm.code} display="block">
                                     <label
-                                      key={perm.id}
-                                      title={perm.code}
-                                      style={{
-                                        display: 'flex',
-                                        alignItems: 'flex-start',
-                                        gap: '8px',
-                                        padding: '8px 10px',
-                                        borderRadius: '7px',
-                                        border: `1px solid ${checked ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
-                                        background: checked ? '#f8fbff' : 'var(--color-surface)',
-                                        cursor: isAdminSelected ? 'default' : 'pointer',
-                                        opacity: isAdminSelected ? 0.85 : 1,
-                                        fontSize: '13px',
-                                        color: 'var(--color-text-body)',
-                                      }}
+                                      className={cn(
+                                        'flex h-full items-start gap-2 rounded-sm border px-2.5 py-2 text-sm text-body',
+                                        checked ? 'border-primary-border bg-primary-soft/50' : 'border-border bg-card',
+                                        isAdminSelected ? 'opacity-85 cursor-default' : 'opacity-100 cursor-pointer',
+                                      )}
                                     >
-                                      <input
-                                        type="checkbox"
+                                      <Checkbox
+                                        className="mt-0.5"
                                         checked={checked}
                                         disabled={isAdminSelected || permMutationBusy}
-                                        onChange={() => {
+                                        onCheckedChange={() => {
                                           if (!isAdminSelected && !permMutationBusy) {
                                             void handleTogglePermission(
                                               selectedRole.id,
@@ -5991,25 +5426,19 @@ export default function SettingsPage() {
                                             );
                                           }
                                         }}
-                                        style={{
-                                          width: '15px',
-                                          height: '15px',
-                                          cursor: isAdminSelected || permMutationBusy ? 'not-allowed' : 'pointer',
-                                          marginTop: '2px',
-                                          flexShrink: 0,
-                                        }}
                                       />
-                                      <div style={{ minWidth: 0, flex: 1 }}>
-                                        <div style={{ fontWeight: 500, color: 'var(--color-text)' }}>
+                                      <div className="min-w-0 flex-1">
+                                        <div className="font-medium text-foreground">
                                           {perm.name}
                                         </div>
                                         {descText && (
-                                          <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '2px', lineHeight: 1.45 }}>
+                                          <div className="mt-0.5 text-2xs leading-normal text-muted-foreground">
                                             {descText}
                                           </div>
                                         )}
                                       </div>
                                     </label>
+                                    </Tooltip>
                                   );
                                 })}
                               </div>
@@ -6018,86 +5447,69 @@ export default function SettingsPage() {
                         );
                       })}
                     {Object.keys(permissionsByCategory).length === 0 && (rbacLoading || !rbacLoadError) && (
-                      <div className="bm-empty" style={{ padding: '20px', fontSize: '13px' }}>
+                      <Empty className="p-5 text-sm text-muted-foreground">
                         {rbacLoading ? '正在加载权限...' : '暂无权限数据'}
-                      </div>
+                      </Empty>
                     )}
                   </div>
                 </div>
 
                 <div>
                   <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '10px',
-                      flexWrap: 'wrap',
-                      marginBottom: '10px',
-                    }}
+                    className="mb-2.5 flex flex-wrap items-center justify-between gap-2.5"
                   >
-                    <h4 className="bm-section-title" style={{ fontSize: '14px' }}>
-                      <Users size={14} color="var(--color-primary)" />
+                    <h4 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+                      <Users className="size-3.5 text-primary" />
                       <span>当前属于「{selectedRoleDisplayName}」的成员</span>
                     </h4>
-                    <button
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       type="button"
-                      onClick={() => handleSelectTab('users')}
-                      className="bm-btn bm-btn-ghost bm-btn-sm"
-                      style={{ color: 'var(--color-primary)' }}
+                      onClick={() => void handleSelectTab('users')}
+                      className="text-primary hover:not-disabled:text-primary"
                     >
                       <span>前往用户管理调整角色</span>
-                      <ArrowRight size={12} />
-                    </button>
+                      <ArrowRight />
+                    </Button>
                   </div>
                   {selectedRoleUsers.length > 0 ? (
-                    <div className="bm-table-wrap">
-                      <table className="bm-table">
-                        <thead>
-                          <tr>
-                            <th>姓名</th>
-                            <th>邮箱</th>
-                            <th style={{ textAlign: 'right', width: '100px' }}>状态</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {selectedRoleUsers.map((user) => (
-                            <tr key={user.id}>
-                              <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{user.name}</td>
-                              <td style={{ color: 'var(--color-text-secondary)' }}>{user.email}</td>
-                              <td style={{ textAlign: 'right' }}>
-                                <span className={`bm-badge ${user.is_active !== false ? 'bm-badge-success' : 'bm-badge-danger'}`}>
-                                  {user.is_active !== false ? '启用' : '已停用'}
-                                </span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>姓名</TableHead>
+                          <TableHead>邮箱</TableHead>
+                          <TableHead className="w-25 text-right">状态</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {selectedRoleUsers.map((user) => (
+                          <TableRow key={user.id}>
+                            <TableCell className="font-medium text-foreground">{user.name}</TableCell>
+                            <TableCell className="text-muted-foreground">{user.email}</TableCell>
+                            <TableCell className="text-right">
+                              <Badge variant={user.is_active !== false ? 'success' : 'danger'}>
+                                {user.is_active !== false ? '启用' : '已停用'}
+                              </Badge>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
                   ) : (
-                    <div
-                      className="bm-empty"
-                      style={{
-                        padding: '18px',
-                        borderRadius: 'var(--radius-md)',
-                        background: 'var(--color-surface-subtle)',
-                        border: '1px dashed var(--color-border-strong)',
-                        fontSize: '13px',
-                      }}
-                    >
+                    <Empty className="rounded-md border border-dashed border-input bg-muted/50 p-5 text-sm text-muted-foreground">
                       暂无该角色成员
-                    </div>
+                    </Empty>
                   )}
                 </div>
               </div>
             ) : (
-              <div className="bm-empty" style={{ padding: '56px 20px' }}>
-                <Shield size={36} color="var(--color-border-strong)" style={{ marginBottom: '10px' }} />
-                <div style={{ fontSize: '14px', fontWeight: 500 }}>请选择一个角色查看详情</div>
-              </div>
+              <Empty className="gap-2.5 py-14 text-muted-foreground">
+                <Shield className="size-9 text-muted-foreground/50" />
+                <div className="text-base font-medium">请选择一个角色查看详情</div>
+              </Empty>
             )}
-          </div>
+          </Card>
           )}
         </div>
       </div>
@@ -6115,26 +5527,20 @@ export default function SettingsPage() {
     return (
       <div>
         <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            marginBottom: '6px',
-            gap: '8px',
-          }}
+          className="mb-1.5 flex items-center justify-between gap-2"
         >
-          <label className="bm-label" style={{ marginBottom: 0 }}>
+          <label className="block text-sm font-medium text-body mb-0">
             账号角色
           </label>
-          {lockSelfAdmin && <span className="bm-section-meta">当前登录管理员不可降级为普通成员</span>}
+          {lockSelfAdmin && <span className="text-xs text-muted-foreground">当前登录管理员不可降级为普通成员</span>}
         </div>
         {userDialogRoles.length > 0 ? (
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr',
-              gap: '8px',
-            }}
+          <RadioGroup
+            name={radioGroupName}
+            value={selectedRoleIdVal}
+            onValueChange={(roleId) => onSelect(roleId)}
+            aria-label="账号角色"
+            className="grid-cols-1 gap-2 md:grid-cols-2"
           >
             {userDialogRoles.map((role) => {
               const checked = selectedRoleIdVal === role.id;
@@ -6145,97 +5551,59 @@ export default function SettingsPage() {
                 ? '可查看与修改全团队项目，维护知识库、资讯中心与平台配置'
                 : '独立编标个人项目，共享查看采集资讯，只读引用知识库';
               return (
-                <label
+                <Tooltip
                   key={role.id}
-                  title={isDisabledOption ? '不能将当前登录的管理员账号降级为普通成员' : undefined}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: '9px',
-                    padding: '10px 11px',
-                    borderRadius: 'var(--radius-md)',
-                    border: `1.5px solid ${checked ? 'var(--color-primary)' : 'var(--color-border)'}`,
-                    background: checked ? '#f8fbff' : 'var(--color-surface)',
-                    cursor: isDisabledOption ? 'not-allowed' : 'pointer',
-                    opacity: isDisabledOption ? 0.55 : 1,
-                    transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-                  }}
+                  content="不能将当前登录的管理员账号降级为普通成员"
+                  disabled={!isDisabledOption}
+                  display="block"
                 >
-                  <input
-                    type="radio"
-                    name={radioGroupName}
-                    checked={checked}
+                <label
+                  className={cn(
+                    'flex h-full items-start gap-2.5 rounded-md border-[1.5px] px-3 py-2.5 transition-colors',
+                    checked ? 'border-primary bg-primary-soft/50' : 'border-border bg-card',
+                    isDisabledOption ? 'opacity-55 cursor-not-allowed' : 'opacity-100 cursor-pointer',
+                  )}
+                >
+                  <RadioGroupItem
+                    className="mt-0.5"
+                    value={role.id}
                     disabled={isDisabledOption}
-                    onChange={() => {
-                      if (!isDisabledOption) {
-                        onSelect(role.id);
-                      }
-                    }}
-                    style={{
-                      width: '15px',
-                      height: '15px',
-                      marginTop: '2px',
-                      cursor: isDisabledOption ? 'not-allowed' : 'pointer',
-                      flexShrink: 0,
-                      accentColor: 'var(--color-primary)',
-                    }}
                   />
-                  <span style={{ minWidth: 0, flex: 1 }}>
+                  <span className="min-w-0 flex-1">
                     <span
-                      style={{
-                        display: 'block',
-                        fontSize: '13px',
-                        fontWeight: 600,
-                        color: checked ? 'var(--color-primary-hover)' : 'var(--color-text)',
-                        lineHeight: 1.35,
-                      }}
+                      className={cn('block text-sm leading-snug font-semibold', checked ? 'text-primary-strong' : 'text-foreground')}
                     >
                       {roleLabel}
                     </span>
                     <span
-                      style={{
-                        display: 'block',
-                        fontSize: '11.5px',
-                        color: 'var(--color-text-secondary)',
-                        marginTop: '3px',
-                        lineHeight: 1.45,
-                      }}
+                      className="mt-1 block text-2xs leading-normal text-muted-foreground"
                     >
                       {shortDesc}
                     </span>
                   </span>
                 </label>
+                </Tooltip>
               );
             })}
-          </div>
+          </RadioGroup>
         ) : (
           <div
-            style={{
-              padding: '12px',
-              borderRadius: 'var(--radius-md)',
-              border: '1px dashed var(--color-border-strong)',
-              background: 'var(--color-surface-subtle)',
-              fontSize: '12px',
-              color: 'var(--color-text-secondary)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '8px',
-            }}
+            className="flex items-center justify-between gap-2 rounded-md border border-dashed border-input bg-muted/50 p-3 text-xs text-muted-foreground"
           >
             <span>暂无可选角色</span>
-            <button
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               onClick={() => {
                 resetCreateUserDialog();
                 closeEditUserDialog();
-                handleSelectTab('rbac');
+                void handleSelectTab('rbac');
               }}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
-              style={{ color: 'var(--color-primary)', padding: '0 6px' }}
+              className="px-1.5 py-0 text-primary hover:not-disabled:text-primary"
             >
               前往权限管理
-            </button>
+            </Button>
           </div>
         )}
       </div>
@@ -6260,67 +5628,183 @@ export default function SettingsPage() {
       rbacUsers.find((u) => u.id === editingUserId)?.email,
     );
 
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-        {renderRbacNotices()}
-
-        <section className="bm-card bm-card-pad">
-          <div className="bm-card-header">
-            <div style={{ flex: '1 1 240px', minWidth: 0 }}>
-              <h3 className="bm-section-title">
-                <Users size={16} color="var(--color-primary)" />
-                <span>用户管理</span>
-                {rbacUsers.length > 0 && (
-                  <span className="bm-tab-count">
-                    {keyword ? `${filteredUsers.length} / ${rbacUsers.length}` : rbacUsers.length}
-                  </span>
-                )}
-              </h3>
-            </div>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                flexWrap: 'wrap',
-                width: isMobile ? '100%' : undefined,
+    // 一名用户的各项信息与操作（桌面表格与手机卡片共用）
+    const renderUserParts = (user: (typeof filteredUsers)[number]) => {
+      const isActive = user.is_active !== false;
+      const isSelf = currentUser?.id === user.id;
+      const hasFeishu = (user.auth_providers || []).includes('feishu');
+      const isPlaceholderEmail = isFeishuPlaceholderEmail(user.email);
+      const isBusy = userActionBusyId === user.id;
+      const roles = user.roles || [];
+      const isUserAdmin =
+        roles.some((r) => String(r.name || '').toLowerCase() === SYSTEM_ROLES.ADMIN) ||
+        String(user.role || '').toLowerCase() === SYSTEM_ROLES.ADMIN;
+      return {
+        isActive,
+        name: (
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
+            <span>{user.name}</span>
+            {isSelf && (
+              <Badge variant="neutral" className="text-2xs">
+                当前账号
+              </Badge>
+            )}
+          </div>
+        ),
+        email: (
+          <>
+            {isPlaceholderEmail ? (
+              <Tooltip content={user.email}>
+                <span>飞书账号（未同步邮箱）</span>
+              </Tooltip>
+            ) : (
+              user.email
+            )}
+          </>
+        ),
+        login: (
+          <div className="flex flex-wrap gap-1">
+            {hasFeishu && (
+              <Tooltip content={user.feishu_tenant_key ? `企业标识: ${user.feishu_tenant_key}` : '飞书 OAuth2 登录'}>
+                <Badge variant="primary" className="text-primary-strong">
+                  飞书
+                </Badge>
+              </Tooltip>
+            )}
+            {user.has_password && (
+              <Badge variant="neutral">本地密码</Badge>
+            )}
+            {!hasFeishu && !user.has_password && (
+              <Badge variant="neutral">未设凭证</Badge>
+            )}
+          </div>
+        ),
+        status: (
+          <Badge variant={isActive ? 'success' : 'danger'}>
+            {isActive ? '启用' : '已停用'}
+          </Badge>
+        ),
+        role: <Badge variant={isUserAdmin ? 'primary' : 'neutral'}>{isUserAdmin ? '管理员' : '普通成员'}</Badge>,
+        actions: (
+          <div className="inline-flex flex-nowrap justify-end gap-1.5">
+            <Button
+                variant="secondary"
+                size="sm"
+              type="button"
+              disabled={isBusy}
+              onClick={() => {
+                setEditingUserId(user.id);
+                setEditUserName(user.name);
+                // 飞书占位邮箱不展示给用户，留空保存时沿用原值
+                setEditUserEmail(isPlaceholderEmail ? '' : user.email);
+                setEditUserPassword('');
+                setShowEditUserPassword(false);
+                setConfirmUnbindFeishuId('');
+                setUserDialogError('');
+                setUserDialogNotice('');
+                setEditUserRoleIds(resolveSingleRoleIdsForUser(user));
               }}
             >
+              编辑
+            </Button>
+            <Tooltip content="不能停用当前登录账号" disabled={!isSelf}>
+              <Button
+                variant="secondary"
+                size="sm"
+                type="button"
+                disabled={isBusy || isSelf}
+                onClick={() => void handleToggleUserActive(user)}
+              >
+                {isActive ? '停用' : '启用'}
+              </Button>
+            </Tooltip>
+            {deleteConfirmId === user.id ? (
+              <>
+                <Button
+                    variant="danger"
+                    size="sm"
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => handleDeleteUser(user.id)}
+                >
+                  {isBusy ? '删除中...' : '确认删除'}
+                </Button>
+                <Button
+                    variant="secondary"
+                    size="sm"
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => setDeleteConfirmId('')}
+                >
+                  取消
+                </Button>
+              </>
+            ) : (
+              <Tooltip content="不能删除当前登录账号" disabled={!isSelf}>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  type="button"
+                  disabled={isBusy || isSelf}
+                  onClick={() => setDeleteConfirmId(user.id)}
+                >
+                  删除
+                </Button>
+              </Tooltip>
+            )}
+          </div>
+        ),
+      };
+    };
+
+    return (
+      <div className="flex flex-col gap-5">
+        {renderRbacNotices()}
+
+        <Card asChild className="gap-3.5 px-4 md:px-5">
+        <section>
+          <SectionHeader
+            icon={<Users />}
+            title="用户管理"
+            titleExtra={
+              rbacUsers.length > 0 ? (
+                <TabsCount>
+                  {keyword ? `${filteredUsers.length} / ${rbacUsers.length}` : rbacUsers.length}
+                </TabsCount>
+              ) : undefined
+            }
+            actionsClassName="max-md:w-full"
+            actions={
+            <>
               {rbacUsers.length > 0 && (
-                <div className="bm-search-box" style={{ width: isMobile ? '100%' : '220px', maxWidth: '100%', position: 'relative' }}>
-                  <span className="bm-search-icon">
-                    <Search size={13} />
-                  </span>
-                  <input
+                <InputGroup size="sm" className="w-full max-w-full md:w-55">
+                  <InputGroupAddon>
+                    <Search />
+                  </InputGroupAddon>
+                  <InputGroupInput
                     type="text"
                     value={userSearch}
                     onChange={(e) => setUserSearch(e.target.value)}
                     placeholder="按姓名、邮箱或角色筛选..."
-                    className="bm-input bm-input-sm"
-                    style={{ paddingRight: userSearch ? '28px' : undefined }}
                   />
                   {userSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setUserSearch('')}
-                      aria-label="清空用户搜索"
-                      title="清空搜索"
-                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                      style={{
-                        position: 'absolute',
-                        right: '3px',
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        width: '22px',
-                        height: '22px',
-                      }}
-                    >
-                      <X size={12} />
-                    </button>
+                    <InputGroupAddon align="inline-end">
+                      <Tooltip content="清空搜索">
+                        <InputGroupButton
+                          size="icon-xs"
+                          onClick={() => setUserSearch('')}
+                          aria-label="清空用户搜索"
+                        >
+                          <X />
+                        </InputGroupButton>
+                      </Tooltip>
+                    </InputGroupAddon>
                   )}
-                </div>
+                </InputGroup>
               )}
-              <button
+              <Button
+                variant="primary"
+                size="sm"
                 type="button"
                 onClick={() => {
                   setNewUserName('');
@@ -6331,227 +5815,114 @@ export default function SettingsPage() {
                   setNewUserRoleIds(resolveDefaultMemberRoleIds());
                   setShowCreateUserDialog(true);
                 }}
-                className="bm-btn bm-btn-primary bm-btn-sm"
               >
-                <UserPlus size={13} />
+                <UserPlus />
                 <span>新建用户</span>
-              </button>
-            </div>
-          </div>
+              </Button>
+            </>
+            }
+          />
 
           {rbacUsers.length === 0 ? (
             rbacLoading || !rbacLoadError ? (
-              <div className="bm-empty" style={{ padding: '40px 20px', fontSize: '13px' }}>
+              <Empty className="py-10 text-sm text-muted-foreground">
                 {rbacLoading ? '正在加载用户...' : '暂无用户数据'}
-              </div>
+              </Empty>
             ) : null
           ) : filteredUsers.length === 0 ? (
-            <div className="bm-empty" style={{ padding: '32px 20px', fontSize: '13px' }}>
+            <Empty className="py-8 text-sm text-muted-foreground">
               未找到匹配「{userSearch}」的用户
-            </div>
+            </Empty>
           ) : (
-            <div className="bm-table-wrap">
-              <table className="bm-table">
-                <thead>
-                  <tr>
-                    <th>姓名</th>
-                    <th>邮箱 / 账号标识</th>
-                    <th>登录方式</th>
-                    <th>状态</th>
-                    <th>角色</th>
-                    <th style={{ textAlign: 'right' }}>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredUsers.map((user) => {
-                    const isActive = user.is_active !== false;
-                    const isSelf = currentUser?.id === user.id;
-                    const hasFeishu = (user.auth_providers || []).includes('feishu');
-                    const isPlaceholderEmail = isFeishuPlaceholderEmail(user.email);
-                    const isBusy = userActionBusyId === user.id;
-                    return (
-                      <tr key={user.id} style={{ opacity: isActive ? 1 : 0.65 }}>
-                        <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <span>{user.name}</span>
-                            {isSelf && (
-                              <span className="bm-badge bm-badge-neutral" style={{ fontSize: '10.5px' }}>
-                                当前账号
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td style={{ color: 'var(--color-text-secondary)' }}>
-                          {isPlaceholderEmail ? (
-                            <span title={user.email}>飞书账号（未同步邮箱）</span>
-                          ) : (
-                            user.email
-                          )}
-                        </td>
-                        <td>
-                          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                            {hasFeishu && (
-                              <span
-                                className="bm-badge"
-                                style={{
-                                  background: '#eff6ff',
-                                  color: '#1d4ed8',
-                                  border: '1px solid #bfdbfe',
-                                }}
-                                title={user.feishu_tenant_key ? `企业标识: ${user.feishu_tenant_key}` : '飞书 OAuth2 登录'}
-                              >
-                                飞书
-                              </span>
-                            )}
-                            {user.has_password && (
-                              <span className="bm-badge bm-badge-neutral">本地密码</span>
-                            )}
-                            {!hasFeishu && !user.has_password && (
-                              <span className="bm-badge bm-badge-neutral">未设凭证</span>
-                            )}
-                          </div>
-                        </td>
-                        <td>
-                          <span className={`bm-badge ${isActive ? 'bm-badge-success' : 'bm-badge-danger'}`}>
-                            {isActive ? '启用' : '已停用'}
-                          </span>
-                        </td>
-                        <td>
-                          {(() => {
-                            const roles = user.roles || [];
-                            const isUserAdmin =
-                              roles.some((r) => String(r.name || '').toLowerCase() === SYSTEM_ROLES.ADMIN) ||
-                              String(user.role || '').toLowerCase() === SYSTEM_ROLES.ADMIN;
-                            return (
-                              <span className={`bm-badge ${isUserAdmin ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
-                                {isUserAdmin ? '管理员' : '普通成员'}
-                              </span>
-                            );
-                          })()}
-                        </td>
-                        <td style={{ textAlign: 'right' }}>
-                          <div style={{ display: 'inline-flex', gap: '6px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => {
-                                setEditingUserId(user.id);
-                                setEditUserName(user.name);
-                                // 飞书占位邮箱不展示给用户，留空保存时沿用原值
-                                setEditUserEmail(isPlaceholderEmail ? '' : user.email);
-                                setEditUserPassword('');
-                                setShowEditUserPassword(false);
-                                setConfirmUnbindFeishuId('');
-                                setUserDialogError('');
-                                setUserDialogNotice('');
-                                setEditUserRoleIds(resolveSingleRoleIdsForUser(user));
-                              }}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
-                            >
-                              编辑
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy || isSelf}
-                              onClick={() => void handleToggleUserActive(user)}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
-                              title={isSelf ? '不能停用当前登录账号' : undefined}
-                            >
-                              {isActive ? '停用' : '启用'}
-                            </button>
-                            {deleteConfirmId === user.id ? (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => handleDeleteUser(user.id)}
-                                  className="bm-btn bm-btn-danger bm-btn-sm"
-                                >
-                                  {isBusy ? '删除中...' : '确认删除'}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => setDeleteConfirmId('')}
-                                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                                >
-                                  取消
-                                </button>
-                              </>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={isBusy || isSelf}
-                                onClick={() => setDeleteConfirmId(user.id)}
-                                className="bm-btn bm-btn-danger bm-btn-sm"
-                                title={isSelf ? '不能删除当前登录账号' : undefined}
-                              >
-                                删除
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            isMobile ? (
+              // 手机端每名用户一张卡片：姓名与状态一行，账号与登录方式、角色各一行，操作（带文字）整组靠右
+              <ItemGroup>
+                {filteredUsers.map((user) => {
+                  const parts = renderUserParts(user);
+                  return (
+                    <Item
+                      key={user.id}
+                      variant="outline"
+                      size="sm"
+                      // 已停用的用户用灰底区分（不整体调低透明度，文字对比度不受影响）
+                      className={cn('gap-y-2', !parts.isActive && 'bg-muted/50')}
+                    >
+                      <div className="flex min-w-0 basis-full items-center justify-between gap-2 font-medium text-foreground">
+                        {parts.name}
+                        {parts.status}
+                      </div>
+                      <div className="min-w-0 basis-full text-xs break-all text-muted-foreground">{parts.email}</div>
+                      <div className="flex basis-full flex-wrap items-center gap-1">
+                        {parts.role}
+                        {parts.login}
+                      </div>
+                      <ItemActions className="basis-full justify-end border-t border-muted pt-2">{parts.actions}</ItemActions>
+                    </Item>
+                  );
+                })}
+              </ItemGroup>
+            ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>姓名</TableHead>
+                  <TableHead>邮箱 / 账号标识</TableHead>
+                  <TableHead>登录方式</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>角色</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filteredUsers.map((user) => {
+                  const parts = renderUserParts(user);
+                  return (
+                    <TableRow className={cn(!parts.isActive && '[&>td]:bg-muted/50')} key={user.id}>
+                      <TableCell className="font-medium text-foreground">{parts.name}</TableCell>
+                      <TableCell className="text-muted-foreground">{parts.email}</TableCell>
+                      <TableCell>{parts.login}</TableCell>
+                      <TableCell>{parts.status}</TableCell>
+                      <TableCell>{parts.role}</TableCell>
+                      <TableCell className="text-right">{parts.actions}</TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+            )
           )}
         </section>
+        </Card>
 
-        {showCreateUserDialog && (
-          <div
-            onClick={(e) => {
-              if (e.target === e.currentTarget && !userSaving) resetCreateUserDialog();
-            }}
-            style={{
-              position: 'fixed',
-              inset: 0,
-              background: 'rgba(15, 23, 42, 0.42)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: '12px',
-              zIndex: 1000,
-            }}
-          >
+        <Dialog
+          open={showCreateUserDialog}
+          onOpenChange={(next) => {
+            if (!next) void requestCloseCreateUserDialog();
+          }}
+        >
+          <DialogContent size="sm" dismissible={!userSaving} closeLabel="关闭新建用户弹窗">
+            <DialogHeader>
+              <DialogTitle>新建用户</DialogTitle>
+            </DialogHeader>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!userSaving) void handleCreateUser();
               }}
-              className="bm-card bm-card-pad"
-              style={{
-                width: 'min(460px, calc(100vw - 24px))',
-                maxWidth: 'calc(100vw - 24px)',
-                maxHeight: '90dvh',
-                overflowY: 'auto',
-                boxShadow: 'var(--shadow-popover)',
-              }}
+              className="flex min-h-0 flex-1 flex-col"
             >
-              <div className="bm-card-header" style={{ marginBottom: '16px' }}>
-                <h3 className="bm-section-title">新建用户</h3>
-                <button
-                  type="button"
-                  onClick={resetCreateUserDialog}
-                  disabled={userSaving}
-                  aria-label="关闭新建用户弹窗"
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                >
-                  <X size={15} />
-                </button>
-              </div>
+              <DialogBody className="flex flex-col gap-3.5">
               {userDialogError && (
-                <div className="bm-callout bm-callout-danger" style={{ marginBottom: '14px', fontSize: '12.5px', padding: '9px 12px' }}>
-                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
-                  <span>{userDialogError}</span>
-                </div>
+                <Alert variant="danger" size="sm">
+                  <AlertCircle />
+                  <AlertDescription>{userDialogError}</AlertDescription>
+                </Alert>
               )}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
+              <div className="flex flex-col gap-3">
                 <div>
-                  <label className="bm-label">姓名</label>
-                  <input
+                  <label htmlFor="create-user-name" className="mb-1.5 block text-sm font-medium text-body">姓名</label>
+                  <Input
+                    id="create-user-name"
                     type="text"
                     value={newUserName}
                     onChange={(e) => {
@@ -6559,12 +5930,12 @@ export default function SettingsPage() {
                       if (userDialogError) setUserDialogError('');
                     }}
                     placeholder="请输入成员姓名"
-                    className="bm-input"
                   />
                 </div>
                 <div>
-                  <label className="bm-label">邮箱</label>
-                  <input
+                  <label htmlFor="create-user-email" className="mb-1.5 block text-sm font-medium text-body">邮箱</label>
+                  <Input
+                    id="create-user-email"
                     type="email"
                     value={newUserEmail}
                     onChange={(e) => {
@@ -6572,13 +5943,13 @@ export default function SettingsPage() {
                       if (userDialogError) setUserDialogError('');
                     }}
                     placeholder="user@company.com"
-                    className="bm-input"
                   />
                 </div>
                 <div>
-                  <label className="bm-label">密码（至少 8 位）</label>
-                  <div style={{ position: 'relative' }}>
-                    <input
+                  <label htmlFor="create-user-password" className="mb-1.5 block text-sm font-medium text-body">密码（至少 8 位）</label>
+                  <InputGroup>
+                    <InputGroupInput
+                      id="create-user-password"
                       type={showNewUserPassword ? 'text' : 'password'}
                       value={newUserPassword}
                       onChange={(e) => {
@@ -6586,26 +5957,17 @@ export default function SettingsPage() {
                         if (userDialogError) setUserDialogError('');
                       }}
                       placeholder="请设置不少于 8 位的登录密码"
-                      className="bm-input"
-                      style={{ paddingRight: '36px' }}
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowNewUserPassword((prev) => !prev)}
-                      aria-label={showNewUserPassword ? '隐藏密码' : '显示密码'}
-                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                      style={{
-                        position: 'absolute',
-                        right: '4px',
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        width: '28px',
-                        height: '28px',
-                      }}
-                    >
-                      {showNewUserPassword ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  </div>
+                    <InputGroupAddon align="inline-end">
+                      <InputGroupButton
+                        size="icon-xs"
+                        onClick={() => setShowNewUserPassword((prev) => !prev)}
+                        aria-label={showNewUserPassword ? '隐藏密码' : '显示密码'}
+                      >
+                        {showNewUserPassword ? <EyeOff /> : <Eye />}
+                      </InputGroupButton>
+                    </InputGroupAddon>
+                  </InputGroup>
                 </div>
                 {renderRoleSelector(
                   newUserRoleIds,
@@ -6613,98 +5975,76 @@ export default function SettingsPage() {
                   'create-user-role',
                 )}
               </div>
-              <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-                <button
+              </DialogBody>
+              <DialogFooter>
+                <Button
+                  variant="secondary"
                   type="button"
-                  onClick={resetCreateUserDialog}
+                  onClick={() => void requestCloseCreateUserDialog()}
                   disabled={userSaving}
-                  className="bm-btn bm-btn-secondary"
                 >
                   取消
-                </button>
-                <button
+                </Button>
+                <Button
+                  variant="primary"
                   type="submit"
                   disabled={userSaving || !newUserName.trim() || !newUserEmail.trim() || !newUserPassword}
-                  className="bm-btn bm-btn-primary"
                 >
-                  {userSaving ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : null}
+                  {userSaving ? <Spinner className="size-3.5" aria-hidden="true" /> : null}
                   <span>{userSaving ? '创建中...' : '创建用户'}</span>
-                </button>
-              </div>
+                </Button>
+              </DialogFooter>
             </form>
-          </div>
-        )}
+          </DialogContent>
+        </Dialog>
 
-        {editingUserId && (
-          <div
-            onClick={(e) => {
-              if (e.target === e.currentTarget && !userSaving) closeEditUserDialog();
-            }}
-            style={{
-              position: 'fixed',
-              inset: 0,
-              background: 'rgba(15, 23, 42, 0.42)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: '12px',
-              zIndex: 1000,
-            }}
-          >
+        <Dialog
+          open={Boolean(editingUserId)}
+          onOpenChange={(next) => {
+            if (!next) closeEditUserDialog();
+          }}
+        >
+          <DialogContent size="sm" dismissible={!userSaving} closeLabel="关闭编辑用户弹窗">
+            <DialogHeader>
+              <DialogTitle>编辑用户</DialogTitle>
+            </DialogHeader>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!userSaving) void handleUpdateUser();
               }}
-              className="bm-card bm-card-pad"
-              style={{
-                width: 'min(460px, calc(100vw - 24px))',
-                maxWidth: 'calc(100vw - 24px)',
-                maxHeight: '90dvh',
-                overflowY: 'auto',
-                boxShadow: 'var(--shadow-popover)',
-              }}
+              className="flex min-h-0 flex-1 flex-col"
             >
-              <div className="bm-card-header" style={{ marginBottom: '16px' }}>
-                <h3 className="bm-section-title">编辑用户</h3>
-                <button
-                  type="button"
-                  onClick={closeEditUserDialog}
-                  disabled={userSaving}
-                  aria-label="关闭编辑用户弹窗"
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                >
-                  <X size={15} />
-                </button>
-              </div>
+              <DialogBody className="flex flex-col gap-3.5">
               {userDialogError && (
-                <div className="bm-callout bm-callout-danger" style={{ marginBottom: '14px', fontSize: '12.5px', padding: '9px 12px' }}>
-                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
-                  <span>{userDialogError}</span>
-                </div>
+                <Alert variant="danger" size="sm">
+                  <AlertCircle />
+                  <AlertDescription>{userDialogError}</AlertDescription>
+                </Alert>
               )}
               {userDialogNotice && (
-                <div className="bm-callout bm-callout-success" style={{ marginBottom: '14px', fontSize: '12.5px', padding: '9px 12px' }}>
-                  <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
-                  <span>{userDialogNotice}</span>
-                </div>
+                <Alert variant="success" size="sm">
+                  <CheckCircle2 />
+                  <AlertDescription>{userDialogNotice}</AlertDescription>
+                </Alert>
               )}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '18px' }}>
+              <div className="flex flex-col gap-3">
                 <div>
-                  <label className="bm-label">姓名</label>
-                  <input
+                  <label htmlFor="edit-user-name" className="mb-1.5 block text-sm font-medium text-body">姓名</label>
+                  <Input
+                    id="edit-user-name"
                     type="text"
                     value={editUserName}
                     onChange={(e) => {
                       setEditUserName(e.target.value);
                       if (userDialogError) setUserDialogError('');
                     }}
-                    className="bm-input"
                   />
                 </div>
                 <div>
-                  <label className="bm-label">邮箱</label>
-                  <input
+                  <label htmlFor="edit-user-email" className="mb-1.5 block text-sm font-medium text-body">邮箱</label>
+                  <Input
+                    id="edit-user-email"
                     type="email"
                     value={editUserEmail}
                     onChange={(e) => {
@@ -6712,13 +6052,13 @@ export default function SettingsPage() {
                       if (userDialogError) setUserDialogError('');
                     }}
                     placeholder={editingHasPlaceholderEmail ? '飞书账号未同步邮箱，可留空' : undefined}
-                    className="bm-input"
                   />
                 </div>
                 <div>
-                  <label className="bm-label">重置本地密码（可选，至少 8 位）</label>
-                  <div style={{ position: 'relative' }}>
-                    <input
+                  <label htmlFor="edit-user-password" className="mb-1.5 block text-sm font-medium text-body">重置本地密码（可选，至少 8 位）</label>
+                  <InputGroup>
+                    <InputGroupInput
+                      id="edit-user-password"
                       type={showEditUserPassword ? 'text' : 'password'}
                       value={editUserPassword}
                       onChange={(e) => {
@@ -6726,26 +6066,17 @@ export default function SettingsPage() {
                         if (userDialogError) setUserDialogError('');
                       }}
                       placeholder="留空则保持原有密码不变"
-                      className="bm-input"
-                      style={{ paddingRight: '36px' }}
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowEditUserPassword((prev) => !prev)}
-                      aria-label={showEditUserPassword ? '隐藏密码' : '显示密码'}
-                      className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                      style={{
-                        position: 'absolute',
-                        right: '4px',
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        width: '28px',
-                        height: '28px',
-                      }}
-                    >
-                      {showEditUserPassword ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  </div>
+                    <InputGroupAddon align="inline-end">
+                      <InputGroupButton
+                        size="icon-xs"
+                        onClick={() => setShowEditUserPassword((prev) => !prev)}
+                        aria-label={showEditUserPassword ? '隐藏密码' : '显示密码'}
+                      >
+                        {showEditUserPassword ? <EyeOff /> : <Eye />}
+                      </InputGroupButton>
+                    </InputGroupAddon>
+                  </InputGroup>
                 </div>
                 {(() => {
                   const target = rbacUsers.find((u) => u.id === editingUserId);
@@ -6754,60 +6085,52 @@ export default function SettingsPage() {
                   const confirmingUnbind = confirmUnbindFeishuId === target.id;
                   return (
                     <div
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '8px',
-                        padding: '10px 12px',
-                        borderRadius: '8px',
-                        background: confirmingUnbind ? '#fffbeb' : '#f8fafc',
-                        border: `1px solid ${confirmingUnbind ? 'var(--color-warning-border)' : 'var(--color-border)'}`,
-                      }}
+                      className={cn(
+                        'flex flex-col gap-2 rounded-md border px-3 py-2.5',
+                        confirmingUnbind ? 'border-warning-border bg-warning-soft' : 'border-border bg-muted/50',
+                      )}
                     >
                       <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          flexWrap: 'wrap',
-                          gap: '10px',
-                        }}
+                        className="flex flex-wrap items-center justify-between gap-2.5"
                       >
-                        <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', flex: '1 1 240px', minWidth: 0 }}>
+                        <div className="min-w-0 flex-[1_1_240px] text-xs text-muted-foreground">
                           已绑定飞书身份{target.feishu_tenant_key ? `（企业 ${target.feishu_tenant_key}）` : ''}
                         </div>
                         {!confirmingUnbind ? (
-                          <button
+                          <Button
+                            variant="secondary"
+                            size="sm"
                             type="button"
                             disabled={userActionBusyId === target.id}
                             onClick={() => setConfirmUnbindFeishuId(target.id)}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
                           >
                             解绑飞书
-                          </button>
+                          </Button>
                         ) : (
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                            <button
+                          <div className="inline-flex items-center gap-1.5">
+                            <Button
+                              variant="danger"
+                              size="sm"
                               type="button"
                               disabled={userActionBusyId === target.id}
                               onClick={() => void handleUnbindFeishu(target)}
-                              className="bm-btn bm-btn-danger bm-btn-sm"
                             >
                               {userActionBusyId === target.id ? '解绑中...' : '确认解绑'}
-                            </button>
-                            <button
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
                               type="button"
                               disabled={userActionBusyId === target.id}
                               onClick={() => setConfirmUnbindFeishuId('')}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
                             >
                               取消
-                            </button>
+                            </Button>
                           </div>
                         )}
                       </div>
                       {confirmingUnbind && (
-                        <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)', lineHeight: 1.45 }}>
+                        <div className="text-2xs leading-normal text-warning-strong">
                           解绑后该用户的飞书登录将被强制下线，确定继续吗？
                         </div>
                       )}
@@ -6828,29 +6151,30 @@ export default function SettingsPage() {
                   },
                 )}
               </div>
-              <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
-                <button
+              </DialogBody>
+              <DialogFooter>
+                <Button
+                  variant="secondary"
                   type="button"
                   onClick={closeEditUserDialog}
                   disabled={userSaving}
-                  className="bm-btn bm-btn-secondary"
                 >
                   取消
-                </button>
-                <button
+                </Button>
+                <Button
+                  variant="primary"
                   type="submit"
                   disabled={
                     userSaving || !editUserName.trim() || (!editUserEmail.trim() && !editingHasPlaceholderEmail)
                   }
-                  className="bm-btn bm-btn-primary"
                 >
-                  {userSaving ? <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> : null}
+                  {userSaving ? <Spinner className="size-3.5" aria-hidden="true" /> : null}
                   <span>{userSaving ? '保存中...' : '保存修改'}</span>
-                </button>
-              </div>
+                </Button>
+              </DialogFooter>
             </form>
-          </div>
-        )}
+          </DialogContent>
+        </Dialog>
       </div>
     );
   };
@@ -6897,187 +6221,141 @@ export default function SettingsPage() {
       : [];
     const isExternalLocalBackend = connActiveMode === 'local' && connBackendStatus?.source === 'external';
 
-    const statusBadge = (() => {
+    const statusBadge = ((): { tone: Tone; text: string } => {
       if (isLocalStarting) {
-        return { cls: 'bm-badge bm-badge-warning', text: '本地服务启动中...' };
+        return { tone: 'warning', text: '本地服务启动中...' };
       }
       if (connHealthChecking && !connHealth) {
-        return { cls: 'bm-badge bm-badge-neutral', text: '检测连接中...' };
+        return { tone: 'neutral', text: '检测连接中...' };
       }
       if (connHealth) {
         if (connHealth.db_ready) {
-          return { cls: 'bm-badge bm-badge-success', text: `已连接 · ${effectiveDbLabel}` };
+          return { tone: 'success', text: `已连接 · ${effectiveDbLabel}` };
         }
-        return { cls: 'bm-badge bm-badge-warning', text: `数据库未就绪 · ${effectiveDbLabel}` };
+        return { tone: 'warning', text: `数据库未就绪 · ${effectiveDbLabel}` };
       }
-      return { cls: 'bm-badge bm-badge-danger', text: '未连接' };
+      return { tone: 'danger', text: '未连接' };
     })();
+    const isCustomLocalNetwork = Boolean(
+      (connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0') || connDraftAllowLan,
+    );
 
     return (
       <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: isMobile
-            ? 'minmax(0, 1fr)'
-            : 'repeat(auto-fit, minmax(min(100%, 360px), 1fr))',
-          gap: '18px',
-          alignItems: 'start',
-        }}
+        className="grid grid-cols-1 items-start gap-5 md:grid-cols-[repeat(auto-fit,minmax(min(100%,360px),1fr))]"
       >
-        <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-          <div style={{ marginBottom: '16px' }}>
-            <h3 className="bm-section-title">
-              <Server size={15} color="var(--color-primary)" />
+        <Card asChild className="min-w-0 gap-0 px-4 md:px-5">
+        <section>
+          <div className="mb-4">
+            <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+              <Server className="size-4 text-primary" />
               <span>服务连接模式切换</span>
             </h3>
-            <p className="bm-section-meta" style={{ marginTop: '4px' }}>
+            <p className="text-xs text-muted-foreground mt-1">
               单人使用选本地模式，多人协作可切至远程服务端
             </p>
           </div>
 
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : '1fr 1fr',
-              gap: '10px',
-              marginBottom: '16px',
-            }}
+            className="mb-4 grid grid-cols-1 gap-2.5 md:grid-cols-[1fr_1fr]"
           >
-            <button
+            <Button
+              variant="secondary"
+              className={cn(
+                CONN_MODE_OPTION_CLASS,
+                connDraftMode === 'local'
+                  ? 'border-[1.5px] border-primary bg-primary-soft/50 hover:not-disabled:border-primary hover:not-disabled:bg-primary-soft/50'
+                  : 'border-border',
+              )}
               type="button"
               onClick={() => {
                 setConnDraftMode('local');
                 setConnTestResult(null);
                 setConnFeedback(null);
               }}
-              style={{
-                textAlign: 'left',
-                padding: '12px 14px',
-                borderRadius: '10px',
-                border:
-                  connDraftMode === 'local'
-                    ? '1.5px solid var(--color-primary)'
-                    : '1px solid var(--color-border)',
-                background: connDraftMode === 'local' ? '#f8fbff' : 'var(--color-surface)',
-                cursor: 'pointer',
-                transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-              }}
             >
               <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '6px',
-                  fontSize: '13px',
-                  fontWeight: 600,
-                  color: 'var(--color-text)',
-                }}
+                className="flex items-center justify-between gap-1.5 text-sm font-semibold text-foreground"
               >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <span className="inline-flex items-center gap-1.5">
                   <Laptop
-                    size={15}
-                    color={connDraftMode === 'local' ? 'var(--color-primary)' : 'var(--color-text-secondary)'}
+                    className={cn('size-4', connDraftMode === 'local' ? 'text-primary' : 'text-muted-foreground')}
                   />
                   本地单机模式
                 </span>
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '5px' }}>
+              <div className="mt-1.5 text-xs text-muted-foreground">
                 数据存在本电脑 · 打开即用无需登录
               </div>
-            </button>
+            </Button>
 
-            <button
+            <Button
+              variant="secondary"
+              className={cn(
+                CONN_MODE_OPTION_CLASS,
+                connDraftMode === 'remote'
+                  ? 'border-[1.5px] border-primary bg-primary-soft/50 hover:not-disabled:border-primary hover:not-disabled:bg-primary-soft/50'
+                  : 'border-border',
+              )}
               type="button"
               onClick={() => {
                 setConnDraftMode('remote');
                 setConnTestResult(null);
                 setConnFeedback(null);
               }}
-              style={{
-                textAlign: 'left',
-                padding: '12px 14px',
-                borderRadius: '10px',
-                border:
-                  connDraftMode === 'remote'
-                    ? '1.5px solid var(--color-primary)'
-                    : '1px solid var(--color-border)',
-                background: connDraftMode === 'remote' ? '#f8fbff' : 'var(--color-surface)',
-                cursor: 'pointer',
-                transition: 'border-color var(--transition-fast), background-color var(--transition-fast)',
-              }}
             >
               <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '6px',
-                  fontSize: '13px',
-                  fontWeight: 600,
-                  color: 'var(--color-text)',
-                }}
+                className="flex items-center justify-between gap-1.5 text-sm font-semibold text-foreground"
               >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                <span className="inline-flex items-center gap-1.5">
                   <Server
-                    size={15}
-                    color={connDraftMode === 'remote' ? 'var(--color-primary)' : 'var(--color-text-secondary)'}
+                    className={cn('size-4', connDraftMode === 'remote' ? 'text-primary' : 'text-muted-foreground')}
                   />
                   远程团队服务器
                 </span>
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '5px' }}>
+              <div className="mt-1.5 text-xs text-muted-foreground">
                 共享项目数据 · 账号登录与角色权限
               </div>
-            </button>
+            </Button>
           </div>
 
           {connDraftMode === 'local' ? (
-            <details
-              open={Boolean((connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0') || connDraftAllowLan)}
-              style={{
-                marginBottom: '16px',
-                border: '1px solid var(--color-border)',
-                borderRadius: '10px',
-                background: 'var(--color-surface-subtle)',
-                padding: '10px 14px',
-              }}
+            <Collapsible
+              className="mb-4 rounded-lg border bg-muted/50 px-3.5 py-0.5 md:py-2.5"
+              open={connAdvancedOpen ?? isCustomLocalNetwork}
+              onOpenChange={setConnAdvancedOpen}
             >
-              <summary
-                style={{
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                  fontSize: '12.5px',
-                  fontWeight: 600,
-                  color: 'var(--color-text-secondary)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <SlidersHorizontal size={13} color="var(--color-primary)" />
-                <span>高级网络设置（自定义端口与局域网共享）</span>
-                <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px', fontVariantNumeric: 'tabular-nums' }}>
-                  端口 {connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0' ? connDraftLocalPort.trim() : activeListenPort} · {connDraftAllowLan ? '允许局域网同事访问' : '仅本电脑使用'}
-                </span>
-              </summary>
+              <CollapsibleTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  className="h-auto w-full flex-wrap justify-start min-h-5 gap-2 py-0 text-xs font-semibold whitespace-normal text-muted-foreground px-0 hover:not-disabled:bg-transparent"
+                >
+                  <SlidersHorizontal className="text-primary" />
+                  <span>高级网络设置（自定义端口与局域网共享）</span>
+                  <Badge variant="neutral" className="h-4.75 text-2xs tabular-nums">
+                    端口 {connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0' ? connDraftLocalPort.trim() : activeListenPort} · {connDraftAllowLan ? '允许局域网同事访问' : '仅本电脑使用'}
+                  </Badge>
+                </Button>
+              </CollapsibleTrigger>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+              <CollapsibleContent className="mt-1.5 mb-2.5 flex flex-col gap-3 md:mt-3 md:mb-0">
                 <div>
-                  <label className="bm-label">本地服务端口</label>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                    <input
+                  <label htmlFor="conn-local-port" className="mb-1.5 block text-sm font-medium text-body">本地服务端口</label>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <Input
+                      id="conn-local-port"
                       type="number"
                       min={0}
                       max={65535}
                       value={connDraftLocalPort}
                       onChange={(e) => setConnDraftLocalPort(e.target.value)}
                       placeholder="自动随机"
-                      className="bm-input"
-                      style={{ width: '132px' }}
+                      className="w-33"
                     />
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    <span className="text-xs text-muted-foreground">
                       {connDraftLocalPort.trim() && connDraftLocalPort.trim() !== '0'
                         ? '修改后点击「保存并生效」重启本地服务'
                         : '留空自动分配空闲端口'}
@@ -7086,86 +6364,59 @@ export default function SettingsPage() {
                 </div>
 
                 <div
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: '10px',
-                    border: connDraftAllowLan
-                      ? '1px solid var(--color-primary-border)'
-                      : '1px solid var(--color-border)',
-                    background: connDraftAllowLan ? '#f8fbff' : 'var(--color-surface)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '10px',
-                  }}
+                  className={cn('flex flex-col gap-2.5 rounded-lg px-3.5 py-3', connDraftAllowLan ? 'border border-primary-border bg-primary-soft/50' : 'border bg-card')}
                 >
                   <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '12px',
-                    }}
+                    className="flex items-center justify-between gap-3"
                   >
-                    <div style={{ minWidth: 0 }}>
+                    <div className="min-w-0">
                       <div
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          fontSize: '13px',
-                          fontWeight: 600,
-                          color: 'var(--color-text)',
-                        }}
+                        className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground"
                       >
-                        <Globe size={14} color={connDraftAllowLan ? 'var(--color-primary)' : 'var(--color-text-secondary)'} />
+                        <Globe className={cn('size-3.5', connDraftAllowLan ? 'text-primary' : 'text-muted-foreground')} />
                         <span>允许同一局域网同事在浏览器访问</span>
                       </div>
-                      <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
+                      <div className="mt-1 text-xs text-muted-foreground">
                         {connDraftAllowLan
                           ? '保存后同一局域网同事可通过「浏览器访问地址」中的局域网网址访问'
                           : '仅本电脑使用，局域网内其他设备无法访问'}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={connDraftAllowLan}
+                    <Switch
+                      checked={connDraftAllowLan}
                       aria-label="允许同一局域网同事在浏览器访问"
-                      onClick={() => {
+                      onCheckedChange={() => {
                         setConnDraftAllowLan((prev) => !prev);
                         setConnFeedback(null);
                       }}
-                      className={`bm-switch${connDraftAllowLan ? ' is-checked' : ''}`}
-                    >
-                      <span className="bm-switch-thumb" />
-                    </button>
+                    />
                   </div>
 
                   {connDraftAllowLan && (
-                    <div
-                      className="bm-callout bm-callout-warning"
-                      style={{ fontSize: '12px', padding: '8px 10px', margin: 0 }}
+                    <Alert
+                      variant="warning"
+                      size="sm"
                     >
-                      <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-                      <span>
+                      <AlertCircle />
+                      <AlertDescription>
                         单机模式默认免登录，开启后同一局域网内的其他设备可直接访问本电脑上的标书数据；请仅在可信办公网络开启，并确认系统防火墙已放行对应端口（如需固定访问网址，可在上方填写固定端口号）。
-                      </span>
-                    </div>
+                      </AlertDescription>
+                    </Alert>
                   )}
                 </div>
-              </div>
-            </details>
+              </CollapsibleContent>
+            </Collapsible>
           ) : (
-            <div style={{ marginBottom: '16px' }}>
-              <label className="bm-label">远程服务器地址</label>
-              <input
+            <div className="mb-4">
+              <label htmlFor="conn-remote-url" className="mb-1.5 block text-sm font-medium text-body">远程服务器地址</label>
+              <Input
+                id="conn-remote-url"
                 type="text"
                 value={connDraftRemoteUrl}
                 onChange={(e) => setConnDraftRemoteUrl(e.target.value)}
                 placeholder="http://192.168.1.100:8000"
-                className="bm-input"
               />
-              <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '5px', wordBreak: 'break-all' }}>
+              <div className="mt-1.5 text-xs break-all text-muted-foreground">
                 {normalizedRemotePreview
                   ? `连接地址预览：${normalizedRemotePreview}`
                   : '可输入 http://IP:端口 或团队域名，保存时系统自动补全接口路径'}
@@ -7174,146 +6425,111 @@ export default function SettingsPage() {
           )}
 
           {connTestResult && (
-            <div
-              className={`bm-callout ${
-                connTestResult.ok
-                  ? 'bm-callout-success'
-                  : connTestResult.degraded
-                  ? 'bm-callout-warning'
-                  : 'bm-callout-danger'
-              }`}
-              style={{ marginBottom: '14px', fontSize: '12px', padding: '9px 12px' }}
+            <Alert
+              variant={connTestResult.ok ? 'success' : connTestResult.degraded ? 'warning' : 'danger'}
+              size="sm" className="mb-3.5"
             >
-              {connTestResult.ok ? (
-                <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
-              ) : (
-                <AlertCircle size={15} style={{ flexShrink: 0, marginTop: '1px' }} />
-              )}
-              <span>
+              {connTestResult.ok ? <CheckCircle2 /> : <AlertCircle />}
+              <AlertDescription>
                 {connTestResult.message}
                 {connTestResult.dbType ? ` · 数据库: ${connTestResult.dbType}` : ''}
                 {typeof connTestResult.authRequired === 'boolean'
                   ? ` · ${connTestResult.authRequired ? '需账号登录' : '免登录'}`
                   : ''}
                 {connTestResult.latencyMs !== undefined ? ` · ${connTestResult.latencyMs}ms` : ''}
-              </span>
-            </div>
+              </AlertDescription>
+            </Alert>
           )}
 
           {connFeedback && (
-            <div
-              className={`bm-callout ${connFeedback.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-              style={{ marginBottom: '14px', fontSize: '12px', padding: '9px 12px' }}
+            <Alert
+              variant={connFeedback.type === 'success' ? 'success' : 'danger'}
+              size="sm" className="mb-3.5"
             >
-              <span>{connFeedback.text}</span>
-            </div>
+              <AlertDescription>{connFeedback.text}</AlertDescription>
+            </Alert>
           )}
 
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            <button
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="secondary"
               type="button"
               onClick={handleTestServerConnection}
               disabled={connTesting || connSaving}
-              className="bm-btn bm-btn-secondary"
-              style={{ flex: 1 }}
+              className="flex-1"
             >
-              {connTesting ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> : null}
+              {connTesting ? <Spinner className="size-3.5" aria-hidden="true" /> : null}
               <span>{connTesting ? '测试中...' : '测试连接'}</span>
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="primary"
               type="button"
               onClick={handleSaveServerConnection}
               disabled={connSaving || connTesting}
-              className="bm-btn bm-btn-primary"
-              style={{ flex: 1 }}
+              className="flex-1"
             >
-              {connSaving ? <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <Save size={14} />}
+              {connSaving ? <Spinner className="size-3.5" aria-hidden="true" /> : <Save />}
               <span>{connSaving ? '切换中...' : '保存并生效'}</span>
-            </button>
+            </Button>
           </div>
         </section>
+        </Card>
 
-        <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-          <div className="bm-card-header">
-            <h3 className="bm-section-title">当前连接状态</h3>
-            <button
-              type="button"
-              onClick={() => {
-                void loadConnectionState();
-              }}
-              disabled={connHealthChecking}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              <RefreshCw size={12} style={connHealthChecking ? { animation: 'spin 1s linear infinite' } : undefined} />
-              <span>刷新状态</span>
-            </button>
-          </div>
+        <Card asChild className="min-w-0 gap-3.5 px-4 md:px-5">
+        <section>
+          <SectionHeader
+            title="当前连接状态"
+            actions={
+              <Button
+                variant="secondary"
+                size="sm"
+                type="button"
+                onClick={() => {
+                  void loadConnectionState();
+                }}
+                disabled={connHealthChecking}
+              >
+                <RefreshCw className={cn(connHealthChecking && 'animate-spin')} />
+                <span>刷新状态</span>
+              </Button>
+            }
+          />
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '13px' }}>
+          <div className="flex flex-col gap-2.5 text-sm">
             <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: '8px',
-                padding: '10px 12px',
-                background: 'var(--color-surface-subtle)',
-                border: '1px solid var(--color-border)',
-                borderRadius: 'var(--radius-md)',
-              }}
+              className="flex flex-wrap justify-between items-center gap-2 rounded-md border bg-muted/50 px-3 py-2.5"
             >
-              <span style={{ color: 'var(--color-text-secondary)' }}>当前运行模式</span>
+              <span className="text-muted-foreground">当前运行模式</span>
               {(() => {
                 const isRemoteActive = connActiveMode === 'remote' || !isLocalApiBase(connActiveApiBase);
                 return (
-                  <span className={`bm-badge ${isRemoteActive ? 'bm-badge-primary' : 'bm-badge-success'}`}>
-                    {isRemoteActive ? <Server size={12} /> : <Laptop size={12} />}
+                  <Badge variant={isRemoteActive ? 'primary' : 'success'}>
+                    {isRemoteActive ? <Server /> : <Laptop />}
                     {isRemoteActive
                       ? authRequired
                         ? '远程团队服务端（需登录）'
                         : '免登录远程服务'
                       : '本地单机（免登录）'}
-                  </span>
+                  </Badge>
                 );
               })()}
             </div>
 
             <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: '8px',
-                padding: '10px 12px',
-                background: 'var(--color-surface-subtle)',
-                border: '1px solid var(--color-border)',
-                borderRadius: 'var(--radius-md)',
-              }}
+              className="flex flex-wrap justify-between items-center gap-2 rounded-md border bg-muted/50 px-3 py-2.5"
             >
-              <span style={{ color: 'var(--color-text-secondary)' }}>服务健康状态</span>
-              <span className={statusBadge.cls}>{statusBadge.text}</span>
+              <span className="text-muted-foreground">服务健康状态</span>
+              <Badge variant={statusBadge.tone}>{statusBadge.text}</Badge>
             </div>
 
             <div
-              style={{
-                padding: '10px 12px',
-                background: 'var(--color-surface-subtle)',
-                border: '1px solid var(--color-border)',
-                borderRadius: 'var(--radius-md)',
-              }}
+              className="rounded-md border bg-muted/50 px-3 py-2.5"
             >
-              <div style={{ color: 'var(--color-text-secondary)', marginBottom: '4px', fontSize: '12px' }}>
+              <div className="mb-1 text-xs text-muted-foreground">
                 当前服务地址
               </div>
               <code
-                style={{
-                  fontSize: '12px',
-                  fontFamily: 'var(--font-mono)',
-                  color: 'var(--color-text)',
-                  wordBreak: 'break-all',
-                }}
+                className="font-mono text-xs break-all text-foreground"
               >
                 {connActiveApiBase}
               </code>
@@ -7322,20 +6538,11 @@ export default function SettingsPage() {
             {connActiveMode === 'local' && (
               <>
                 <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: '10px',
-                    padding: '10px 12px',
-                    background: 'var(--color-surface-subtle)',
-                    border: '1px solid var(--color-border)',
-                    borderRadius: 'var(--radius-md)',
-                  }}
+                  className="flex justify-between items-center gap-2.5 rounded-md border bg-muted/50 px-3 py-2.5"
                 >
-                  <span style={{ color: 'var(--color-text-secondary)' }}>本地服务访问范围</span>
-                  <span className={`bm-badge ${connActiveAllowLan ? 'bm-badge-primary' : 'bm-badge-neutral'}`}>
-                    <Globe size={12} />
+                  <span className="text-muted-foreground">本地服务访问范围</span>
+                  <Badge variant={connActiveAllowLan ? 'primary' : 'neutral'}>
+                    <Globe />
                     <span>
                       {isExternalLocalBackend
                         ? '由外部服务决定'
@@ -7343,21 +6550,13 @@ export default function SettingsPage() {
                           ? '允许局域网同事访问'
                           : '仅本电脑使用'}
                     </span>
-                  </span>
+                  </Badge>
                 </div>
 
                 <div
-                  style={{
-                    padding: '10px 12px',
-                    background: 'var(--color-surface-subtle)',
-                    border: '1px solid var(--color-border)',
-                    borderRadius: 'var(--radius-md)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '8px',
-                  }}
+                  className="flex flex-col gap-2 rounded-md border bg-muted/50 px-3 py-2.5"
                 >
-                  <span style={{ color: 'var(--color-text-secondary)', fontSize: '12px' }}>
+                  <span className="text-xs text-muted-foreground">
                     浏览器访问地址
                   </span>
 
@@ -7366,76 +6565,65 @@ export default function SettingsPage() {
                     ...lanBrowserUrls.map((url) => ({ label: '局域网', url })),
                   ].map((item) => (
                     <div
+                      className="flex items-center justify-between gap-2 rounded-sm border bg-card px-2 py-1.5"
                       key={item.url}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '8px',
-                        padding: '6px 8px',
-                        borderRadius: '6px',
-                        background: 'var(--color-surface)',
-                        border: '1px solid var(--color-border)',
-                      }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
-                        <span
-                          className={`bm-badge ${item.label === '局域网' ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                          style={{ fontSize: '11px', height: '20px', padding: '0 6px', flexShrink: 0 }}
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <Badge
+                          variant={item.label === '局域网' ? 'primary' : 'neutral'}
+                          size="sm"
+                          className="shrink-0 px-1.5 py-0"
                         >
                           {item.label}
-                        </span>
+                        </Badge>
                         <code
-                          style={{
-                            fontSize: '12px',
-                            fontFamily: 'var(--font-mono)',
-                            color: 'var(--color-text)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
+                          className="truncate font-mono text-xs text-foreground"
                           title={item.url}
                         >
                           {item.url}
                         </code>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyBrowserUrl(item.url)}
-                          className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                          style={{ width: '26px', height: '26px' }}
-                          title={copiedBrowserUrl === item.url ? '已复制' : '复制地址'}
-                          aria-label={`复制 ${item.url}`}
-                        >
-                          {copiedBrowserUrl === item.url ? (
-                            <Check size={13} color="var(--color-success)" />
-                          ) : (
-                            <Copy size={13} />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenBrowserUrl(item.url)}
-                          className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                          style={{ width: '26px', height: '26px' }}
-                          title="在浏览器打开"
-                          aria-label={`在浏览器打开 ${item.url}`}
-                        >
-                          <ExternalLink size={13} />
-                        </button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Tooltip content={copiedBrowserUrl === item.url ? '已复制' : '复制地址'}>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            type="button"
+                            onClick={() => void handleCopyBrowserUrl(item.url)}
+                            className="size-6.5"
+                            aria-label={`复制 ${item.url}`}
+                          >
+                            {copiedBrowserUrl === item.url ? (
+                              <Check className="text-success" />
+                            ) : (
+                              <Copy />
+                            )}
+                          </Button>
+                        </Tooltip>
+                        <Tooltip content="在浏览器打开">
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            type="button"
+                            onClick={() => handleOpenBrowserUrl(item.url)}
+                            className="size-6.5"
+                            aria-label={`在浏览器打开 ${item.url}`}
+                          >
+                            <ExternalLink />
+                          </Button>
+                        </Tooltip>
                       </div>
                     </div>
                   ))}
 
                   {connActiveAllowLan && lanBrowserUrls.length === 0 && (
-                    <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                    <div className="text-xs text-muted-foreground">
                       暂未检测到局域网 IPv4 地址，请检查网络连接后点击上方「刷新状态」。
                     </div>
                   )}
 
                   {connBackendStatus?.webHosted === false && (
-                    <div style={{ fontSize: '11.5px', color: 'var(--color-warning-hover)' }}>
+                    <div className="text-2xs text-warning-strong">
                       当前为开发调试环境，暂未生成浏览器静态页面，使用正式安装包后即可直接在浏览器打开完整页面。
                     </div>
                   )}
@@ -7444,34 +6632,36 @@ export default function SettingsPage() {
             )}
 
             {portFallbackReason && (
-              <div className="bm-callout bm-callout-info" style={{ fontSize: '12px', padding: '9px 12px' }}>
-                <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
-                <span>{portFallbackReason}</span>
-              </div>
+              <Alert variant="info" size="sm">
+                <AlertCircle />
+                <AlertDescription>{portFallbackReason}</AlertDescription>
+              </Alert>
             )}
 
             {(localBackendError || (!connHealth && !isLocalStarting && !connHealthChecking && connHealthError)) && (
-              <div className="bm-callout bm-callout-warning" style={{ fontSize: '12px', padding: '9px 12px' }}>
-                <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
-                <span>{localBackendError || connHealthError}</span>
-              </div>
+              <Alert variant="warning" size="sm">
+                <AlertCircle />
+                <AlertDescription>{localBackendError || connHealthError}</AlertDescription>
+              </Alert>
             )}
 
             {isElectron && connActiveMode === 'local' && (
-              <div style={{ display: 'flex', gap: '8px', marginTop: '4px', flexWrap: 'wrap' }}>
-                <button
+              <div className="mt-1 flex flex-wrap gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
                   type="button"
                   onClick={handleRestartLocalBackend}
                   disabled={connRestarting}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
-                  <RefreshCw size={12} style={connRestarting ? { animation: 'spin 1s linear infinite' } : undefined} />
+                  <RefreshCw className={cn(connRestarting && 'animate-spin')} />
                   <span>{connRestarting ? '重启中...' : '重启本地内置服务'}</span>
-                </button>
+                </Button>
               </div>
             )}
           </div>
         </section>
+        </Card>
       </div>
     );
   };
@@ -7586,113 +6776,97 @@ export default function SettingsPage() {
       genModeOptions.find((item) => item.value === defaultGenMode) || genModeOptions[0];
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      <div className="flex flex-col gap-4">
         {/* 顶部紧凑操作栏 */}
-        <div className="bm-head">
-          <div className="bm-head-row">
-            <div className="bm-head-title">
-              <h3 className="bm-section-title" style={{ margin: 0 }}>
-                <SlidersHorizontal size={15} color="var(--color-primary)" />
-                <span>运行参数设置</span>
-              </h3>
-            </div>
-            <div className="bm-head-actions">
-              <button
-                type="button"
-                onClick={handleResetPrefs}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-                style={{ flexShrink: 0 }}
-              >
-                <RotateCcw size={13} />
-                <span>恢复默认推荐值</span>
-              </button>
-            </div>
-          </div>
-          {prefsNotice && (
-            <div className="bm-head-meta" role="status">
-              <span className="bm-badge bm-badge-success" style={{ fontSize: '11px' }}>
-                <Check size={11} /> {prefsNotice}
+        <SectionHeader
+          icon={<SlidersHorizontal />}
+          title="运行参数设置"
+          actions={
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              onClick={handleResetPrefs}
+              className="shrink-0"
+            >
+              <RotateCcw />
+              <span>恢复默认推荐值</span>
+            </Button>
+          }
+          meta={
+            prefsNotice ? (
+              <span role="status">
+                <Badge variant="success" className="text-2xs">
+                  <Check /> {prefsNotice}
+                </Badge>
               </span>
-            </div>
-          )}
-        </div>
+            ) : undefined
+          }
+        />
 
         {/* 分组 1：标书生成与任务并行策略 */}
-        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          <div style={{ borderBottom: '1px solid var(--color-border)', paddingBottom: '10px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Zap size={16} color="var(--color-primary)" />
-            <h3 className="bm-section-title" style={{ margin: 0 }}>
+        <Card asChild className="gap-4 px-4 md:px-5">
+        <section>
+          <div className="flex items-center gap-2 border-b border-b-border pb-2.5">
+            <Zap className="size-4 text-primary" />
+            <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
               1. 标书生成与任务并行策略
             </h3>
           </div>
 
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
-              gap: '16px',
-            }}
+            className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))] gap-4"
           >
             {/* 一键批量生成并行章节数 */}
             <div
-              style={{
-                padding: '14px',
-                borderRadius: '10px',
-                background: 'var(--color-bg)',
-                border: '1px solid var(--color-border)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-              }}
+              className="flex flex-col gap-2 rounded-lg border bg-background p-3.5"
             >
-              <label htmlFor="pref-batch-concurrency" className="bm-label" style={{ margin: 0 }}>
+              <label htmlFor="pref-batch-concurrency" className="block text-sm font-medium text-body m-0">
                 一键批量生成并行章节数
               </label>
-              <select
-                id="pref-batch-concurrency"
-                value={batchChapterConcurrency}
-                onChange={(e) => applyPatch({ batchChapterConcurrency: Number(e.target.value) })}
-                className="bm-select"
+              <Select
+                value={String(batchChapterConcurrency)}
+                onValueChange={(value) => applyPatch({ batchChapterConcurrency: Number(value) })}
               >
-                <option value={1}>1 章（逐章顺序生成，最稳妥）</option>
-                <option value={2}>2 章同时生成</option>
-                <option value={3}>3 章同时生成（推荐）</option>
-                <option value={4}>4 章同时生成</option>
-                <option value={5}>5 章同时生成（适合高配额接口）</option>
-              </select>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                <SelectTrigger id="pref-batch-concurrency" className="bg-card">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="1">1 章（逐章顺序生成，最稳妥）</SelectItem>
+                  <SelectItem value="2">2 章同时生成</SelectItem>
+                  <SelectItem value="3">3 章同时生成（推荐）</SelectItem>
+                  <SelectItem value="4">4 章同时生成</SelectItem>
+                  <SelectItem value="5">5 章同时生成（适合高配额接口）</SelectItem>
+                </SelectContent>
+              </Select>
+              <div className="text-xs leading-normal text-muted-foreground">
                 同时撰写的章节数，接口限流时建议调低。
               </div>
             </div>
 
             {/* 智能流水线最大并行数 */}
             <div
-              style={{
-                padding: '14px',
-                borderRadius: '10px',
-                background: 'var(--color-bg)',
-                border: '1px solid var(--color-border)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-              }}
+              className="flex flex-col gap-2 rounded-lg border bg-background p-3.5"
             >
-              <label htmlFor="pref-pipeline-concurrency" className="bm-label" style={{ margin: 0 }}>
+              <label htmlFor="pref-pipeline-concurrency" className="block text-sm font-medium text-body m-0">
                 智能流水线最大并行数
               </label>
-              <select
-                id="pref-pipeline-concurrency"
-                value={pipelineConcurrency}
-                onChange={(e) => applyPatch({ pipelineConcurrency: Number(e.target.value) })}
-                className="bm-select"
+              <Select
+                value={String(pipelineConcurrency)}
+                onValueChange={(value) => applyPatch({ pipelineConcurrency: Number(value) })}
               >
-                <option value={1}>1 路（顺序执行）</option>
-                <option value={2}>2 路并行</option>
-                <option value={3}>3 路并行（推荐）</option>
-                <option value={4}>4 路并行</option>
-                <option value={5}>5 路并行</option>
-              </select>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                <SelectTrigger id="pref-pipeline-concurrency" className="bg-card">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="1">1 路（顺序执行）</SelectItem>
+                  <SelectItem value="2">2 路并行</SelectItem>
+                  <SelectItem value="3">3 路并行（推荐）</SelectItem>
+                  <SelectItem value="4">4 路并行</SelectItem>
+                  <SelectItem value="5">5 路并行</SelectItem>
+                </SelectContent>
+              </Select>
+              <div className="text-xs leading-normal text-muted-foreground">
                 智能流水线中多个任务的最大并发路数。
               </div>
             </div>
@@ -7700,424 +6874,328 @@ export default function SettingsPage() {
 
           {/* 默认章节编写方式 */}
           <div
-            style={{
-              padding: '14px',
-              borderRadius: '10px',
-              background: 'var(--color-bg)',
-              border: '1px solid var(--color-border)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '8px',
-            }}
+            className="flex flex-col gap-2 rounded-lg border bg-background p-3.5"
           >
-            <label htmlFor="pref-default-gen-mode" className="bm-label" style={{ margin: 0 }}>
+            <label htmlFor="pref-default-gen-mode" className="block text-sm font-medium text-body m-0">
               默认章节编写方式
             </label>
-            <select
-              id="pref-default-gen-mode"
+            <Select
               value={defaultGenMode}
-              onChange={(e) => applyPatch({ defaultGenMode: e.target.value as DefaultGenMode })}
-              className="bm-select"
-              style={{ maxWidth: '460px' }}
+              onValueChange={(value) => applyPatch({ defaultGenMode: value as DefaultGenMode })}
             >
-              {genModeOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+              <SelectTrigger id="pref-default-gen-mode" className="max-w-115 bg-card">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {genModeOptions.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <div className="text-xs leading-normal text-muted-foreground">
               {selectedGenModeMeta.desc}
             </div>
           </div>
 
           {/* 按建议重写时默认保留历次修改要求 */}
           <div
-            style={{
-              padding: '14px',
-              borderRadius: '10px',
-              background: 'var(--color-bg)',
-              border: '1px solid var(--color-border)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '16px',
-            }}
+            className="flex items-center justify-between gap-4 rounded-lg border bg-background p-3.5"
           >
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-semibold text-foreground">
                 按建议重写时默认保留历次修改要求
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
+              <div className="mt-1 text-xs leading-normal text-muted-foreground">
                 重写时自动携带历次修改约束，防止旧要求丢失。
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={defaultApplyRevisionHistory}
+            <Switch
+              checked={defaultApplyRevisionHistory}
               aria-label="按建议重写时默认保留历次修改要求"
-              onClick={() => applyPatch({ defaultApplyRevisionHistory: !defaultApplyRevisionHistory })}
-              className={`bm-switch${defaultApplyRevisionHistory ? ' is-checked' : ''}`}
-              style={{ flexShrink: 0 }}
-            >
-              <span className="bm-switch-thumb" />
-            </button>
+              onCheckedChange={() => applyPatch({ defaultApplyRevisionHistory: !defaultApplyRevisionHistory })}
+            />
           </div>
         </section>
+        </Card>
 
         {/* 分组 2：AI 自动配图默认设置 */}
-        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          <div style={{ borderBottom: '1px solid var(--color-border)', paddingBottom: '10px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <ImageIcon size={16} color="var(--color-primary)" />
-              <h3 className="bm-section-title" style={{ margin: 0 }}>
+        <Card asChild className="gap-4 px-4 md:px-5">
+        <section>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-b-border pb-2.5">
+            <div className="flex items-center gap-2">
+              <ImageIcon className="size-4 text-primary" />
+              <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
                 2. AI 配图默认设置
               </h3>
             </div>
           </div>
 
           {illustrationSyncError && (
-            <div
-              className="bm-callout bm-callout-danger"
-              style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap', margin: 0 }}
-            >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flex: '1 1 240px', minWidth: 0 }}>
-                <AlertCircle size={15} style={{ flexShrink: 0 }} /> {illustrationSyncError}
-              </span>
-              <button
-                type="button"
-                onClick={() => applyIllustrationSync({})}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                重试同步
-              </button>
-            </div>
+            <Alert variant="danger">
+              <AlertCircle />
+              <AlertDescription>{illustrationSyncError}</AlertDescription>
+              <AlertAction>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => applyIllustrationSync({})}
+                >
+                  重试同步
+                </Button>
+              </AlertAction>
+            </Alert>
           )}
 
           <div
-            style={{
-              padding: '14px',
-              borderRadius: '10px',
-              background: 'var(--color-bg)',
-              border: '1px solid var(--color-border)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '16px',
-            }}
+            className="flex items-center justify-between gap-4 rounded-lg border bg-background p-3.5"
           >
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-semibold text-foreground">
                 默认开启章节自动配图
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
+              <div className="mt-1 text-xs leading-normal text-muted-foreground">
                 写标时默认自动配图，关闭可节省配图额度。
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={defaultEnableIllustration}
+            <Switch
+              checked={defaultEnableIllustration}
               aria-label="默认开启章节自动配图"
-              onClick={() => applyPatch({ defaultEnableIllustration: !defaultEnableIllustration })}
-              className={`bm-switch${defaultEnableIllustration ? ' is-checked' : ''}`}
-              style={{ flexShrink: 0 }}
-            >
-              <span className="bm-switch-thumb" />
-            </button>
+              onCheckedChange={() => applyPatch({ defaultEnableIllustration: !defaultEnableIllustration })}
+            />
           </div>
 
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
-              gap: '16px',
-            }}
+            className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))] gap-4"
           >
             <div
-              style={{
-                padding: '14px',
-                borderRadius: '10px',
-                background: 'var(--color-bg)',
-                border: '1px solid var(--color-border)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-              }}
+              className="flex flex-col gap-2 rounded-lg border bg-background p-3.5"
             >
-              <label htmlFor="pref-illustration-size" className="bm-label" style={{ margin: 0 }}>
+              <label htmlFor="pref-illustration-size" className="block text-sm font-medium text-body m-0">
                 默认配图尺寸
               </label>
-              <select
-                id="pref-illustration-size"
+              <Select
                 value={defaultIllustrationSize}
-                onChange={(e) => applyIllustrationSync({ defaultIllustrationSize: e.target.value })}
-                className="bm-select"
+                onValueChange={(value) => applyIllustrationSync({ defaultIllustrationSize: value })}
               >
-                {IMAGE_SIZE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger id="pref-illustration-size" className="bg-card">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {IMAGE_SIZE_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
 
             <div
-              style={{
-                padding: '14px',
-                borderRadius: '10px',
-                background: 'var(--color-bg)',
-                border: '1px solid var(--color-border)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '16px',
-              }}
+              className="flex items-center justify-between gap-4 rounded-lg border bg-background p-3.5"
             >
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-semibold text-foreground">
                   自动去水印
                 </div>
-                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.5 }}>
+                <div className="mt-1 text-xs leading-normal text-muted-foreground">
                   配图时请求无水印版本。
                 </div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={defaultRemoveWatermark}
+              <Switch
+                checked={defaultRemoveWatermark}
                 aria-label="自动去水印"
-                onClick={() => applyIllustrationSync({ defaultRemoveWatermark: !defaultRemoveWatermark })}
-                className={`bm-switch${defaultRemoveWatermark ? ' is-checked' : ''}`}
-                style={{ flexShrink: 0 }}
-              >
-                <span className="bm-switch-thumb" />
-              </button>
+                onCheckedChange={() => applyIllustrationSync({ defaultRemoveWatermark: !defaultRemoveWatermark })}
+              />
             </div>
           </div>
         </section>
+        </Card>
 
         {/* 分组 3：标讯采集与筛选默认设置 */}
-        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          <div style={{ borderBottom: '1px solid var(--color-border)', paddingBottom: '10px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Globe size={16} color="var(--color-primary)" />
-            <h3 className="bm-section-title" style={{ margin: 0 }}>
+        <Card asChild className="gap-4 px-4 md:px-5">
+        <section>
+          <div className="flex items-center gap-2 border-b border-b-border pb-2.5">
+            <Globe className="size-4 text-primary" />
+            <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
               3. 标讯采集与筛选默认设置
             </h3>
           </div>
 
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
-              gap: '16px',
-            }}
+            className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))] gap-4"
           >
             <div
-              style={{
-                padding: '14px',
-                borderRadius: '10px',
-                background: 'var(--color-bg)',
-                border: '1px solid var(--color-border)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-              }}
+              className="flex flex-col gap-2 rounded-lg border bg-background p-3.5"
             >
-              <label htmlFor="pref-news-lookback" className="bm-label" style={{ margin: 0 }}>
+              <label htmlFor="pref-news-lookback" className="block text-sm font-medium text-body m-0">
                 默认回溯时间范围
               </label>
-              <select
-                id="pref-news-lookback"
-                value={defaultNewsLookbackHours}
-                onChange={(e) => applyPatch({ defaultNewsLookbackHours: Number(e.target.value) })}
-                className="bm-select"
+              <Select
+                value={String(defaultNewsLookbackHours)}
+                onValueChange={(value) => applyPatch({ defaultNewsLookbackHours: Number(value) })}
               >
-                {lookbackOptions.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                <SelectTrigger id="pref-news-lookback" className="bg-card">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {lookbackOptions.map((opt) => (
+                    <SelectItem key={opt.value} value={String(opt.value)}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <div className="text-xs leading-normal text-muted-foreground">
                 采集时默认抓取该时间段内的新公告。
               </div>
             </div>
 
             <div
-              style={{
-                padding: '14px',
-                borderRadius: '10px',
-                background: 'var(--color-bg)',
-                border: '1px solid var(--color-border)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-              }}
+              className="flex flex-col gap-2 rounded-lg border bg-background p-3.5"
             >
-              <label htmlFor="pref-news-max-pages" className="bm-label" style={{ margin: 0 }}>
+              <label htmlFor="pref-news-max-pages" className="block text-sm font-medium text-body m-0">
                 单网站默认抓取深度
               </label>
-              <select
-                id="pref-news-max-pages"
-                value={defaultNewsMaxPages}
-                onChange={(e) => applyPatch({ defaultNewsMaxPages: Number(e.target.value) })}
-                className="bm-select"
+              <Select
+                value={String(defaultNewsMaxPages)}
+                onValueChange={(value) => applyPatch({ defaultNewsMaxPages: Number(value) })}
               >
-                <option value={1}>最多 1 页（最快）</option>
-                <option value={2}>最多 2 页（推荐）</option>
-                <option value={3}>最多 3 页</option>
-                <option value={4}>最多 4 页</option>
-                <option value={5}>最多 5 页（最全）</option>
-              </select>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                <SelectTrigger id="pref-news-max-pages" className="bg-card">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="1">最多 1 页（最快）</SelectItem>
+                  <SelectItem value="2">最多 2 页（推荐）</SelectItem>
+                  <SelectItem value="3">最多 3 页</SelectItem>
+                  <SelectItem value="4">最多 4 页</SelectItem>
+                  <SelectItem value="5">最多 5 页（最全）</SelectItem>
+                </SelectContent>
+              </Select>
+              <div className="text-xs leading-normal text-muted-foreground">
                 单个招标栏目默认最多翻阅的页数。
               </div>
             </div>
           </div>
 
           <div
-            style={{
-              padding: '14px',
-              borderRadius: '10px',
-              background: 'var(--color-bg)',
-              border: '1px solid var(--color-border)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '10px',
-            }}
+            className="flex flex-col gap-2.5 rounded-lg border bg-background p-3.5"
           >
             <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '12px',
-                flexWrap: 'wrap',
-              }}
+              className="flex flex-wrap items-center justify-between gap-3"
             >
-              <label htmlFor="pref-ai-pick-threshold" className="bm-label" style={{ margin: 0 }}>
+              <label htmlFor="pref-ai-pick-threshold" className="block text-sm font-medium text-body m-0">
                 AI 挑标与筛选默认匹配度门槛
               </label>
-              <span
-                className="bm-badge bm-badge-primary"
-                style={{ fontVariantNumeric: 'tabular-nums', fontSize: '12px' }}
+              <Badge
+                variant="primary"
+                className="text-xs tabular-nums"
               >
                 ≥ {defaultAiPickThreshold}% 匹配推荐
-              </span>
+              </Badge>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-              <input
+            <div className="flex flex-wrap items-center gap-3">
+              <Slider
+                className="flex-[1_1_220px]"
                 id="pref-ai-pick-threshold"
-                type="range"
+                aria-label="AI 挑标与筛选默认匹配度门槛"
                 min={30}
                 max={95}
                 step={5}
-                value={defaultAiPickThreshold}
-                onChange={(e) => applyPatch({ defaultAiPickThreshold: Number(e.target.value) })}
-                style={{ flex: '1 1 220px', accentColor: 'var(--color-primary)', cursor: 'pointer' }}
+                value={[defaultAiPickThreshold]}
+                onValueChange={([value]) => applyPatch({ defaultAiPickThreshold: value })}
               />
-              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+              {/* 手机端四个快捷值排成 2×2，不会剩一个单独换行 */}
+              <div className="flex flex-wrap gap-1.5 max-md:grid max-md:w-full max-md:grid-cols-2 max-md:[&>*]:w-full">
                 {thresholdPresets.map((preset) => {
                   const isSelected = defaultAiPickThreshold === preset.value;
                   return (
-                    <button
+                    <Button
+                      variant={isSelected ? 'soft' : 'secondary'}
+                      size="sm"
                       key={preset.value}
                       type="button"
                       onClick={() => applyPatch({ defaultAiPickThreshold: preset.value })}
                       aria-pressed={isSelected}
-                      className={`bm-btn bm-btn-sm ${isSelected ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
-                      style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
+                      className="h-6.5 px-2.5 py-0 text-2xs"
                     >
                       {preset.label}
-                    </button>
+                    </Button>
                   );
                 })}
               </div>
             </div>
-            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+            <div className="text-xs leading-normal text-muted-foreground">
               AI 挑标与监控筛选分数线，越高越严格（默认 65%）。
             </div>
           </div>
         </section>
+        </Card>
       </div>
     );
   };
 
   const tabs: Array<{ key: SettingsTab; label: string; icon: React.ReactNode }> = [
-    ...(canManageLlm ? [{ key: 'llm' as SettingsTab, label: '模型配置', icon: <Cpu size={14} /> }] : []),
+    ...(canManageLlm ? [{ key: 'llm' as SettingsTab, label: '模型配置', icon: <Cpu className="size-3.5" /> }] : []),
     ...(canViewUsage
-      ? [{ key: 'usage' as SettingsTab, label: '调用与用量统计', icon: <BarChart3 size={14} /> }]
+      ? [{ key: 'usage' as SettingsTab, label: '调用与用量统计', icon: <BarChart3 className="size-3.5" /> }]
       : []),
-    { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal size={14} /> },
-    { key: 'templates', label: '样式模板', icon: <BookOpen size={14} /> },
-    ...(canManageAgents ? [{ key: 'agents' as SettingsTab, label: '智能体', icon: <Bot size={14} /> }] : []),
+    { key: 'preferences', label: '运行参数设置', icon: <SlidersHorizontal className="size-3.5" /> },
+    { key: 'templates', label: '样式模板', icon: <BookOpen className="size-3.5" /> },
+    ...(canManageAgents ? [{ key: 'agents' as SettingsTab, label: '智能体', icon: <Bot className="size-3.5" /> }] : []),
     ...(canManageRbac
       ? [
-          { key: 'users' as SettingsTab, label: '用户管理', icon: <Users size={14} /> },
-          { key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield size={14} /> },
+          { key: 'users' as SettingsTab, label: '用户管理', icon: <Users className="size-3.5" /> },
+          { key: 'rbac' as SettingsTab, label: '权限管理', icon: <Shield className="size-3.5" /> },
         ]
       : []),
     ...(isElectron
-      ? [{ key: 'connection' as SettingsTab, label: '服务连接', icon: <Server size={14} /> }]
+      ? [{ key: 'connection' as SettingsTab, label: '服务连接', icon: <Server className="size-3.5" /> }]
       : []),
   ];
 
   return (
-    <div className="bm-page">
-      <div className="bm-page-header">
-        <div className="bm-page-header-main">
-          <h2 className="bm-page-title">平台设置</h2>
-        </div>
-      </div>
+    <PageContainer>
+      <PageHeader title="平台设置" />
 
-      <div
-        className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
-        role="tablist"
-        aria-label="平台设置分类"
-        style={
-          isMobile
-            ? {
-                alignSelf: 'stretch',
-                width: '100%',
-                maxWidth: '100%',
-                overflowX: 'auto',
-                flexWrap: 'nowrap',
-                whiteSpace: 'nowrap',
-              }
-            : { alignSelf: 'flex-start', flexWrap: 'wrap' }
-        }
+      {/* 页签由 URL ?tab= 驱动；切换前可能先弹出“未保存修改”确认，方向键只移动焦点，回车 / 空格才切换 */}
+      <Tabs
+        value={activeTab}
+        onValueChange={(next) => void handleSelectTab(next as SettingsTab)}
+        activationMode="manual"
+        className="gap-3.5 md:gap-5"
       >
+      <TabsList aria-label="平台设置分类" className="max-md:w-full">
         {tabs.map((tab) => {
-          const isActive = activeTab === tab.key;
-          const tabButton = (
-            <button
-              key={tab.key}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => handleSelectTab(tab.key)}
-              className={`bm-segmented-item${isActive ? ' is-active' : ''}`}
-            >
+          const tabTrigger = (
+            <TabsTrigger key={tab.key} value={tab.key}>
               {tab.icon}
               <span>{tab.label}</span>
-            </button>
+            </TabsTrigger>
           );
           // 仅「服务连接」名称不够直观，保留一句说明
           return tab.key === 'connection' ? (
-            <Tooltip key={tab.key} title={tab.label} content="切换单机或远程团队服务，管理局域网访问。">
-              {tabButton}
+            <Tooltip
+              key={tab.key}
+              title={tab.label}
+              content="切换单机或远程团队服务，管理局域网访问。"
+              wrapperClassName="shrink-0"
+            >
+              {tabTrigger}
             </Tooltip>
           ) : (
-            tabButton
+            tabTrigger
           );
         })}
-      </div>
+      </TabsList>
 
-      {activeTab === 'users' && canManageRbac && renderUsersTab()}
-      {activeTab === 'rbac' && canManageRbac && renderRbacTab()}
+      {/* 只渲染当前页签的内容（各页签的渲染函数开销较大，不为隐藏的页签提前执行） */}
+      {activeTab === 'users' && canManageRbac && <TabsContent value="users">{renderUsersTab()}</TabsContent>}
+      {activeTab === 'rbac' && canManageRbac && <TabsContent value="rbac">{renderRbacTab()}</TabsContent>}
       {activeTab === 'agents' && canManageAgents && (
+        <TabsContent value="agents">
         <AgentSkillSettingsPanel
           agents={agents}
           skills={skills}
@@ -8130,20 +7208,26 @@ export default function SettingsPage() {
           onViewChange={handleAgentSkillViewChange}
           onAgentsChange={setAgents}
           onRefreshAll={refreshAgentsAndSkills}
-          onNavigateToLlm={canManageLlm ? () => handleSelectTab('llm') : undefined}
+          onNavigateToLlm={canManageLlm ? () => void handleSelectTab('llm') : undefined}
           onDirtyChange={setAgentsDirty}
         />
+        </TabsContent>
       )}
-      {activeTab === 'llm' && canManageLlm && renderLLMTab()}
-      {activeTab === 'usage' && canViewUsage && renderUsageTab()}
+      {activeTab === 'llm' && canManageLlm && <TabsContent value="llm">{renderLLMTab()}</TabsContent>}
+      {activeTab === 'usage' && canViewUsage && <TabsContent value="usage">{renderUsageTab()}</TabsContent>}
       {activeTab === 'templates' && (
-        <StyleTemplateSettingsPanel
-          initialTemplate={searchParams.get('template') || undefined}
-          onDirtyChange={setTemplatesDirty}
-        />
+        <TabsContent value="templates">
+          <StyleTemplateSettingsPanel
+            initialTemplate={searchParams.get('template') || undefined}
+            onDirtyChange={setTemplatesDirty}
+          />
+        </TabsContent>
       )}
-      {activeTab === 'connection' && isElectron && renderConnectionTab()}
-      {activeTab === 'preferences' && renderPreferencesTab()}
-    </div>
+      {activeTab === 'connection' && isElectron && (
+        <TabsContent value="connection">{renderConnectionTab()}</TabsContent>
+      )}
+      {activeTab === 'preferences' && <TabsContent value="preferences">{renderPreferencesTab()}</TabsContent>}
+      </Tabs>
+    </PageContainer>
   );
 }

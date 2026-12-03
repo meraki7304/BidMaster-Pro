@@ -18,7 +18,6 @@ import {
   Search,
   X,
   Lock,
-  Loader2,
   RefreshCw,
   Trash2,
   RotateCcw,
@@ -37,60 +36,78 @@ import {
 } from '../services/api';
 import { canReadAllProjects, useAppStore, type ProjectScope } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
-import { useResponsive } from '../hooks/useResponsive';
 import { hasPermission } from '../utils/permissions';
 import { getProjectDisplayStatus, getProjectWorkflowState } from '../utils/workflow';
-import PageHelpGuide from '../components/common/PageHelpGuide';
-import Tooltip from '../components/common/Tooltip';
+import { Alert, AlertAction, AlertClose, AlertDescription } from '@/components/ui/alert';
+import { Badge, BadgeDot } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent } from '@/components/ui/card';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Input } from '@/components/ui/input';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
+import { Item, ItemActions, ItemButton, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
+import { Progress } from '@/components/ui/progress';
+import { Spinner } from '@/components/ui/spinner';
+import { TabsCount } from '@/components/ui/tabs';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import IconTile from '@/components/common/IconTile';
+import PageContainer from '@/components/common/PageContainer';
+import PageHeader from '@/components/common/PageHeader';
+import PageHelpGuide from '@/components/common/PageHelpGuide';
+import SectionHeader from '@/components/common/SectionHeader';
+import Tooltip from '@/components/common/Tooltip';
+import { toneSolidBg, toneText, toneTextStrong, type AccentTone } from '@/lib/tone';
+import { cn } from '@/lib/utils';
 
 type StatusFilter = 'all' | 'in_progress' | 'pending' | 'completed';
 
+// 后台任务与流程环节按环节着色：解读 / 资讯主色、生成绿色、审查琥珀色、导出青色
+type DashboardTone = Extract<AccentTone, 'primary' | 'success' | 'warning' | 'teal' | 'neutral'>;
+
 interface DashboardTaskVisualMeta {
   route: string;
-  color: string;
-  bg: string;
+  tone: DashboardTone;
   fallbackLabel: string;
 }
 
 const DASHBOARD_TASK_TYPE_META: Record<string, DashboardTaskVisualMeta> = {
-  tender_parse: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '招标文件解析中' },
-  tender_interpret: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '全量 AI 解读中' },
-  interpret_key_points: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '重点条款提炼中' },
-  interpret_scoring_matrix: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '评分细则提取中' },
-  interpret_risk_alert: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '深度风险扫描中' },
-  mandatory_extract: { route: '/interpret', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '实质性条款扫描中' },
+  tender_parse: { route: '/interpret', tone: 'primary', fallbackLabel: '招标文件解析中' },
+  tender_interpret: { route: '/interpret', tone: 'primary', fallbackLabel: '全量 AI 解读中' },
+  interpret_key_points: { route: '/interpret', tone: 'primary', fallbackLabel: '重点条款提炼中' },
+  interpret_scoring_matrix: { route: '/interpret', tone: 'primary', fallbackLabel: '评分细则提取中' },
+  interpret_risk_alert: { route: '/interpret', tone: 'primary', fallbackLabel: '深度风险扫描中' },
+  mandatory_extract: { route: '/interpret', tone: 'primary', fallbackLabel: '实质性条款扫描中' },
 
-  outline_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '标书目录生成中' },
-  structure_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '套用章节模板中' },
-  multi_agent_pipeline: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '全流程自动生成中' },
-  agent_pipeline: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '全流程自动生成中' },
-  agent_pipeline_resume: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '继续全流程自动生成中' },
-  batch_chapter_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '批量撰写章节中' },
-  chapter_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '章节正文撰写中' },
-  chapter_expand: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '章节扩写润色中' },
-  chapter_image_gen: { route: '/generate', color: '#059669', bg: '#ecfdf5', fallbackLabel: '章节 AI 配图生成中' },
+  outline_gen: { route: '/generate', tone: 'success', fallbackLabel: '标书目录生成中' },
+  structure_gen: { route: '/generate', tone: 'success', fallbackLabel: '套用章节模板中' },
+  multi_agent_pipeline: { route: '/generate', tone: 'success', fallbackLabel: '全流程自动生成中' },
+  agent_pipeline: { route: '/generate', tone: 'success', fallbackLabel: '全流程自动生成中' },
+  agent_pipeline_resume: { route: '/generate', tone: 'success', fallbackLabel: '继续全流程自动生成中' },
+  batch_chapter_gen: { route: '/generate', tone: 'success', fallbackLabel: '批量撰写章节中' },
+  chapter_gen: { route: '/generate', tone: 'success', fallbackLabel: '章节正文撰写中' },
+  chapter_expand: { route: '/generate', tone: 'success', fallbackLabel: '章节扩写润色中' },
+  chapter_image_gen: { route: '/generate', tone: 'success', fallbackLabel: '章节 AI 配图生成中' },
 
-  full_check: { route: '/check?mode=project', color: '#d97706', bg: '#fffbeb', fallbackLabel: '全面合规审查中' },
-  upload_full_check: { route: '/check?mode=project', color: '#d97706', bg: '#fffbeb', fallbackLabel: '标书全面审查中' },
-  single_check: { route: '/check?mode=project', color: '#d97706', bg: '#fffbeb', fallbackLabel: '单项合规审查中' },
-  upload_single_check: { route: '/check?mode=project', color: '#d97706', bg: '#fffbeb', fallbackLabel: '单项合规审查中' },
-  selfcheck_rerun: { route: '/check?mode=project', color: '#d97706', bg: '#fffbeb', fallbackLabel: '废标自查补跑中' },
+  full_check: { route: '/check?mode=project', tone: 'warning', fallbackLabel: '全面合规审查中' },
+  upload_full_check: { route: '/check?mode=project', tone: 'warning', fallbackLabel: '标书全面审查中' },
+  single_check: { route: '/check?mode=project', tone: 'warning', fallbackLabel: '单项合规审查中' },
+  upload_single_check: { route: '/check?mode=project', tone: 'warning', fallbackLabel: '单项合规审查中' },
+  selfcheck_rerun: { route: '/check?mode=project', tone: 'warning', fallbackLabel: '废标自查补跑中' },
 
-  project_format_check: { route: '/export', color: '#0f766e', bg: '#f0fdfa', fallbackLabel: '版式合规预检中' },
-  project_export: { route: '/export', color: '#0f766e', bg: '#f0fdfa', fallbackLabel: '标书文件导出中' },
+  project_format_check: { route: '/export', tone: 'teal', fallbackLabel: '版式合规预检中' },
+  project_export: { route: '/export', tone: 'teal', fallbackLabel: '标书文件导出中' },
 
-  news_crawl: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '商机资讯采集中' },
-  news_ai_pick: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: 'AI 挑标中' },
-  news_task_run: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '监控任务采集中' },
-  news_semantic_filter: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: 'AI 筛选高匹配商机中' },
-  news_refresh_hot: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '刷新今日热点商机中' },
-  news_to_project: { route: '/news', color: '#2563eb', bg: '#eff6ff', fallbackLabel: '商机一键立项中' },
+  news_crawl: { route: '/news', tone: 'primary', fallbackLabel: '商机资讯采集中' },
+  news_ai_pick: { route: '/news', tone: 'primary', fallbackLabel: 'AI 挑标中' },
+  news_task_run: { route: '/news', tone: 'primary', fallbackLabel: '监控任务采集中' },
+  news_semantic_filter: { route: '/news', tone: 'primary', fallbackLabel: 'AI 筛选高匹配商机中' },
+  news_refresh_hot: { route: '/news', tone: 'primary', fallbackLabel: '刷新今日热点商机中' },
+  news_to_project: { route: '/news', tone: 'primary', fallbackLabel: '商机一键立项中' },
 };
 
 const DEFAULT_TASK_VISUAL_META: DashboardTaskVisualMeta = {
   route: '/interpret',
-  color: '#2563eb',
-  bg: '#eff6ff',
+  tone: 'primary',
   fallbackLabel: '后台任务执行中',
 };
 
@@ -120,35 +137,70 @@ function getDashboardTaskMeta(task: BackgroundTaskResponse, fallbackRoute: strin
   return { ...DEFAULT_TASK_VISUAL_META, route: fallbackRoute };
 }
 
-const pipelineSteps = [
+const pipelineSteps: Array<{ path: string; icon: typeof FileSearch; label: string; tone: DashboardTone }> = [
   {
     path: '/interpret',
     icon: FileSearch,
     label: '招标解读',
-    color: '#2563eb',
-    bg: '#eff6ff',
+    tone: 'primary',
   },
   {
     path: '/generate',
     icon: PenTool,
     label: '投标生成',
-    color: '#059669',
-    bg: '#ecfdf5',
+    tone: 'success',
   },
   {
     path: '/export',
     icon: Download,
     label: '标书导出',
-    color: '#0f766e',
-    bg: '#f0fdfa',
+    tone: 'teal',
   },
 ];
 
-const quickActions = [
-  { path: '/check?mode=upload', icon: ShieldAlert, label: '外部标书对比', desc: '上传外部招标/投标文件做合规对比', color: '#d97706', bg: '#fffbeb' },
-  { path: '/format?tab=format', icon: Wand2, label: 'Word 排版', desc: '上传 Word 套用标书样式模板', color: '#475569', bg: '#f1f5f9' },
-  { path: '/news', icon: Newspaper, label: '浏览今日商机', desc: '查看最新招投标热点资讯', color: '#059669', bg: '#ecfdf5' },
+const quickActions: Array<{
+  path: string;
+  icon: typeof FileSearch;
+  label: string;
+  desc: string;
+  tone: DashboardTone;
+}> = [
+  { path: '/check?mode=upload', icon: ShieldAlert, label: '外部标书对比', desc: '上传外部招标/投标文件做合规对比', tone: 'warning' },
+  { path: '/format?tab=format', icon: Wand2, label: 'Word 排版', desc: '上传 Word 套用标书样式模板', tone: 'neutral' },
+  { path: '/news', icon: Newspaper, label: '浏览今日商机', desc: '查看最新招投标热点资讯', tone: 'success' },
 ];
+
+// 以下类名表按环节色调取值（Tailwind 只能扫描到完整的字面量类名）
+/** 后台任务进度条按钮：环节浅底 + 淡描边 + 环节色文字，悬停时描边加深 */
+const TASK_PILL_CLASS: Record<DashboardTone, string> = {
+  primary:
+    'border-primary/20 bg-primary-soft text-primary hover:not-disabled:border-primary/40 hover:not-disabled:bg-primary-soft hover:not-disabled:text-primary',
+  success:
+    'border-success/20 bg-success-soft text-success-strong hover:not-disabled:border-success/40 hover:not-disabled:bg-success-soft hover:not-disabled:text-success-strong',
+  warning:
+    'border-warning/20 bg-warning-soft text-warning-strong hover:not-disabled:border-warning/40 hover:not-disabled:bg-warning-soft hover:not-disabled:text-warning-strong',
+  teal: 'border-teal/20 bg-teal-soft text-teal hover:not-disabled:border-teal/40 hover:not-disabled:bg-teal-soft hover:not-disabled:text-teal',
+  neutral:
+    'border-border bg-muted text-muted-foreground hover:not-disabled:border-input hover:not-disabled:bg-muted hover:not-disabled:text-muted-foreground',
+};
+
+/** 流程条中“当前阶段”卡片的描边与浅底 */
+const STEP_ACTIVE_CLASS: Record<DashboardTone, string> = {
+  primary: 'border-primary/35 bg-primary-soft hover:not-disabled:bg-primary-soft',
+  success: 'border-success/35 bg-success-soft hover:not-disabled:bg-success-soft',
+  warning: 'border-warning/35 bg-warning-soft hover:not-disabled:bg-warning-soft',
+  teal: 'border-teal/35 bg-teal-soft hover:not-disabled:bg-teal-soft',
+  neutral: 'border-input bg-muted hover:not-disabled:bg-muted',
+};
+
+/** 流程条序号圆点的实色描边（已完成 / 当前阶段） */
+const STEP_DOT_BORDER_CLASS: Record<DashboardTone, string> = {
+  primary: 'border-primary',
+  success: 'border-success',
+  warning: 'border-warning',
+  teal: 'border-teal',
+  neutral: 'border-muted-foreground',
+};
 
 function isProjectPendingStart(project: Project): boolean {
   if (project.status !== 'created') return false;
@@ -224,7 +276,6 @@ function getProjectOwnerBadge(
 }
 
 export default function DashboardPage() {
-  const { isMobile } = useResponsive();
   const {
     projects,
     projectsLoaded,
@@ -436,9 +487,6 @@ export default function DashboardPage() {
     icon: typeof FolderOpen;
     label: string;
     value: number;
-    accentClass: string;
-    iconColor: string;
-    iconBg: string;
     hint: string;
   }> = [
     {
@@ -446,9 +494,6 @@ export default function DashboardPage() {
       icon: FolderOpen,
       label: '全部项目',
       value: totalProjects,
-      accentClass: 'bm-kpi-accent-primary',
-      iconColor: '#2563eb',
-      iconBg: '#eff6ff',
       hint: '全部投标项目',
     },
     {
@@ -456,9 +501,6 @@ export default function DashboardPage() {
       icon: Activity,
       label: '进行中',
       value: inProgressProjects,
-      accentClass: 'bm-kpi-accent-success',
-      iconColor: '#059669',
-      iconBg: '#ecfdf5',
       hint: '解读 / 生成 / 导出阶段',
     },
     {
@@ -466,9 +508,6 @@ export default function DashboardPage() {
       icon: Clock,
       label: '待启动',
       value: pendingProjects,
-      accentClass: 'bm-kpi-accent-warning',
-      iconColor: '#d97706',
-      iconBg: '#fffbeb',
       hint: '尚未上传招标文件',
     },
     {
@@ -476,1205 +515,735 @@ export default function DashboardPage() {
       icon: CheckCircle2,
       label: '完成/归档',
       value: completedProjects,
-      accentClass: 'bm-kpi-accent-neutral',
-      iconColor: '#475569',
-      iconBg: '#f1f5f9',
       hint: '已完成或已归档（含中途归档）',
     },
   ];
 
+  const openCreateBar = () => {
+    setShowCreate(true);
+    setNewProjectName('');
+    setCreateError('');
+  };
+
+  const closeCreateBar = () => {
+    setShowCreate(false);
+    setNewProjectName('');
+    setCreateError('');
+  };
+
   return (
-    <div className="bm-page">
-      {/* 1. Compact Page Header */}
-      <div className="bm-page-header">
-        <div className="bm-page-header-main">
-          <h2 className="bm-page-title">工作台</h2>
-          <p className="bm-page-subtitle">
-            管理投标项目与实时进度
-          </p>
-        </div>
-        <div className="bm-page-header-actions" style={{ gap: '10px', flexWrap: 'wrap' }}>
-          <PageHelpGuide moduleKey="dashboard" />
-          {canSwitchScope && (
-            <div
-              className="bm-segmented"
-              role="tablist"
-              aria-label="项目视角切换"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={projectScope === 'mine'}
-                disabled={projectsLoading && projectScope === 'mine'}
-                onClick={() => handleSwitchScope('mine')}
-                className={`bm-segmented-item${projectScope === 'mine' ? ' is-active' : ''}`}
-                style={{ height: '30px', padding: '0 12px', fontSize: '12.5px' }}
+    <PageContainer>
+      {/* 1. 页头 */}
+      <PageHeader
+        title="工作台"
+        description="管理投标项目与实时进度"
+        actions={
+          <>
+            <PageHelpGuide moduleKey="dashboard" />
+            {canSwitchScope && (
+              <ToggleGroup
+                type="single"
+                variant="segmented"
+                rovingFocus={false}
+                aria-label="项目视角切换"
+                value={projectScope}
+                onValueChange={(next) => {
+                  // 再次点击已选中项时 Radix 给出空值：按原逻辑视为点了当前视角（未加载时会重新拉取）
+                  handleSwitchScope((next || projectScope) as ProjectScope);
+                }}
               >
-                我的项目
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={projectScope === 'all'}
-                disabled={projectsLoading && projectScope === 'all'}
-                onClick={() => handleSwitchScope('all')}
-                className={`bm-segmented-item${projectScope === 'all' ? ' is-active' : ''}`}
-                style={{ height: '30px', padding: '0 12px', fontSize: '12.5px' }}
-              >
-                全部项目
-              </button>
-            </div>
-          )}
-          {canCreateProject && (
-            <button
-              type="button"
-              onClick={() => {
-                setShowCreate(true);
-                setNewProjectName('');
-                setCreateError('');
-              }}
-              className="bm-btn bm-btn-primary"
-            >
-              <Plus size={15} />
-              <span>新建项目</span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* 2. Top-Pinned Focused Current Project Card */}
-
-      {llmReady === false && !llmGuideDismissed && (
-        <div
-          className="bm-callout bm-callout-warning"
-          style={{
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '10px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 280px' }}>
-            <Sparkles size={16} style={{ flexShrink: 0 }} />
-            <span>
-              {canManageLlm
-                ? '还差一步即可启用 AI 编标：当前尚未配置对话模型，填入 1 个 AI 平台的密钥即可开始自动解读与撰写标书。'
-                : '当前尚未配置对话模型，暂时无法使用 AI 解读与撰写标书，请联系管理员完成配置。'}
-            </span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-            {canManageLlm && (
-              <button
-                type="button"
-                onClick={() => navigate('/settings?tab=llm')}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                <Settings size={13} />
-                <span>前往配置 AI 模型</span>
-                <ArrowRight size={13} />
-              </button>
+                <ToggleGroupItem value="mine" disabled={projectsLoading && projectScope === 'mine'}>
+                  我的项目
+                </ToggleGroupItem>
+                <ToggleGroupItem value="all" disabled={projectsLoading && projectScope === 'all'}>
+                  全部项目
+                </ToggleGroupItem>
+              </ToggleGroup>
             )}
-            <button
-              type="button"
-              onClick={() => setLlmGuideDismissed(true)}
-              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-              title="暂时收起"
-              aria-label="暂时收起模型配置提示"
-            >
-              <X size={14} />
-            </button>
-          </div>
-        </div>
+            {canCreateProject && (
+              <Button type="button" variant="primary" onClick={openCreateBar}>
+                <Plus />
+                <span>新建项目</span>
+              </Button>
+            )}
+          </>
+        }
+      />
+
+      {/* 2. AI 模型未配置引导 */}
+      {llmReady === false && !llmGuideDismissed && (
+        <Alert variant="warning">
+          <Sparkles />
+          <AlertDescription>
+            {canManageLlm
+              ? '还差一步即可启用 AI 编标：当前尚未配置对话模型，填入 1 个 AI 平台的密钥即可开始自动解读与撰写标书。'
+              : '当前尚未配置对话模型，暂时无法使用 AI 解读与撰写标书，请联系管理员完成配置。'}
+          </AlertDescription>
+          {canManageLlm && (
+            <AlertAction>
+              <Button type="button" variant="primary" size="sm" onClick={() => navigate('/settings?tab=llm')}>
+                <Settings />
+                <span>前往配置 AI 模型</span>
+                <ArrowRight />
+              </Button>
+            </AlertAction>
+          )}
+          <AlertClose onClick={() => setLlmGuideDismissed(true)} aria-label="暂时收起模型配置提示" tooltip="暂时收起" />
+        </Alert>
       )}
 
+      {/* 3. 当前项目 */}
       {currentProject && (
-        <section
-          aria-label="当前项目"
-          className="bm-card"
-          style={{
-            position: 'relative',
-            overflow: 'hidden',
-            padding: isMobile ? '14px 15px' : '18px 22px',
-          }}
-        >
-          <div
-            aria-hidden="true"
-            style={{
-              position: 'absolute',
-              left: 0,
-              top: 0,
-              bottom: 0,
-              width: '3px',
-              background: activeStepMeta.color,
-            }}
-          />
+        <Card asChild className="relative gap-3 overflow-hidden px-4 md:gap-4 md:px-5">
+          <section aria-label="当前项目">
+            <span
+              aria-hidden="true"
+              className={cn('absolute inset-y-0 left-0 w-0.75', toneSolidBg[activeStepMeta.tone])}
+            />
 
-          <div
-            style={{
-              display: 'flex',
-              alignItems: isMobile ? 'stretch' : 'center',
-              justifyContent: 'space-between',
-              gap: isMobile ? '12px' : '16px',
-              flexWrap: 'wrap',
-              marginBottom: isMobile ? '12px' : '16px',
-            }}
-          >
-            <div style={{ minWidth: 0, flex: '1 1 260px' }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '7px',
-                  flexWrap: 'wrap',
-                  fontSize: '12px',
-                  color: 'var(--color-text-secondary)',
-                  marginBottom: '4px',
-                }}
-              >
-                {formatRecentActivity(currentProject.updated_at || currentProject.created_at) && (
-                  <span>
-                    最近更新 {formatRecentActivity(currentProject.updated_at || currentProject.created_at)}
-                  </span>
-                )}
-                {!isMobile && formatCreatedDate(currentProject.created_at) && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>创建于 {formatCreatedDate(currentProject.created_at)}</span>
-                  </>
-                )}
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h3
-                  style={{
-                    fontSize: isMobile ? '15.5px' : '16px',
-                    fontWeight: 700,
-                    color: 'var(--color-text)',
-                    margin: 0,
-                    lineHeight: 1.35,
-                    wordBreak: 'break-word',
-                  }}
-                >
-                  {currentProject.name}
-                </h3>
-                {(() => {
-                  const st = getProjectDisplayStatus(currentProject);
-                  return (
-                    <span className={`bm-badge bm-badge-${st.tone}`}>
-                      <span
-                        style={{
-                          width: '6px',
-                          height: '6px',
-                          borderRadius: '50%',
-                          background: st.dotColor,
-                        }}
-                      />
-                      {st.label}
+            <div className="flex flex-wrap items-stretch justify-between gap-3 md:items-center md:gap-4">
+              <div className="min-w-0 flex-[1_1_260px]">
+                <div className="mb-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  {formatRecentActivity(currentProject.updated_at || currentProject.created_at) && (
+                    <span>
+                      最近更新 {formatRecentActivity(currentProject.updated_at || currentProject.created_at)}
                     </span>
-                  );
-                })()}
-                {currentProjectOwnerBadge && (
-                  <span
-                    className={`bm-badge ${currentProjectOwnerBadge.isOther ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                    style={{ height: '21px', fontSize: '11.5px', gap: '4px' }}
-                    title={currentProjectOwnerBadge.label}
-                  >
-                    <User size={11} />
-                    <span className="bm-badge-text">{currentProjectOwnerBadge.label}</span>
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                flexWrap: 'wrap',
-                width: isMobile ? '100%' : undefined,
-              }}
-            >
-              {isCurrentArchived && canUpdateProject && (
-                <button
-                  type="button"
-                  disabled={restoringId === currentProject.id}
-                  onClick={() => void handleRestoreArchivedProject(currentProject.id)}
-                  className="bm-btn bm-btn-secondary"
-                  style={isMobile ? { flex: '0 0 auto' } : undefined}
-                >
-                  <RotateCcw size={14} />
-                  <span>{restoringId === currentProject.id ? '恢复中...' : '恢复项目'}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() =>
-                  navigate(isCurrentDone ? '/export' : currentWorkflow.recommendedPath)
-                }
-                className="bm-btn bm-btn-primary"
-                style={isMobile ? { flex: 1, justifyContent: 'center' } : undefined}
-              >
-                <span>
-                  {isCurrentDone
-                    ? '查看导出结果'
-                    : currentWorkflow.recommendedPath === '/generate' &&
-                        currentProject.workflow &&
-                        currentProject.workflow.total_chapters > 0
-                      ? `继续编写章节 (${currentProject.workflow.generated_chapters}/${currentProject.workflow.total_chapters} 章)`
-                      : `继续推进（${activeStepMeta.label}）`}
-                </span>
-                <ArrowRight size={14} />
-              </button>
-            </div>
-          </div>
-
-          {currentProjectPrimaryTask &&
-            (() => {
-              const taskMeta = getDashboardTaskMeta(currentProjectPrimaryTask, currentWorkflow.recommendedPath);
-              const pct = formatTaskPercent(currentProjectPrimaryTask.progress);
-              const stageText =
-                (currentProjectPrimaryTask.progress_message || '').trim() || taskMeta.fallbackLabel;
-              return (
-                <button
-                  type="button"
-                  onClick={() => navigate(taskMeta.route)}
-                  title={`${stageText}${pct > 0 ? ` · ${pct}%` : ''}`}
-                  style={{
-                    width: '100%',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '6px',
-                    padding: '9px 12px',
-                    marginBottom: '14px',
-                    borderRadius: '8px',
-                    background: taskMeta.bg,
-                    border: `1px solid ${taskMeta.color}38`,
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    transition: 'all var(--transition-fast)',
-                  }}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '10px',
-                      width: '100%',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        minWidth: 0,
-                        flex: 1,
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        color: taskMeta.color,
-                      }}
-                    >
-                      <Loader2 size={13} className="animate-spin" style={{ flexShrink: 0 }} />
-                      <span
-                        style={{
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {stageText} · {pct > 0 ? `${pct}%` : '执行中'}
+                  )}
+                  {formatCreatedDate(currentProject.created_at) && (
+                    <>
+                      <span aria-hidden="true" className="max-md:hidden">
+                        ·
                       </span>
-                      {currentProjectTasks.length > 1 && (
-                        <span
-                          style={{
-                            fontSize: '11px',
-                            padding: '1px 5px',
-                            borderRadius: '999px',
-                            background: '#ffffff',
-                            border: `1px solid ${taskMeta.color}30`,
-                            flexShrink: 0,
-                          }}
-                        >
-                          +{currentProjectTasks.length - 1}
-                        </span>
-                      )}
-                    </div>
-                    <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '3px',
-                        fontSize: '11.5px',
-                        fontWeight: 600,
-                        color: taskMeta.color,
-                        flexShrink: 0,
-                      }}
+                      <span className="max-md:hidden">创建于 {formatCreatedDate(currentProject.created_at)}</span>
+                    </>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-lg leading-snug font-bold break-words text-foreground">{currentProject.name}</h3>
+                  {(() => {
+                    const st = getProjectDisplayStatus(currentProject);
+                    return (
+                      <Badge variant={st.tone}>
+                        <BadgeDot color={st.dotColor} />
+                        {st.label}
+                      </Badge>
+                    );
+                  })()}
+                  {currentProjectOwnerBadge && (
+                    <Badge
+                      variant={currentProjectOwnerBadge.isOther ? 'primary' : 'neutral'}
+                      size="sm"
+                      title={currentProjectOwnerBadge.label}
                     >
-                      <span>查看实时进度</span>
-                      <ArrowRight size={12} />
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      width: '100%',
-                      height: '4px',
-                      borderRadius: '999px',
-                      background: `${taskMeta.color}20`,
-                      overflow: 'hidden',
-                    }}
-                  >
-                    <div
-                      style={{
-                        width: `${pct > 0 ? pct : 12}%`,
-                        height: '100%',
-                        borderRadius: '999px',
-                        background: taskMeta.color,
-                        transition: 'width 300ms ease',
-                      }}
-                    />
-                  </div>
-                </button>
-              );
-            })()}
+                      <User />
+                      <span className="truncate">{currentProjectOwnerBadge.label}</span>
+                    </Badge>
+                  )}
+                </div>
+              </div>
 
-          {/* 3-Step Clean Horizontal Progress Strip */}
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(3, minmax(0, 1fr))',
-              gap: isMobile ? '8px' : '10px',
-            }}
-          >
-            {pipelineSteps.map((step, idx) => {
-              const stepAccess = currentWorkflow.steps[idx];
-              const isCompleted = stepAccess.completed;
-              const isLocked = !stepAccess.unlocked;
-              const isActive = !isLocked && currentWorkflow.recommendedPath === step.path && currentStep < 3;
-
-              return (
-                <Tooltip
-                  key={step.path}
-                  display="block"
-                  disabled={!isLocked}
-                  content={isLocked ? stepAccess.disabledReason : ''}
-                >
-                  <button
+              <div className="flex flex-wrap items-center gap-2 max-md:w-full">
+                {isCurrentArchived && canUpdateProject && (
+                  <Button
                     type="button"
-                    disabled={isLocked}
-                    onClick={() => {
-                      if (!isLocked) navigate(step.path);
-                    }}
-                    style={{
-                      width: '100%',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '10px',
-                      padding: '10px 12px',
-                      borderRadius: '9px',
-                      border: isActive
-                        ? `1px solid ${step.color}55`
-                        : '1px solid var(--color-border)',
-                      background: isActive ? step.bg : 'var(--color-surface-subtle)',
-                      cursor: isLocked ? 'not-allowed' : 'pointer',
-                      opacity: isLocked ? 0.56 : 1,
-                      textAlign: 'left',
-                      transition: 'all var(--transition-fast)',
-                    }}
+                    variant="secondary"
+                    disabled={restoringId === currentProject.id}
+                    onClick={() => void handleRestoreArchivedProject(currentProject.id)}
                   >
-                    <span
-                      style={{
-                        width: '26px',
-                        height: '26px',
-                        borderRadius: '50%',
-                        flexShrink: 0,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        background: isCompleted
-                          ? step.color
-                          : isActive
-                            ? step.color
-                            : 'var(--color-surface)',
-                        border: isCompleted || isActive
-                          ? `1.5px solid ${step.color}`
-                          : '1.5px solid var(--color-border-strong)',
-                        color: isCompleted || isActive ? '#ffffff' : 'var(--color-text-secondary)',
-                        fontSize: '12px',
-                        fontWeight: 700,
-                      }}
-                    >
-                      {isCompleted ? <Check size={13} strokeWidth={2.6} /> : idx + 1}
-                    </span>
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div
-                        style={{
-                          fontSize: '13px',
-                          fontWeight: isActive || isCompleted ? 600 : 500,
-                          color: isLocked
-                            ? 'var(--color-text-muted)'
-                            : isActive
-                              ? 'var(--color-text)'
-                              : 'var(--color-text-body)',
-                          lineHeight: 1.3,
-                        }}
-                      >
-                        {step.label}
-                      </div>
-                      <div
-                        style={{
-                          fontSize: '12px',
-                          color: isLocked
-                            ? 'var(--color-text-muted)'
-                            : isActive
-                              ? step.color
-                              : isCompleted
-                                ? 'var(--color-success)'
-                                : 'var(--color-text-secondary)',
-                          marginTop: '1px',
-                        }}
-                      >
-                        {isActive && stepAccess.statusLabel === '待开始' ? '当前阶段' : stepAccess.statusLabel}
-                      </div>
-                    </div>
-                    {isLocked ? (
-                      <Lock size={13} color="var(--color-text-muted)" style={{ flexShrink: 0 }} />
-                    ) : (
-                      <ArrowRight
-                        size={13}
-                        color={isActive ? step.color : 'var(--color-border-strong)'}
-                        style={{ flexShrink: 0 }}
-                      />
-                    )}
-                  </button>
-                </Tooltip>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* 3. 空工作台时保留简明快捷入口（已有项目时左侧主导航已完整覆盖）；加载中或加载失败时不显示，避免闪现 */}
-      {projectsLoaded && !projectsLoading && !projectsError && projects.length === 0 && (
-        <section aria-label="快捷入口" className="bm-card bm-card-pad-sm">
-          <div className="bm-toolbar">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <span
-                style={{
-                  fontSize: '12px',
-                  fontWeight: 600,
-                  color: 'var(--color-text-secondary)',
-                  marginRight: '4px',
-                }}
-              >
-                快捷入口
-              </span>
-              {quickActions.map((action) => (
-                <button
-                  key={action.path}
+                    <RotateCcw className="size-3.5" />
+                    <span>{restoringId === currentProject.id ? '恢复中...' : '恢复项目'}</span>
+                  </Button>
+                )}
+                <Button
                   type="button"
-                  title={action.desc}
-                  onClick={() => navigate(action.path)}
-                  className="bm-quick-chip"
+                  variant="primary"
+                  onClick={() => navigate(isCurrentDone ? '/export' : currentWorkflow.recommendedPath)}
+                  className="max-md:flex-1"
                 >
-                  <span
-                    style={{
-                      width: '22px',
-                      height: '22px',
-                      borderRadius: '6px',
-                      background: action.bg,
-                      color: action.color,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      flexShrink: 0,
-                    }}
-                  >
-                    <action.icon size={13} />
+                  <span>
+                    {isCurrentDone
+                      ? '查看导出结果'
+                      : currentWorkflow.recommendedPath === '/generate' &&
+                          currentProject.workflow &&
+                          currentProject.workflow.total_chapters > 0
+                        ? `继续编写章节 (${currentProject.workflow.generated_chapters}/${currentProject.workflow.total_chapters} 章)`
+                        : `继续推进（${activeStepMeta.label}）`}
                   </span>
-                  <span>{action.label}</span>
-                </button>
-              ))}
+                  <ArrowRight className="size-3.5" />
+                </Button>
+              </div>
             </div>
-          </div>
-        </section>
-      )}
 
-      {/* 4. Core Project List Centerpiece */}
-      <section aria-label="项目列表" className="bm-card bm-card-pad">
-        <div className="bm-card-header" style={{ marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <h3 className="bm-section-title">
-              <FolderOpen size={16} color="var(--color-primary)" />
-              <span>项目列表</span>
-            </h3>
-            <div
-              className={`bm-segmented${isMobile ? ' bm-scroll-tabs' : ''}`}
-              role="tablist"
-              aria-label="项目状态筛选"
-              style={isMobile ? { maxWidth: '100%' } : { flexWrap: 'wrap' }}
-            >
-              {kpiCards.map((stat) => {
-                const active = statusFilter === stat.key;
-                const shortLabel = stat.key === 'all' ? '全部' : stat.label;
+            {currentProjectPrimaryTask &&
+              (() => {
+                const taskMeta = getDashboardTaskMeta(currentProjectPrimaryTask, currentWorkflow.recommendedPath);
+                const pct = formatTaskPercent(currentProjectPrimaryTask.progress);
+                const stageText = (currentProjectPrimaryTask.progress_message || '').trim() || taskMeta.fallbackLabel;
                 return (
-                  <button
-                    key={stat.key}
+                  <Button
                     type="button"
-                    role="tab"
-                    aria-selected={active}
-                    title={stat.hint}
-                    onClick={() => setStatusFilter(stat.key)}
-                    className={`bm-segmented-item${active ? ' is-active' : ''}`}
-                    style={{ height: '26px', padding: '0 9px', fontSize: '12px' }}
+                    variant="ghost"
+                    onClick={() => navigate(taskMeta.route)}
+                    title={`${stageText}${pct > 0 ? ` · ${pct}%` : ''}`}
+                    className={cn(
+                      'h-auto w-full flex-col items-stretch gap-1.5 rounded-md border px-3 py-2.5 text-left font-normal whitespace-normal',
+                      TASK_PILL_CLASS[taskMeta.tone],
+                    )}
                   >
-                    <span>{shortLabel}</span>
-                    <span className="bm-tab-count">{stat.value}</span>
-                  </button>
+                    <span className="flex w-full items-center justify-between gap-2.5">
+                      <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-xs font-semibold">
+                        <Spinner aria-hidden="true" className="size-3.5" />
+                        <span className="truncate">
+                          {stageText} · {pct > 0 ? `${pct}%` : '执行中'}
+                        </span>
+                        {currentProjectTasks.length > 1 && (
+                          <span className="shrink-0 rounded-full border border-current/20 bg-card px-1.5 py-px text-2xs">
+                            +{currentProjectTasks.length - 1}
+                          </span>
+                        )}
+                      </span>
+                      <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-semibold">
+                        <span>查看实时进度</span>
+                        <ArrowRight className="size-3" />
+                      </span>
+                    </span>
+                    <Progress aria-hidden="true" value={pct > 0 ? pct : null} tone={taskMeta.tone} size="xs" />
+                  </Button>
+                );
+              })()}
+
+            {/* 三步流程条 */}
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-3 md:gap-2.5">
+              {pipelineSteps.map((step, idx) => {
+                const stepAccess = currentWorkflow.steps[idx];
+                const isCompleted = stepAccess.completed;
+                const isLocked = !stepAccess.unlocked;
+                const isActive = !isLocked && currentWorkflow.recommendedPath === step.path && currentStep < 3;
+
+                return (
+                  <Tooltip
+                    key={step.path}
+                    display="block"
+                    disabled={!isLocked}
+                    content={isLocked ? stepAccess.disabledReason : ''}
+                  >
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={isLocked}
+                      onClick={() => {
+                        if (!isLocked) navigate(step.path);
+                      }}
+                      className={cn(
+                        'h-auto w-full justify-start gap-2.5 rounded-md border px-3 py-2.5 text-left font-normal whitespace-normal',
+                        isActive
+                          ? STEP_ACTIVE_CLASS[step.tone]
+                          : 'border-border bg-muted/50 hover:not-disabled:border-input hover:not-disabled:bg-muted/50',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'inline-flex size-6.5 shrink-0 items-center justify-center rounded-full border-[1.5px] text-xs font-bold',
+                          isCompleted || isActive
+                            ? cn(STEP_DOT_BORDER_CLASS[step.tone], toneSolidBg[step.tone], 'text-primary-foreground')
+                            : 'border-input bg-card text-muted-foreground',
+                        )}
+                      >
+                        {isCompleted ? <Check className="size-3.5" strokeWidth={2.6} /> : idx + 1}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span
+                          className={cn(
+                            'block text-sm leading-tight',
+                            isActive || isCompleted ? 'font-semibold' : 'font-medium',
+                            isLocked ? 'text-muted-foreground' : isActive ? 'text-foreground' : 'text-body',
+                          )}
+                        >
+                          {step.label}
+                        </span>
+                        <span
+                          className={cn(
+                            'mt-px block text-xs',
+                            isLocked
+                              ? 'text-muted-foreground'
+                              : isActive
+                                ? toneTextStrong[step.tone]
+                                : isCompleted
+                                  ? 'text-success-strong'
+                                  : 'text-muted-foreground',
+                          )}
+                        >
+                          {isActive && stepAccess.statusLabel === '待开始' ? '当前阶段' : stepAccess.statusLabel}
+                        </span>
+                      </span>
+                      {isLocked ? (
+                        <Lock className="size-3.5 text-muted-foreground" />
+                      ) : (
+                        <ArrowRight
+                          className={cn('size-3.5', isActive ? toneText[step.tone] : 'text-muted-foreground/50')}
+                        />
+                      )}
+                    </Button>
+                  </Tooltip>
                 );
               })}
             </div>
-          </div>
+          </section>
+        </Card>
+      )}
 
-          <div className="bm-filter-bar">
-            <div className="bm-search-box" style={{ width: '230px' }}>
-              <span className="bm-search-icon">
-                <Search size={14} />
-              </span>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={projectScope === 'all' ? '搜索项目名称或负责人...' : '搜索项目名称...'}
-                className="bm-input bm-input-sm"
-                style={{ paddingRight: searchQuery ? '28px' : '10px' }}
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  aria-label="清空搜索"
-                  onClick={() => setSearchQuery('')}
-                  style={{
-                    position: 'absolute',
-                    right: '6px',
-                    background: 'transparent',
-                    border: 'none',
-                    color: 'var(--color-text-muted)',
-                    cursor: 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    padding: '2px',
+      {/* 4. 空工作台时保留简明快捷入口（已有项目时左侧主导航已完整覆盖）；加载中或加载失败时不显示，避免闪现 */}
+      {projectsLoaded && !projectsLoading && !projectsError && projects.length === 0 && (
+        <Card asChild size="sm">
+          <section aria-label="快捷入口">
+            <CardContent className="flex flex-wrap items-center gap-2">
+              <span className="mr-1 text-xs font-semibold text-muted-foreground">快捷入口</span>
+              {quickActions.map((action) => (
+                <Tooltip key={action.path} content={action.desc}>
+                  <Button
+                    type="button"
+                    variant="chip"
+                    onClick={() => navigate(action.path)}
+                    className="gap-2 px-3"
+                  >
+                    <IconTile tone={action.tone} size="xs">
+                      <action.icon />
+                    </IconTile>
+                    <span>{action.label}</span>
+                  </Button>
+                </Tooltip>
+              ))}
+            </CardContent>
+          </section>
+        </Card>
+      )}
+
+      {/* 5. 项目列表 */}
+      <Card asChild>
+        <section aria-label="项目列表">
+          <CardContent className="flex flex-col gap-4">
+            <SectionHeader
+              icon={<FolderOpen />}
+              title="项目列表"
+              titleExtra={
+                <ToggleGroup
+                  type="single"
+                  variant="segmented"
+                  size="sm"
+                  rovingFocus={false}
+                  aria-label="项目状态筛选"
+                  value={statusFilter}
+                  onValueChange={(next) => {
+                    // 再次点击已选中项时 Radix 会给出空值，筛选始终保持一个取值
+                    if (next) setStatusFilter(next as StatusFilter);
                   }}
                 >
-                  <X size={13} />
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+                  {kpiCards.map((stat) => {
+                    const shortLabel = stat.key === 'all' ? '全部' : stat.label;
+                    return (
+                      <Tooltip key={stat.key} content={stat.hint} wrapperClassName="shrink-0">
+                        <ToggleGroupItem value={stat.key}>
+                          <span>{shortLabel}</span>
+                          <TabsCount>{stat.value}</TabsCount>
+                        </ToggleGroupItem>
+                      </Tooltip>
+                    );
+                  })}
+                </ToggleGroup>
+              }
+              actionsClassName="max-md:w-full"
+              actions={
+                <InputGroup size="sm" className="md:w-57.5">
+                  <InputGroupAddon>
+                    <Search />
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={projectScope === 'all' ? '搜索项目名称或负责人...' : '搜索项目名称...'}
+                  />
+                  {searchQuery && (
+                    <InputGroupAddon align="inline-end">
+                      <InputGroupButton size="icon-xs" aria-label="清空搜索" onClick={() => setSearchQuery('')}>
+                        <X />
+                      </InputGroupButton>
+                    </InputGroupAddon>
+                  )}
+                </InputGroup>
+              }
+            />
 
-        {/* Inline Project Creation Bar */}
-        {showCreate && (
-          <div
-            style={{
-              padding: '12px 14px',
-              marginBottom: '14px',
-              borderRadius: '10px',
-              background: 'var(--color-primary-light)',
-              border: '1px solid var(--color-primary-border)',
-            }}
-          >
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-              <input
-                type="text"
-                value={newProjectName}
-                onChange={(e) => setNewProjectName(e.target.value)}
-                placeholder="输入项目名称..."
-                className="bm-input bm-input-sm"
-                style={{ flex: '1 1 240px', background: 'var(--color-surface)' }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleCreateProject();
-                  } else if (e.key === 'Escape') {
-                    setShowCreate(false);
-                    setNewProjectName('');
-                    setCreateError('');
-                  }
-                }}
-                autoFocus
-              />
-              <button
-                type="button"
-                onClick={() => void handleCreateProject()}
-                disabled={!newProjectName.trim() || creating}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                {creating ? '创建中...' : '确认创建'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowCreate(false);
-                  setNewProjectName('');
-                  setCreateError('');
-                }}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                取消
-              </button>
-            </div>
-            {createError && (
-              <div style={{ fontSize: '12px', color: 'var(--color-danger)', marginTop: '6px' }}>
-                {createError}
+            {/* 行内新建项目 */}
+            {showCreate && (
+              <div className="rounded-lg border border-primary-border bg-primary-soft px-3.5 py-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    type="text"
+                    size="sm"
+                    value={newProjectName}
+                    onChange={(e) => setNewProjectName(e.target.value)}
+                    placeholder="输入项目名称..."
+                    className="flex-[1_1_240px]"
+                    onKeyDown={(e) => {
+                      // 中文输入法选词时的回车只用于上屏，不触发创建
+                      if (e.nativeEvent.isComposing) return;
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleCreateProject();
+                      } else if (e.key === 'Escape') {
+                        closeCreateBar();
+                      }
+                    }}
+                    autoFocus
+                  />
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void handleCreateProject()}
+                    disabled={!newProjectName.trim() || creating}
+                  >
+                    {creating ? '创建中...' : '确认创建'}
+                  </Button>
+                  <Button type="button" variant="secondary" size="sm" onClick={closeCreateBar}>
+                    取消
+                  </Button>
+                </div>
+                {createError && <div className="mt-1.5 text-xs text-destructive">{createError}</div>}
               </div>
             )}
-          </div>
-        )}
 
-        {projectsError && projects.length > 0 && (
-          <div
-            className="bm-callout bm-callout-danger"
-            style={{
-              marginBottom: '14px',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '10px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
-              <AlertCircle size={15} style={{ flexShrink: 0 }} />
-              <span>刷新项目列表失败：{projectsError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadProjects()}
-              disabled={projectsLoading}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              <RefreshCw size={13} />
-              <span>重新加载</span>
-            </button>
-          </div>
-        )}
-
-        {actionError && (
-          <div
-            className="bm-callout bm-callout-danger"
-            style={{
-              marginBottom: '14px',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '10px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
-              <AlertCircle size={15} style={{ flexShrink: 0 }} />
-              <span>{actionError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setActionError('')}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
-            >
-              关闭
-            </button>
-          </div>
-        )}
-
-        {/* List Body */}
-        {projects.length === 0 && projectsError && !projectsLoading ? (
-          <div className="bm-empty" style={{ padding: '44px 20px' }}>
-            <div
-              style={{
-                width: '44px',
-                height: '44px',
-                borderRadius: '12px',
-                background: 'var(--color-danger-light)',
-                color: 'var(--color-danger)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                marginBottom: '12px',
-              }}
-            >
-              <AlertCircle size={20} />
-            </div>
-            <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '4px' }}>
-              项目列表加载失败
-            </div>
-            <p
-              style={{
-                fontSize: '13px',
-                color: 'var(--color-text-secondary)',
-                marginBottom: '16px',
-                maxWidth: '460px',
-              }}
-            >
-              {projectsError}
-            </p>
-            <button
-              type="button"
-              onClick={() => void loadProjects()}
-              disabled={projectsLoading}
-              className="bm-btn bm-btn-primary"
-            >
-              <RefreshCw size={14} />
-              <span>重新加载</span>
-            </button>
-          </div>
-        ) : projects.length === 0 && (!projectsLoaded || projectsLoading) ? (
-          <div className="bm-empty" style={{ padding: '44px 20px' }}>
-            <Loader2
-              size={24}
-              color="var(--color-primary)"
-              style={{ animation: 'spin 1s linear infinite', marginBottom: '10px' }}
-            />
-            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
-              加载项目列表中...
-            </p>
-          </div>
-        ) : projects.length === 0 && !showCreate ? (
-          <div className="bm-empty">
-            <div
-              style={{
-                width: '44px',
-                height: '44px',
-                borderRadius: '12px',
-                background: 'var(--color-primary-light)',
-                color: 'var(--color-primary)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                marginBottom: '12px',
-              }}
-            >
-              <FolderOpen size={20} />
-            </div>
-            <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '4px' }}>
-              {canSwitchScope && projectScope === 'all' ? '团队还没有投标项目' : '还没有投标项目'}
-            </div>
-            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
-              新建项目后即可上传招标文件开始编标
-            </p>
-            {canCreateProject && (
-              <button
-                type="button"
-                onClick={() => {
-                  setShowCreate(true);
-                  setNewProjectName('');
-                  setCreateError('');
-                }}
-                className="bm-btn bm-btn-secondary"
-              >
-                <Plus size={15} />
-                <span>创建第一个项目</span>
-              </button>
+            {projectsError && projects.length > 0 && (
+              <Alert variant="danger">
+                <AlertCircle />
+                <AlertDescription>刷新项目列表失败：{projectsError}</AlertDescription>
+                <AlertAction>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void loadProjects()}
+                    disabled={projectsLoading}
+                  >
+                    <RefreshCw />
+                    <span>重新加载</span>
+                  </Button>
+                </AlertAction>
+              </Alert>
             )}
-          </div>
-        ) : filteredProjects.length === 0 ? (
-          <div className="bm-empty" style={{ padding: '36px 20px' }}>
-            <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '12px' }}>
-              无匹配项目
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery('');
-                setStatusFilter('all');
-              }}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              重置搜索与筛选
-            </button>
-          </div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {filteredProjects.map((project) => {
-              const st = getProjectDisplayStatus(project);
-              const pWorkflow = getProjectWorkflowState(project);
-              const pStep = pWorkflow.currentStageIndex;
-              const isActive = project.id === currentProjectId;
-              const stepIdx = Math.min(pStep, 2);
-              const StepIcon = pipelineSteps[stepIdx].icon;
-              const stepColor = pipelineSteps[stepIdx].color;
-              const createdDate = formatCreatedDate(project.created_at);
-              const recentActivity = formatRecentActivity(project.updated_at);
-              const isArchived = project.status === 'archived';
-              const ownerBadge = getProjectOwnerBadge(project, user?.id, projectScope, authRequired);
-              const isConfirmingDelete = canDeleteProject && confirmDeleteId === project.id;
-              const isDeleting = deletingId === project.id;
-              const isArchiving = archivingId === project.id;
-              const isRestoring = restoringId === project.id;
-              const projTasks = activeTasksByProject.get(project.id) || [];
-              const primaryTask = pickPrimaryTask(projTasks);
-              const taskMeta = primaryTask
-                ? getDashboardTaskMeta(primaryTask, pWorkflow.recommendedPath)
-                : null;
-              const taskPct = primaryTask ? formatTaskPercent(primaryTask.progress) : 0;
-              const taskStageText =
-                primaryTask && taskMeta
-                  ? (primaryTask.progress_message || '').trim() || taskMeta.fallbackLabel
-                  : '';
 
-              return (
-                <div
-                  key={project.id}
-                  role="button"
-                  tabIndex={0}
-                  aria-current={isActive ? 'true' : undefined}
-                  onClick={() => setCurrentProject(project.id)}
-                  onKeyDown={(e) => {
-                    // 只响应行本身获得焦点时的按键，行内按钮自行处理
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      setCurrentProject(project.id);
-                    }
-                  }}
-                  className={`bm-project-row${isActive ? ' is-active' : ''}`}
-                  style={
-                    isMobile
-                      ? {
-                          flexDirection: 'column',
-                          alignItems: 'stretch',
-                          gap: '10px',
-                          padding: '12px 13px',
-                        }
-                      : { flexWrap: 'wrap' }
-                  }
-                >
-                  {/* Left: Project Identity */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '12px',
-                      flex: isMobile ? '0 0 auto' : '1 1 260px',
-                      minWidth: 0,
+            {actionError && (
+              <Alert variant="danger">
+                <AlertCircle />
+                <AlertDescription>{actionError}</AlertDescription>
+                <AlertAction>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setActionError('')}
+                  >
+                    关闭
+                  </Button>
+                </AlertAction>
+              </Alert>
+            )}
+
+            {/* 列表主体 */}
+            {projects.length === 0 && projectsError && !projectsLoading ? (
+              <Empty size="lg">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon" tone="danger">
+                    <AlertCircle />
+                  </EmptyMedia>
+                  <EmptyTitle>项目列表加载失败</EmptyTitle>
+                  <EmptyDescription className="max-w-115">{projectsError}</EmptyDescription>
+                </EmptyHeader>
+                <EmptyContent>
+                  <Button type="button" variant="primary" onClick={() => void loadProjects()} disabled={projectsLoading}>
+                    <RefreshCw className="size-3.5" />
+                    <span>重新加载</span>
+                  </Button>
+                </EmptyContent>
+              </Empty>
+            ) : projects.length === 0 && (!projectsLoaded || projectsLoading) ? (
+              <Empty size="lg" className="gap-2.5">
+                <Spinner aria-hidden="true" className="size-6 text-primary" />
+                <p className="text-sm text-muted-foreground">加载项目列表中...</p>
+              </Empty>
+            ) : projects.length === 0 && !showCreate ? (
+              <Empty>
+                <EmptyHeader>
+                  <EmptyMedia variant="icon" tone="primary">
+                    <FolderOpen />
+                  </EmptyMedia>
+                  <EmptyTitle>
+                    {canSwitchScope && projectScope === 'all' ? '团队还没有投标项目' : '还没有投标项目'}
+                  </EmptyTitle>
+                  <EmptyDescription>新建项目后即可上传招标文件开始编标</EmptyDescription>
+                </EmptyHeader>
+                {canCreateProject && (
+                  <EmptyContent>
+                    <Button type="button" variant="secondary" onClick={openCreateBar}>
+                      <Plus />
+                      <span>创建第一个项目</span>
+                    </Button>
+                  </EmptyContent>
+                )}
+              </Empty>
+            ) : filteredProjects.length === 0 ? (
+              <Empty className="gap-3">
+                <EmptyDescription>无匹配项目</EmptyDescription>
+                <EmptyContent>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setStatusFilter('all');
                     }}
                   >
-                    <div
-                      style={{
-                        width: '36px',
-                        height: '36px',
-                        borderRadius: '9px',
-                        background: isActive ? 'var(--color-primary)' : pipelineSteps[stepIdx].bg,
-                        color: isActive ? '#ffffff' : stepColor,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0,
-                      }}
-                    >
-                      {isActive ? <FolderOpen size={16} /> : <StepIcon size={16} />}
-                    </div>
+                    重置搜索与筛选
+                  </Button>
+                </EmptyContent>
+              </Empty>
+            ) : (
+              <ItemGroup>
+                {filteredProjects.map((project) => {
+                  const st = getProjectDisplayStatus(project);
+                  const pWorkflow = getProjectWorkflowState(project);
+                  const pStep = pWorkflow.currentStageIndex;
+                  const isActive = project.id === currentProjectId;
+                  const stepIdx = Math.min(pStep, 2);
+                  const StepIcon = pipelineSteps[stepIdx].icon;
+                  const stepTone = pipelineSteps[stepIdx].tone;
+                  const createdDate = formatCreatedDate(project.created_at);
+                  const recentActivity = formatRecentActivity(project.updated_at);
+                  const isArchived = project.status === 'archived';
+                  const ownerBadge = getProjectOwnerBadge(project, user?.id, projectScope, authRequired);
+                  const isConfirmingDelete = canDeleteProject && confirmDeleteId === project.id;
+                  const isDeleting = deletingId === project.id;
+                  const isArchiving = archivingId === project.id;
+                  const isRestoring = restoringId === project.id;
+                  const projTasks = activeTasksByProject.get(project.id) || [];
+                  const primaryTask = pickPrimaryTask(projTasks);
+                  const taskMeta = primaryTask ? getDashboardTaskMeta(primaryTask, pWorkflow.recommendedPath) : null;
+                  const taskPct = primaryTask ? formatTaskPercent(primaryTask.progress) : 0;
+                  const taskStageText =
+                    primaryTask && taskMeta
+                      ? (primaryTask.progress_message || '').trim() || taskMeta.fallbackLabel
+                      : '';
 
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap' }}>
-                        <span
-                          style={{
-                            fontSize: '14px',
-                            fontWeight: 600,
-                            color: 'var(--color-text)',
-                            ...(isMobile
-                              ? { wordBreak: 'break-word' }
-                              : {
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                }),
-                          }}
-                          title={project.name}
-                        >
-                          {project.name}
-                        </span>
-                        {isActive && (
-                          <span className="bm-badge bm-badge-primary" style={{ height: '20px', fontSize: '11px' }}>
-                            当前项目
-                          </span>
-                        )}
-                        {ownerBadge && (
-                          <span
-                            className={`bm-badge ${ownerBadge.isOther ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                            style={{
-                              height: '20px',
-                              fontSize: '11px',
-                              gap: '4px',
-                              background: ownerBadge.isOther ? '#eff6ff' : undefined,
-                              color: ownerBadge.isOther ? '#1d4ed8' : undefined,
-                              borderColor: ownerBadge.isOther ? '#bfdbfe' : undefined,
-                            }}
-                            title={ownerBadge.label}
-                          >
-                            <User size={10} />
-                            <span className="bm-badge-text">{ownerBadge.label}</span>
-                          </span>
-                        )}
-                      </div>
-                      {/* 阶段只由右侧状态徽标表达一次，这里只留时间 */}
-                      {(recentActivity || createdDate) && (
-                        <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
-                          {recentActivity ? `更新于 ${recentActivity}` : `创建于 ${createdDate}`}
-                        </div>
-                      )}
-                      {primaryTask && taskMeta && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setCurrentProject(project.id);
-                            navigate(taskMeta.route);
-                          }}
-                          title={`${taskStageText}${taskPct > 0 ? ` · ${taskPct}%` : ''}`}
-                          style={{
-                            marginTop: '7px',
-                            width: '100%',
-                            maxWidth: '420px',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: '5px',
-                            padding: '6px 9px',
-                            borderRadius: '7px',
-                            background: taskMeta.bg,
-                            border: `1px solid ${taskMeta.color}36`,
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                            transition: 'all var(--transition-fast)',
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: '8px',
-                              width: '100%',
-                            }}
-                          >
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '5px',
-                                minWidth: 0,
-                                flex: 1,
-                                fontSize: '11.5px',
-                                fontWeight: 600,
-                                color: taskMeta.color,
-                              }}
+                  return (
+                    <Item
+                      key={project.id}
+                      variant="outline"
+                      data-active={isActive || undefined}
+                      className="justify-between"
+                    >
+                      {/* 左：项目标识 */}
+                      <div className="flex min-w-0 flex-[1_1_260px] items-center gap-3">
+                        <IconTile tone={isActive ? 'primary' : stepTone} solid={isActive} size="lg">
+                          {isActive ? <FolderOpen /> : <StepIcon />}
+                        </IconTile>
+
+                        <ItemContent>
+                          <ItemTitle className="flex-wrap">
+                            {/* 整行点击 = 选为当前项目（ItemButton 的点击区域撑满整行） */}
+                            <ItemButton
+                              aria-current={isActive ? 'true' : undefined}
+                              onClick={() => setCurrentProject(project.id)}
+                              title={project.name}
+                              className="break-words md:truncate"
                             >
-                              <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0 }} />
-                              <span
-                                style={{
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
+                              {project.name}
+                            </ItemButton>
+                            {isActive && (
+                              <Badge variant="primary" size="sm">
+                                当前项目
+                              </Badge>
+                            )}
+                            {ownerBadge && (
+                              <Badge
+                                variant={ownerBadge.isOther ? 'primary' : 'neutral'}
+                                size="sm"
+                                title={ownerBadge.label}
+                                className={ownerBadge.isOther ? 'text-primary-strong' : undefined}
+                              >
+                                <User className="size-2.5" />
+                                <span className="truncate">{ownerBadge.label}</span>
+                              </Badge>
+                            )}
+                          </ItemTitle>
+                          {/* 阶段只由右侧状态徽标表达一次，这里只留时间 */}
+                          {(recentActivity || createdDate) && (
+                            <ItemDescription>
+                              {recentActivity ? `更新于 ${recentActivity}` : `创建于 ${createdDate}`}
+                            </ItemDescription>
+                          )}
+                          {primaryTask && taskMeta && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setCurrentProject(project.id);
+                                navigate(taskMeta.route);
+                              }}
+                              title={`${taskStageText}${taskPct > 0 ? ` · ${taskPct}%` : ''}`}
+                              className={cn(
+                                'mt-1.5 h-auto w-full max-w-105 flex-col items-stretch gap-1.5 rounded-md border px-2.5 py-1.5 text-left font-normal whitespace-normal',
+                                TASK_PILL_CLASS[taskMeta.tone],
+                              )}
+                            >
+                              <span className="flex w-full items-center justify-between gap-2">
+                                <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-2xs font-semibold">
+                                  <Spinner aria-hidden="true" className="size-3" />
+                                  <span className="truncate">
+                                    {taskStageText} · {taskPct > 0 ? `${taskPct}%` : '执行中'}
+                                  </span>
+                                  {projTasks.length > 1 && (
+                                    <span className="shrink-0 rounded-full border border-current/20 bg-card px-1 text-2xs">
+                                      +{projTasks.length - 1}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="inline-flex shrink-0 items-center gap-1 text-2xs font-semibold">
+                                  <span>前往</span>
+                                  <ArrowRight className="size-3" />
+                                </span>
+                              </span>
+                              <Progress
+                                aria-hidden="true"
+                                value={taskPct > 0 ? taskPct : null}
+                                tone={taskMeta.tone}
+                                size="xs"
+                              />
+                            </Button>
+                          )}
+                        </ItemContent>
+                      </div>
+
+                      {/* 右：状态徽标 + 操作。手机端整组换到下方并加分隔线：徽标靠左、按钮组靠右；
+                          按钮组不拆行，放不下时整组换到徽标下一行，不会只剩一个图标单独成行 */}
+                      <ItemActions className="shrink-0 max-md:basis-full max-md:justify-between max-md:border-t max-md:border-muted max-md:pt-2">
+                        <Badge variant={st.tone}>
+                          <BadgeDot color={st.dotColor} />
+                          {st.label}
+                        </Badge>
+
+                        <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-2">
+                          {isConfirmingDelete ? (
+                            <>
+                              <Button
+                                type="button"
+                                variant="destructive"
+                                size="sm"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDeleteProject(project.id);
+                                }}
+                                disabled={isDeleting}
+                              >
+                                {isDeleting ? '删除中...' : '确认删除'}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteId(null);
+                                }}
+                                disabled={isDeleting}
+                              >
+                                取消
+                              </Button>
+                            </>
+                          ) : (
+                            <>
+                              {isArchived && canUpdateProject && (
+                                <Tooltip content="恢复归档项目为正常推进状态">
+                                  <Button
+                                    type="button"
+                                    variant="secondary"
+                                    size="sm"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleRestoreArchivedProject(project.id);
+                                    }}
+                                    disabled={Boolean(restoringId) || Boolean(archivingId) || Boolean(deletingId)}
+                                  >
+                                    <RotateCcw className="size-3" />
+                                    <span>{isRestoring ? '恢复中...' : '恢复'}</span>
+                                  </Button>
+                                </Tooltip>
+                              )}
+
+                              {!isArchived && canUpdateProject && (
+                                <Tooltip content="归档项目（移入「完成/归档」，随时可恢复）">
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleArchiveProject(project.id);
+                                    }}
+                                    disabled={Boolean(archivingId) || Boolean(restoringId) || Boolean(deletingId)}
+                                  >
+                                    <Archive className="size-3.5" />
+                                    <span>{isArchiving ? '归档中...' : '归档'}</span>
+                                  </Button>
+                                </Tooltip>
+                              )}
+
+                              <Button
+                                type="button"
+                                variant={isActive ? 'soft' : 'secondary'}
+                                size="sm"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setCurrentProject(project.id);
+                                  navigate(pWorkflow.recommendedPath);
                                 }}
                               >
-                                {taskStageText} · {taskPct > 0 ? `${taskPct}%` : '执行中'}
-                              </span>
-                              {projTasks.length > 1 && (
-                                <span
-                                  style={{
-                                    fontSize: '10.5px',
-                                    padding: '0 4px',
-                                    borderRadius: '999px',
-                                    background: '#ffffff',
-                                    border: `1px solid ${taskMeta.color}30`,
-                                    flexShrink: 0,
-                                  }}
-                                >
-                                  +{projTasks.length - 1}
-                                </span>
+                                <span>{isActive ? '继续' : '进入'}</span>
+                                <ArrowRight className="size-3.5" />
+                              </Button>
+
+                              {canDeleteProject && (
+                                <Tooltip content="删除项目">
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    aria-label={`删除项目 ${project.name}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setActionError('');
+                                      setConfirmDeleteId(project.id);
+                                    }}
+                                    disabled={Boolean(deletingId)}
+                                  >
+                                    <Trash2 />
+                                  </Button>
+                                </Tooltip>
                               )}
-                            </span>
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '2px',
-                                fontSize: '11px',
-                                fontWeight: 600,
-                                color: taskMeta.color,
-                                flexShrink: 0,
-                              }}
-                            >
-                              <span>前往</span>
-                              <ArrowRight size={11} />
-                            </span>
-                          </div>
-                          <div
-                            style={{
-                              width: '100%',
-                              height: '4px',
-                              borderRadius: '999px',
-                              background: `${taskMeta.color}22`,
-                              overflow: 'hidden',
-                            }}
-                          >
-                            <div
-                              style={{
-                                width: `${taskPct > 0 ? taskPct : 12}%`,
-                                height: '100%',
-                                borderRadius: '999px',
-                                background: taskMeta.color,
-                                transition: 'width 300ms ease',
-                              }}
-                            />
-                          </div>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Right: Status Badge + Clear Action */}
-                  <div
-                    style={
-                      isMobile
-                        ? {
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: '8px',
-                            flexWrap: 'wrap',
-                            paddingTop: '8px',
-                            borderTop: '1px solid var(--color-surface-muted)',
-                          }
-                        : {
-                            display: 'contents',
-                          }
-                    }
-                  >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      flexShrink: 0,
-                      flexWrap: 'wrap',
-                      marginLeft: isMobile ? 'auto' : undefined,
-                    }}
-                  >
-                    <span className={`bm-badge bm-badge-${st.tone}`}>
-                      <span
-                        style={{
-                          width: '6px',
-                          height: '6px',
-                          borderRadius: '50%',
-                          background: st.dotColor,
-                        }}
-                      />
-                      {st.label}
-                    </span>
-
-                    {isConfirmingDelete ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteProject(project.id);
-                          }}
-                          disabled={isDeleting}
-                          className="bm-btn bm-btn-sm"
-                          style={{
-                            background: 'var(--color-danger)',
-                            color: '#ffffff',
-                            border: '1px solid var(--color-danger)',
-                          }}
-                        >
-                          {isDeleting ? '删除中...' : '确认删除'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setConfirmDeleteId(null);
-                          }}
-                          disabled={isDeleting}
-                          className="bm-btn bm-btn-secondary bm-btn-sm"
-                        >
-                          取消
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        {isArchived && canUpdateProject && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleRestoreArchivedProject(project.id);
-                            }}
-                            disabled={Boolean(restoringId) || Boolean(archivingId) || Boolean(deletingId)}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
-                            title="恢复归档项目为正常推进状态"
-                          >
-                            <RotateCcw size={12} />
-                            <span>{isRestoring ? '恢复中...' : '恢复'}</span>
-                          </button>
-                        )}
-
-                        {!isArchived && canUpdateProject && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleArchiveProject(project.id);
-                            }}
-                            disabled={Boolean(archivingId) || Boolean(restoringId) || Boolean(deletingId)}
-                            className="bm-btn bm-btn-ghost bm-btn-sm"
-                            style={{ color: 'var(--color-text-secondary)' }}
-                            title="归档项目（移入「完成/归档」，随时可恢复）"
-                          >
-                            <Archive size={13} />
-                            <span>{isArchiving ? '归档中...' : '归档'}</span>
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setCurrentProject(project.id);
-                            navigate(pWorkflow.recommendedPath);
-                          }}
-                          className={`bm-btn bm-btn-sm ${isActive ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
-                        >
-                          <span>{isActive ? '继续' : '进入'}</span>
-                          <ArrowRight size={13} />
-                        </button>
-
-                        {canDeleteProject && (
-                          <button
-                            type="button"
-                            aria-label={`删除项目 ${project.name}`}
-                            title="删除项目"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setActionError('');
-                              setConfirmDeleteId(project.id);
-                            }}
-                            disabled={Boolean(deletingId)}
-                            className="bm-btn bm-btn-ghost bm-btn-icon bm-btn-sm"
-                            style={{ color: 'var(--color-text-muted)' }}
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-    </div>
+                            </>
+                          )}
+                        </div>
+                      </ItemActions>
+                    </Item>
+                  );
+                })}
+              </ItemGroup>
+            )}
+          </CardContent>
+        </section>
+      </Card>
+    </PageContainer>
   );
 }

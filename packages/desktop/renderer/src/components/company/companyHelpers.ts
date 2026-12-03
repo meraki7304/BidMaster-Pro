@@ -1,3 +1,4 @@
+import type { Tone } from '@/lib/tone';
 import { hasPermission } from '../../utils/permissions';
 
 export type KnowledgeTab = 'kb' | 'profile' | 'assets';
@@ -1261,7 +1262,7 @@ export function formatExpiryMeta(
 ): {
   status: ExpiryStatus;
   label: string;
-  badgeClass: string;
+  tone: Tone;
 } {
   let status: ExpiryStatus;
   let days = typeof daysRemaining === 'number' && Number.isFinite(daysRemaining) ? daysRemaining : null;
@@ -1282,22 +1283,22 @@ export function formatExpiryMeta(
 
   if (status === 'expired') {
     const overdue = days !== null && days < 0 ? `已过期 ${Math.abs(days)} 天` : '已过期';
-    return { status, label: overdue, badgeClass: 'bm-badge-danger' };
+    return { status, label: overdue, tone: 'danger' };
   }
   if (status === 'expiring_soon') {
     const remain = days !== null && days >= 0 ? `剩余 ${days} 天` : '即将到期';
-    return { status, label: remain, badgeClass: 'bm-badge-warning' };
+    return { status, label: remain, tone: 'warning' };
   }
   if (status === 'permanent') {
-    return { status, label: '长期有效', badgeClass: 'bm-badge-neutral' };
+    return { status, label: '长期有效', tone: 'neutral' };
   }
   if (status === 'unset') {
-    return { status, label: '未填有效期', badgeClass: 'bm-badge-warning' };
+    return { status, label: '未填有效期', tone: 'warning' };
   }
   return {
     status,
     label: expiresAt ? `有效期至 ${expiresAt}` : '有效',
-    badgeClass: 'bm-badge-success',
+    tone: 'success',
   };
 }
 

@@ -9,7 +9,6 @@ import {
   FolderKanban,
   Info,
   ListFilter,
-  Loader2,
   RefreshCw,
   Save,
   Search,
@@ -29,9 +28,7 @@ import {
   type AdminUsageSummaryResponse,
 } from '../../services/api';
 import { useAppStore } from '../../stores/appStore';
-import { useResponsive } from '../../hooks/useResponsive';
 import { ADMIN_PERMISSIONS, hasPermission } from '../../utils/permissions';
-import AdminDrawer from './AdminDrawer';
 import AdminFeedbackCallout, { type AdminFeedback } from './AdminFeedbackCallout';
 import { TrendDualAxisChart } from './AdminCharts';
 import {
@@ -47,6 +44,43 @@ import {
   getDateRangeStrings,
   getSceneLabel,
 } from './adminFormatters';
+import { confirmDialog } from '@/components/common/ConfirmDialog';
+import KpiCard from '@/components/common/KpiCard';
+import PaginationBar from '@/components/common/PaginationBar';
+import SectionHeader from '@/components/common/SectionHeader';
+import Tooltip from '@/components/common/Tooltip';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent } from '@/components/ui/card';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Empty, EmptyDescription } from '@/components/ui/empty';
+import { Field, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
+import {
+  SELECT_EMPTY_VALUE,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  fromSelectValue,
+  toSelectValue,
+} from '@/components/ui/select';
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import { Spinner } from '@/components/ui/spinner';
+import { Table, TableBody, TableCell, TableEmpty, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { cn } from '@/lib/utils';
 
 const DIMENSION_TABS: Array<{ value: Exclude<AdminUsageGroupBy, 'day'>; label: string }> = [
   { value: 'user', label: '按成员' },
@@ -54,6 +88,8 @@ const DIMENSION_TABS: Array<{ value: Exclude<AdminUsageGroupBy, 'day'>; label: s
   { value: 'scene', label: '按业务环节' },
   { value: 'model', label: '按模型' },
 ];
+
+const ESTIMATED_RATIO_HINT = '当模型接口未返回精确 Token 数时，系统按字数自动估算的占比';
 
 interface PriceDraftRow {
   provider_id: string;
@@ -77,8 +113,14 @@ function parseNullablePrice(raw: string): { valid: boolean; value: number | null
   return { valid: true, value: n };
 }
 
+// 单价草稿里会被保存的字段，序列化后用于比较是否有改动
+function serializePriceDrafts(rows: PriceDraftRow[]): string {
+  return rows
+    .map((row) => [row.provider_id, row.model, row.input_price_per_mtok, row.output_price_per_mtok, row.image_price].join('\u0001'))
+    .join('\n');
+}
+
 export default function UsageTab() {
-  const { isMobile } = useResponsive();
   const user = useAppStore((s) => s.user);
   const authRequired = useAppStore((s) => s.authRequired);
 
@@ -119,6 +161,8 @@ export default function UsageTab() {
   const [pricingError, setPricingError] = useState('');
   const [pricingCurrency, setPricingCurrency] = useState('CNY');
   const [priceDrafts, setPriceDrafts] = useState<PriceDraftRow[]>([]);
+  // 打开抽屉时载入的单价（序列化），用于判断是否有未保存修改
+  const [priceBaseline, setPriceBaseline] = useState('');
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -223,12 +267,30 @@ export default function UsageTab() {
         image_price: item.image_price != null ? String(item.image_price) : '',
       }));
       setPriceDrafts(rows);
+      setPriceBaseline(serializePriceDrafts(rows));
     } catch (e) {
       setPricingError(getApiErrorMessage(e, '加载模型单价列表失败'));
     } finally {
       setPricingLoading(false);
     }
   }, []);
+
+  const pricingDirty = priceBaseline !== '' && serializePriceDrafts(priceDrafts) !== priceBaseline;
+
+  // 有未保存修改时，关闭前先确认放弃（Esc、点遮罩、右上角关闭、底部“关闭”都走这里）；没有改动时直接关
+  const requestClosePricing = async () => {
+    if (pricingSaving) return;
+    if (pricingDirty) {
+      const ok = await confirmDialog({
+        title: '放弃未保存的修改？',
+        description: '模型单价有尚未保存的修改，关闭后这些修改将丢失。',
+        confirmText: '放弃修改',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
+    setPricingOpen(false);
+  };
 
   const handleSavePricing = async () => {
     if (!canEditPricing || pricingSaving) return;
@@ -315,242 +377,232 @@ export default function UsageTab() {
   const logsTotalPages = Math.max(1, Math.ceil(logsTotal / 20));
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+    <div className="flex flex-col gap-5">
       {/* Top Toolbar */}
-      <div className="bm-toolbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <div className="bm-segmented" role="group" aria-label="快捷时间范围">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <ToggleGroup
+            type="single"
+            variant="segmented"
+            size="sm"
+            rovingFocus={false}
+            aria-label="快捷时间范围"
+            value={activePreset ? String(activePreset) : ''}
+            onValueChange={(next) => {
+              // 再次点击已选中项时 Radix 给出空值：按当前项重新套用（区间终点随之更新到今天）
+              const days = next ? Number(next) : activePreset;
+              if (days) applyQuickRange(days);
+            }}
+          >
             {[7, 30, 90].map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => applyQuickRange(d)}
-                className={`bm-segmented-item${activePreset === d ? ' is-active' : ''}`}
-                style={{ height: '28px', padding: '0 10px', fontSize: '12px' }}
-              >
+              <ToggleGroupItem key={d} value={String(d)}>
                 近 {d} 天
-              </button>
+              </ToggleGroupItem>
             ))}
+          </ToggleGroup>
+          {/* 起止日期作为一个整体换行，手机端占满一行 */}
+          <div className="flex items-center gap-2 max-md:w-full">
+            <Input
+              size="sm"
+              type="date"
+              value={fromDate}
+              onChange={(e) => {
+                setFromDate(e.target.value);
+                setActivePreset(null);
+                setLogsPage(1);
+              }}
+              className="min-w-0 flex-1 md:w-33 md:flex-none"
+              aria-label="开始日期"
+            />
+            <span className="shrink-0 text-xs text-muted-foreground">至</span>
+            <Input
+              size="sm"
+              type="date"
+              value={toDate}
+              onChange={(e) => {
+                setToDate(e.target.value);
+                setActivePreset(null);
+                setLogsPage(1);
+              }}
+              className="min-w-0 flex-1 md:w-33 md:flex-none"
+              aria-label="结束日期"
+            />
           </div>
-          <input
-            type="date"
-            value={fromDate}
-            onChange={(e) => {
-              setFromDate(e.target.value);
-              setActivePreset(null);
-              setLogsPage(1);
-            }}
-            className="bm-input bm-input-sm"
-            style={{ width: '132px' }}
-            aria-label="开始日期"
-          />
-          <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>至</span>
-          <input
-            type="date"
-            value={toDate}
-            onChange={(e) => {
-              setToDate(e.target.value);
-              setActivePreset(null);
-              setLogsPage(1);
-            }}
-            className="bm-input bm-input-sm"
-            style={{ width: '132px' }}
-            aria-label="结束日期"
-          />
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <button
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="soft"
+            size="sm"
             type="button"
             onClick={() => void openPricingDrawer()}
-            className="bm-btn bm-btn-soft bm-btn-sm"
           >
-            <SlidersHorizontal size={13} />
+            <SlidersHorizontal />
             <span>模型单价配置</span>
-          </button>
-          <button
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
             type="button"
             onClick={() => void loadUsageOverview()}
             disabled={loading}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
           >
-            <RefreshCw size={13} style={loading ? { animation: 'spin 1s linear infinite' } : undefined} />
+            <RefreshCw className={cn(loading && 'animate-spin')} />
             <span>刷新</span>
-          </button>
+          </Button>
         </div>
       </div>
 
       {feedback && <AdminFeedbackCallout feedback={feedback} onClose={() => setFeedback(null)} />}
 
       {error && (
-        <div className="bm-callout bm-callout-danger">
-          <AlertCircle size={15} />
-          <span>{error}</span>
-        </div>
+        <Alert variant="danger">
+          <AlertCircle />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
       )}
 
       {/* 4 Core Cost & Efficiency KPIs */}
-      <div className="bm-kpi-grid">
-        <div className="bm-kpi-card bm-kpi-accent-primary">
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">总 Token 消耗</span>
-            <span className="bm-kpi-icon" style={{ background: '#eff6ff', color: '#2563eb' }}>
-              <Coins size={15} />
-            </span>
-          </div>
-          <div className="bm-kpi-value">{formatCompactNumber(totals?.total_tokens)}</div>
-          <div className="bm-kpi-meta">
-            输入 {formatCompactNumber(totals?.prompt_tokens)} · 输出 {formatCompactNumber(totals?.completion_tokens)} ·{' '}
-            {formatExactNumber(totals?.calls)} 次
-          </div>
-        </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <KpiCard
+          tone="primary"
+          icon={<Coins />}
+          label="总 Token 消耗"
+          value={formatCompactNumber(totals?.total_tokens)}
+          meta={`输入 ${formatCompactNumber(totals?.prompt_tokens)} · 输出 ${formatCompactNumber(totals?.completion_tokens)} · ${formatExactNumber(totals?.calls)} 次`}
+        />
 
-        <div className="bm-kpi-card bm-kpi-accent-success">
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">参考总费用</span>
-            <span className="bm-kpi-icon" style={{ background: '#ecfdf5', color: '#0f766e' }}>
-              <Wallet size={15} />
-            </span>
-          </div>
-          <div className="bm-kpi-value" style={{ color: totalCost != null ? '#0f766e' : 'var(--color-text-secondary)' }}>
-            {formatCost(totalCost, '未配置单价')}
-          </div>
-          {totalCost == null ? (
-            <div className="bm-kpi-meta">在「模型单价配置」中填写单价后显示</div>
-          ) : (totals?.unpriced_tokens || 0) > 0 ? (
-            <div className="bm-kpi-meta">另有 {formatCompactNumber(totals?.unpriced_tokens)} Token 未定价</div>
-          ) : null}
-        </div>
+        <KpiCard
+          tone="success"
+          iconTone="teal"
+          icon={<Wallet />}
+          label="参考总费用"
+          value={formatCost(totalCost, '未配置单价')}
+          valueTone={totalCost != null ? 'teal' : 'neutral'}
+          meta={
+            totalCost == null
+              ? '在「模型单价配置」中填写单价后显示'
+              : (totals?.unpriced_tokens || 0) > 0
+                ? `另有 ${formatCompactNumber(totals?.unpriced_tokens)} Token 未定价`
+                : undefined
+          }
+        />
 
-        <div className="bm-kpi-card bm-kpi-accent-warning">
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">单项目均耗</span>
-            <span className="bm-kpi-icon" style={{ background: '#fffbeb', color: '#d97706' }}>
-              <FolderKanban size={15} />
-            </span>
-          </div>
-          <div className="bm-kpi-value">
-            {formatCompactNumber(totals?.avg_tokens_per_project)}
-            <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-muted)', marginLeft: '4px' }}>
-              Token
-            </span>
-          </div>
-          <div className="bm-kpi-meta">
-            覆盖 {formatExactNumber(totals?.projects_with_usage)} 个项目
-            {totals?.avg_cost_per_project != null ? ` · 均摊 ${formatCost(totals.avg_cost_per_project)}` : ''}
-          </div>
-        </div>
+        <KpiCard
+          tone="warning"
+          icon={<FolderKanban />}
+          label="单项目均耗"
+          value={formatCompactNumber(totals?.avg_tokens_per_project)}
+          unit="Token"
+          meta={`覆盖 ${formatExactNumber(totals?.projects_with_usage)} 个项目${
+            totals?.avg_cost_per_project != null ? ` · 均摊 ${formatCost(totals.avg_cost_per_project)}` : ''
+          }`}
+        />
 
-        <div className="bm-kpi-card bm-kpi-accent-neutral">
-          <div className="bm-kpi-head">
-            <span className="bm-kpi-label">平均响应耗时</span>
-            <span className="bm-kpi-icon" style={{ background: '#f1f5f9', color: '#475569' }}>
-              <Clock size={15} />
-            </span>
-          </div>
-          <div className="bm-kpi-value">{formatLatencyMs(totals?.avg_latency_ms)}</div>
-          <div className="bm-kpi-meta">
-            <span title="当模型接口未返回精确 Token 数时，系统按字数自动估算的占比">
-              估算占比 {formatPercent(totals?.estimated_ratio ?? 0, 1)}
-            </span>{' '}
-            · 配图 {formatExactNumber(totals?.images)} 张
-          </div>
-        </div>
+        <KpiCard
+          tone="neutral"
+          icon={<Clock />}
+          label="平均响应耗时"
+          value={formatLatencyMs(totals?.avg_latency_ms)}
+          meta={
+            <>
+              <Tooltip content={ESTIMATED_RATIO_HINT}>
+                <span>估算占比 {formatPercent(totals?.estimated_ratio ?? 0, 1)}</span>
+              </Tooltip>{' '}
+              · 配图 {formatExactNumber(totals?.images)} 张
+            </>
+          }
+        />
       </div>
 
       {/* Embedded Daily Trend */}
-      <section className="bm-card bm-card-pad">
-        <div className="bm-card-header">
-          <h3 className="bm-section-title">
-            <TrendingUp size={15} color="var(--color-primary)" />
-            <span>按日消耗趋势</span>
-          </h3>
-        </div>
-        {loading && dailyItems.length === 0 ? (
-          <div className="bm-empty" style={{ padding: '44px' }}>
-            <Loader2 size={20} color="var(--color-primary)" className="animate-spin" />
-          </div>
-        ) : (
-          <TrendDualAxisChart
-            points={dailyTrendPoints}
-            secondaryLabel={hasAnyDailyCost ? '参考费用 (¥)' : '调用次数'}
-            secondaryFormat={hasAnyDailyCost ? 'currency' : 'number'}
-            secondaryColor={hasAnyDailyCost ? '#0f766e' : '#059669'}
-            emptyText="所选区间内暂无按日调用记录"
-            height={224}
-          />
-        )}
-      </section>
+      <Card asChild>
+        <section>
+          <CardContent className="flex flex-col gap-3.5">
+            <SectionHeader icon={<TrendingUp />} title="按日消耗趋势" />
+            {loading && dailyItems.length === 0 ? (
+              <Empty className="p-12">
+                <Spinner className="size-5 text-primary" />
+              </Empty>
+            ) : (
+              <TrendDualAxisChart
+                points={dailyTrendPoints}
+                secondaryLabel={hasAnyDailyCost ? '参考费用 (¥)' : '调用次数'}
+                secondaryFormat={hasAnyDailyCost ? 'currency' : 'number'}
+                secondaryColor={hasAnyDailyCost ? 'var(--teal)' : 'var(--success)'}
+                emptyText="所选区间内暂无按日调用记录"
+                height={224}
+              />
+            )}
+          </CardContent>
+        </section>
+      </Card>
 
       {/* Single Segmented Dimension Breakdown Table */}
-      <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-        <div className="bm-toolbar">
-          <div className="bm-segmented bm-scroll-tabs" role="tablist" aria-label="用量聚合维度">
-            {DIMENSION_TABS.map((tab) => (
-              <button
-                key={tab.value}
-                type="button"
-                role="tab"
-                aria-selected={groupBy === tab.value}
-                onClick={() => setGroupBy(tab.value)}
-                className={`bm-segmented-item${groupBy === tab.value ? ' is-active' : ''}`}
-              >
-                {tab.label}
-              </button>
-            ))}
+      <Card asChild>
+        <section className="gap-3.5 px-4 md:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+            <ToggleGroup
+              type="single"
+              variant="segmented"
+              rovingFocus={false}
+              aria-label="用量聚合维度"
+              value={groupBy}
+              onValueChange={(next) => {
+                // 再次点击已选中项时 Radix 给出空值，聚合维度始终保持一个取值
+                if (next) setGroupBy(next as typeof groupBy);
+              }}
+            >
+              {DIMENSION_TABS.map((tab) => (
+                <ToggleGroupItem key={tab.value} value={tab.value}>
+                  {tab.label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              onClick={() => void handleExportCsv()}
+              disabled={exportingCsv}
+            >
+              <Download />
+              <span>{exportingCsv ? '导出中...' : '导出 CSV 对账单'}</span>
+            </Button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void handleExportCsv()}
-            disabled={exportingCsv}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-          >
-            <Download size={13} />
-            <span>{exportingCsv ? '导出中...' : '导出 CSV 对账单'}</span>
-          </button>
-        </div>
-
-        <div className="bm-table-wrap">
-          <table className="bm-table">
-            <thead>
-              <tr>
-                <th style={{ minWidth: '180px' }}>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="min-w-45">
                   {DIMENSION_TABS.find((t) => t.value === groupBy)?.label.replace(/^按/, '') || '维度'}
-                </th>
-                <th style={{ minWidth: '140px' }}>占比</th>
-                <th style={{ textAlign: 'right' }}>调用次数</th>
-                <th style={{ textAlign: 'right' }}>输入 Token</th>
-                <th style={{ textAlign: 'right' }}>输出 Token</th>
-                <th style={{ textAlign: 'right' }}>合计 Token</th>
-                <th style={{ textAlign: 'right' }}>参考费用</th>
-                {groupBy === 'model' && <th style={{ textAlign: 'right' }}>平均耗时</th>}
+                </TableHead>
+                <TableHead className="min-w-35">占比</TableHead>
+                <TableHead className="text-right">调用次数</TableHead>
+                <TableHead className="text-right">输入 Token</TableHead>
+                <TableHead className="text-right">输出 Token</TableHead>
+                <TableHead className="text-right">合计 Token</TableHead>
+                <TableHead className="text-right">参考费用</TableHead>
+                {groupBy === 'model' && <TableHead className="text-right">平均耗时</TableHead>}
                 {groupBy === 'model' && (
-                  <th
-                    style={{ textAlign: 'right' }}
-                    title="当模型接口未返回精确 Token 数时，系统按字数自动估算的占比"
-                  >
-                    估算占比
-                  </th>
+                  <TableHead className="text-right">
+                    <Tooltip content={ESTIMATED_RATIO_HINT}>
+                      <span>估算占比</span>
+                    </Tooltip>
+                  </TableHead>
                 )}
-              </tr>
-            </thead>
-            <tbody>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {loading && dimItems.length === 0 ? (
-                <tr>
-                  <td colSpan={groupBy === 'model' ? 9 : 7} style={{ textAlign: 'center', padding: '40px' }}>
-                    <Loader2 size={20} color="var(--color-primary)" className="animate-spin" style={{ margin: '0 auto' }} />
-                  </td>
-                </tr>
+                <TableEmpty colSpan={groupBy === 'model' ? 9 : 7} className="p-10 text-center">
+                  <Spinner aria-hidden="true" className="mx-auto my-0 size-5 text-primary" />
+                </TableEmpty>
               ) : dimItems.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={groupBy === 'model' ? 9 : 7}
-                    style={{ textAlign: 'center', padding: '36px', color: 'var(--color-text-muted)' }}
-                  >
-                    当前区间内暂无用量汇总记录
-                  </td>
-                </tr>
+                <TableEmpty colSpan={groupBy === 'model' ? 9 : 7} className="p-10 text-center text-muted-foreground">
+                  当前区间内暂无用量汇总记录
+                </TableEmpty>
               ) : (
                 dimItems.map((row) => {
                   const pct = Math.max(
@@ -558,527 +610,464 @@ export default function UsageTab() {
                     Math.round(((row.total_tokens || 0) / maxDimTokens) * 100),
                   );
                   return (
-                    <tr key={row.key}>
-                      <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>
+                    <TableRow key={row.key}>
+                      <TableCell className="font-medium text-foreground">
                         {groupBy === 'scene' ? getSceneLabel(row.key, row.label) : row.label || row.key || '未归类'}
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-2">
                           <div
-                            style={{
-                              flex: 1,
-                              height: '6px',
-                              borderRadius: '999px',
-                              background: 'var(--color-surface-muted)',
-                              overflow: 'hidden',
-                            }}
+                              className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted"
                           >
                             <div
+                                className="h-full rounded-full bg-primary"
                               style={{
                                 width: `${pct}%`,
-                                height: '100%',
-                                borderRadius: '999px',
-                                background: '#2563eb',
                               }}
                             />
                           </div>
                         </div>
-                      </td>
-                      <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-right tabular-nums">
                         {formatExactNumber(row.calls)}
-                      </td>
-                      <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-right text-muted-foreground tabular-nums">
                         {formatCompactNumber(row.prompt_tokens)}
-                      </td>
-                      <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-right text-muted-foreground tabular-nums">
                         {formatCompactNumber(row.completion_tokens)}
-                      </td>
-                      <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-right font-semibold tabular-nums">
                         {formatCompactNumber(row.total_tokens)}
-                      </td>
-                      <td
-                        className="whitespace-nowrap"
-                        style={{
-                          textAlign: 'right',
-                          fontVariantNumeric: 'tabular-nums',
-                          fontWeight: row.cost != null ? 600 : 400,
-                          color: row.cost != null ? '#0f766e' : 'var(--color-text-muted)',
-                          whiteSpace: 'nowrap',
-                        }}
+                      </TableCell>
+                      <TableCell
+                        className={cn('whitespace-nowrap text-right tabular-nums', row.cost != null ? 'font-semibold text-teal' : 'font-normal text-muted-foreground')}
                       >
                         {formatCost(row.cost, '未定价')}
-                      </td>
+                      </TableCell>
                       {groupBy === 'model' && (
-                        <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
+                        <TableCell className="whitespace-nowrap text-right text-muted-foreground tabular-nums">
                           {formatLatencyMs(row.avg_latency_ms)}
-                        </td>
+                        </TableCell>
                       )}
                       {groupBy === 'model' && (
-                        <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
+                        <TableCell className="whitespace-nowrap text-right text-muted-foreground tabular-nums">
                           {formatPercent(row.estimated_ratio ?? 0, 1)}
-                        </td>
+                        </TableCell>
                       )}
-                    </tr>
+                    </TableRow>
                   );
                 })
               )}
-            </tbody>
-          </table>
-        </div>
-      </section>
+            </TableBody>
+          </Table>
+        </section>
+      </Card>
 
       {/* Collapsible Bottom Call Logs */}
-      <section className="bm-card" style={{ overflow: 'hidden' }}>
-        <button
-          type="button"
-          aria-expanded={logsExpanded}
-          onClick={() => setLogsExpanded((v) => !v)}
-          style={{
-            width: '100%',
-            borderTop: 'none',
-            borderLeft: 'none',
-            borderRight: 'none',
-            font: 'inherit',
-            textAlign: 'left',
-            padding: '14px 20px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '12px',
-            cursor: 'pointer',
-            background: logsExpanded ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
-            borderBottom: logsExpanded ? '1px solid var(--color-border)' : 'none',
-          }}
-        >
-          <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            {logsExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-            <ListFilter size={15} color="var(--color-primary)" />
-            <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-              调用明细流水
-            </span>
-            {logsExpanded && (
-              <span className="bm-section-meta">共 {formatExactNumber(logsTotal)} 条</span>
-            )}
-          </span>
-          <span style={{ fontSize: '12px', color: 'var(--color-primary)', fontWeight: 500 }}>
-            {logsExpanded ? '收起' : '展开明细'}
-          </span>
-        </button>
-
-        {logsExpanded && (
-          <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <div className="bm-toolbar">
-              <div className="bm-filter-bar">
-                <select
-                  value={logUserId}
-                  onChange={(e) => {
-                    setLogUserId(e.target.value);
-                    setLogsPage(1);
-                  }}
-                  className="bm-select bm-select-sm"
-                  style={{ width: '140px' }}
-                  aria-label="筛选成员"
-                >
-                  <option value="">全部成员</option>
-                  {members.map((m) => (
-                    <option key={m.user_id} value={m.user_id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={logScene}
-                  onChange={(e) => {
-                    setLogScene(e.target.value);
-                    setLogsPage(1);
-                  }}
-                  className="bm-select bm-select-sm"
-                  style={{ width: '132px' }}
-                  aria-label="筛选业务环节"
-                >
-                  <option value="">全部业务环节</option>
-                  {Object.entries(SCENE_LABELS).map(([k, label]) => (
-                    <option key={k} value={k}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={logCapability}
-                  onChange={(e) => {
-                    setLogCapability(e.target.value);
-                    setLogsPage(1);
-                  }}
-                  className="bm-select bm-select-sm"
-                  style={{ width: '116px' }}
-                  aria-label="筛选能力类型"
-                >
-                  <option value="">全部能力</option>
-                  <option value="llm">对话模型</option>
-                  <option value="embedding">检索模型</option>
-                  <option value="image">配图模型</option>
-                </select>
-
-                <div className="bm-search-box" style={{ width: '180px' }}>
-                  <span className="bm-search-icon">
-                    <Search size={13} />
-                  </span>
-                  <input
-                    type="text"
-                    value={logModel}
-                    onChange={(e) => setLogModel(e.target.value)}
-                    placeholder="搜索模型名称..."
-                    className="bm-input bm-input-sm"
-                  />
-                </div>
-              </div>
-
-              <button
+      <Collapsible asChild open={logsExpanded} onOpenChange={setLogsExpanded}>
+        <Card asChild className="gap-0 overflow-hidden py-0 md:py-0">
+          <section>
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                className={cn(
+                  'h-auto min-h-12 w-full justify-between gap-3 rounded-none px-4 py-3.5 text-left font-normal whitespace-normal focus-visible:-outline-offset-2 md:px-5',
+                  logsExpanded
+                    ? 'border-b-border bg-muted/50 hover:not-disabled:bg-muted/50'
+                    : 'bg-card hover:not-disabled:bg-muted/50',
+                )}
                 type="button"
-                onClick={() => void loadLogs()}
-                disabled={logsLoading}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                <RefreshCw size={13} style={logsLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
-                <span>刷新</span>
-              </button>
-            </div>
-
-            {logsError && <div className="bm-callout bm-callout-danger">{logsError}</div>}
-
-            <div className="bm-table-wrap">
-              <table className="bm-table">
-                <thead>
-                  <tr>
-                    <th>时间</th>
-                    <th>成员 / 项目</th>
-                    <th>业务环节</th>
-                    <th>模型</th>
-                    <th style={{ textAlign: 'right' }}>Token / 数量</th>
-                    <th style={{ textAlign: 'right' }}>参考费用</th>
-                    <th style={{ textAlign: 'right' }}>耗时</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {logsLoading && logs.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} style={{ textAlign: 'center', padding: '36px' }}>
-                        <Loader2 size={18} color="var(--color-primary)" className="animate-spin" style={{ margin: '0 auto' }} />
-                      </td>
-                    </tr>
-                  ) : logs.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} style={{ textAlign: 'center', padding: '32px', color: 'var(--color-text-muted)' }}>
-                        暂无符合条件的调用明细
-                      </td>
-                    </tr>
-                  ) : (
-                    logs.map((row) => {
-                      const capMeta = CAPABILITY_LABELS[row.capability] || CAPABILITY_LABELS.llm;
-                      return (
-                        <tr key={row.id}>
-                          <td className="whitespace-nowrap" style={{ fontSize: '12px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
-                            {formatDateTime(row.created_at, true)}
-                          </td>
-                          <td>
-                            <div style={{ fontWeight: 500, color: 'var(--color-text)' }}>
-                              {row.user_name || '系统任务'}
-                            </div>
-                            {row.project_name && (
-                              <div
-                                style={{
-                                  fontSize: '11.5px',
-                                  color: 'var(--color-text-muted)',
-                                  maxWidth: '190px',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                }}
-                                title={row.project_name}
-                              >
-                                {row.project_name}
-                              </div>
-                            )}
-                          </td>
-                          <td>
-                            <span className="bm-badge bm-badge-neutral">
-                              {getSceneLabel(row.scene, row.scene_label)}
-                            </span>
-                          </td>
-                          <td>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-                              <span
-                                style={{
-                                  fontSize: '10.5px',
-                                  fontWeight: 600,
-                                  padding: '1px 6px',
-                                  borderRadius: '999px',
-                                  background: capMeta.bg,
-                                  color: capMeta.color,
-                                  border: `1px solid ${capMeta.border}`,
-                                }}
-                              >
-                                {capMeta.label}
-                              </span>
-                              <span style={{ fontSize: '12.5px', fontWeight: 500 }}>{row.model || '—'}</span>
-                            </div>
-                          </td>
-                          <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                            {row.capability === 'image' ? (
-                              <strong>{row.images_count} 张</strong>
-                            ) : (
-                              <div>
-                                <strong>{formatCompactNumber(row.total_tokens)}</strong>
-                                <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
-                                  {formatCompactNumber(row.prompt_tokens)} / {formatCompactNumber(row.completion_tokens)}
-                                </div>
-                              </div>
-                            )}
-                          </td>
-                          <td
-                            className="whitespace-nowrap"
-                            style={{
-                              textAlign: 'right',
-                              fontVariantNumeric: 'tabular-nums',
-                              color: row.cost != null ? '#0f766e' : 'var(--color-text-muted)',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {formatCost(row.cost, '—')}
-                          </td>
-                          <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontSize: '12px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
-                            {formatLatencyMs(row.latency_ms)}
-                          </td>
-                        </tr>
-                      );
-                    })
+                <span className="flex items-center gap-2">
+                  {logsExpanded ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
+                  <ListFilter className="size-4 text-primary" />
+                  <span className="text-base font-semibold text-foreground">
+                    调用明细流水
+                  </span>
+                  {logsExpanded && (
+                    <span className="text-xs text-muted-foreground">共 {formatExactNumber(logsTotal)} 条</span>
                   )}
-                </tbody>
-              </table>
-            </div>
+                </span>
+                <span className="shrink-0 text-xs font-medium text-primary">
+                  {logsExpanded ? '收起' : '展开明细'}
+                </span>
+              </Button>
+            </CollapsibleTrigger>
 
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-              <span>
-                第 {logsPage} / {logsTotalPages} 页
-              </span>
-              <div style={{ display: 'flex', gap: '6px' }}>
-                <button
-                  type="button"
-                  disabled={logsPage <= 1 || logsLoading}
-                  onClick={() => setLogsPage((p) => Math.max(1, p - 1))}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  上一页
-                </button>
-                <button
-                  type="button"
-                  disabled={logsPage >= logsTotalPages || logsLoading}
-                  onClick={() => setLogsPage((p) => Math.min(logsTotalPages, p + 1))}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  下一页
-                </button>
+            <CollapsibleContent>
+              <div className="flex flex-col gap-3 px-4 py-4 md:px-5">
+                {/* 筛选条：手机端搜索框占满首行，三个下拉与刷新按钮两两成行；桌面端单行排列、刷新靠右 */}
+                <div className="grid grid-cols-2 gap-2 md:flex md:flex-wrap md:items-center">
+                  <Select
+                    value={toSelectValue(logUserId)}
+                    onValueChange={(v) => {
+                      setLogUserId(fromSelectValue(v));
+                      setLogsPage(1);
+                    }}
+                  >
+                    <SelectTrigger size="sm" className="md:w-35" aria-label="筛选成员">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={SELECT_EMPTY_VALUE}>全部成员</SelectItem>
+                      {members.map((m) => (
+                        <SelectItem key={m.user_id} value={m.user_id}>
+                          {m.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+
+                  <Select
+                    value={toSelectValue(logScene)}
+                    onValueChange={(v) => {
+                      setLogScene(fromSelectValue(v));
+                      setLogsPage(1);
+                    }}
+                  >
+                    <SelectTrigger size="sm" className="md:w-33" aria-label="筛选业务环节">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={SELECT_EMPTY_VALUE}>全部业务环节</SelectItem>
+                      {Object.entries(SCENE_LABELS).map(([k, label]) => (
+                        <SelectItem key={k} value={k}>
+                          {label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+
+                  <Select
+                    value={toSelectValue(logCapability)}
+                    onValueChange={(v) => {
+                      setLogCapability(fromSelectValue(v));
+                      setLogsPage(1);
+                    }}
+                  >
+                    <SelectTrigger size="sm" className="md:w-29" aria-label="筛选能力类型">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={SELECT_EMPTY_VALUE}>全部能力</SelectItem>
+                      <SelectItem value="llm">对话模型</SelectItem>
+                      <SelectItem value="embedding">检索模型</SelectItem>
+                      <SelectItem value="image">配图模型</SelectItem>
+                    </SelectContent>
+                  </Select>
+
+                  <InputGroup size="sm" className="col-span-2 -order-1 md:order-none md:w-45">
+                    <InputGroupAddon>
+                      <Search />
+                    </InputGroupAddon>
+                    <InputGroupInput
+                      type="text"
+                      value={logModel}
+                      onChange={(e) => setLogModel(e.target.value)}
+                      placeholder="搜索模型名称..."
+                    />
+                  </InputGroup>
+
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={() => void loadLogs()}
+                    disabled={logsLoading}
+                    className="md:ml-auto"
+                  >
+                    <RefreshCw className={cn(logsLoading && 'animate-spin')} />
+                    <span>刷新</span>
+                  </Button>
+                </div>
+
+                {logsError && (
+                  <Alert variant="danger">
+                    <AlertDescription>{logsError}</AlertDescription>
+                  </Alert>
+                )}
+
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>时间</TableHead>
+                      <TableHead>成员 / 项目</TableHead>
+                      <TableHead>业务环节</TableHead>
+                      <TableHead>模型</TableHead>
+                      <TableHead className="text-right">Token / 数量</TableHead>
+                      <TableHead className="text-right">参考费用</TableHead>
+                      <TableHead className="text-right">耗时</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {logsLoading && logs.length === 0 ? (
+                      <TableEmpty colSpan={7} className="p-10 text-center">
+                        <Spinner aria-hidden="true" className="mx-auto my-0 size-5 text-primary" />
+                      </TableEmpty>
+                    ) : logs.length === 0 ? (
+                      <TableEmpty colSpan={7} className="p-8 text-center text-muted-foreground">
+                        暂无符合条件的调用明细
+                      </TableEmpty>
+                    ) : (
+                      logs.map((row) => {
+                        const capMeta = CAPABILITY_LABELS[row.capability] || CAPABILITY_LABELS.llm;
+                        return (
+                          <TableRow key={row.id}>
+                            <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+                              {formatDateTime(row.created_at, true)}
+                            </TableCell>
+                            <TableCell>
+                              <div className="font-medium text-foreground">
+                                {row.user_name || '系统任务'}
+                              </div>
+                              {row.project_name && (
+                                <div
+                                    className="max-w-47.5 truncate text-2xs text-muted-foreground"
+                                  title={row.project_name}
+                                >
+                                  {row.project_name}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant="neutral">
+                                {getSceneLabel(row.scene, row.scene_label)}
+                              </Badge>
+                            </TableCell>
+                            <TableCell>
+                              <div className="flex items-center gap-1.5">
+                                <Badge variant={capMeta.tone} size="sm" className="font-semibold">
+                                  {capMeta.label}
+                                </Badge>
+                                <span className="text-xs font-medium">{row.model || '—'}</span>
+                              </div>
+                            </TableCell>
+                            <TableCell className="whitespace-nowrap text-right tabular-nums">
+                              {row.capability === 'image' ? (
+                                <strong>{row.images_count} 张</strong>
+                              ) : (
+                                <div>
+                                  <strong>{formatCompactNumber(row.total_tokens)}</strong>
+                                  <div className="text-2xs text-muted-foreground">
+                                    {formatCompactNumber(row.prompt_tokens)} / {formatCompactNumber(row.completion_tokens)}
+                                  </div>
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell
+                              className={cn('whitespace-nowrap text-right tabular-nums', row.cost != null ? 'text-teal' : 'text-muted-foreground')}
+                            >
+                              {formatCost(row.cost, '—')}
+                            </TableCell>
+                            <TableCell className="whitespace-nowrap text-right text-xs text-muted-foreground tabular-nums">
+                              {formatLatencyMs(row.latency_ms)}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })
+                    )}
+                  </TableBody>
+                </Table>
+
+                <PaginationBar page={logsPage} totalPages={logsTotalPages} onPageChange={setLogsPage} disabled={logsLoading} />
               </div>
-            </div>
-          </div>
-        )}
-      </section>
+            </CollapsibleContent>
+          </section>
+        </Card>
+      </Collapsible>
 
       {/* ==================== RIGHT SLIDE-OVER: MODEL PRICING DRAWER ==================== */}
-      <AdminDrawer
+      <Sheet
         open={pricingOpen}
-        title="模型单价配置"
-        subtitle={`币种：${pricingCurrency}`}
-        width="640px"
-        onClose={() => setPricingOpen(false)}
-        footer={
-          <>
-            <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+        onOpenChange={(next) => {
+          if (!next) void requestClosePricing();
+        }}
+      >
+        <SheetContent side="right" size="default" dismissible={!pricingSaving}>
+          <SheetHeader>
+            <SheetTitle>模型单价配置</SheetTitle>
+            <SheetDescription>币种：{pricingCurrency}</SheetDescription>
+          </SheetHeader>
+          <SheetBody>
+            <div className="flex flex-col gap-3.5">
+              <Alert variant="info" size="sm">
+                <Info />
+                <AlertDescription className="leading-relaxed">
+                  未填单价的模型显示「未定价」，不计入费用。
+                </AlertDescription>
+              </Alert>
+
+              {pricingError && (
+                <Alert variant="danger">
+                  <AlertDescription>{pricingError}</AlertDescription>
+                </Alert>
+              )}
+
+              {pricingLoading ? (
+                <Empty className="px-4 py-12">
+                  <Spinner className="size-6 text-primary" />
+                </Empty>
+              ) : priceDrafts.length === 0 ? (
+                <Empty className="px-4 py-12">
+                  <EmptyDescription>暂无已调用的模型记录，待产生模型调用后即可在此配置对应单价</EmptyDescription>
+                </Empty>
+              ) : (
+                <div className="flex flex-col gap-3">
+                  {priceDrafts.map((row, idx) => {
+                    const capMeta = CAPABILITY_LABELS[row.capability] || CAPABILITY_LABELS.llm;
+                    const isImage = row.capability === 'image';
+                    const isEmbedding = row.capability === 'embedding';
+                    return (
+                      <div
+                        className="flex flex-col gap-2.5 rounded-lg border bg-muted/50 px-4 py-3.5"
+                        key={`${row.provider_id}::${row.model}::${idx}`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <Badge variant={capMeta.tone} size="sm" className="font-semibold">
+                              {capMeta.label}
+                            </Badge>
+                            <span className="text-sm font-semibold text-foreground">
+                              {row.model}
+                            </span>
+                          </div>
+                          <span className="text-2xs text-muted-foreground">
+                            {row.provider_name} · 累计 {formatExactNumber(row.calls)} 次
+                          </span>
+                        </div>
+
+                        <div
+                          className={cn('grid grid-cols-1 gap-2.5', !isImage && !isEmbedding && 'md:grid-cols-2')}
+                        >
+                          {isImage ? (
+                            <Field className="gap-1">
+                              <FieldLabel htmlFor={`admin-price-${idx}-image`} className="text-2xs">
+                                配图单价（¥ / 张）
+                              </FieldLabel>
+                              <Input
+                                id={`admin-price-${idx}-image`}
+                                size="sm"
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                disabled={!canEditPricing}
+                                value={row.image_price}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setPriceDrafts((prev) =>
+                                    prev.map((item, i) => (i === idx ? { ...item, image_price: val } : item)),
+                                  );
+                                }}
+                                placeholder="如 0.25"
+                              />
+                            </Field>
+                          ) : isEmbedding ? (
+                            <Field className="gap-1">
+                              <FieldLabel htmlFor={`admin-price-${idx}-input`} className="text-2xs">
+                                输入单价（¥ / 百万 Token）
+                              </FieldLabel>
+                              <Input
+                                id={`admin-price-${idx}-input`}
+                                size="sm"
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                disabled={!canEditPricing}
+                                value={row.input_price_per_mtok}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setPriceDrafts((prev) =>
+                                    prev.map((item, i) => (i === idx ? { ...item, input_price_per_mtok: val } : item)),
+                                  );
+                                }}
+                                placeholder="如 0.50"
+                              />
+                            </Field>
+                          ) : (
+                            <>
+                              <Field className="gap-1">
+                                <FieldLabel htmlFor={`admin-price-${idx}-input`} className="text-2xs">
+                                  输入单价（¥ / 百万 Token）
+                                </FieldLabel>
+                                <Input
+                                  id={`admin-price-${idx}-input`}
+                                  size="sm"
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  disabled={!canEditPricing}
+                                  value={row.input_price_per_mtok}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setPriceDrafts((prev) =>
+                                      prev.map((item, i) => (i === idx ? { ...item, input_price_per_mtok: val } : item)),
+                                    );
+                                  }}
+                                  placeholder="如 2.00"
+                                />
+                              </Field>
+                              <Field className="gap-1">
+                                <FieldLabel htmlFor={`admin-price-${idx}-output`} className="text-2xs">
+                                  输出单价（¥ / 百万 Token）
+                                </FieldLabel>
+                                <Input
+                                  id={`admin-price-${idx}-output`}
+                                  size="sm"
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  disabled={!canEditPricing}
+                                  value={row.output_price_per_mtok}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setPriceDrafts((prev) =>
+                                      prev.map((item, i) => (i === idx ? { ...item, output_price_per_mtok: val } : item)),
+                                    );
+                                  }}
+                                  placeholder="如 8.00"
+                                />
+                              </Field>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </SheetBody>
+          <SheetFooter>
+            <span className="text-xs text-muted-foreground">
               {canEditPricing ? '' : '当前账号仅可查看单价，如需修改请联系管理员'}
             </span>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <button type="button" onClick={() => setPricingOpen(false)} className="bm-btn bm-btn-secondary bm-btn-sm">
+            <div className="flex gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                type="button"
+                disabled={pricingSaving}
+                onClick={() => void requestClosePricing()}
+              >
                 关闭
-              </button>
+              </Button>
               {canEditPricing && (
-                <button
+                <Button
+                  variant="primary"
+                  size="sm"
                   type="button"
                   disabled={pricingSaving || priceDrafts.length === 0}
                   onClick={() => void handleSavePricing()}
-                  className="bm-btn bm-btn-primary bm-btn-sm"
                 >
-                  <Save size={13} />
+                  <Save />
                   <span>{pricingSaving ? '保存中...' : '保存单价'}</span>
-                </button>
+                </Button>
               )}
             </div>
-          </>
-        }
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div className="bm-callout bm-callout-info" style={{ fontSize: '12.5px' }}>
-            <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <div className="flex-1 leading-relaxed">
-              未填单价的模型显示「未定价」，不计入费用。
-            </div>
-          </div>
-
-          {pricingError && <div className="bm-callout bm-callout-danger">{pricingError}</div>}
-
-          {pricingLoading ? (
-            <div className="bm-empty" style={{ padding: '48px 16px' }}>
-              <Loader2 size={22} color="var(--color-primary)" className="animate-spin" />
-            </div>
-          ) : priceDrafts.length === 0 ? (
-            <div className="bm-empty" style={{ padding: '48px 16px', fontSize: '13px' }}>
-              暂无已调用的模型记录，待产生模型调用后即可在此配置对应单价
-            </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              {priceDrafts.map((row, idx) => {
-                const capMeta = CAPABILITY_LABELS[row.capability] || CAPABILITY_LABELS.llm;
-                const isImage = row.capability === 'image';
-                const isEmbedding = row.capability === 'embedding';
-                return (
-                  <div
-                    key={`${row.provider_id}::${row.model}::${idx}`}
-                    style={{
-                      padding: '13px 15px',
-                      borderRadius: '10px',
-                      border: '1px solid var(--color-border)',
-                      background: 'var(--color-surface-subtle)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '10px',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0 }}>
-                        <span
-                          style={{
-                            fontSize: '10.5px',
-                            fontWeight: 600,
-                            padding: '1px 6px',
-                            borderRadius: '999px',
-                            background: capMeta.bg,
-                            color: capMeta.color,
-                            border: `1px solid ${capMeta.border}`,
-                          }}
-                        >
-                          {capMeta.label}
-                        </span>
-                        <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                          {row.model}
-                        </span>
-                      </div>
-                      <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
-                        {row.provider_name} · 累计 {formatExactNumber(row.calls)} 次
-                      </span>
-                    </div>
-
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: isImage || isEmbedding || isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
-                        gap: '10px',
-                      }}
-                    >
-                      {isImage ? (
-                        <div>
-                          <label className="bm-label" style={{ fontSize: '11.5px', marginBottom: '4px' }}>
-                            配图单价（¥ / 张）
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.01"
-                            disabled={!canEditPricing}
-                            value={row.image_price}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setPriceDrafts((prev) =>
-                                prev.map((item, i) => (i === idx ? { ...item, image_price: val } : item)),
-                              );
-                            }}
-                            placeholder="如 0.25"
-                            className="bm-input bm-input-sm"
-                          />
-                        </div>
-                      ) : isEmbedding ? (
-                        <div>
-                          <label className="bm-label" style={{ fontSize: '11.5px', marginBottom: '4px' }}>
-                            输入单价（¥ / 百万 Token）
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.01"
-                            disabled={!canEditPricing}
-                            value={row.input_price_per_mtok}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setPriceDrafts((prev) =>
-                                prev.map((item, i) => (i === idx ? { ...item, input_price_per_mtok: val } : item)),
-                              );
-                            }}
-                            placeholder="如 0.50"
-                            className="bm-input bm-input-sm"
-                          />
-                        </div>
-                      ) : (
-                        <>
-                          <div>
-                            <label className="bm-label" style={{ fontSize: '11.5px', marginBottom: '4px' }}>
-                              输入单价（¥ / 百万 Token）
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              step="0.01"
-                              disabled={!canEditPricing}
-                              value={row.input_price_per_mtok}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setPriceDrafts((prev) =>
-                                  prev.map((item, i) => (i === idx ? { ...item, input_price_per_mtok: val } : item)),
-                                );
-                              }}
-                              placeholder="如 2.00"
-                              className="bm-input bm-input-sm"
-                            />
-                          </div>
-                          <div>
-                            <label className="bm-label" style={{ fontSize: '11.5px', marginBottom: '4px' }}>
-                              输出单价（¥ / 百万 Token）
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              step="0.01"
-                              disabled={!canEditPricing}
-                              value={row.output_price_per_mtok}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setPriceDrafts((prev) =>
-                                  prev.map((item, i) => (i === idx ? { ...item, output_price_per_mtok: val } : item)),
-                                );
-                              }}
-                              placeholder="如 8.00"
-                              className="bm-input bm-input-sm"
-                            />
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </AdminDrawer>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

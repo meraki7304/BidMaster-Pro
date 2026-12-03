@@ -7,7 +7,6 @@ import {
   Copy,
   Eye,
   KeyRound,
-  Loader2,
   LogOut,
   MonitorSmartphone,
   RefreshCw,
@@ -27,8 +26,8 @@ import {
   type AdminSessionItem,
 } from '../../services/api';
 import { useAppStore } from '../../stores/appStore';
+import { useResponsive } from '../../hooks/useResponsive';
 import { ADMIN_PERMISSIONS, getRoleDisplayLabel, hasPermission } from '../../utils/permissions';
-import AdminDrawer from './AdminDrawer';
 import AdminFeedbackCallout, { type AdminFeedback } from './AdminFeedbackCallout';
 import { HorizontalShareBars, MiniSparkline } from './AdminCharts';
 import {
@@ -45,6 +44,44 @@ import {
   getProjectStatusMeta,
   getSceneLabel,
 } from './adminFormatters';
+import KpiCard from '@/components/common/KpiCard';
+import PaginationBar from '@/components/common/PaginationBar';
+import Tooltip from '@/components/common/Tooltip';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge, BadgeDot } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Empty } from '@/components/ui/empty';
+import { Input } from '@/components/ui/input';
+import { Item, ItemActions, ItemButton, ItemGroup } from '@/components/ui/item';
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
+import { Label } from '@/components/ui/label';
+import {
+  SELECT_EMPTY_VALUE,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  fromSelectValue,
+  toSelectValue,
+} from '@/components/ui/select';
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetNotice,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import { Spinner } from '@/components/ui/spinner';
+import { Table, TableBody, TableCell, TableEmpty, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { cn } from '@/lib/utils';
 
 type MembersLogsSubTab = 'members' | 'sessions' | 'audit';
 
@@ -112,6 +149,7 @@ interface MembersAndLogsTabProps {
   onConsumedInitialAction?: () => void;
 }
 
+
 export default function MembersAndLogsTab({
   initialSubTab,
   onConsumedInitialAction,
@@ -125,11 +163,11 @@ export default function MembersAndLogsTab({
 
   const availableSubTabs = useMemo(() => {
     const list: Array<{ key: MembersLogsSubTab; label: string; icon: React.ReactNode }> = [];
-    if (canReadMembers) list.push({ key: 'members', label: '团队成员', icon: <Users size={14} /> });
+    if (canReadMembers) list.push({ key: 'members', label: '团队成员', icon: <Users className="size-3.5" /> });
     if (canManageSessions && authRequired) {
-      list.push({ key: 'sessions', label: '在线会话', icon: <MonitorSmartphone size={14} /> });
+      list.push({ key: 'sessions', label: '在线会话', icon: <MonitorSmartphone className="size-3.5" /> });
     }
-    if (canReadAudit) list.push({ key: 'audit', label: '操作日志', icon: <ScrollText size={14} /> });
+    if (canReadAudit) list.push({ key: 'audit', label: '操作日志', icon: <ScrollText className="size-3.5" /> });
     return list;
   }, [canReadMembers, canManageSessions, canReadAudit, authRequired]);
 
@@ -162,6 +200,7 @@ export default function MembersAndLogsTab({
   }, [availableSubTabs, subTab]);
 
   // ==================== 1. TEAM MEMBERS STATE ====================
+  const { isMobile } = useResponsive();
   const [members, setMembers] = useState<AdminMemberItem[]>([]);
   const [membersTotal, setMembersTotal] = useState(0);
   const [membersLoading, setMembersLoading] = useState(false);
@@ -391,995 +430,1077 @@ export default function MembersAndLogsTab({
     }
   };
 
+  // 会话的行内操作（桌面表格与手机卡片共用）：破坏性操作在任何宽度下都带文字
+  const renderSessionActions = (s: AdminSessionItem) => (
+    <div className="flex flex-nowrap items-center gap-1.5">
+      {confirmRevokeKey === `one:${s.session_id}` ? (
+        <>
+          <Button
+              variant="danger"
+              size="sm"
+            type="button"
+            disabled={Boolean(revokingId)}
+            onClick={() => void handleRevokeSession(s)}
+          >
+            <span>{revokingId === s.session_id ? '处理中...' : '确认下线'}</span>
+          </Button>
+          <Button
+              variant="secondary"
+              size="sm"
+            type="button"
+            disabled={Boolean(revokingId)}
+            onClick={() => setConfirmRevokeKey(null)}
+          >
+            取消
+          </Button>
+        </>
+      ) : confirmRevokeKey === `all:${s.session_id}` ? (
+        <>
+          <Button
+              variant="danger"
+              size="sm"
+            type="button"
+            disabled={Boolean(revokingId)}
+            onClick={() => void handleRevokeAllUserSessions(s.user_id, s.user_name)}
+          >
+            <span>{revokingId === `all:${s.user_id}` ? '处理中...' : '确认全部下线'}</span>
+          </Button>
+          <Button
+              variant="secondary"
+              size="sm"
+            type="button"
+            disabled={Boolean(revokingId)}
+            onClick={() => setConfirmRevokeKey(null)}
+          >
+            取消
+          </Button>
+        </>
+      ) : (
+        <>
+          <Tooltip content="当前会话请通过退出登录结束" disabled={!s.is_current}>
+            <Button
+              variant="danger"
+              size="sm"
+              type="button"
+              disabled={s.is_current || Boolean(revokingId)}
+              onClick={() => setConfirmRevokeKey(`one:${s.session_id}`)}
+            >
+              <LogOut />
+              <span>{revokingId === s.session_id ? '处理中...' : '强制下线'}</span>
+            </Button>
+          </Tooltip>
+          <Tooltip content="强制下线该成员的全部其他会话">
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              disabled={Boolean(revokingId)}
+              onClick={() => setConfirmRevokeKey(`all:${s.session_id}`)}
+            >
+              <Shield />
+              <span>全部下线</span>
+            </Button>
+          </Tooltip>
+        </>
+      )}
+    </div>
+  );
+
+  // 成员的身份信息与角色徽章（桌面表格与手机卡片共用）；手机卡片里姓名是打开详情的整卡按钮
+  const renderMemberIdentity = (m: AdminMemberItem, asCardButton = false) => (
+    <div className="flex items-center gap-2.5">
+      <span
+        className={cn(
+          'inline-flex size-7.5 shrink-0 items-center justify-center overflow-hidden rounded-md border text-xs font-bold',
+          m.is_active ? 'border-primary-border bg-primary-soft text-primary' : 'border-border bg-muted text-muted-foreground',
+        )}
+      >
+        {m.avatar ? (
+          <img className="w-full h-full object-cover" src={m.avatar} alt={m.name} />
+        ) : (
+          (m.name || '?').slice(0, 1).toUpperCase()
+        )}
+      </span>
+      <div className="min-w-0">
+        <div className="flex items-center gap-1.5">
+          {asCardButton ? (
+            <ItemButton onClick={() => void handleOpenMemberDrawer(m)} className="font-semibold text-foreground">
+              {m.name}
+            </ItemButton>
+          ) : (
+            <span className="font-semibold text-foreground">{m.name}</span>
+          )}
+          {!m.is_active && (
+            <Badge variant="danger" className="h-4.5 px-1.5 py-0 text-2xs">
+              <UserX /> 已停用
+            </Badge>
+          )}
+        </div>
+        <div className="text-2xs text-muted-foreground">{m.email}</div>
+      </div>
+    </div>
+  );
+
+  const renderMemberRoles = (m: AdminMemberItem) => {
+    const roleList = Array.isArray(m.roles) ? m.roles : [];
+    const providers = Array.isArray(m.auth_providers) ? m.auth_providers : [];
+    const hasPwd = Boolean(m.has_password) || providers.includes('password');
+    const hasFeishu = providers.includes('feishu');
+    return (
+      <div className="flex flex-wrap items-center gap-1">
+        {roleList.length > 0 ? (
+          roleList.map((r, idx) => {
+            const rawName = typeof r === 'string' ? r : r.name || r.display_name;
+            const isAdminRole = String(rawName || '').trim().toLowerCase() === 'admin';
+            const label =
+              typeof r === 'string'
+                ? getRoleDisplayLabel(r)
+                : r.display_name || getRoleDisplayLabel(r.name);
+            return (
+              <Badge
+                  variant={isAdminRole ? 'primary' : 'neutral'}
+                key={idx}
+                className="h-4.75 text-2xs"
+              >
+                {label}
+              </Badge>
+            );
+          })
+        ) : (
+          <Badge
+              variant={String(m.role || '').toLowerCase() === 'admin' ? 'primary' : 'neutral'}
+            className="h-4.75 text-2xs"
+          >
+            {getRoleDisplayLabel(m.role)}
+          </Badge>
+        )}
+        {hasPwd && (
+          <Badge variant="neutral" className="h-4.5 text-2xs">
+            <KeyRound /> 密码
+          </Badge>
+        )}
+        {hasFeishu && (
+          <Badge variant="success" className="h-4.5 text-2xs">
+            飞书
+          </Badge>
+        )}
+      </div>
+    );
+  };
+
   const membersTotalPages = Math.max(1, Math.ceil(membersTotal / 20));
   const auditTotalPages = Math.max(1, Math.ceil(auditTotal / 25));
   const detailTrend = detailData?.daily_trend || detailData?.trend || [];
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+    <Tabs value={subTab} onValueChange={(v) => setSubTab(v as MembersLogsSubTab)} className="gap-5">
       {/* Top Clean Segment Switcher */}
-      <div className="bm-toolbar">
-        <div className="bm-segmented bm-scroll-tabs" role="tablist" aria-label="成员与日志子视图">
-          {availableSubTabs.map((t) => (
-            <button
-              key={t.key}
-              type="button"
-              role="tab"
-              aria-selected={subTab === t.key}
-              onClick={() => setSubTab(t.key)}
-              className={`bm-segmented-item${subTab === t.key ? ' is-active' : ''}`}
-            >
-              {t.icon}
-              <span>{t.label}</span>
-            </button>
-          ))}
-        </div>
-      </div>
+      <TabsList aria-label="成员与日志子视图">
+        {availableSubTabs.map((t) => (
+          <TabsTrigger key={t.key} value={t.key}>
+            {t.icon}
+            <span>{t.label}</span>
+          </TabsTrigger>
+        ))}
+      </TabsList>
 
       {feedback && <AdminFeedbackCallout feedback={feedback} onClose={() => setFeedback(null)} />}
 
       {/* ==================== SEGMENT 1: TEAM MEMBERS ==================== */}
-      {subTab === 'members' && canReadMembers && (
-        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div className="bm-toolbar">
-            <div className="bm-filter-bar">
-              <div className="bm-search-box" style={{ width: '200px' }}>
-                <span className="bm-search-icon">
-                  <Search size={13} />
-                </span>
-                <input
-                  type="text"
-                  value={memberSearch}
-                  onChange={(e) => setMemberSearch(e.target.value)}
-                  placeholder="搜索姓名 / 邮箱..."
-                  className="bm-input bm-input-sm"
-                />
+      <TabsContent value="members">
+        {subTab === 'members' && canReadMembers && (
+          <Card asChild>
+            <section className="gap-3.5 px-4 md:px-5">
+              {/* 筛选条：手机端搜索框占满首行，下拉与刷新按钮两两成行，统计周期占满末行；桌面端单行排列、刷新靠右 */}
+              <div className="grid grid-cols-2 gap-2 md:flex md:flex-wrap md:items-center">
+                <InputGroup size="sm" className="col-span-2 md:w-50">
+                  <InputGroupAddon>
+                    <Search />
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    type="text"
+                    value={memberSearch}
+                    onChange={(e) => setMemberSearch(e.target.value)}
+                    placeholder="搜索姓名 / 邮箱..."
+                  />
+                </InputGroup>
+
+                <Select
+                  value={toSelectValue(roleFilter)}
+                  onValueChange={(v) => {
+                    setRoleFilter(fromSelectValue(v) as '' | 'admin' | 'member');
+                    setMembersPage(1);
+                  }}
+                >
+                  <SelectTrigger size="sm" className="md:w-28" aria-label="角色筛选">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={SELECT_EMPTY_VALUE}>全部角色</SelectItem>
+                    <SelectItem value="admin">管理员</SelectItem>
+                    <SelectItem value="member">普通成员</SelectItem>
+                  </SelectContent>
+                </Select>
+
+                <Select
+                  value={activeFilter}
+                  onValueChange={(v) => {
+                    setActiveFilter(v as typeof activeFilter);
+                    setMembersPage(1);
+                  }}
+                >
+                  <SelectTrigger size="sm" className="md:w-28" aria-label="账号状态筛选">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">全部状态</SelectItem>
+                    <SelectItem value="active">仅启用</SelectItem>
+                    <SelectItem value="disabled">已停用</SelectItem>
+                  </SelectContent>
+                </Select>
+
+                <Select
+                  value={memberSort}
+                  onValueChange={(v) => {
+                    setMemberSort(v as typeof memberSort);
+                    setMembersPage(1);
+                  }}
+                >
+                  <SelectTrigger size="sm" className="md:w-33" aria-label="排序维度">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="tokens">按 Token 消耗</SelectItem>
+                    <SelectItem value="words">按产出字数</SelectItem>
+                    <SelectItem value="projects">按项目数</SelectItem>
+                    <SelectItem value="last_active">按最近活跃</SelectItem>
+                  </SelectContent>
+                </Select>
+
+                <ToggleGroup
+                  type="single"
+                  variant="segmented"
+                  size="sm"
+                  rovingFocus={false}
+                  aria-label="统计周期"
+                  value={String(memberRangeDays)}
+                  onValueChange={(next) => {
+                    // 再次点击已选中项时 Radix 给出空值，统计周期始终保持一个取值
+                    if (next) setMemberRangeDays(Number(next));
+                  }}
+                  className="col-span-2 max-md:order-2 max-md:w-full"
+                >
+                  {[7, 30, 90].map((d) => (
+                    <ToggleGroupItem key={d} value={String(d)} className="max-md:flex-1">
+                      近 {d} 天
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => void loadMembers()}
+                  disabled={membersLoading}
+                  className="max-md:order-1 md:ml-auto"
+                >
+                  <RefreshCw className={cn(membersLoading && 'animate-spin')} />
+                  <span>刷新</span>
+                </Button>
               </div>
 
-              <select
-                value={roleFilter}
-                onChange={(e) => {
-                  setRoleFilter(e.target.value as '' | 'admin' | 'member');
-                  setMembersPage(1);
-                }}
-                className="bm-select bm-select-sm"
-                style={{ width: '112px' }}
-                aria-label="角色筛选"
-              >
-                <option value="">全部角色</option>
-                <option value="admin">管理员</option>
-                <option value="member">普通成员</option>
-              </select>
+              {membersError && (
+                <Alert variant="danger">
+                  <AlertDescription>{membersError}</AlertDescription>
+                </Alert>
+              )}
 
-              <select
-                value={activeFilter}
-                onChange={(e) => {
-                  setActiveFilter(e.target.value as typeof activeFilter);
-                  setMembersPage(1);
-                }}
-                className="bm-select bm-select-sm"
-                style={{ width: '112px' }}
-                aria-label="账号状态筛选"
-              >
-                <option value="all">全部状态</option>
-                <option value="active">仅启用</option>
-                <option value="disabled">已停用</option>
-              </select>
-
-              <select
-                value={memberSort}
-                onChange={(e) => {
-                  setMemberSort(e.target.value as typeof memberSort);
-                  setMembersPage(1);
-                }}
-                className="bm-select bm-select-sm"
-                style={{ width: '132px' }}
-                aria-label="排序维度"
-              >
-                <option value="tokens">按 Token 消耗</option>
-                <option value="words">按产出字数</option>
-                <option value="projects">按项目数</option>
-                <option value="last_active">按最近活跃</option>
-              </select>
-
-              <div className="bm-segmented" role="group" aria-label="统计周期">
-                {[7, 30, 90].map((d) => (
-                  <button
-                    key={d}
-                    type="button"
-                    onClick={() => setMemberRangeDays(d)}
-                    className={`bm-segmented-item${memberRangeDays === d ? ' is-active' : ''}`}
-                    style={{ height: '26px', padding: '0 8px', fontSize: '12px' }}
-                  >
-                    近 {d} 天
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void loadMembers()}
-              disabled={membersLoading}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              <RefreshCw size={13} style={membersLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
-              <span>刷新</span>
-            </button>
-          </div>
-
-          {membersError && <div className="bm-callout bm-callout-danger">{membersError}</div>}
-
-          <div className="bm-table-wrap">
-            <table className="bm-table">
-              <thead>
-                <tr>
-                  <th style={{ minWidth: '175px' }}>成员</th>
-                  <th>角色与登录方式</th>
-                  <th style={{ textAlign: 'right' }}>项目（总 / 在编）</th>
-                  <th style={{ textAlign: 'right' }}>产出总字数</th>
-                  <th style={{ textAlign: 'right' }}>Token / 参考费用</th>
-                  <th style={{ textAlign: 'center' }}>在线状态</th>
-                  <th>最近活跃</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {membersLoading && members.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} style={{ textAlign: 'center', padding: '44px' }}>
-                      <Loader2 size={20} color="var(--color-primary)" className="animate-spin" style={{ margin: '0 auto' }} />
-                    </td>
-                  </tr>
+              {/* 手机端每名成员一张卡片（整卡点开详情）；桌面端表格 */}
+              {isMobile ? (
+                membersLoading && members.length === 0 ? (
+                  <Empty className="py-10">
+                    <Spinner aria-hidden="true" className="size-5 text-primary" />
+                  </Empty>
                 ) : members.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} style={{ textAlign: 'center', padding: '40px', color: 'var(--color-text-muted)' }}>
-                      暂无符合条件的成员记录
-                    </td>
-                  </tr>
+                  <Empty className="py-10 text-sm text-muted-foreground">暂无符合条件的成员记录</Empty>
                 ) : (
-                  members.map((m) => {
-                    const roleList = Array.isArray(m.roles) ? m.roles : [];
-                    const providers = Array.isArray(m.auth_providers) ? m.auth_providers : [];
-                    const hasPwd = Boolean(m.has_password) || providers.includes('password');
-                    const hasFeishu = providers.includes('feishu');
-
-                    return (
-                      <tr
-                        key={m.user_id}
-                        onClick={() => void handleOpenMemberDrawer(m)}
-                        style={{ cursor: 'pointer' }}
-                      >
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '9px' }}>
-                            <span
-                              style={{
-                                width: '30px',
-                                height: '30px',
-                                borderRadius: '8px',
-                                background: m.is_active ? 'var(--color-primary-light)' : 'var(--color-surface-muted)',
-                                color: m.is_active ? 'var(--color-primary)' : 'var(--color-text-muted)',
-                                border: `1px solid ${m.is_active ? 'var(--color-primary-border)' : 'var(--color-border)'}`,
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                fontSize: '12px',
-                                fontWeight: 700,
-                                overflow: 'hidden',
-                                flexShrink: 0,
-                              }}
-                            >
-                              {m.avatar ? (
-                                <img src={m.avatar} alt={m.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                              ) : (
-                                (m.name || '?').slice(0, 1).toUpperCase()
-                              )}
-                            </span>
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-                                <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>{m.name}</span>
-                                {!m.is_active && (
-                                  <span className="bm-badge bm-badge-danger" style={{ height: '18px', fontSize: '10.5px', padding: '0 5px' }}>
-                                    <UserX size={10} /> 已停用
-                                  </span>
-                                )}
-                              </div>
-                              <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>{m.email}</div>
-                            </div>
+                  <ItemGroup>
+                    {members.map((m) => (
+                      <Item key={m.user_id} variant="outline" size="sm" className="gap-y-2.5">
+                        <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                          {renderMemberIdentity(m, true)}
+                          <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground/70" />
+                        </div>
+                        <div className="basis-full">{renderMemberRoles(m)}</div>
+                        <dl className="grid basis-full grid-cols-3 gap-2 text-xs">
+                          <div className="min-w-0">
+                            <dt className="text-2xs text-muted-foreground">项目（总 / 在编）</dt>
+                            <dd className="font-semibold text-foreground tabular-nums">
+                              {m.projects_owned}
+                              <span className="font-normal text-muted-foreground"> / {m.projects_active}</span>
+                            </dd>
                           </div>
-                        </td>
-
-                        <td>
-                          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
-                            {roleList.length > 0 ? (
-                              roleList.map((r, idx) => {
-                                const rawName = typeof r === 'string' ? r : r.name || r.display_name;
-                                const isAdminRole = String(rawName || '').trim().toLowerCase() === 'admin';
-                                const label =
-                                  typeof r === 'string'
-                                    ? getRoleDisplayLabel(r)
-                                    : r.display_name || getRoleDisplayLabel(r.name);
-                                return (
-                                  <span
-                                    key={idx}
-                                    className={`bm-badge ${isAdminRole ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                                    style={{ height: '19px', fontSize: '11px' }}
-                                  >
-                                    {label}
-                                  </span>
-                                );
-                              })
-                            ) : (
-                              <span
-                                className={`bm-badge ${String(m.role || '').toLowerCase() === 'admin' ? 'bm-badge-primary' : 'bm-badge-neutral'}`}
-                                style={{ height: '19px', fontSize: '11px' }}
-                              >
-                                {getRoleDisplayLabel(m.role)}
+                          <div className="min-w-0">
+                            <dt className="text-2xs text-muted-foreground">产出字数</dt>
+                            <dd className="font-semibold text-foreground tabular-nums">{formatWords(m.words_total)}</dd>
+                          </div>
+                          <div className="min-w-0">
+                            <dt className="text-2xs text-muted-foreground">Token / 费用</dt>
+                            <dd className="font-semibold text-foreground tabular-nums">
+                              {formatCompactNumber(m.tokens_total)}
+                              <span className={cn('ml-1 text-2xs font-normal', m.cost != null ? 'text-teal' : 'text-muted-foreground')}>
+                                {formatCost(m.cost, '—')}
                               </span>
-                            )}
-                            {hasPwd && (
-                              <span className="bm-badge bm-badge-neutral" style={{ height: '18px', fontSize: '10.5px' }}>
-                                <KeyRound size={10} /> 密码
-                              </span>
-                            )}
-                            {hasFeishu && (
-                              <span className="bm-badge bm-badge-success" style={{ height: '18px', fontSize: '10.5px' }}>
-                                飞书
-                              </span>
-                            )}
+                            </dd>
                           </div>
-                        </td>
-
-                        <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                          <span style={{ fontWeight: 600 }}>{m.projects_owned}</span>
-                          <span style={{ color: 'var(--color-text-muted)', fontSize: '12px' }}> / {m.projects_active} 在编</span>
-                        </td>
-
-                        <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                          <div style={{ fontWeight: 500 }}>{formatWords(m.words_total)}</div>
-                          <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
-                            {formatExactNumber(m.chapters_generated)} 章
-                          </div>
-                        </td>
-
-                        <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                          <div style={{ fontWeight: 600 }}>{formatCompactNumber(m.tokens_total)}</div>
-                          <div style={{ fontSize: '11.5px', color: m.cost != null ? '#0f766e' : 'var(--color-text-muted)' }}>
-                            {formatCost(m.cost, '—')}
-                          </div>
-                        </td>
-
-                        <td style={{ textAlign: 'center' }}>
+                        </dl>
+                        <ItemActions className="basis-full justify-between border-t border-muted pt-2 text-xs text-muted-foreground">
                           {m.online_sessions > 0 ? (
-                            <span className="bm-badge bm-badge-success">
-                              <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: 'var(--color-success)' }} />
+                            <Badge variant="success">
+                              <BadgeDot />
                               在线 ({m.online_sessions})
-                            </span>
+                            </Badge>
                           ) : (
-                            <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>离线</span>
+                            <span>离线</span>
                           )}
-                        </td>
-
-                        <td className="whitespace-nowrap" style={{ fontSize: '12px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
                           <span title={formatDateTime(m.last_active_at || m.last_login_at)}>
-                            {formatRelativeTime(m.last_active_at || m.last_login_at)}
+                            最近活跃 {formatRelativeTime(m.last_active_at || m.last_login_at)}
                           </span>
-                        </td>
+                        </ItemActions>
+                      </Item>
+                    ))}
+                  </ItemGroup>
+                )
+              ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="min-w-43.75">成员</TableHead>
+                    <TableHead>角色与登录方式</TableHead>
+                    <TableHead className="text-right">项目（总 / 在编）</TableHead>
+                    <TableHead className="text-right">产出总字数</TableHead>
+                    <TableHead className="text-right">Token / 参考费用</TableHead>
+                    <TableHead className="text-center">在线状态</TableHead>
+                    <TableHead>最近活跃</TableHead>
+                    <TableHead stickyEnd className="text-right">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {membersLoading && members.length === 0 ? (
+                    <TableEmpty colSpan={8} className="p-12 text-center">
+                      <Spinner aria-hidden="true" className="mx-auto my-0 size-5 text-primary" />
+                    </TableEmpty>
+                  ) : members.length === 0 ? (
+                    <TableEmpty colSpan={8} className="p-10 text-center text-muted-foreground">
+                      暂无符合条件的成员记录
+                    </TableEmpty>
+                  ) : (
+                    members.map((m) => {
+                      return (
+                        <TableRow
+                            className="cursor-pointer"
+                          key={m.user_id}
+                          onClick={() => void handleOpenMemberDrawer(m)}
+                        >
+                          <TableCell>
+                            {renderMemberIdentity(m)}
+                          </TableCell>
 
-                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }} onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            onClick={() => void handleOpenMemberDrawer(m)}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
-                            style={{ height: '26px', padding: '0 9px' }}
-                          >
-                            <Eye size={12} />
-                            <span>详情</span>
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                          <TableCell>
+                            {renderMemberRoles(m)}
+                          </TableCell>
 
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-            <span>
-              共 {formatExactNumber(membersTotal)} 名成员 · 第 {membersPage} / {membersTotalPages} 页
-            </span>
-            <div style={{ display: 'flex', gap: '6px' }}>
-              <button
-                type="button"
-                disabled={membersPage <= 1 || membersLoading}
-                onClick={() => setMembersPage((p) => Math.max(1, p - 1))}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                上一页
-              </button>
-              <button
-                type="button"
-                disabled={membersPage >= membersTotalPages || membersLoading}
-                onClick={() => setMembersPage((p) => Math.min(membersTotalPages, p + 1))}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                下一页
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
+                          <TableCell className="whitespace-nowrap text-right tabular-nums">
+                            <span className="font-semibold">{m.projects_owned}</span>
+                            <span className="text-xs text-muted-foreground"> / {m.projects_active} 在编</span>
+                          </TableCell>
+
+                          <TableCell className="whitespace-nowrap text-right tabular-nums">
+                            <div className="font-medium">{formatWords(m.words_total)}</div>
+                            <div className="text-2xs text-muted-foreground">
+                              {formatExactNumber(m.chapters_generated)} 章
+                            </div>
+                          </TableCell>
+
+                          <TableCell className="whitespace-nowrap text-right tabular-nums">
+                            <div className="font-semibold">{formatCompactNumber(m.tokens_total)}</div>
+                            <div className={cn('text-2xs', m.cost != null ? 'text-teal' : 'text-muted-foreground')}>
+                              {formatCost(m.cost, '—')}
+                            </div>
+                          </TableCell>
+
+                          <TableCell className="text-center">
+                            {m.online_sessions > 0 ? (
+                              <Badge variant="success">
+                                <BadgeDot />
+                                在线 ({m.online_sessions})
+                              </Badge>
+                            ) : (
+                              <span className="text-xs text-muted-foreground">离线</span>
+                            )}
+                          </TableCell>
+
+                          <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                            <span title={formatDateTime(m.last_active_at || m.last_login_at)}>
+                              {formatRelativeTime(m.last_active_at || m.last_login_at)}
+                            </span>
+                          </TableCell>
+
+                          <TableCell stickyEnd className="text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                            <Button
+                                variant="secondary"
+                                size="sm"
+                              type="button"
+                              onClick={() => void handleOpenMemberDrawer(m)}
+                              className="h-6.5 px-2.5 py-0"
+                            >
+                              <Eye />
+                              <span>详情</span>
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+              )}
+
+              <PaginationBar
+                page={membersPage}
+                totalPages={membersTotalPages}
+                onPageChange={setMembersPage}
+                disabled={membersLoading}
+                summary={`共 ${formatExactNumber(membersTotal)} 名成员`}
+              />
+            </section>
+          </Card>
+        )}
+      </TabsContent>
 
       {/* ==================== SEGMENT 2: ONLINE SESSIONS ==================== */}
-      {subTab === 'sessions' && canManageSessions && authRequired && (
-        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div className="bm-toolbar">
-            <div className="bm-filter-bar">
-              <select
-                value={sessionUserFilter}
-                onChange={(e) => setSessionUserFilter(e.target.value)}
-                className="bm-select bm-select-sm"
-                style={{ width: '150px' }}
-                aria-label="按成员筛选会话"
-              >
-                <option value="">全部成员会话</option>
-                {members.map((m) => (
-                  <option key={m.user_id} value={m.user_id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
+      <TabsContent value="sessions">
+        {subTab === 'sessions' && canManageSessions && authRequired && (
+          <Card asChild>
+            <section className="gap-3.5 px-4 md:px-5">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5 md:gap-2">
+                  <Select value={toSelectValue(sessionUserFilter)} onValueChange={(v) => setSessionUserFilter(fromSelectValue(v))}>
+                    <SelectTrigger size="sm" className="w-37.5" aria-label="按成员筛选会话">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={SELECT_EMPTY_VALUE}>全部成员会话</SelectItem>
+                      {members.map((m) => (
+                        <SelectItem key={m.user_id} value={m.user_id}>
+                          {m.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
 
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer', color: 'var(--color-text-body)' }}>
-                <input
-                  type="checkbox"
-                  checked={onlineOnly}
-                  onChange={(e) => setOnlineOnly(e.target.checked)}
-                  style={{ cursor: 'pointer' }}
-                />
-                <span>仅显示 15 分钟内活跃</span>
-              </label>
-            </div>
+                  <div className="inline-flex items-center gap-1.5">
+                    <Checkbox
+                      id="admin-sessions-online-only"
+                      checked={onlineOnly}
+                      onCheckedChange={(v) => setOnlineOnly(v === true)}
+                    />
+                    <Label htmlFor="admin-sessions-online-only" className="cursor-pointer text-xs font-normal">
+                      仅显示 15 分钟内活跃
+                    </Label>
+                  </div>
+                </div>
 
-            <button
-              type="button"
-              onClick={() => void loadSessions()}
-              disabled={sessionsLoading}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              <RefreshCw size={13} style={sessionsLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
-              <span>刷新</span>
-            </button>
-          </div>
-
-          {sessionsError && <div className="bm-callout bm-callout-danger">{sessionsError}</div>}
-
-          <div className="bm-table-wrap">
-            <table className="bm-table">
-              <thead>
-                <tr>
-                  <th>成员</th>
-                  <th>认证方式</th>
-                  <th>客户端 IP</th>
-                  <th>设备终端</th>
-                  <th>登录与最近活跃</th>
-                  <th>状态</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sessionsLoading && sessions.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: '40px' }}>
-                      <Loader2 size={18} color="var(--color-primary)" className="animate-spin" style={{ margin: '0 auto' }} />
-                    </td>
-                  </tr>
-                ) : sessions.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: '36px', color: 'var(--color-text-muted)' }}>
-                      当前没有有效登录会话
-                    </td>
-                  </tr>
-                ) : (
-                  sessions.map((s) => (
-                    <tr key={s.session_id}>
-                      <td>
-                        <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>{s.user_name}</div>
-                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>{s.email}</div>
-                      </td>
-                      <td>
-                        <span className={`bm-badge ${s.auth_method === 'feishu' ? 'bm-badge-success' : 'bm-badge-neutral'}`}>
-                          {s.auth_method === 'feishu' ? '飞书 SSO' : s.auth_method || '密码登录'}
-                        </span>
-                      </td>
-                      <td style={{ fontFamily: 'var(--font-mono)', fontSize: '12px' }}>
-                        {s.client_ip || '—'}
-                      </td>
-                      <td style={{ maxWidth: '220px' }}>
-                        <div style={{ fontSize: '12.5px', fontWeight: 500 }}>{s.device || '未知终端'}</div>
-                        {s.user_agent && (
-                          <div
-                            style={{
-                              fontSize: '11px',
-                              color: 'var(--color-text-muted)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                            title={s.user_agent}
-                          >
-                            {s.user_agent}
-                          </div>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap" style={{ fontSize: '12px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
-                        <div>活跃：{formatRelativeTime(s.last_seen_at)}</div>
-                        <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
-                          登录：{formatDateTime(s.created_at, true)}
-                        </div>
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                          {s.is_online ? (
-                            <span className="bm-badge bm-badge-success">在线</span>
-                          ) : (
-                            <span className="bm-badge bm-badge-neutral">空闲</span>
-                          )}
-                          {s.is_current && <span className="bm-badge bm-badge-primary">当前会话</span>}
-                        </div>
-                      </td>
-                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
-                          {confirmRevokeKey === `one:${s.session_id}` ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={Boolean(revokingId)}
-                                onClick={() => void handleRevokeSession(s)}
-                                className="bm-btn bm-btn-danger bm-btn-sm"
-                              >
-                                <span>{revokingId === s.session_id ? '处理中...' : '确认下线'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={Boolean(revokingId)}
-                                onClick={() => setConfirmRevokeKey(null)}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                              >
-                                取消
-                              </button>
-                            </>
-                          ) : confirmRevokeKey === `all:${s.session_id}` ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={Boolean(revokingId)}
-                                onClick={() => void handleRevokeAllUserSessions(s.user_id, s.user_name)}
-                                className="bm-btn bm-btn-danger bm-btn-sm"
-                              >
-                                <span>{revokingId === `all:${s.user_id}` ? '处理中...' : '确认全部下线'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={Boolean(revokingId)}
-                                onClick={() => setConfirmRevokeKey(null)}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                              >
-                                取消
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                disabled={s.is_current || Boolean(revokingId)}
-                                title={s.is_current ? '当前会话请通过退出登录结束' : undefined}
-                                onClick={() => setConfirmRevokeKey(`one:${s.session_id}`)}
-                                className="bm-btn bm-btn-danger bm-btn-sm"
-                              >
-                                <LogOut size={12} />
-                                <span>{revokingId === s.session_id ? '处理中...' : '强制下线'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={Boolean(revokingId)}
-                                title="强制下线该成员的全部其他会话"
-                                onClick={() => setConfirmRevokeKey(`all:${s.session_id}`)}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                              >
-                                <Shield size={12} />
-                                <span>全部下线</span>
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
-
-      {/* ==================== SEGMENT 3: AUDIT LOGS ==================== */}
-      {subTab === 'audit' && canReadAudit && (
-        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div className="bm-toolbar">
-            <div className="bm-filter-bar">
-              <select
-                value={auditCategory}
-                onChange={(e) => {
-                  setAuditCategory(e.target.value);
-                  setAuditPage(1);
-                }}
-                className="bm-select bm-select-sm"
-                style={{ width: '130px' }}
-                aria-label="按分类筛选日志"
-              >
-                <option value="">全部分类</option>
-                {auditCategoryOptions.map((c) => (
-                  <option key={c.key} value={c.key}>
-                    {c.label}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                value={auditResult}
-                onChange={(e) => {
-                  setAuditResult(e.target.value);
-                  setAuditPage(1);
-                }}
-                className="bm-select bm-select-sm"
-                style={{ width: '114px' }}
-                aria-label="按结果筛选日志"
-              >
-                <option value="">全部结果</option>
-                <option value="success">成功</option>
-                <option value="failure">失败</option>
-                <option value="denied">越权拒绝</option>
-              </select>
-
-              <div className="bm-search-box" style={{ width: '210px' }}>
-                <span className="bm-search-icon">
-                  <Search size={13} />
-                </span>
-                <input
-                  type="text"
-                  value={auditQuery}
-                  onChange={(e) => setAuditQuery(e.target.value)}
-                  placeholder="搜索动作 / 对象 / 操作人 / IP..."
-                  className="bm-input bm-input-sm"
-                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => void loadSessions()}
+                  disabled={sessionsLoading}
+                >
+                  <RefreshCw className={cn(sessionsLoading && 'animate-spin')} />
+                  <span>刷新</span>
+                </Button>
               </div>
 
-              <input
-                type="date"
-                value={auditFrom}
-                onChange={(e) => {
-                  setAuditFrom(e.target.value);
-                  setAuditPage(1);
-                }}
-                className="bm-input bm-input-sm"
-                style={{ width: '130px' }}
-                aria-label="日志开始日期"
-              />
-              <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>至</span>
-              <input
-                type="date"
-                value={auditTo}
-                onChange={(e) => {
-                  setAuditTo(e.target.value);
-                  setAuditPage(1);
-                }}
-                className="bm-input bm-input-sm"
-                style={{ width: '130px' }}
-                aria-label="日志结束日期"
-              />
-            </div>
+              {sessionsError && (
+                <Alert variant="danger">
+                  <AlertDescription>{sessionsError}</AlertDescription>
+                </Alert>
+              )}
 
-            <button
-              type="button"
-              onClick={() => void loadAuditLogs()}
-              disabled={auditLoading}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              <RefreshCw size={13} style={auditLoading ? { animation: 'spin 1s linear infinite' } : undefined} />
-              <span>刷新</span>
-            </button>
-          </div>
-
-          {auditError && (
-            <div className="bm-callout bm-callout-danger">
-              <AlertCircle size={15} />
-              <span>{auditError}</span>
-            </div>
-          )}
-
-          <div className="bm-table-wrap">
-            <table className="bm-table">
-              <thead>
-                <tr>
-                  <th style={{ width: '32px' }} />
-                  <th>时间</th>
-                  <th>操作人</th>
-                  <th>分类</th>
-                  <th>操作动作</th>
-                  <th>目标对象</th>
-                  <th>结果</th>
-                  <th>来源 IP</th>
-                </tr>
-              </thead>
-              <tbody>
-                {auditLoading && auditItems.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} style={{ textAlign: 'center', padding: '44px' }}>
-                      <Loader2 size={20} color="var(--color-primary)" className="animate-spin" style={{ margin: '0 auto' }} />
-                    </td>
-                  </tr>
-                ) : auditItems.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} style={{ textAlign: 'center', padding: '44px', color: 'var(--color-text-muted)' }}>
-                      <ScrollText size={26} color="var(--color-border-strong)" style={{ margin: '0 auto 8px' }} />
-                      <div>当前筛选条件下暂无操作日志</div>
-                    </td>
-                  </tr>
+              {/* 手机端每个会话一张卡片，操作带文字；桌面端表格 */}
+              {isMobile ? (
+                sessionsLoading && sessions.length === 0 ? (
+                  <Empty className="py-10">
+                    <Spinner aria-hidden="true" className="size-5 text-primary" />
+                  </Empty>
+                ) : sessions.length === 0 ? (
+                  <Empty className="py-10 text-sm text-muted-foreground">当前没有有效登录会话</Empty>
                 ) : (
-                  auditItems.map((item) => {
-                    const isExpanded = expandedAuditId === item.id;
-                    const resMeta = AUDIT_RESULT_META[item.result] || {
-                      label: item.result || '未知',
-                      tone: 'neutral' as const,
-                    };
-                    return (
-                      <Fragment key={item.id}>
-                        <tr
-                          onClick={() => setExpandedAuditId(isExpanded ? null : item.id)}
-                          style={{ cursor: 'pointer' }}
-                        >
-                          <td style={{ paddingRight: 0, color: 'var(--color-text-muted)' }}>
-                            <button
-                              type="button"
-                              aria-expanded={isExpanded}
-                              aria-label={isExpanded ? '收起日志详情' : '展开日志详情'}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setExpandedAuditId(isExpanded ? null : item.id);
-                              }}
-                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                              style={{ width: '22px', height: '22px' }}
+                  <ItemGroup>
+                    {sessions.map((s) => (
+                      <Item key={s.session_id} variant="outline" size="sm" className="gap-y-2">
+                        <div className="flex min-w-0 basis-full items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-foreground">{s.user_name}</div>
+                            <div className="text-2xs text-muted-foreground">{s.email}</div>
+                          </div>
+                          <div className="flex shrink-0 flex-wrap justify-end gap-1">
+                            {s.is_online ? <Badge variant="success">在线</Badge> : <Badge variant="neutral">空闲</Badge>}
+                            {s.is_current && <Badge variant="primary">当前会话</Badge>}
+                          </div>
+                        </div>
+                        <dl className="grid basis-full grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+                          <dt className="text-muted-foreground">认证方式</dt>
+                          <dd>
+                            <Badge variant={s.auth_method === 'feishu' ? 'success' : 'neutral'}>
+                              {s.auth_method === 'feishu' ? '飞书 SSO' : s.auth_method || '密码登录'}
+                            </Badge>
+                          </dd>
+                          <dt className="text-muted-foreground">客户端 IP</dt>
+                          <dd className="font-mono">{s.client_ip || '—'}</dd>
+                          <dt className="text-muted-foreground">设备终端</dt>
+                          <dd className="min-w-0">
+                            <div className="font-medium">{s.device || '未知终端'}</div>
+                            {s.user_agent && (
+                              <div className="truncate text-2xs text-muted-foreground" title={s.user_agent}>
+                                {s.user_agent}
+                              </div>
+                            )}
+                          </dd>
+                          <dt className="text-muted-foreground">最近活跃</dt>
+                          <dd>
+                            {formatRelativeTime(s.last_seen_at)}
+                            <span className="text-muted-foreground"> · 登录 {formatDateTime(s.created_at, true)}</span>
+                          </dd>
+                        </dl>
+                        <ItemActions className="basis-full justify-end border-t border-muted pt-2">
+                          {renderSessionActions(s)}
+                        </ItemActions>
+                      </Item>
+                    ))}
+                  </ItemGroup>
+                )
+              ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>成员</TableHead>
+                    <TableHead>认证方式</TableHead>
+                    <TableHead>客户端 IP</TableHead>
+                    <TableHead>设备终端</TableHead>
+                    <TableHead>登录与最近活跃</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead stickyEnd className="text-right">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {sessionsLoading && sessions.length === 0 ? (
+                    <TableEmpty colSpan={7} className="p-10 text-center">
+                      <Spinner aria-hidden="true" className="mx-auto my-0 size-5 text-primary" />
+                    </TableEmpty>
+                  ) : sessions.length === 0 ? (
+                    <TableEmpty colSpan={7} className="p-10 text-center text-muted-foreground">
+                      当前没有有效登录会话
+                    </TableEmpty>
+                  ) : (
+                    sessions.map((s) => (
+                      <TableRow key={s.session_id}>
+                        <TableCell>
+                          <div className="font-semibold text-foreground">{s.user_name}</div>
+                          <div className="text-2xs text-muted-foreground">{s.email}</div>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={s.auth_method === 'feishu' ? 'success' : 'neutral'}>
+                            {s.auth_method === 'feishu' ? '飞书 SSO' : s.auth_method || '密码登录'}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">
+                          {s.client_ip || '—'}
+                        </TableCell>
+                        <TableCell className="max-w-55">
+                          <div className="text-xs font-medium">{s.device || '未知终端'}</div>
+                          {s.user_agent && (
+                            <div
+                                className="truncate text-2xs text-muted-foreground"
+                              title={s.user_agent}
                             >
-                              {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                            </button>
-                          </td>
-                          <td className="whitespace-nowrap" style={{ fontSize: '12px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
-                            {formatDateTime(item.created_at)}
-                          </td>
-                          <td>
-                            <div style={{ fontWeight: 500, color: 'var(--color-text)' }}>
-                              {item.actor_name || '系统 / 匿名'}
+                              {s.user_agent}
                             </div>
-                            {item.actor_email && (
-                              <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
-                                {item.actor_email}
-                              </div>
-                            )}
-                          </td>
-                          <td>
-                            <span className="bm-badge bm-badge-neutral">
-                              {getAuditCategoryLabel(item.category)}
-                            </span>
-                          </td>
-                          <td>
-                            <span
-                              title={item.action}
-                              style={{
-                                fontSize: '12.5px',
-                                fontWeight: 500,
-                                color: 'var(--color-text)',
-                              }}
-                            >
-                              {getAuditActionLabel(item.action)}
-                            </span>
-                          </td>
-                          <td>
-                            {item.target_name || item.target_id ? (
-                              <div>
-                                <span style={{ fontWeight: 500 }}>{item.target_name || item.target_id}</span>
-                                {item.target_type && (
-                                  <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginLeft: '6px' }}>
-                                    ({item.target_type})
-                                  </span>
-                                )}
-                              </div>
+                          )}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                          <div>活跃：{formatRelativeTime(s.last_seen_at)}</div>
+                          <div className="text-2xs text-muted-foreground">
+                            登录：{formatDateTime(s.created_at, true)}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex flex-wrap gap-1">
+                            {s.is_online ? (
+                              <Badge variant="success">在线</Badge>
                             ) : (
-                              <span style={{ color: 'var(--color-text-muted)' }}>—</span>
+                              <Badge variant="neutral">空闲</Badge>
                             )}
-                          </td>
-                          <td>
-                            <span className={`bm-badge bm-badge-${resMeta.tone}`}>{resMeta.label}</span>
-                          </td>
-                          <td style={{ fontFamily: 'var(--font-mono)', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                            {item.client_ip || '—'}
-                          </td>
-                        </tr>
+                            {s.is_current && <Badge variant="primary">当前会话</Badge>}
+                          </div>
+                        </TableCell>
+                        <TableCell stickyEnd className="text-right whitespace-nowrap">
+                          {renderSessionActions(s)}
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+              )}
+            </section>
+          </Card>
+        )}
+      </TabsContent>
 
-                        {isExpanded && (
-                          <tr>
-                            <td colSpan={8} style={{ background: 'var(--color-surface-subtle)', padding: '12px 18px' }}>
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                                <div
-                                  style={{
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'space-between',
-                                    gap: '12px',
-                                    flexWrap: 'wrap',
-                                    fontSize: '12px',
-                                    color: 'var(--color-text-secondary)',
-                                  }}
-                                >
-                                  <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
-                                    <span>日志 ID：<code>{item.id}</code></span>
-                                    {item.target_id && <span>目标 ID：<code>{item.target_id}</code></span>}
-                                  </div>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleCopyAuditJson(item.id, item.detail);
-                                    }}
-                                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                                    style={{ height: '24px', padding: '0 8px' }}
-                                  >
-                                    {copiedAuditId === item.id ? (
-                                      <Check size={12} color="var(--color-success)" />
-                                    ) : (
-                                      <Copy size={12} />
-                                    )}
-                                    <span>{copiedAuditId === item.id ? '已复制' : '复制详情 JSON'}</span>
-                                  </button>
-                                </div>
+      {/* ==================== SEGMENT 3: AUDIT LOGS ==================== */}
+      <TabsContent value="audit">
+        {subTab === 'audit' && canReadAudit && (
+          <Card asChild>
+            <section className="gap-3.5 px-4 md:px-5">
+              {/* 筛选条：手机端搜索框与刷新按钮占首行，两个下拉一行，起止日期一行；桌面端单行排列、刷新靠右 */}
+              <div className="grid grid-cols-2 gap-2 md:flex md:flex-wrap md:items-center">
+                <Select
+                  value={toSelectValue(auditCategory)}
+                  onValueChange={(v) => {
+                    setAuditCategory(fromSelectValue(v));
+                    setAuditPage(1);
+                  }}
+                >
+                  <SelectTrigger size="sm" className="md:w-32.5" aria-label="按分类筛选日志">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={SELECT_EMPTY_VALUE}>全部分类</SelectItem>
+                    {auditCategoryOptions.map((c) => (
+                      <SelectItem key={c.key} value={c.key}>
+                        {c.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
 
-                                {item.user_agent && (
-                                  <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', wordBreak: 'break-all' }}>
-                                    User-Agent：{item.user_agent}
-                                  </div>
-                                )}
+                <Select
+                  value={toSelectValue(auditResult)}
+                  onValueChange={(v) => {
+                    setAuditResult(fromSelectValue(v));
+                    setAuditPage(1);
+                  }}
+                >
+                  <SelectTrigger size="sm" className="md:w-28.5" aria-label="按结果筛选日志">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={SELECT_EMPTY_VALUE}>全部结果</SelectItem>
+                    <SelectItem value="success">成功</SelectItem>
+                    <SelectItem value="failure">失败</SelectItem>
+                    <SelectItem value="denied">越权拒绝</SelectItem>
+                  </SelectContent>
+                </Select>
 
-                                <pre
-                                  style={{
-                                    margin: 0,
-                                    padding: '10px 12px',
-                                    borderRadius: '8px',
-                                    border: '1px solid var(--color-border)',
-                                    background: 'var(--color-surface)',
-                                    fontFamily: 'var(--font-mono)',
-                                    fontSize: '12px',
-                                    lineHeight: 1.55,
-                                    color: 'var(--color-text)',
-                                    overflowX: 'auto',
-                                    maxHeight: '240px',
-                                  }}
-                                >
-                                  {JSON.stringify(item.detail ?? {}, null, 2)}
-                                </pre>
+                <div className="col-span-2 flex gap-2 max-md:-order-1 md:contents">
+                  <InputGroup size="sm" className="min-w-0 flex-1 md:w-52.5 md:flex-none">
+                    <InputGroupAddon>
+                      <Search />
+                    </InputGroupAddon>
+                    <InputGroupInput
+                      type="text"
+                      value={auditQuery}
+                      onChange={(e) => setAuditQuery(e.target.value)}
+                      placeholder="搜索动作 / 对象 / 操作人 / IP..."
+                    />
+                  </InputGroup>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={() => void loadAuditLogs()}
+                    disabled={auditLoading}
+                    className="md:order-last md:ml-auto"
+                  >
+                    <RefreshCw className={cn(auditLoading && 'animate-spin')} />
+                    <span>刷新</span>
+                  </Button>
+                </div>
+
+                {/* 起止日期作为一个整体换行 */}
+                <div className="col-span-2 flex items-center gap-2">
+                  <Input
+                    size="sm"
+                    type="date"
+                    value={auditFrom}
+                    onChange={(e) => {
+                      setAuditFrom(e.target.value);
+                      setAuditPage(1);
+                    }}
+                    className="min-w-0 flex-1 md:w-32.5 md:flex-none"
+                    aria-label="日志开始日期"
+                  />
+                  <span className="shrink-0 text-xs text-muted-foreground">至</span>
+                  <Input
+                    size="sm"
+                    type="date"
+                    value={auditTo}
+                    onChange={(e) => {
+                      setAuditTo(e.target.value);
+                      setAuditPage(1);
+                    }}
+                    className="min-w-0 flex-1 md:w-32.5 md:flex-none"
+                    aria-label="日志结束日期"
+                  />
+                </div>
+
+              </div>
+
+              {auditError && (
+                <Alert variant="danger">
+                  <AlertCircle />
+                  <AlertDescription>{auditError}</AlertDescription>
+                </Alert>
+              )}
+
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-8" />
+                    <TableHead>时间</TableHead>
+                    <TableHead>操作人</TableHead>
+                    <TableHead>分类</TableHead>
+                    <TableHead>操作动作</TableHead>
+                    <TableHead>目标对象</TableHead>
+                    <TableHead>结果</TableHead>
+                    <TableHead>来源 IP</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {auditLoading && auditItems.length === 0 ? (
+                    <TableEmpty colSpan={8} className="p-12 text-center">
+                      <Spinner aria-hidden="true" className="mx-auto my-0 size-5 text-primary" />
+                    </TableEmpty>
+                  ) : auditItems.length === 0 ? (
+                    <TableEmpty colSpan={8} className="p-12 text-center text-muted-foreground">
+                      <ScrollText className="mx-auto mt-0 mb-2 size-7 text-muted-foreground/50" />
+                      <div>当前筛选条件下暂无操作日志</div>
+                    </TableEmpty>
+                  ) : (
+                    auditItems.map((item) => {
+                      const isExpanded = expandedAuditId === item.id;
+                      const resMeta = AUDIT_RESULT_META[item.result] || {
+                        label: item.result || '未知',
+                        tone: 'neutral' as const,
+                      };
+                      return (
+                        <Fragment key={item.id}>
+                          <TableRow
+                              className="cursor-pointer"
+                            onClick={() => setExpandedAuditId(isExpanded ? null : item.id)}
+                          >
+                            <TableCell className="pr-0 text-muted-foreground">
+                              <Button
+                                  variant="ghost"
+                                  size="icon-sm"
+                                type="button"
+                                aria-expanded={isExpanded}
+                                aria-label={isExpanded ? '收起日志详情' : '展开日志详情'}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedAuditId(isExpanded ? null : item.id);
+                                }}
+                                className="size-5.5"
+                              >
+                                {isExpanded ? <ChevronDown /> : <ChevronRight />}
+                              </Button>
+                            </TableCell>
+                            <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+                              {formatDateTime(item.created_at)}
+                            </TableCell>
+                            <TableCell>
+                              <div className="font-medium text-foreground">
+                                {item.actor_name || '系统 / 匿名'}
                               </div>
-                            </td>
-                          </tr>
-                        )}
-                      </Fragment>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                              {item.actor_email && (
+                                <div className="text-2xs text-muted-foreground">
+                                  {item.actor_email}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant="neutral">
+                                {getAuditCategoryLabel(item.category)}
+                              </Badge>
+                            </TableCell>
+                            <TableCell>
+                              <Tooltip content={item.action}>
+                                <span className="text-xs font-medium text-foreground">
+                                  {getAuditActionLabel(item.action)}
+                                </span>
+                              </Tooltip>
+                            </TableCell>
+                            <TableCell>
+                              {item.target_name || item.target_id ? (
+                                <div>
+                                  <span className="font-medium">{item.target_name || item.target_id}</span>
+                                  {item.target_type && (
+                                    <span className="ml-1.5 text-2xs text-muted-foreground">
+                                      ({item.target_type})
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-muted-foreground">—</span>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant={resMeta.tone}>{resMeta.label}</Badge>
+                            </TableCell>
+                            <TableCell className="font-mono text-xs text-muted-foreground">
+                              {item.client_ip || '—'}
+                            </TableCell>
+                          </TableRow>
 
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-            <span>
-              共 {formatExactNumber(auditTotal)} 条操作日志 · 第 {auditPage} / {auditTotalPages} 页
-            </span>
-            <div style={{ display: 'flex', gap: '6px' }}>
-              <button
-                type="button"
-                disabled={auditPage <= 1 || auditLoading}
-                onClick={() => setAuditPage((p) => Math.max(1, p - 1))}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                上一页
-              </button>
-              <button
-                type="button"
-                disabled={auditPage >= auditTotalPages || auditLoading}
-                onClick={() => setAuditPage((p) => Math.min(auditTotalPages, p + 1))}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                下一页
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
+                          {isExpanded && (
+                            <TableRow>
+                              <TableCell className="bg-muted/50 px-5 py-3" colSpan={8}>
+                                <div className="flex flex-col gap-2.5">
+                                  <div
+                                      className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground"
+                                  >
+                                    <div className="flex flex-wrap gap-3.5">
+                                      <span>日志 ID：<code>{item.id}</code></span>
+                                      {item.target_id && <span>目标 ID：<code>{item.target_id}</code></span>}
+                                    </div>
+                                    <Button
+                                        variant="secondary"
+                                        size="sm"
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleCopyAuditJson(item.id, item.detail);
+                                      }}
+                                      className="h-6 px-2 py-0"
+                                    >
+                                      {copiedAuditId === item.id ? (
+                                        <Check className="text-success" />
+                                      ) : (
+                                        <Copy />
+                                      )}
+                                      <span>{copiedAuditId === item.id ? '已复制' : '复制详情 JSON'}</span>
+                                    </Button>
+                                  </div>
+
+                                  {item.user_agent && (
+                                    <div className="text-2xs break-all text-muted-foreground">
+                                      User-Agent：{item.user_agent}
+                                    </div>
+                                  )}
+
+                                  <pre
+                                      className="m-0 max-h-60 overflow-x-auto rounded-md border bg-card px-3 py-2.5 font-mono text-xs leading-normal text-foreground"
+                                  >
+                                    {JSON.stringify(item.detail ?? {}, null, 2)}
+                                  </pre>
+                                </div>
+                              </TableCell>
+                            </TableRow>
+                          )}
+                        </Fragment>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+
+              <PaginationBar
+                page={auditPage}
+                totalPages={auditTotalPages}
+                onPageChange={setAuditPage}
+                disabled={auditLoading}
+                summary={`共 ${formatExactNumber(auditTotal)} 条操作日志`}
+              />
+            </section>
+          </Card>
+        )}
+      </TabsContent>
 
       {/* ==================== RIGHT SLIDE-OVER: MEMBER DETAIL DRAWER ==================== */}
-      <AdminDrawer
+      <Sheet
         open={Boolean(detailUser)}
-        title={detailUser ? `成员产出画像 · ${detailUser.name}` : '成员画像'}
-        subtitle={detailUser ? `${detailUser.email} · 近 ${memberRangeDays} 天统计` : undefined}
-        width="640px"
-        onClose={closeMemberDrawer}
-        notice={
-          drawerFeedback ? (
-            <AdminFeedbackCallout feedback={drawerFeedback} onClose={() => setDrawerFeedback(null)} />
-          ) : undefined
-        }
-        footer={
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
-            <div>
+        onOpenChange={(next) => {
+          if (!next) closeMemberDrawer();
+        }}
+      >
+        <SheetContent side="right" size="default">
+          <SheetHeader>
+            <SheetTitle>{detailUser ? `成员产出画像 · ${detailUser.name}` : '成员画像'}</SheetTitle>
+            <SheetDescription>{detailUser ? `${detailUser.email} · 近 ${memberRangeDays} 天统计` : null}</SheetDescription>
+          </SheetHeader>
+          <SheetBody>
+            {detailLoading ? (
+              <Empty className="px-4 py-12">
+                <Spinner className="size-6 text-primary" />
+              </Empty>
+            ) : detailError ? (
+              <Alert variant="danger">
+                <AlertDescription>{detailError}</AlertDescription>
+              </Alert>
+            ) : detailUser ? (
+              <div className="flex flex-col gap-5">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <KpiCard
+                    tone="primary"
+                    label="负责项目 / 章节"
+                    size="sm"
+                    value={`${detailUser.projects_owned} 项目`}
+                    meta={`已编写 ${formatExactNumber(detailUser.chapters_generated)} 章`}
+                  />
+                  <KpiCard
+                    tone="success"
+                    label="产出总字数"
+                    size="sm"
+                    value={formatWords(detailUser.words_total)}
+                    meta={`在编项目 ${detailUser.projects_active} 个`}
+                  />
+                  <KpiCard
+                    tone="warning"
+                    label="Token 与参考费用"
+                    size="sm"
+                    value={formatCompactNumber(detailUser.tokens_total)}
+                    meta={`${detailUser.cost != null ? formatCost(detailUser.cost) : '未配置单价'} · ${formatExactNumber(detailUser.llm_calls)} 次`}
+                  />
+                </div>
+
+                <div
+                  className="rounded-md border bg-muted/50 px-3.5 py-3"
+                >
+                  <div className="mb-1.5 text-xs font-semibold text-foreground">
+                    近期每日 Token 消耗走势
+                  </div>
+                  <MiniSparkline values={detailTrend.map((d) => d.tokens || 0)} />
+                </div>
+
+                <div>
+                  <h4 className="m-0 inline-flex items-center gap-2 leading-snug font-semibold text-foreground mb-2 text-sm">
+                    按业务环节消耗拆解
+                  </h4>
+                  <HorizontalShareBars
+                    emptyText="该成员在当前周期暂无分环节用量"
+                    items={(detailData?.usage_by_scene || []).map((s) => {
+                      const tok = s.total_tokens ?? s.tokens ?? 0;
+                      return {
+                        key: s.scene,
+                        label: getSceneLabel(s.scene, s.label),
+                        sublabel: `${formatExactNumber(s.calls)} 次`,
+                        value: tok,
+                        displayValue: `${formatCompactNumber(tok)} Token`,
+                        secondaryValue: s.cost != null ? formatCost(s.cost) : undefined,
+                      };
+                    })}
+                  />
+                </div>
+
+                <div>
+                  <h4 className="m-0 inline-flex items-center gap-2 leading-snug font-semibold text-foreground mb-2 text-sm">
+                    近期负责项目（{(detailData?.recent_projects || []).length}）
+                  </h4>
+                  {(detailData?.recent_projects || []).length === 0 ? (
+                    <div className="text-xs text-muted-foreground">暂无关联项目</div>
+                  ) : (
+                    <div className="flex flex-col gap-1.5">
+                      {(detailData?.recent_projects || []).slice(0, 8).map((rp) => {
+                        const st = getProjectStatusMeta(rp.status);
+                        return (
+                          <div
+                            className="flex items-center justify-between gap-2.5 rounded-md border bg-muted/50 px-3 py-2 text-xs"
+                            key={rp.id}
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span
+                                className="truncate font-medium"
+                                title={rp.name}
+                              >
+                                {rp.name}
+                              </span>
+                              <Badge variant={st.tone} className="h-4.75 text-2xs">
+                                {st.label}
+                              </Badge>
+                            </div>
+                            <span className="whitespace-nowrap shrink-0 text-xs text-muted-foreground">
+                              {formatWords(rp.words_total)}
+                              {rp.cost != null ? ` · ${formatCost(rp.cost)}` : ''}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </SheetBody>
+
+          {drawerFeedback && (
+            <SheetNotice>
+              <AdminFeedbackCallout feedback={drawerFeedback} onClose={() => setDrawerFeedback(null)} />
+            </SheetNotice>
+          )}
+
+          <SheetFooter>
+            <div className="min-w-0">
               {detailUser && canManageSessions && authRequired && (
                 confirmRevokeKey === `drawer:${detailUser.user_id}` ? (
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--color-danger)', fontWeight: 500 }}>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                    <span className="text-xs font-medium text-destructive">
                       确认强制下线该成员的全部会话？
                     </span>
-                    <button
+                    <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      variant="danger"
+                      size="sm"
                       type="button"
                       disabled={Boolean(revokingId)}
                       onClick={() => void handleRevokeAllUserSessions(detailUser.user_id, detailUser.name, true)}
-                      className="bm-btn bm-btn-danger bm-btn-sm"
                     >
                       <span>{revokingId === `all:${detailUser.user_id}` ? '处理中...' : '确认下线'}</span>
-                    </button>
-                    <button
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       type="button"
                       disabled={Boolean(revokingId)}
                       onClick={() => setConfirmRevokeKey(null)}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
                     >
                       取消
-                    </button>
+                    </Button>
+                    </div>
                   </div>
                 ) : (
-                  <button
+                  <Button
+                    variant="danger"
+                    size="sm"
                     type="button"
                     disabled={Boolean(revokingId)}
                     onClick={() => setConfirmRevokeKey(`drawer:${detailUser.user_id}`)}
-                    className="bm-btn bm-btn-danger bm-btn-sm"
                   >
-                    <LogOut size={13} />
+                    <LogOut />
                     <span>强制下线全部会话</span>
-                  </button>
+                  </Button>
                 )
               )}
             </div>
-            <button type="button" onClick={closeMemberDrawer} className="bm-btn bm-btn-secondary bm-btn-sm">
+            <Button variant="secondary" size="sm" type="button" onClick={closeMemberDrawer} className="ml-auto">
               关闭
-            </button>
-          </div>
-        }
-      >
-        {detailLoading ? (
-          <div className="bm-empty" style={{ padding: '48px 16px' }}>
-            <Loader2 size={22} color="var(--color-primary)" className="animate-spin" />
-          </div>
-        ) : detailError ? (
-          <div className="bm-callout bm-callout-danger">{detailError}</div>
-        ) : detailUser ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-            <div className="bm-kpi-grid bm-kpi-grid-3">
-              <div className="bm-kpi-card bm-kpi-accent-primary">
-                <div className="bm-kpi-label">负责项目 / 章节</div>
-                <div className="bm-kpi-value" style={{ fontSize: '18px' }}>
-                  {detailUser.projects_owned} 项目
-                </div>
-                <div className="bm-kpi-meta">已编写 {formatExactNumber(detailUser.chapters_generated)} 章</div>
-              </div>
-              <div className="bm-kpi-card bm-kpi-accent-success">
-                <div className="bm-kpi-label">产出总字数</div>
-                <div className="bm-kpi-value" style={{ fontSize: '18px' }}>
-                  {formatWords(detailUser.words_total)}
-                </div>
-                <div className="bm-kpi-meta">在编项目 {detailUser.projects_active} 个</div>
-              </div>
-              <div className="bm-kpi-card bm-kpi-accent-warning">
-                <div className="bm-kpi-label">Token 与参考费用</div>
-                <div className="bm-kpi-value" style={{ fontSize: '18px' }}>
-                  {formatCompactNumber(detailUser.tokens_total)}
-                </div>
-                <div className="bm-kpi-meta">
-                  {detailUser.cost != null ? formatCost(detailUser.cost) : '未配置单价'} ·{' '}
-                  {formatExactNumber(detailUser.llm_calls)} 次
-                </div>
-              </div>
-            </div>
-
-            <div
-              style={{
-                padding: '12px 14px',
-                borderRadius: '9px',
-                border: '1px solid var(--color-border)',
-                background: 'var(--color-surface-subtle)',
-              }}
-            >
-              <div style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-                近期每日 Token 消耗走势
-              </div>
-              <MiniSparkline values={detailTrend.map((d) => d.tokens || 0)} />
-            </div>
-
-            <div>
-              <h4 className="bm-section-title" style={{ fontSize: '13.5px', marginBottom: '8px' }}>
-                按业务环节消耗拆解
-              </h4>
-              <HorizontalShareBars
-                emptyText="该成员在当前周期暂无分环节用量"
-                items={(detailData?.usage_by_scene || []).map((s) => {
-                  const tok = s.total_tokens ?? s.tokens ?? 0;
-                  return {
-                    key: s.scene,
-                    label: getSceneLabel(s.scene, s.label),
-                    sublabel: `${formatExactNumber(s.calls)} 次`,
-                    value: tok,
-                    displayValue: `${formatCompactNumber(tok)} Token`,
-                    secondaryValue: s.cost != null ? formatCost(s.cost) : undefined,
-                  };
-                })}
-              />
-            </div>
-
-            <div>
-              <h4 className="bm-section-title" style={{ fontSize: '13.5px', marginBottom: '8px' }}>
-                近期负责项目（{(detailData?.recent_projects || []).length}）
-              </h4>
-              {(detailData?.recent_projects || []).length === 0 ? (
-                <div style={{ fontSize: '12.5px', color: 'var(--color-text-muted)' }}>暂无关联项目</div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                  {(detailData?.recent_projects || []).slice(0, 8).map((rp) => {
-                    const st = getProjectStatusMeta(rp.status);
-                    return (
-                      <div
-                        key={rp.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '10px',
-                          padding: '8px 11px',
-                          borderRadius: '8px',
-                          background: 'var(--color-surface-subtle)',
-                          border: '1px solid var(--color-border)',
-                          fontSize: '12.5px',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0 }}>
-                          <span
-                            style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                            title={rp.name}
-                          >
-                            {rp.name}
-                          </span>
-                          <span className={`bm-badge bm-badge-${st.tone}`} style={{ height: '19px', fontSize: '11px' }}>
-                            {st.label}
-                          </span>
-                        </div>
-                        <span className="whitespace-nowrap" style={{ fontSize: '12px', color: 'var(--color-text-secondary)', flexShrink: 0, whiteSpace: 'nowrap' }}>
-                          {formatWords(rp.words_total)}
-                          {rp.cost != null ? ` · ${formatCost(rp.cost)}` : ''}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : null}
-      </AdminDrawer>
-    </div>
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
+    </Tabs>
   );
 }

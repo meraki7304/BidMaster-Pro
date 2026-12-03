@@ -1,13 +1,38 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Loader2, Lock, Trash2, Eye, Edit3 } from 'lucide-react';
-import { checkApi, tasksApi, getApiErrorMessage, type BackgroundTaskResponse } from '../services/api';
+import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Lock, Trash2, Eye, Edit3 } from 'lucide-react';
+import { checkApi, tasksApi, getApiErrorMessage, summarizeErrorText, type BackgroundTaskResponse } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
 import { useResponsive } from '../hooks/useResponsive';
+import { Alert, AlertAction, AlertClose, AlertDescription, AlertHeader, AlertTitle } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
+import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from '@/components/ui/item';
+import KpiCard from '@/components/common/KpiCard';
+import PageContainer from '@/components/common/PageContainer';
+import PageHeader from '@/components/common/PageHeader';
+import SectionHeader from '@/components/common/SectionHeader';
+import { Progress } from '@/components/ui/progress';
+import { Spinner } from '@/components/ui/spinner';
+import { Table, TableBody, TableCell, TableEmpty, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { TabsCount } from '@/components/ui/tabs';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { toneBorder, toneBorderL, toneSoftBg, toneSolidBg, toneText, toneTextStrong, type Tone } from '@/lib/tone';
+import { cn } from '@/lib/utils';
 
 type CheckType = 'fullCheck' | 'compliance' | 'disqualification' | 'qualification' | 'pricing' | 'fitScore' | 'selfcheck' | 'deposit' | 'signature' | 'validity' | 'consistency' | 'duplicate' | 'mandatoryReq' | 'docIntegrity' | 'aiTextCheck' | 'riskScore' | 'crossCheck' | 'sampleReport' | 'jointBid' | 'ebidSubmit' | 'pricingLogic';
 type CheckMode = 'project' | 'upload';
@@ -199,7 +224,6 @@ interface CheckOption {
   key: CheckType;
   label: string;
   description: string;
-  color: string;
 }
 
 const CHECK_TYPE_LABELS: Record<string, string> = {
@@ -904,15 +928,34 @@ function normalizeCompareRows(payload: Record<string, unknown>, checkType?: stri
   return { mode: 'compare', rows, consistencyRows: [] };
 }
 
-function getBucketStyle(bucket: StatusBucket): { bg: string; color: string; border: string; rowBg: string } {
-  if (bucket === 'fail') {
-    return { bg: '#fef2f2', color: '#dc2626', border: '#fecaca', rowBg: '#fffafa' };
-  }
-  if (bucket === 'partial') {
-    return { bg: '#fffbeb', color: '#d97706', border: '#fde68a', rowBg: '#fffdf7' };
-  }
-  return { bg: '#ecfdf5', color: '#059669', border: '#a7f3d0', rowBg: '#ffffff' };
-}
+/** 对比结论分档 → 语义色调（徽章、对比符号） */
+const BUCKET_TONE: Record<StatusBucket, Tone> = {
+  fail: 'danger',
+  partial: 'warning',
+  pass: 'success',
+};
+
+/** 明细表行底色：不满足 / 待核实的行铺极浅的状态底色，满足的行沿用表格默认底色 */
+const BUCKET_ROW_TONE: Record<StatusBucket, Tone | undefined> = {
+  fail: 'danger',
+  partial: 'warning',
+  pass: undefined,
+};
+
+/** 手机端明细卡片：左侧状态色条 + 行底色 */
+const BUCKET_CARD_CLASS: Record<StatusBucket, string> = {
+  fail: 'border-l-destructive bg-destructive-soft/40',
+  partial: 'border-l-warning bg-warning-soft/40',
+  pass: 'border-l-success bg-card',
+};
+
+/** 严重度 → 徽章色调 */
+const SEVERITY_TONE: Record<'critical' | 'major' | 'minor' | '', Tone> = {
+  critical: 'danger',
+  major: 'warning',
+  minor: 'neutral',
+  '': 'neutral',
+};
 
 function renderScalarValue(val: unknown, depth = 0): string {
   if (val === null || val === undefined) return '-';
@@ -993,10 +1036,10 @@ function RiskRadarChart({ entries }: { entries: Array<{ label: string; score: nu
 
   return (
     <svg
+      className="block w-full max-w-74 h-auto shrink-0"
       width={290}
       height={226}
       viewBox={`0 0 ${vbWidth} ${vbHeight}`}
-      style={{ width: '100%', maxWidth: '296px', height: 'auto', flexShrink: 0, display: 'block' }}
       aria-label="五维风险雷达图"
     >
       {rings.map((r) => {
@@ -1006,7 +1049,7 @@ function RiskRadarChart({ entries }: { entries: Array<{ label: string; score: nu
             key={r}
             points={pts}
             fill="none"
-            stroke="var(--color-border)"
+            stroke="var(--border)"
             strokeWidth="1"
             strokeDasharray={r < 1 ? '2,2' : undefined}
           />
@@ -1028,14 +1071,14 @@ function RiskRadarChart({ entries }: { entries: Array<{ label: string; score: nu
 
         return (
           <g key={entry.label}>
-            <line x1={cx} y1={cy} x2={end.x} y2={end.y} stroke="var(--color-border)" strokeWidth="1" />
+            <line x1={cx} y1={cy} x2={end.x} y2={end.y} stroke="var(--border)" strokeWidth="1" />
             <text
               x={lbl.x}
               y={startY}
               textAnchor={textAnchor}
               dominantBaseline="middle"
               fontSize="11"
-              fill="var(--color-text-secondary)"
+              fill="var(--muted-foreground)"
             >
               {lines.map((line, li) => (
                 <tspan key={li} x={lbl.x} dy={li === 0 ? 0 : lineHeight}>
@@ -1046,9 +1089,9 @@ function RiskRadarChart({ entries }: { entries: Array<{ label: string; score: nu
           </g>
         );
       })}
-      <polygon points={polyPath} fill="rgba(220, 38, 38, 0.16)" stroke="#dc2626" strokeWidth="1.8" />
+      <polygon points={polyPath} fill="var(--destructive)" fillOpacity={0.16} stroke="var(--destructive)" strokeWidth="1.8" />
       {dataPoints.map((p, idx) => (
-        <circle key={idx} cx={p.x} cy={p.y} r="3.2" fill="#dc2626">
+        <circle key={idx} cx={p.x} cy={p.y} r="3.2" fill="var(--destructive)">
           <title>{`${entries[idx].label}：${entries[idx].score} 分`}</title>
         </circle>
       ))}
@@ -1185,12 +1228,12 @@ function StructuredCheckView({
     }
   }
 
-  const riskCalloutClass =
+  const riskTone: Tone =
     riskLevel === 'high' || riskLevel === 'critical'
-      ? 'bm-callout-danger'
+      ? 'danger'
       : riskLevel === 'medium'
-        ? 'bm-callout-warning'
-        : 'bm-callout-success';
+        ? 'warning'
+        : 'success';
   const riskLabel = riskLevel === 'high' || riskLevel === 'critical' ? '高风险' : riskLevel === 'medium' ? '中风险' : '低风险';
 
   const rawRecord = (raw && typeof raw === 'object' && !Array.isArray(raw))
@@ -1203,77 +1246,69 @@ function StructuredCheckView({
   // ── 渲染未传招标文件自动跳过态（中性样式，非异常） ──
   if (isSkippedNoTender && Object.keys(payload).length === 0) {
     return (
-      <div className="bm-callout bm-callout-info">
-        <Info size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-        <span>未传招标文件，已跳过此项。</span>
-      </div>
+      <Alert variant="info">
+        <Info />
+        <AlertDescription>未传招标文件，已跳过此项。</AlertDescription>
+      </Alert>
     );
   }
 
   // ── 渲染错误态 ──
   if (failed && errorMessage && Object.keys(payload).length === 0) {
     return (
-      <div className="bm-callout bm-callout-danger">
-        <XCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-        <span>执行失败：{errorMessage}</span>
-      </div>
+      <Alert variant="danger">
+        <XCircle />
+        <AlertDescription>执行失败：{errorMessage}</AlertDescription>
+      </Alert>
     );
   }
 
   return (
-    <div style={{ minWidth: 0, maxWidth: '100%' }}>
+    <div className="min-w-0 max-w-full">
       {failed && errorMessage && (
-        <div className={`bm-callout ${isSkippedNoTender ? 'bm-callout-info' : 'bm-callout-danger'}`} style={{ marginBottom: '12px' }}>
-          {isSkippedNoTender ? <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} /> : <XCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />}
-          <span>{isSkippedNoTender ? '未传招标文件，已跳过此项。' : `执行告警：${errorMessage}`}</span>
-        </div>
+        <Alert variant={isSkippedNoTender ? 'info' : 'danger'} className="mb-3">
+          {isSkippedNoTender ? <Info /> : <XCircle />}
+          <AlertDescription>{isSkippedNoTender ? '未传招标文件，已跳过此项。' : `执行告警：${errorMessage}`}</AlertDescription>
+        </Alert>
       )}
 
       {!compact && !isSelfcheckMode && (
-        <div
-          className={`bm-callout ${riskCalloutClass}`}
-          style={{
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            marginBottom: '14px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            {riskLevel === 'high' || riskLevel === 'critical' ? (
-              <XCircle size={17} />
-            ) : riskLevel === 'medium' ? (
-              <AlertTriangle size={17} />
-            ) : (
-              <CheckCircle2 size={17} />
+        <Alert variant={riskTone} layout="stacked" className="mb-3.5">
+          <AlertHeader>
+            <AlertTitle className="flex-wrap gap-2 text-base">
+              {riskLevel === 'high' || riskLevel === 'critical' ? (
+                <XCircle className="size-5" />
+              ) : riskLevel === 'medium' ? (
+                <AlertTriangle className="size-5" />
+              ) : (
+                <CheckCircle2 className="size-5" />
+              )}
+              <span>风险判定：{riskLabel}</span>
+              {payload.has_critical_issues === true && (
+                <Badge variant="danger">
+                  存在致命 / 废标隐患
+                </Badge>
+              )}
+              {typeof payload.overall_quality === 'string' && payload.overall_quality && (
+                <Badge variant="neutral" className="bg-card">
+                  文本质量：{payload.overall_quality}
+                </Badge>
+              )}
+            </AlertTitle>
+            {payload.can_submit !== undefined && (
+              <Badge variant={payload.can_submit ? 'success' : 'danger'}>
+                {payload.can_submit ? '自查通过，可提交' : '存在未过项，暂不建议提交'}
+              </Badge>
             )}
-            <span style={{ fontWeight: 600, fontSize: '14px' }}>
-              风险判定：{riskLabel}
-            </span>
-            {payload.has_critical_issues === true && (
-              <span className="bm-badge bm-badge-danger">
-                存在致命 / 废标隐患
-              </span>
-            )}
-            {typeof payload.overall_quality === 'string' && payload.overall_quality && (
-              <span className="bm-badge bm-badge-neutral" style={{ background: 'var(--color-surface)' }}>
-                文本质量：{payload.overall_quality}
-              </span>
-            )}
-          </div>
-          {payload.can_submit !== undefined && (
-            <span className={`bm-badge ${payload.can_submit ? 'bm-badge-success' : 'bm-badge-danger'}`}>
-              {payload.can_submit ? '自查通过，可提交' : '存在未过项，暂不建议提交'}
-            </span>
-          )}
-        </div>
+          </AlertHeader>
+        </Alert>
       )}
 
       {warnings.length > 0 && (
-        <div className="bm-callout bm-callout-warning" style={{ marginBottom: '12px' }}>
-          <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <span>{warnings.join('；')}</span>
-        </div>
+        <Alert variant="warning" className="mb-3">
+          <AlertTriangle />
+          <AlertDescription>{warnings.join('；')}</AlertDescription>
+        </Alert>
       )}
 
       {/* ════════════════ 模式 S: 20 项废标自查四态视图 (selfcheck) ════════════════ */}
@@ -1335,72 +1370,82 @@ function StructuredCheckView({
         });
 
         return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <div className="flex flex-col gap-3.5">
             {/* 投递就绪结论卡片 */}
-            <div
-              className={`bm-callout ${canSubmit ? 'bm-callout-success' : 'bm-callout-danger'}`}
-              style={{ flexDirection: 'column', gap: '8px' }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', width: '100%' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
-                  {canSubmit ? <CheckCircle2 size={18} /> : <XCircle size={18} />}
+            <Alert variant={canSubmit ? 'success' : 'danger'} layout="stacked">
+              <AlertHeader>
+                <AlertTitle className="flex-wrap gap-2 text-base font-bold">
+                  {canSubmit ? <CheckCircle2 className="size-5" /> : <XCircle className="size-5" />}
                   <span>{canSubmit ? '投递就绪：全部自动核查项已通过，满足投递条件' : '存在阻断或待检项，当前暂不建议直接投递'}</span>
                   {hasUnsavedManual && (
-                    <span className="bm-badge bm-badge-warning">人工核销有未保存修改</span>
+                    <Badge variant="warning">人工核销有未保存修改</Badge>
                   )}
-                </div>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                </AlertTitle>
+                <div className="flex flex-wrap gap-2">
                   {onRerunSelfcheckMissing && pendingCnt > 0 && (
-                    <button
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       type="button"
                       disabled={selfcheckBusy}
                       onClick={() => void onRerunSelfcheckMissing()}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
                     >
-                      <RefreshCw size={13} />
+                      <RefreshCw />
                       <span>{selfcheckBusy ? '补跑中...' : `补跑缺失自动项 (${pendingCnt})`}</span>
-                    </button>
+                    </Button>
                   )}
                   {onSaveSelfcheckManual && manualTotalCnt > 0 && (
-                    <button
+                    <Button
+                      variant={hasUnsavedManual ? 'primary' : 'secondary'}
+                      size="sm"
                       type="button"
                       disabled={selfcheckBusy}
                       onClick={() => void onSaveSelfcheckManual(currentConfirmations)}
-                      className={`bm-btn bm-btn-sm ${hasUnsavedManual ? 'bm-btn-primary' : 'bm-btn-secondary'}`}
                     >
-                      <ClipboardCheck size={13} />
+                      <ClipboardCheck />
                       <span>{selfcheckBusy ? '保存中...' : '保存人工核销记录'}</span>
-                    </button>
+                    </Button>
                   )}
                 </div>
-              </div>
+              </AlertHeader>
               {blockingReasons.length > 0 && (
-                <div style={{ fontSize: '12.5px', lineHeight: 1.6 }}>
+                <div className="text-xs leading-relaxed">
                   <strong>阻断原因：</strong>
                   {blockingReasons.join('；')}
                 </div>
               )}
               {manualUncheckedItems.length > 0 && (
-                <div style={{ fontSize: '12.5px', lineHeight: 1.55 }}>
+                <div className="text-xs leading-normal">
                   <strong>待线下核验项（盖章 / 密封 / 原件核验）：</strong>
                   {manualUncheckedItems.map((i) => `${i.id} ${i.name}`).join('；')}
                 </div>
               )}
               {!canEditManual && manualTotalCnt > 0 && (
-                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                <div className="text-xs text-muted-foreground">
                   仅站内项目可保存人工核销记录。
                 </div>
               )}
               {covObj && (
-                <div style={{ fontSize: '12px', opacity: 0.92 }}>
+                <div className="text-xs opacity-92">
                   核查覆盖：{formatCoverageSummary(covObj)}
                 </div>
               )}
-            </div>
+            </Alert>
 
             {/* 四态筛选条（四项严格互斥，计数即统计） */}
-            <div className="bm-toolbar">
-              <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="自查清单状态筛选">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+              <ToggleGroup
+                type="single"
+                variant="segmented"
+                size="sm"
+                rovingFocus={false}
+                aria-label="自查清单状态筛选"
+                value={selfcheckFilter}
+                onValueChange={(next) => {
+                  // 再次点击已选中项时 Radix 给出空值，筛选始终保持一个取值
+                  if (next) setSelfcheckFilter(next as typeof selfcheckFilter);
+                }}
+              >
                 {([
                   { key: 'all' as const, label: '全部', count: enrichedItems.length },
                   { key: 'fail' as const, label: '不通过', count: failCnt },
@@ -1408,107 +1453,136 @@ function StructuredCheckView({
                   { key: 'manual' as const, label: '待人工确认', count: manualPendingCnt },
                   { key: 'pass' as const, label: '已通过', count: passCnt },
                 ]).map((tab) => (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={selfcheckFilter === tab.key}
-                    onClick={() => setSelfcheckFilter(tab.key)}
-                    className={`bm-segmented-item${selfcheckFilter === tab.key ? ' is-active' : ''}`}
-                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                  >
+                  <ToggleGroupItem key={tab.key} value={tab.key}>
                     <span>{tab.label}</span>
-                    <span className="bm-tab-count">{tab.count}</span>
-                  </button>
+                    <TabsCount>{tab.count}</TabsCount>
+                  </ToggleGroupItem>
                 ))}
-              </div>
-              <div
-                className="bm-search-box"
-                style={{
-                  minWidth: isMobile ? 0 : '210px',
-                  flex: isMobile ? '1 1 100%' : '0 1 280px',
-                  width: isMobile ? '100%' : undefined,
-                }}
+              </ToggleGroup>
+              <InputGroup
+                size="sm"
+                className="min-w-0 flex-[1_1_100%] max-md:w-full md:min-w-52.5 md:flex-[0_1_280px]"
               >
-                <span className="bm-search-icon"><Search size={13} /></span>
-                <input
+                <InputGroupAddon>
+                  <Search />
+                </InputGroupAddon>
+                <InputGroupInput
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="搜索编号、自查项或说明..."
-                  className="bm-input bm-input-sm"
                 />
-              </div>
+              </InputGroup>
             </div>
 
-            {/* 自查四态明细表 */}
-            <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
-              <table className="bm-table" style={isMobile ? { minWidth: '640px' } : undefined}>
-                <thead>
-                  <tr>
-                    <th style={{ width: '92px' }}>编号</th>
-                    <th style={{ width: '110px' }}>分类</th>
-                    <th>自查项目</th>
-                    <th style={{ width: '150px' }}>当前状态</th>
-                    <th>详情与处理建议</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredItems.length > 0 ? filteredItems.map((it) => {
-                    const badgeCls = it.effectiveStatus === 'pass'
-                      ? 'bm-badge-success'
-                      : it.effectiveStatus === 'fail'
-                        ? 'bm-badge-danger'
-                        : it.effectiveStatus === 'manual'
-                          ? 'bm-badge-primary'
-                          : 'bm-badge-warning';
-                    const statusText = it.isManualItem
-                      ? (it.isManualConfirmed ? '已人工确认' : '待人工确认')
-                      : it.effectiveStatus === 'pass'
-                        ? '已通过'
-                        : it.effectiveStatus === 'fail'
-                          ? '不通过'
-                          : '待检测';
-                    const displayDetail = humanizeCheckText(it.detail);
-                    const displaySuggestion = humanizeCheckText(it.suggestion);
-                    return (
-                      <tr key={it.id} style={it.effectiveStatus === 'fail' ? { background: '#fffafa' } : undefined}>
-                        <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{it.id}</td>
-                        <td><span className="bm-badge bm-badge-neutral">{it.category || '常规'}</span></td>
-                        <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>{it.name}</td>
-                        <td>
-                          {it.isManualItem && canEditManual ? (
-                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-                              <input
-                                type="checkbox"
-                                checked={it.isManualConfirmed}
-                                onChange={(e) =>
-                                  setManualChecked((prev) => ({ ...prev, [it.id]: e.target.checked }))
-                                }
-                                style={{ accentColor: 'var(--color-primary)' }}
-                              />
-                              <span className={`bm-badge ${badgeCls}`}>{statusText}</span>
-                            </label>
-                          ) : (
-                            <span className={`bm-badge ${badgeCls}`}>{statusText}</span>
-                          )}
-                        </td>
-                        <td style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
-                          {displayDetail && <div>{displayDetail}</div>}
-                          {displaySuggestion && <div style={{ color: 'var(--color-primary)', marginTop: '3px' }}>建议：{displaySuggestion}</div>}
-                          {!displayDetail && !displaySuggestion && '-'}
-                        </td>
-                      </tr>
-                    );
-                  }) : (
-                    <tr>
-                      <td colSpan={5} style={{ padding: '24px', textAlign: 'center', color: 'var(--color-text-secondary)' }}>
+            {/* 自查四态明细：桌面端表格，手机端每项一张卡片（不再横向滚动表格） */}
+            {(() => {
+              const viewRows = filteredItems.map((it) => {
+                const badgeTone: Tone = it.effectiveStatus === 'pass'
+                  ? 'success'
+                  : it.effectiveStatus === 'fail'
+                    ? 'danger'
+                    : it.effectiveStatus === 'manual'
+                      ? 'primary'
+                      : 'warning';
+                const statusText = it.isManualItem
+                  ? (it.isManualConfirmed ? '已人工确认' : '待人工确认')
+                  : it.effectiveStatus === 'pass'
+                    ? '已通过'
+                    : it.effectiveStatus === 'fail'
+                      ? '不通过'
+                      : '待检测';
+                return {
+                  it,
+                  badgeTone,
+                  statusText,
+                  displayDetail: humanizeCheckText(it.detail),
+                  displaySuggestion: humanizeCheckText(it.suggestion),
+                };
+              });
+
+              // 状态徽章；可人工核销的项前面带勾选框（整块可点）
+              const renderStatus = ({ it, badgeTone, statusText }: (typeof viewRows)[number]) =>
+                it.isManualItem && canEditManual ? (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <Checkbox
+                      checked={it.isManualConfirmed}
+                      onCheckedChange={(v) =>
+                        setManualChecked((prev) => ({ ...prev, [it.id]: v === true }))
+                      }
+                    />
+                    <Badge variant={badgeTone}>{statusText}</Badge>
+                  </label>
+                ) : (
+                  <Badge variant={badgeTone}>{statusText}</Badge>
+                );
+
+              if (isMobile) {
+                return viewRows.length > 0 ? (
+                  <div className="flex flex-col gap-2.5">
+                    {viewRows.map((row) => (
+                      <div
+                        key={row.it.id}
+                        className={cn(
+                          'flex flex-col gap-2 rounded-lg border border-l-3 p-3',
+                          toneBorderL[row.badgeTone],
+                          row.it.effectiveStatus === 'fail' ? 'bg-destructive-soft/40' : 'bg-card',
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-xs font-semibold">{row.it.id}</span>
+                            <Badge variant="neutral" size="sm">{row.it.category || '常规'}</Badge>
+                          </div>
+                          {renderStatus(row)}
+                        </div>
+                        <div className="text-sm leading-normal font-medium text-foreground">{row.it.name}</div>
+                        {(row.displayDetail || row.displaySuggestion) && (
+                          <div className="text-xs leading-normal text-muted-foreground">
+                            {row.displayDetail && <div>{row.displayDetail}</div>}
+                            {row.displaySuggestion && <div className="mt-1 text-primary">建议：{row.displaySuggestion}</div>}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-6 text-center text-sm text-muted-foreground">当前筛选条件下无匹配自查项</div>
+                );
+              }
+
+              return (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-23">编号</TableHead>
+                      <TableHead className="w-27.5">分类</TableHead>
+                      <TableHead>自查项目</TableHead>
+                      <TableHead className="w-37.5">当前状态</TableHead>
+                      <TableHead>详情与处理建议</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {viewRows.length > 0 ? viewRows.map((row) => (
+                      <TableRow key={row.it.id} tone={row.it.effectiveStatus === 'fail' ? 'danger' : undefined}>
+                        <TableCell className="font-mono font-semibold">{row.it.id}</TableCell>
+                        <TableCell><Badge variant="neutral">{row.it.category || '常规'}</Badge></TableCell>
+                        <TableCell className="font-medium text-foreground">{row.it.name}</TableCell>
+                        <TableCell>{renderStatus(row)}</TableCell>
+                        <TableCell className="text-xs leading-normal text-muted-foreground">
+                          {row.displayDetail && <div>{row.displayDetail}</div>}
+                          {row.displaySuggestion && <div className="mt-1 text-primary">建议：{row.displaySuggestion}</div>}
+                          {!row.displayDetail && !row.displaySuggestion && '-'}
+                        </TableCell>
+                      </TableRow>
+                    )) : (
+                      <TableEmpty colSpan={5} className="p-6 text-center text-muted-foreground">
                         当前筛选条件下无匹配自查项
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                      </TableEmpty>
+                    )}
+                  </TableBody>
+                </Table>
+              );
+            })()}
           </div>
         );
       })()}
@@ -1532,161 +1606,191 @@ function StructuredCheckView({
         });
 
         return (
-          <div style={{ minWidth: 0, maxWidth: '100%' }}>
-            <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-              <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="一致性状态筛选">
+          <div className="min-w-0 max-w-full">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3 mb-3">
+              <ToggleGroup
+                type="single"
+                variant="segmented"
+                size="sm"
+                rovingFocus={false}
+                aria-label="一致性状态筛选"
+                value={statusFilter}
+                onValueChange={(next) => {
+                  // 再次点击已选中项时 Radix 给出空值，筛选始终保持一个取值
+                  if (next) setStatusFilter(next as typeof statusFilter);
+                }}
+              >
                 {([
                   { key: 'all' as const, label: '全部', count: rows.length },
                   { key: 'fail' as const, label: '不一致', count: failCnt },
                   { key: 'partial' as const, label: '待核实', count: warnCnt },
                   { key: 'pass' as const, label: '一致', count: passCnt },
                 ]).map((tab) => (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={statusFilter === tab.key}
-                    onClick={() => setStatusFilter(tab.key)}
-                    className={`bm-segmented-item${statusFilter === tab.key ? ' is-active' : ''}`}
-                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                  >
+                  <ToggleGroupItem key={tab.key} value={tab.key}>
                     <span>{tab.label}</span>
-                    <span className="bm-tab-count">{tab.count}</span>
-                  </button>
+                    <TabsCount>{tab.count}</TabsCount>
+                  </ToggleGroupItem>
                 ))}
-              </div>
-              <div
-                className="bm-search-box"
-                style={{
-                  minWidth: isMobile ? 0 : '220px',
-                  flex: isMobile ? '1 1 100%' : '0 1 280px',
-                  width: isMobile ? '100%' : undefined,
-                }}
+              </ToggleGroup>
+              <InputGroup
+                size="sm"
+                className="min-w-0 flex-[1_1_100%] max-md:w-full md:min-w-55 md:flex-[0_1_280px]"
               >
-                <span className="bm-search-icon">
-                  <Search size={13} />
-                </span>
-                <input
+                <InputGroupAddon>
+                  <Search />
+                </InputGroupAddon>
+                <InputGroupInput
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="搜索核查项、位置或提取值..."
-                  className="bm-input bm-input-sm"
-                  style={{ paddingRight: searchQuery ? '28px' : '10px' }}
                 />
                 {searchQuery && (
-                  <button
-                    type="button"
-                    aria-label="清空搜索"
-                    onClick={() => setSearchQuery('')}
-                    style={{ position: 'absolute', right: '6px', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--color-text-muted)', padding: '2px', display: 'inline-flex' }}
-                  >
-                    <X size={12} />
-                  </button>
+                  <InputGroupAddon align="inline-end">
+                    <InputGroupButton size="icon-xs" aria-label="清空搜索" onClick={() => setSearchQuery('')}>
+                      <X />
+                    </InputGroupButton>
+                  </InputGroupAddon>
                 )}
-              </div>
+              </InputGroup>
             </div>
 
-            <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
-              <table className="bm-table" style={isMobile ? { minWidth: '640px' } : undefined}>
-                <thead>
-                  <tr>
-                    <th style={{ width: '160px' }}>核查项</th>
-                    <th style={{ width: '22%' }}>位置 A 及提取值</th>
-                    <th style={{ width: '44px', textAlign: 'center' }}>对比</th>
-                    <th style={{ width: '22%' }}>位置 B 及提取值</th>
-                    <th style={{ width: '112px' }}>一致性结论</th>
-                    <th>修正建议</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filtered.length > 0 ? filtered.map((c, idx) => {
-                    const st = strVal(c, 'status').toLowerCase();
-                    const b: StatusBucket = st === 'consistent' ? 'pass' : st === 'inconsistent' ? 'fail' : 'partial';
-                    const sty = getBucketStyle(b);
-                    const { severity, severityLabel } = classifySeverity(c);
-                    const checkTypeKey = strVal(c, 'check_type');
-                    const checkTypeZh = CHECK_TYPE_LABELS[checkTypeKey] || checkTypeKey;
-                    const badgeCls = b === 'pass' ? 'bm-badge-success' : b === 'fail' ? 'bm-badge-danger' : 'bm-badge-warning';
-                    const sevCls = severity === 'critical' ? 'bm-badge-danger' : severity === 'major' ? 'bm-badge-warning' : 'bm-badge-neutral';
+            {(() => {
+              const viewRows = filtered.map((c, idx) => {
+                const st = strVal(c, 'status').toLowerCase();
+                const b: StatusBucket = st === 'consistent' ? 'pass' : st === 'inconsistent' ? 'fail' : 'partial';
+                const { severity, severityLabel } = classifySeverity(c);
+                const checkTypeKey = strVal(c, 'check_type');
+                const checkTypeZh = CHECK_TYPE_LABELS[checkTypeKey] || checkTypeKey;
+                return { c, idx, b, tone: BUCKET_TONE[b], severity, severityLabel, checkTypeZh };
+              });
 
-                    return (
-                      <tr key={idx} style={{ background: sty.rowBg }}>
-                        <td style={{ verticalAlign: 'top' }}>
-                          <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
-                            {strVal(c, 'check_name') || checkTypeZh || `核查项 ${idx + 1}`}
-                          </div>
-                          {checkTypeZh && (
-                            <span className="bm-badge bm-badge-neutral" style={{ marginTop: '6px', height: '20px', fontSize: '11.5px' }}>
-                              {checkTypeZh}
-                            </span>
-                          )}
-                        </td>
-                        <td style={{ verticalAlign: 'top', lineHeight: 1.55 }}>
-                          <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
-                            {strVal(c, 'value_a') || <span style={{ color: 'var(--color-text-muted)' }}>-</span>}
-                          </div>
-                          {strVal(c, 'location_a') && (
-                            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                              位置：{strVal(c, 'location_a')}
-                            </div>
-                          )}
-                        </td>
-                        <td style={{ textAlign: 'center', verticalAlign: 'middle', padding: '10px 6px' }}>
-                          <span
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              width: '26px',
-                              height: '26px',
-                              borderRadius: '50%',
-                              background: sty.bg,
-                              color: sty.color,
-                              border: `1px solid ${sty.border}`,
-                              fontWeight: 700,
-                              fontSize: '12.5px',
-                            }}
-                          >
-                            {b === 'pass' ? '=' : b === 'fail' ? '≠' : <ArrowLeftRight size={12} />}
-                          </span>
-                        </td>
-                        <td style={{ verticalAlign: 'top', lineHeight: 1.55 }}>
-                          <div style={{ fontWeight: 600, color: b === 'fail' ? 'var(--color-danger)' : 'var(--color-text)' }}>
-                            {strVal(c, 'value_b') || <span style={{ color: 'var(--color-text-muted)' }}>-</span>}
-                          </div>
-                          {strVal(c, 'location_b') && (
-                            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                              位置：{strVal(c, 'location_b')}
-                            </div>
-                          )}
-                        </td>
-                        <td style={{ verticalAlign: 'top' }}>
-                          <span className={`bm-badge ${badgeCls}`}>
-                            {b === 'pass' ? '一致' : b === 'fail' ? '不一致' : '待核实'}
-                          </span>
-                          {severityLabel && (
-                            <div style={{ marginTop: '6px' }}>
-                              <span className={`bm-badge ${sevCls}`} style={{ height: '20px', fontSize: '11.5px' }}>
-                                {severityLabel}
-                              </span>
-                            </div>
-                          )}
-                        </td>
-                        <td style={{ color: 'var(--color-text-body)', lineHeight: 1.6, verticalAlign: 'top' }}>
-                          {strVal(c, 'suggestion') || <span style={{ color: 'var(--color-text-muted)' }}>-</span>}
-                        </td>
-                      </tr>
-                    );
-                  }) : (
-                    <tr>
-                      <td colSpan={6} style={{ padding: '28px', textAlign: 'center', color: 'var(--color-text-secondary)' }}>
-                        当前筛选条件下无匹配记录
-                      </td>
-                    </tr>
+              // A / B 两处取值之间的对比符号（= / ≠ / 待核实）
+              const renderCompareMark = ({ b, tone }: (typeof viewRows)[number]) => (
+                <span
+                  className={cn(
+                    'inline-flex size-6.5 shrink-0 items-center justify-center rounded-full border text-xs font-bold',
+                    toneSoftBg[tone],
+                    toneTextStrong[tone],
+                    toneBorder[tone],
                   )}
-                </tbody>
-              </table>
-            </div>
+                >
+                  {b === 'pass' ? '=' : b === 'fail' ? '≠' : <ArrowLeftRight className="size-3" />}
+                </span>
+              );
+
+              const renderValue = (row: (typeof viewRows)[number], side: 'a' | 'b') => (
+                <>
+                  <div className={cn('font-semibold', side === 'b' && row.b === 'fail' ? 'text-destructive' : 'text-foreground')}>
+                    {strVal(row.c, side === 'a' ? 'value_a' : 'value_b') || <span className="text-muted-foreground">-</span>}
+                  </div>
+                  {strVal(row.c, side === 'a' ? 'location_a' : 'location_b') && (
+                    <div className="mt-1 text-xs text-muted-foreground">
+                      位置：{strVal(row.c, side === 'a' ? 'location_a' : 'location_b')}
+                    </div>
+                  )}
+                </>
+              );
+
+              const conclusionText = (b: StatusBucket) => (b === 'pass' ? '一致' : b === 'fail' ? '不一致' : '待核实');
+
+              // 手机端：每条核查一张卡片，A / B 取值左右并排、对比符号居中，修正建议在下方
+              if (isMobile) {
+                return viewRows.length > 0 ? (
+                  <div className="flex flex-col gap-2.5">
+                    {viewRows.map((row) => (
+                      <div
+                        key={row.idx}
+                        className={cn('flex flex-col gap-2 rounded-lg border border-l-3 p-3', BUCKET_CARD_CLASS[row.b])}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span className="text-sm font-semibold text-foreground">
+                              {strVal(row.c, 'check_name') || row.checkTypeZh || `核查项 ${row.idx + 1}`}
+                            </span>
+                            {row.checkTypeZh && <Badge variant="neutral" size="sm">{row.checkTypeZh}</Badge>}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <Badge variant={row.tone}>{conclusionText(row.b)}</Badge>
+                            {row.severityLabel && (
+                              <Badge variant={SEVERITY_TONE[row.severity]} size="sm">{row.severityLabel}</Badge>
+                            )}
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 rounded-sm border bg-card px-2.5 py-2 text-xs leading-normal break-words">
+                          <div className="min-w-0">
+                            <div className="mb-0.5 text-2xs text-muted-foreground">位置 A</div>
+                            {renderValue(row, 'a')}
+                          </div>
+                          {renderCompareMark(row)}
+                          <div className="min-w-0">
+                            <div className="mb-0.5 text-2xs text-muted-foreground">位置 B</div>
+                            {renderValue(row, 'b')}
+                          </div>
+                        </div>
+                        {strVal(row.c, 'suggestion') && (
+                          <div className="text-xs leading-normal text-body">
+                            <strong>修正建议：</strong>{strVal(row.c, 'suggestion')}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-6 text-center text-sm text-muted-foreground">当前筛选条件下无匹配记录</div>
+                );
+              }
+
+              return (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-40">核查项</TableHead>
+                      <TableHead className="w-[22%]">位置 A 及提取值</TableHead>
+                      <TableHead className="w-11 text-center">对比</TableHead>
+                      <TableHead className="w-[22%]">位置 B 及提取值</TableHead>
+                      <TableHead className="w-28">一致性结论</TableHead>
+                      <TableHead>修正建议</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {viewRows.length > 0 ? viewRows.map((row) => (
+                      <TableRow key={row.idx} tone={BUCKET_ROW_TONE[row.b]}>
+                        <TableCell className="align-top">
+                          <div className="font-semibold text-foreground">
+                            {strVal(row.c, 'check_name') || row.checkTypeZh || `核查项 ${row.idx + 1}`}
+                          </div>
+                          {row.checkTypeZh && (
+                            <Badge variant="neutral" size="sm" className="mt-1.5">
+                              {row.checkTypeZh}
+                            </Badge>
+                          )}
+                        </TableCell>
+                        <TableCell className="align-top leading-normal">{renderValue(row, 'a')}</TableCell>
+                        <TableCell className="px-1.5 py-2.5 text-center align-middle">{renderCompareMark(row)}</TableCell>
+                        <TableCell className="align-top leading-normal">{renderValue(row, 'b')}</TableCell>
+                        <TableCell className="align-top">
+                          <Badge variant={row.tone}>{conclusionText(row.b)}</Badge>
+                          {row.severityLabel && (
+                            <div className="mt-1.5">
+                              <Badge variant={SEVERITY_TONE[row.severity]} size="sm">
+                                {row.severityLabel}
+                              </Badge>
+                            </div>
+                          )}
+                        </TableCell>
+                        <TableCell className="align-top leading-relaxed text-body">
+                          {strVal(row.c, 'suggestion') || <span className="text-muted-foreground">-</span>}
+                        </TableCell>
+                      </TableRow>
+                    )) : (
+                      <TableEmpty colSpan={6} className="p-8 text-center text-muted-foreground">
+                        当前筛选条件下无匹配记录
+                      </TableEmpty>
+                    )}
+                  </TableBody>
+                </Table>
+              );
+            })()}
           </div>
         );
       })()}
@@ -1735,50 +1839,40 @@ function StructuredCheckView({
         }
 
         return (
-          <div style={{ minWidth: 0, maxWidth: '100%' }}>
+          <div className="min-w-0 max-w-full">
             {/* 交叉比对预计失分风险 & 覆盖率汇总条 */}
             {(riskAssessment || coverageRate) && (
               <div
-                style={{
-                  display: 'flex',
-                  gap: '10px',
-                  flexWrap: 'wrap',
-                  marginBottom: '12px',
-                  padding: '10px 14px',
-                  background: 'var(--color-surface-subtle)',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: '10px',
-                  alignItems: 'center',
-                }}
+                className="mb-3 flex flex-wrap items-center gap-2.5 rounded-lg border bg-muted/50 px-3.5 py-2.5"
               >
                 {coverageRate && (
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '5px 11px', background: 'var(--color-surface)', borderRadius: '7px', border: '1px solid var(--color-border)' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>评分项响应覆盖率</span>
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-primary)', fontVariantNumeric: 'tabular-nums' }}>
+                  <div className="inline-flex items-center gap-2 rounded-sm border bg-card px-3 py-1.5">
+                    <span className="text-xs text-muted-foreground">评分项响应覆盖率</span>
+                    <span className="text-base font-bold text-primary tabular-nums">
                       {coverageRate.includes('%') ? coverageRate : `${coverageRate}%`}
                     </span>
                   </div>
                 )}
                 {riskAssessment && riskAssessment.missing_score !== undefined && (
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '5px 11px', background: 'var(--color-surface)', borderRadius: '7px', border: '1px solid var(--color-danger-border)' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>缺失项预计失分</span>
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-danger)', fontVariantNumeric: 'tabular-nums' }}>
+                  <div className="inline-flex items-center gap-2 rounded-sm border border-destructive-border bg-card px-3 py-1.5">
+                    <span className="text-xs text-muted-foreground">缺失项预计失分</span>
+                    <span className="text-base font-bold text-destructive tabular-nums">
                       -{String(riskAssessment.missing_score)} 分
                     </span>
                   </div>
                 )}
                 {riskAssessment && riskAssessment.partial_score !== undefined && (
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '5px 11px', background: 'var(--color-surface)', borderRadius: '7px', border: '1px solid var(--color-warning-border)' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>不完整项扣分风险</span>
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-warning)', fontVariantNumeric: 'tabular-nums' }}>
+                  <div className="inline-flex items-center gap-2 rounded-sm border border-warning-border bg-card px-3 py-1.5">
+                    <span className="text-xs text-muted-foreground">不完整项扣分风险</span>
+                    <span className="text-base font-bold text-warning-strong tabular-nums">
                       -{String(riskAssessment.partial_score)} 分
                     </span>
                   </div>
                 )}
                 {riskAssessment && riskAssessment.max_obtainable_score !== undefined && (
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '5px 11px', background: 'var(--color-surface)', borderRadius: '7px', border: '1px solid var(--color-success-border)' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>最高预估可得</span>
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-success)', fontVariantNumeric: 'tabular-nums' }}>
+                  <div className="inline-flex items-center gap-2 rounded-sm border border-success-border bg-card px-3 py-1.5">
+                    <span className="text-xs text-muted-foreground">最高预估可得</span>
+                    <span className="text-base font-bold text-success-strong tabular-nums">
                       {String(riskAssessment.max_obtainable_score)} 分
                     </span>
                   </div>
@@ -1788,273 +1882,243 @@ function StructuredCheckView({
 
             {/* 专项附加摘要条 */}
             {extraSummaryEntries.length > 0 && (
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' }}>
+              <div className="mb-3 flex flex-wrap gap-2">
                 {extraSummaryEntries.map((entry, idx) => (
                   <div
+                    className="rounded-sm border bg-muted/50 px-2.5 py-1 text-xs text-body"
                     key={idx}
-                    style={{
-                      padding: '4px 10px',
-                      background: 'var(--color-surface-subtle)',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: '6px',
-                      fontSize: '12px',
-                      color: 'var(--color-text-body)',
-                    }}
                   >
-                    <span style={{ color: 'var(--color-text-secondary)' }}>{entry.label}：</span>
-                    <span style={{ fontWeight: 600 }}>{entry.value}</span>
+                    <span className="text-muted-foreground">{entry.label}：</span>
+                    <span className="font-semibold">{entry.value}</span>
                   </div>
                 ))}
               </div>
             )}
 
             {/* 筛选分段 + 关键词搜索栏 */}
-            <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-              <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="对比状态筛选">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3 mb-3">
+              <ToggleGroup
+                type="single"
+                variant="segmented"
+                size="sm"
+                rovingFocus={false}
+                aria-label="对比状态筛选"
+                value={statusFilter}
+                onValueChange={(next) => {
+                  // 再次点击已选中项时 Radix 给出空值，筛选始终保持一个取值
+                  if (next) setStatusFilter(next as typeof statusFilter);
+                }}
+              >
                 {([
                   { key: 'all' as const, label: '全部', count: allRows.length },
                   { key: 'fail' as const, label: '不满足', count: failCnt },
                   { key: 'partial' as const, label: '待核实', count: partialCnt },
                   { key: 'pass' as const, label: '满足', count: passCnt },
                 ]).map((tab) => (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={statusFilter === tab.key}
-                    onClick={() => setStatusFilter(tab.key)}
-                    className={`bm-segmented-item${statusFilter === tab.key ? ' is-active' : ''}`}
-                    style={{ height: '26px', padding: '0 10px', fontSize: '12px' }}
-                  >
+                  <ToggleGroupItem key={tab.key} value={tab.key}>
                     <span>{tab.label}</span>
-                    <span className="bm-tab-count">{tab.count}</span>
-                  </button>
+                    <TabsCount>{tab.count}</TabsCount>
+                  </ToggleGroupItem>
                 ))}
-              </div>
+              </ToggleGroup>
 
-              <div
-                className="bm-search-box"
-                style={{
-                  minWidth: isMobile ? 0 : '220px',
-                  flex: isMobile ? '1 1 100%' : '0 1 300px',
-                  width: isMobile ? '100%' : undefined,
-                }}
+              <InputGroup
+                size="sm"
+                className="min-w-0 flex-[1_1_100%] max-md:w-full md:min-w-55 md:flex-[0_1_300px]"
               >
-                <span className="bm-search-icon">
-                  <Search size={13} />
-                </span>
-                <input
+                <InputGroupAddon>
+                  <Search />
+                </InputGroupAddon>
+                <InputGroupInput
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="搜索要求、响应内容、位置或建议..."
-                  className="bm-input bm-input-sm"
-                  style={{ paddingRight: searchQuery ? '28px' : '10px' }}
                 />
                 {searchQuery && (
-                  <button
-                    type="button"
-                    aria-label="清空搜索"
-                    onClick={() => setSearchQuery('')}
-                    style={{ position: 'absolute', right: '6px', background: 'none', border: 'none', cursor: 'pointer', color: 'var(--color-text-muted)', padding: '2px', display: 'inline-flex' }}
-                  >
-                    <X size={12} />
-                  </button>
+                  <InputGroupAddon align="inline-end">
+                    <InputGroupButton size="icon-xs" aria-label="清空搜索" onClick={() => setSearchQuery('')}>
+                      <X />
+                    </InputGroupButton>
+                  </InputGroupAddon>
                 )}
-              </div>
+              </InputGroup>
             </div>
 
             {/* 5 列招投标逐点对比明细表（移动端自动切换卡片列表防横向溢出） */}
             {isMobile ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div className="flex flex-col gap-2.5">
                 {filteredRows.length > 0 ? filteredRows.map((row) => {
-                  const sty = getBucketStyle(row.bucket);
-                  const badgeCls = row.bucket === 'pass' ? 'bm-badge-success' : row.bucket === 'fail' ? 'bm-badge-danger' : 'bm-badge-warning';
-                  const sevCls = row.severity === 'critical' ? 'bm-badge-danger' : row.severity === 'major' ? 'bm-badge-warning' : 'bm-badge-neutral';
+                  const tone = BUCKET_TONE[row.bucket];
                   return (
                     <div
+                      className={cn('flex flex-col gap-2 rounded-lg border border-l-3 p-3', BUCKET_CARD_CLASS[row.bucket])}
                       key={row.rowKey}
-                      style={{
-                        padding: '12px',
-                        borderRadius: '10px',
-                        border: '1px solid var(--color-border)',
-                        borderLeft: `3px solid ${sty.color}`,
-                        background: sty.rowBg,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '8px',
-                      }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                          <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, fontSize: '12px' }}>{row.idLabel}</span>
-                          {row.marker === '★' && <span className="bm-badge bm-badge-danger" style={{ height: '20px', fontSize: '11px' }}>★ 强制</span>}
-                          {row.marker === '▲' && <span className="bm-badge bm-badge-warning" style={{ height: '20px', fontSize: '11px' }}>▲ 重要</span>}
-                          {row.category && <span className="bm-badge bm-badge-neutral" style={{ height: '20px', fontSize: '11px' }}>{row.category}</span>}
-                          {row.scoreLabel && <span className="bm-badge bm-badge-primary" style={{ height: '20px', fontSize: '11px' }}>{row.scoreLabel}</span>}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-semibold">{row.idLabel}</span>
+                          {row.marker === '★' && <Badge variant="danger" size="sm">★ 强制</Badge>}
+                          {row.marker === '▲' && <Badge variant="warning" size="sm">▲ 重要</Badge>}
+                          {row.category && <Badge variant="neutral" size="sm">{row.category}</Badge>}
+                          {row.scoreLabel && <Badge variant="primary" size="sm">{row.scoreLabel}</Badge>}
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-                          <span className={`bm-badge ${badgeCls}`}>{row.statusLabel}</span>
-                          {row.severityLabel && <span className={`bm-badge ${sevCls}`}>{row.severityLabel}</span>}
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Badge variant={tone}>{row.statusLabel}</Badge>
+                          {row.severityLabel && <Badge variant={SEVERITY_TONE[row.severity]}>{row.severityLabel}</Badge>}
                         </div>
                       </div>
-                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', lineHeight: 1.5 }}>
+                      <div className="text-sm leading-normal font-semibold text-foreground">
                         {row.requirement}
                       </div>
                       {row.requirementSub && (
-                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>{row.requirementSub}</div>
+                        <div className="text-xs leading-normal text-muted-foreground">{row.requirementSub}</div>
                       )}
-                      <div style={{ fontSize: '12.5px', lineHeight: 1.55, padding: '8px 10px', borderRadius: '6px', background: 'var(--color-surface)', border: '1px solid var(--color-border)' }}>
-                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', marginBottom: '3px' }}>投标响应</div>
+                      <div className="rounded-sm border bg-card px-2.5 py-2 text-xs leading-normal">
+                        <div className="mb-1 text-2xs text-muted-foreground">投标响应</div>
                         {row.response ? (
-                          <div style={{ color: 'var(--color-text-body)' }}>{row.response}</div>
+                          <div className="text-body">{row.response}</div>
                         ) : row.isSelfcheckPending ? (
-                          <div style={{ color: 'var(--color-warning-hover)', fontStyle: 'italic' }}>待核查（需运行对应专项检查）</div>
+                          <div className="text-warning-strong italic">待核查（需运行对应专项检查）</div>
                         ) : (
-                          <div style={{ color: 'var(--color-danger)', fontStyle: 'italic', fontWeight: 500 }}>未找到明确响应内容</div>
+                          <div className="font-medium text-destructive italic">未找到明确响应内容</div>
                         )}
                       </div>
                       {row.gapAnalysis && (
-                        <div style={{ fontSize: '12.5px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
+                        <div className="text-xs leading-normal text-body">
                           <strong>差距分析：</strong>{row.gapAnalysis}
                         </div>
                       )}
                       {row.suggestion && (
-                        <div style={{ color: '#1e40af', background: 'var(--color-primary-light)', padding: '6px 9px', borderRadius: '6px', border: '1px solid var(--color-primary-border)', fontSize: '12px', lineHeight: 1.55 }}>
+                        <div className="rounded-sm border border-primary-border bg-primary-soft px-2.5 py-1.5 text-xs leading-normal text-primary-strong">
                           <strong>修改建议：</strong>{row.suggestion}
                         </div>
                       )}
                     </div>
                   );
                 }) : (
-                  <div style={{ padding: '24px', textAlign: 'center', color: 'var(--color-text-secondary)', fontSize: '13px' }}>
+                  <div className="p-6 text-center text-sm text-muted-foreground">
                     {allRows.length === 0 ? '未检出明细条目' : '当前筛选或搜索条件下无匹配项'}
                   </div>
                 )}
               </div>
             ) : (
-            <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
-              <table className="bm-table" style={{ tableLayout: 'fixed', minWidth: '820px' }}>
-                <thead>
-                  <tr>
-                    <th style={{ width: '126px' }}>序号 / 标识</th>
-                    <th style={{ width: '27%' }}>招标文件具体要求</th>
-                    <th style={{ width: '24%' }}>投标文件响应内容</th>
-                    <th style={{ width: '116px' }}>对比判定</th>
-                    <th>偏离差距与修改建议</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredRows.length > 0 ? filteredRows.map((row) => {
-                    const sty = getBucketStyle(row.bucket);
-                    const badgeCls = row.bucket === 'pass' ? 'bm-badge-success' : row.bucket === 'fail' ? 'bm-badge-danger' : 'bm-badge-warning';
-                    const sevCls = row.severity === 'critical' ? 'bm-badge-danger' : row.severity === 'major' ? 'bm-badge-warning' : 'bm-badge-neutral';
+            <Table containerClassName="max-w-full overflow-x-auto" className="min-w-205 table-fixed">
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-31.5">序号 / 标识</TableHead>
+                  <TableHead className="w-[27%]">招标文件具体要求</TableHead>
+                  <TableHead className="w-[24%]">投标文件响应内容</TableHead>
+                  <TableHead className="w-29">对比判定</TableHead>
+                  <TableHead>偏离差距与修改建议</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filteredRows.length > 0 ? filteredRows.map((row) => {
+                  const tone = BUCKET_TONE[row.bucket];
 
-                    return (
-                      <tr key={row.rowKey} style={{ background: sty.rowBg }}>
-                        {/* 列1：序号/标识 */}
-                        <td style={{ verticalAlign: 'top', wordBreak: 'break-word' }}>
-                          <div style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--color-text-body)', fontSize: '12.5px' }}>
-                            {row.idLabel}
+                  return (
+                    <TableRow key={row.rowKey} tone={BUCKET_ROW_TONE[row.bucket]}>
+                      {/* 列1：序号/标识 */}
+                      <TableCell className="align-top break-words">
+                        <div className="font-mono text-xs font-semibold text-body">
+                          {row.idLabel}
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {row.marker === '★' && (
+                            <Badge variant="danger" size="sm">
+                              ★ 强制
+                            </Badge>
+                          )}
+                          {row.marker === '▲' && (
+                            <Badge variant="warning" size="sm">
+                              ▲ 重要
+                            </Badge>
+                          )}
+                          {row.category && (
+                            <Badge variant="neutral" size="sm">
+                              {row.category}
+                            </Badge>
+                          )}
+                          {row.scoreLabel && (
+                            <Badge variant="primary" size="sm">
+                              {row.scoreLabel}
+                            </Badge>
+                          )}
+                        </div>
+                      </TableCell>
+
+                      {/* 列2：招标文件具体要求 */}
+                      <TableCell className="align-top leading-relaxed break-words">
+                        <div className="font-semibold text-foreground">{row.requirement}</div>
+                        {row.requirementSub && (
+                          <div className="mt-1.5 rounded-sm border bg-muted/50 px-2.5 py-1.5 text-xs leading-normal text-body">
+                            {row.requirementSub}
                           </div>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '6px' }}>
-                            {row.marker === '★' && (
-                              <span className="bm-badge bm-badge-danger" style={{ height: '20px', fontSize: '11.5px' }}>
-                                ★ 强制
-                              </span>
-                            )}
-                            {row.marker === '▲' && (
-                              <span className="bm-badge bm-badge-warning" style={{ height: '20px', fontSize: '11.5px' }}>
-                                ▲ 重要
-                              </span>
-                            )}
-                            {row.category && (
-                              <span className="bm-badge bm-badge-neutral" style={{ height: '20px', fontSize: '11.5px' }}>
-                                {row.category}
-                              </span>
-                            )}
-                            {row.scoreLabel && (
-                              <span className="bm-badge bm-badge-primary" style={{ height: '20px', fontSize: '11.5px' }}>
-                                {row.scoreLabel}
-                              </span>
-                            )}
+                        )}
+                        {row.sourceLocation && (
+                          <div className="mt-1.5 text-xs text-muted-foreground">
+                            来源位置：{row.sourceLocation}
                           </div>
-                        </td>
+                        )}
+                      </TableCell>
 
-                        {/* 列2：招标文件具体要求 */}
-                        <td style={{ verticalAlign: 'top', lineHeight: 1.6, wordBreak: 'break-word' }}>
-                          <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>{row.requirement}</div>
-                          {row.requirementSub && (
-                            <div style={{ marginTop: '6px', padding: '6px 9px', background: 'var(--color-surface-subtle)', borderRadius: '6px', border: '1px solid var(--color-border)', fontSize: '12px', color: 'var(--color-text-body)', lineHeight: 1.55 }}>
-                              {row.requirementSub}
-                            </div>
-                          )}
-                          {row.sourceLocation && (
-                            <div style={{ marginTop: '6px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                              来源位置：{row.sourceLocation}
-                            </div>
-                          )}
-                        </td>
+                      {/* 列3：投标文件响应内容 */}
+                      <TableCell className="align-top leading-relaxed break-words">
+                        {row.response ? (
+                          <div className="text-body">{row.response}</div>
+                        ) : row.isSelfcheckPending ? (
+                          <div className="text-warning-strong italic">待核查（需运行对应专项检查）</div>
+                        ) : (
+                          <div className="font-medium text-destructive italic">未找到明确响应内容</div>
+                        )}
+                        {row.responseLocation && (
+                          <div className="mt-1.5 text-xs text-muted-foreground">
+                            响应位置：{row.responseLocation}
+                          </div>
+                        )}
+                      </TableCell>
 
-                        {/* 列3：投标文件响应内容 */}
-                        <td style={{ verticalAlign: 'top', lineHeight: 1.6, wordBreak: 'break-word' }}>
-                          {row.response ? (
-                            <div style={{ color: 'var(--color-text-body)' }}>{row.response}</div>
-                          ) : row.isSelfcheckPending ? (
-                            <div style={{ color: 'var(--color-warning-hover)', fontStyle: 'italic' }}>待核查（需运行对应专项检查）</div>
-                          ) : (
-                            <div style={{ color: 'var(--color-danger)', fontStyle: 'italic', fontWeight: 500 }}>未找到明确响应内容</div>
-                          )}
-                          {row.responseLocation && (
-                            <div style={{ marginTop: '6px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                              响应位置：{row.responseLocation}
-                            </div>
-                          )}
-                        </td>
+                      {/* 列4：对比判定 */}
+                      <TableCell className="align-top">
+                        <Badge variant={tone}>
+                          {row.statusLabel}
+                        </Badge>
+                        {row.severityLabel && (
+                          <div className="mt-1.5">
+                            <Badge variant={SEVERITY_TONE[row.severity]} size="sm">
+                              严重度：{row.severityLabel}
+                            </Badge>
+                          </div>
+                        )}
+                      </TableCell>
 
-                        {/* 列4：对比判定 */}
-                        <td style={{ verticalAlign: 'top' }}>
-                          <span className={`bm-badge ${badgeCls}`}>
-                            {row.statusLabel}
-                          </span>
-                          {row.severityLabel && (
-                            <div style={{ marginTop: '6px' }}>
-                              <span className={`bm-badge ${sevCls}`} style={{ height: '20px', fontSize: '11.5px' }}>
-                                严重度：{row.severityLabel}
-                              </span>
-                            </div>
-                          )}
-                        </td>
-
-                        {/* 列5：偏离差距与修改建议 */}
-                        <td style={{ verticalAlign: 'top', lineHeight: 1.6, wordBreak: 'break-word' }}>
-                          {row.gapAnalysis && (
-                            <div style={{ color: 'var(--color-text-body)', marginBottom: row.suggestion ? '8px' : 0 }}>
-                              <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>差距分析：</span>
-                              {row.gapAnalysis}
-                            </div>
-                          )}
-                          {row.suggestion && (
-                            <div style={{ color: '#1e40af', background: 'var(--color-primary-light)', padding: '6px 9px', borderRadius: '6px', border: '1px solid var(--color-primary-border)', fontSize: '12.5px', lineHeight: 1.55 }}>
-                              <span style={{ fontWeight: 600 }}>修改建议：</span>
-                              {row.suggestion}
-                            </div>
-                          )}
-                          {!row.gapAnalysis && !row.suggestion && (
-                            <span style={{ color: 'var(--color-text-muted)' }}>-</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  }) : (
-                    <tr>
-                      <td colSpan={5} style={{ padding: '28px', textAlign: 'center', color: 'var(--color-text-secondary)' }}>
-                        {allRows.length === 0 ? '未检出明细条目' : '当前筛选或搜索条件下无匹配项'}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                      {/* 列5：偏离差距与修改建议 */}
+                      <TableCell className="align-top leading-relaxed break-words">
+                        {row.gapAnalysis && (
+                          <div className={cn('text-body', row.suggestion ? 'mb-2' : 'mb-0')}>
+                            <span className="font-semibold text-foreground">差距分析：</span>
+                            {row.gapAnalysis}
+                          </div>
+                        )}
+                        {row.suggestion && (
+                          <div className="rounded-sm border border-primary-border bg-primary-soft px-2.5 py-1.5 text-xs leading-normal text-primary-strong">
+                            <span className="font-semibold">修改建议：</span>
+                            {row.suggestion}
+                          </div>
+                        )}
+                        {!row.gapAnalysis && !row.suggestion && (
+                          <span className="text-muted-foreground">-</span>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                }) : (
+                  <TableEmpty colSpan={5} className="p-8 text-center text-muted-foreground">
+                    {allRows.length === 0 ? '未检出明细条目' : '当前筛选或搜索条件下无匹配项'}
+                  </TableEmpty>
+                )}
+              </TableBody>
+            </Table>
             )}
           </div>
         );
@@ -2092,9 +2156,9 @@ function StructuredCheckView({
           higherIsBetter = false;
         }
 
-        const getScoreColor = (val: number, highGood: boolean): string => {
-          if (highGood) return val >= 80 ? '#059669' : val >= 60 ? '#d97706' : '#dc2626';
-          return val >= 70 ? '#dc2626' : val >= 40 ? '#d97706' : '#059669';
+        const getScoreTone = (val: number, highGood: boolean): Tone => {
+          if (highGood) return val >= 80 ? 'success' : val >= 60 ? 'warning' : 'danger';
+          return val >= 70 ? 'danger' : val >= 40 ? 'warning' : 'success';
         };
 
         const dimensions = (
@@ -2186,68 +2250,45 @@ function StructuredCheckView({
           : [];
 
         return (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0, maxWidth: '100%' }}>
+          <div className="flex min-w-0 max-w-full flex-col gap-4">
             {/* 一票否决红色警示横幅 */}
             {isRiskScoreType && isVetoTriggered && (
-              <div
-                className="bm-callout bm-callout-danger"
-                style={{
-                  borderWidth: '1.5px',
-                  flexDirection: 'column',
-                  gap: '6px',
-                  background: '#fef2f2',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '14.5px', color: '#b91c1c' }}>
-                  <XCircle size={18} />
-                  <span>触发废标一票否决 —— 综合风险分已锁定 ≥ 80 分</span>
-                </div>
+              <Alert variant="danger" layout="stacked" className="gap-1.5 border-[1.5px] border-l-3">
+                <AlertHeader>
+                  <AlertTitle className="gap-2 text-base font-bold">
+                    <XCircle className="size-5" />
+                    <span>触发废标一票否决 —— 综合风险分已锁定 ≥ 80 分</span>
+                  </AlertTitle>
+                </AlertHeader>
                 {vetoReasons.length > 0 && (
-                  <ul style={{ margin: '2px 0 0 18px', padding: 0, fontSize: '13px', color: '#991b1b', lineHeight: 1.6 }}>
+                  <ul className="mt-0.5 ml-5 text-sm leading-relaxed">
                     {vetoReasons.map((r, i) => (
                       <li key={i}>{r}</li>
                     ))}
                   </ul>
                 )}
-              </div>
+              </Alert>
             )}
 
             {/* 综合得分纯白人因卡片 */}
             {scoreNum !== null && !Number.isNaN(scoreNum) && (() => {
-              const sColor = getScoreColor(scoreNum, higherIsBetter);
-              const badgeCls = sColor === '#dc2626' ? 'bm-badge-danger' : sColor === '#d97706' ? 'bm-badge-warning' : 'bm-badge-success';
+              const sTone = getScoreTone(scoreNum, higherIsBetter);
               return (
-                <div
-                  className="bm-card"
-                  style={{
-                    position: 'relative',
-                    overflow: 'hidden',
-                    padding: isMobile ? '14px' : '18px 20px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: isMobile ? '12px' : '20px',
-                    flexWrap: 'wrap',
-                  }}
+                <Card
+                  className="relative flex-row flex-wrap items-center gap-3 overflow-hidden p-3.5 md:gap-5 md:p-5"
                 >
                   <div
+                    className={cn('absolute inset-y-0 left-0 w-0.75', toneSolidBg[sTone])}
                     aria-hidden="true"
-                    style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: '3px', background: sColor }}
                   />
                   <div
-                    style={{
-                      minWidth: '108px',
-                      textAlign: 'center',
-                      padding: '10px 14px',
-                      background: 'var(--color-surface-subtle)',
-                      borderRadius: '10px',
-                      border: '1px solid var(--color-border)',
-                    }}
+                    className="min-w-27 rounded-lg border bg-muted/50 px-3.5 py-2.5 text-center"
                   >
-                    <div style={{ fontSize: '28px', fontWeight: 700, color: sColor, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums' }}>
+                    <div className={cn('text-3xl leading-tight font-bold tabular-nums', toneText[sTone])}>
                       {scoreNum}
-                      <span style={{ fontSize: '13px', fontWeight: 600, marginLeft: '2px' }}>{scoreSuffix}</span>
+                      <span className="ml-0.5 text-sm font-semibold">{scoreSuffix}</span>
                     </div>
-                    <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
+                    <div className="mt-1 text-xs text-muted-foreground">
                       {higherIsBetter
                         ? '越高越好（满分 100）'
                         : scoreSuffix === '%'
@@ -2255,23 +2296,27 @@ function StructuredCheckView({
                           : '风险分越低越安全'}
                     </div>
                   </div>
-                  <div style={{ flex: 1, minWidth: isMobile ? 0 : '200px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)' }}>{scoreTitle}</span>
-                      <span className={`bm-badge ${badgeCls}`}>{riskLabel}</span>
+                  {/* 手机端评分块独占一行，标题与覆盖说明徽章换到下方整行，避免徽章被卡片裁切 */}
+                  <div className="min-w-0 flex-1 max-md:basis-full md:min-w-50">
+                    <div className="mb-2.5 flex flex-wrap items-center gap-2">
+                      <span className="text-base font-semibold text-foreground">{scoreTitle}</span>
+                      <Badge variant={sTone}>{riskLabel}</Badge>
                       {evalCoverage !== undefined && evalCoverage !== null && (
-                        <span className="bm-badge bm-badge-primary">
+                        <Badge variant="primary">
                           {formatCoverageSummary(evalCoverage)}
-                        </span>
+                        </Badge>
                       )}
                     </div>
-                    <div style={{ height: '8px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden' }}>
-                      <div style={{ width: `${Math.min(100, Math.max(0, scoreNum))}%`, height: '100%', background: sColor, transition: 'width 0.3s' }} />
-                    </div>
+                    <Progress
+                      aria-label={scoreTitle}
+                      value={Math.min(100, Math.max(0, scoreNum))}
+                      tone={sTone}
+                      track="muted"
+                    />
                     {algoScores && Object.keys(algoScores).length > 0 && (
-                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '10px', fontSize: '12px', color: 'var(--color-text-body)' }}>
+                      <div className="mt-2.5 flex flex-wrap gap-2 text-xs text-body">
                         {Object.entries(algoScores).map(([ak, av]) => (
-                          <span key={ak} style={{ background: 'var(--color-surface-subtle)', padding: '3px 9px', borderRadius: '6px', border: '1px solid var(--color-border)' }}>
+                          <span className="rounded-sm border bg-muted/50 px-2.5 py-1" key={ak}>
                             {translateKeyToZh(ak)}：<strong>{typeof av === 'number' ? `${Math.round(av * 100)}%` : renderScalarValue(av)}</strong>
                           </span>
                         ))}
@@ -2281,20 +2326,16 @@ function StructuredCheckView({
                   {isRiskScoreType && radarEntries.length >= 3 && (
                     <RiskRadarChart entries={radarEntries} />
                   )}
-                </div>
+                </Card>
               );
             })()}
 
             {/* 分维度进度条明细 */}
             {dimensions && Object.keys(dimensions).length > 0 && (
               <div>
-                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '10px' }}>分维度评分明细</div>
+                <div className="mb-2.5 text-sm font-semibold text-foreground">分维度评分明细</div>
                 <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fill, minmax(min(100%, 260px), 1fr))',
-                    gap: '10px',
-                  }}
+                  className="grid grid-cols-1 gap-2.5 md:grid-cols-[repeat(auto-fill,minmax(min(100%,260px),1fr))]"
                 >
                   {Object.entries(dimensions).map(([dimKey, dimVal]) => {
                     const obj = (dimVal && typeof dimVal === 'object' && !Array.isArray(dimVal))
@@ -2308,7 +2349,7 @@ function StructuredCheckView({
                       Number.isNaN(Number(obj.score));
                     const dimScore = isNotAssessed ? 0 : Number(obj.score);
                     const dimWeight = typeof obj.weight === 'number' ? `${Math.round(obj.weight * 100)}%` : '';
-                    const dimColor = isNotAssessed ? '#94a3b8' : getScoreColor(dimScore, !isRiskScoreType);
+                    const dimTone: Tone = isNotAssessed ? 'neutral' : getScoreTone(dimScore, !isRiskScoreType);
                     const dimTitle = DIMENSION_LABELS[dimKey] || translateKeyToZh(dimKey);
                     const dimDetail = humanizeCheckText(
                       strVal(obj, 'detail', 'description') ||
@@ -2316,33 +2357,33 @@ function StructuredCheckView({
                     );
 
                     return (
-                      <div
+                      <Card
                         key={dimKey}
-                        className="bm-card"
-                        style={{
-                          padding: '12px 14px',
-                          background: isNotAssessed ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
-                          opacity: isNotAssessed ? 0.85 : 1,
-                        }}
+                        className={cn('gap-0 px-3.5 py-3 md:py-3', isNotAssessed ? 'bg-muted/50 opacity-85' : 'bg-card opacity-100')}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                          <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                        <div className="mb-2 flex justify-between items-center">
+                          <span className="text-sm font-semibold text-foreground">
                             {dimTitle}
-                            {dimWeight && <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', fontWeight: 400, marginLeft: '6px' }}>权重 {dimWeight}</span>}
+                            {dimWeight && <span className="ml-1.5 text-xs font-normal text-muted-foreground">权重 {dimWeight}</span>}
                           </span>
                           {isNotAssessed ? (
-                            <span className="bm-badge bm-badge-neutral">未评估</span>
+                            <Badge variant="neutral">未评估</Badge>
                           ) : (
-                            <span style={{ fontSize: '14px', fontWeight: 700, color: dimColor, fontVariantNumeric: 'tabular-nums' }}>{dimScore} 分</span>
+                            <span className={cn('text-base font-bold tabular-nums', toneTextStrong[dimTone])}>{dimScore} 分</span>
                           )}
                         </div>
-                        <div style={{ height: '6px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden', marginBottom: dimDetail ? '8px' : 0 }}>
-                          <div style={{ width: isNotAssessed ? '0%' : `${Math.min(100, Math.max(0, dimScore))}%`, height: '100%', background: dimColor }} />
-                        </div>
+                        <Progress
+                          aria-label={`${dimTitle}评分`}
+                          value={isNotAssessed ? 0 : Math.min(100, Math.max(0, dimScore))}
+                          tone={dimTone}
+                          size="sm"
+                          track="muted"
+                          className={dimDetail ? 'mb-2' : 'mb-0'}
+                        />
                         {dimDetail && (
-                          <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>{dimDetail}</div>
+                          <div className="text-xs leading-normal text-muted-foreground">{dimDetail}</div>
                         )}
-                      </div>
+                      </Card>
                     );
                   })}
                 </div>
@@ -2351,127 +2392,107 @@ function StructuredCheckView({
 
             {/* 命中通用套话标签 */}
             {genericPhrases.length > 0 && (
-              <div className="bm-callout bm-callout-warning" style={{ flexDirection: 'column', gap: '8px' }}>
-                <div style={{ fontSize: '13px', fontWeight: 600 }}>
-                  命中通用套话警告（{genericPhrases.length} 处，建议替换为项目定制表述）
-                </div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+              <Alert variant="warning" layout="stacked">
+                <AlertTitle>命中通用套话警告（{genericPhrases.length} 处，建议替换为项目定制表述）</AlertTitle>
+                <div className="flex flex-wrap gap-1.5">
                   {genericPhrases.map((phrase, idx) => (
                     <span
+                      className="rounded-full border border-warning-border bg-card px-2.5 py-1 text-xs text-warning-strong"
                       key={idx}
-                      style={{
-                        padding: '3px 10px',
-                        borderRadius: '999px',
-                        fontSize: '12px',
-                        background: 'var(--color-surface)',
-                        color: 'var(--color-warning-hover)',
-                        border: '1px solid var(--color-warning-border)',
-                      }}
                     >
                       “{phrase}”
                     </span>
                   ))}
                 </div>
-              </div>
+              </Alert>
             )}
 
             {/* 内部重复片段列表 */}
             {internalSections.length > 0 && (
               <div>
-                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-danger)', marginBottom: '8px' }}>
+                <div className="mb-2 text-sm font-semibold text-destructive">
                   内部重复片段（{internalSections.length} 处）
                 </div>
-                <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
-                  <table className="bm-table" style={isMobile ? { minWidth: '640px' } : undefined}>
-                    <thead>
-                      <tr>
-                        <th style={{ width: '130px' }}>位置 A</th>
-                        <th style={{ width: '130px' }}>位置 B</th>
-                        <th style={{ width: '88px' }}>相似度</th>
-                        <th>重复内容预览</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {internalSections.map((sec, idx) => {
-                        const sim = Number(sec.similarity ?? 0);
-                        const pct = sim <= 1 ? Math.round(sim * 100) : Math.round(sim);
-                        return (
-                          <tr key={idx} style={{ background: pct >= 70 ? '#fffafa' : undefined }}>
-                            <td style={{ fontWeight: 600 }}>{strVal(sec, 'section_a') || '-'}</td>
-                            <td style={{ fontWeight: 600 }}>{strVal(sec, 'section_b') || '-'}</td>
-                            <td>
-                              <span className={`bm-badge ${pct >= 70 ? 'bm-badge-danger' : 'bm-badge-warning'}`}>
-                                {pct}%
-                              </span>
-                            </td>
-                            <td style={{ color: 'var(--color-text-body)', lineHeight: 1.55 }}>{strVal(sec, 'content_preview', 'preview') || '-'}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                <Table containerClassName="max-w-full overflow-x-auto" className="max-md:min-w-160">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-32.5">位置 A</TableHead>
+                      <TableHead className="w-32.5">位置 B</TableHead>
+                      <TableHead className="w-22">相似度</TableHead>
+                      <TableHead>重复内容预览</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {internalSections.map((sec, idx) => {
+                      const sim = Number(sec.similarity ?? 0);
+                      const pct = sim <= 1 ? Math.round(sim * 100) : Math.round(sim);
+                      return (
+                        <TableRow key={idx} tone={pct >= 70 ? 'danger' : undefined}>
+                          <TableCell className="font-semibold">{strVal(sec, 'section_a') || '-'}</TableCell>
+                          <TableCell className="font-semibold">{strVal(sec, 'section_b') || '-'}</TableCell>
+                          <TableCell>
+                            <Badge variant={pct >= 70 ? 'danger' : 'warning'}>
+                              {pct}%
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="leading-normal text-body">{strVal(sec, 'content_preview', 'preview') || '-'}</TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
               </div>
             )}
 
             {/* 外部相似片段列表 */}
             {externalSections.length > 0 && (
               <div>
-                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-warning-hover)', marginBottom: '8px' }}>
+                <div className="mb-2 text-sm font-semibold text-warning-strong">
                   外部参考相似片段（{externalSections.length} 处）
                 </div>
-                <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
-                  <table className="bm-table" style={isMobile ? { minWidth: '640px' } : undefined}>
-                    <thead>
-                      <tr>
-                        <th style={{ width: '160px' }}>投标文件位置</th>
-                        <th style={{ width: '92px' }}>相似度</th>
-                        <th>相似内容预览</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {externalSections.map((sec, idx) => {
-                        const sim = Number(sec.similarity ?? 0);
-                        const pct = sim <= 1 ? Math.round(sim * 100) : Math.round(sim);
-                        return (
-                          <tr key={idx}>
-                            <td style={{ fontWeight: 600 }}>{strVal(sec, 'bid_section') || '-'}</td>
-                            <td>
-                              <span className={`bm-badge ${pct >= 70 ? 'bm-badge-danger' : 'bm-badge-warning'}`}>
-                                {pct}%
-                              </span>
-                            </td>
-                            <td style={{ color: 'var(--color-text-body)', lineHeight: 1.55 }}>{strVal(sec, 'content_preview', 'preview') || '-'}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                <Table containerClassName="max-w-full overflow-x-auto" className="max-md:min-w-160">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="w-40">投标文件位置</TableHead>
+                      <TableHead className="w-23">相似度</TableHead>
+                      <TableHead>相似内容预览</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {externalSections.map((sec, idx) => {
+                      const sim = Number(sec.similarity ?? 0);
+                      const pct = sim <= 1 ? Math.round(sim * 100) : Math.round(sim);
+                      return (
+                        <TableRow key={idx}>
+                          <TableCell className="font-semibold">{strVal(sec, 'bid_section') || '-'}</TableCell>
+                          <TableCell>
+                            <Badge variant={pct >= 70 ? 'danger' : 'warning'}>
+                              {pct}%
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="leading-normal text-body">{strVal(sec, 'content_preview', 'preview') || '-'}</TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
               </div>
             )}
 
             {/* 模板痕迹 & 改写检测 */}
             {templateItems.length > 0 && (
               <div>
-                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-warning-hover)', marginBottom: '8px' }}>
+                <div className="mb-2 text-sm font-semibold text-warning-strong">
                   模板痕迹检测（{templateItems.length} 处）
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div className="flex flex-col gap-2">
                   {templateItems.map((it, idx) => (
                     <div
+                      className="rounded-md border border-l-3 border-l-warning bg-card px-3.5 py-2.5 text-sm"
                       key={idx}
-                      style={{
-                        padding: '10px 14px',
-                        background: 'var(--color-surface)',
-                        border: '1px solid var(--color-border)',
-                        borderLeft: '3px solid var(--color-warning)',
-                        borderRadius: '8px',
-                        fontSize: '13px',
-                      }}
                     >
-                      <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>{strVal(it, 'content') || '-'}</div>
-                      <div style={{ marginTop: '4px', fontSize: '12px', color: 'var(--color-text-secondary)', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                      <div className="font-semibold text-foreground">{strVal(it, 'content') || '-'}</div>
+                      <div className="mt-1 flex flex-wrap gap-3 text-xs text-muted-foreground">
                         {strVal(it, 'location') && <span>位置：{strVal(it, 'location')}</span>}
                         {strVal(it, 'suggestion') && <span>建议：{strVal(it, 'suggestion')}</span>}
                       </div>
@@ -2483,26 +2504,18 @@ function StructuredCheckView({
 
             {paraphraseItems.length > 0 && (
               <div>
-                <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-danger)', marginBottom: '8px' }}>
+                <div className="mb-2 text-sm font-semibold text-destructive">
                   改写抄袭嫌疑（{paraphraseItems.length} 处）
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div className="flex flex-col gap-2">
                   {paraphraseItems.map((it, idx) => (
                     <div
+                      className="rounded-md border border-l-3 border-l-destructive bg-card px-3.5 py-2.5 text-sm leading-relaxed"
                       key={idx}
-                      style={{
-                        padding: '10px 14px',
-                        background: 'var(--color-surface)',
-                        border: '1px solid var(--color-border)',
-                        borderLeft: '3px solid var(--color-danger)',
-                        borderRadius: '8px',
-                        fontSize: '13px',
-                        lineHeight: 1.6,
-                      }}
                     >
                       <div><strong>原文：</strong>{strVal(it, 'original') || '-'}</div>
-                      <div style={{ marginTop: '4px', color: 'var(--color-danger)' }}><strong>改写：</strong>{strVal(it, 'paraphrased') || '-'}</div>
-                      {strVal(it, 'location') && <div style={{ marginTop: '4px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>位置：{strVal(it, 'location')}</div>}
+                      <div className="mt-1 text-destructive"><strong>改写：</strong>{strVal(it, 'paraphrased') || '-'}</div>
+                      {strVal(it, 'location') && <div className="mt-1 text-xs text-muted-foreground">位置：{strVal(it, 'location')}</div>}
                     </div>
                   ))}
                 </div>
@@ -2511,36 +2524,26 @@ function StructuredCheckView({
 
             {/* 无重复时的清晰正面反馈 */}
             {internalDup && internalSections.length === 0 && externalSections.length === 0 && templateItems.length === 0 && paraphraseItems.length === 0 && (
-              <div className="bm-callout bm-callout-success">
-                <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-                <span>未检出高相似度的内部大段重复或明显模板抄袭痕迹。</span>
-              </div>
+              <Alert variant="success">
+                <CheckCircle2 />
+                <AlertDescription>未检出高相似度的内部大段重复或明显模板抄袭痕迹。</AlertDescription>
+              </Alert>
             )}
 
             {/* 改进建议清单 */}
             {suggestions.length > 0 && (
-              <div className="bm-callout bm-callout-info" style={{ flexDirection: 'column', gap: '8px' }}>
-                <div style={{ fontSize: '13px', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <Info size={14} /> 改进建议清单（{suggestions.length} 条）
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <Alert variant="info" layout="stacked">
+                <AlertHeader>
+                  <AlertTitle>
+                    <Info className="size-3.5" />
+                    <span>改进建议清单（{suggestions.length} 条）</span>
+                  </AlertTitle>
+                </AlertHeader>
+                <div className="flex flex-col gap-1.5">
                   {suggestions.map((sug, idx) => (
-                    <div key={idx} style={{ display: 'flex', gap: '8px', fontSize: '13px', color: 'var(--color-text-body)', lineHeight: 1.6 }}>
+                    <div className="flex gap-2 text-sm leading-relaxed text-body" key={idx}>
                       <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          width: '20px',
-                          height: '20px',
-                          borderRadius: '50%',
-                          background: 'var(--color-primary)',
-                          color: '#ffffff',
-                          fontSize: '11.5px',
-                          fontWeight: 700,
-                          flexShrink: 0,
-                          marginTop: '1px',
-                        }}
+                        className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-2xs font-bold text-primary-foreground"
                       >
                         {idx + 1}
                       </span>
@@ -2548,33 +2551,31 @@ function StructuredCheckView({
                     </div>
                   ))}
                 </div>
-              </div>
+              </Alert>
             )}
 
             {/* 其余未知键值美化表 */}
             {remainingEntries.length > 0 && (
-              <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
-                <table className="bm-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: '210px' }}>核查指标</th>
-                      <th>结果详情</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {remainingEntries.map(([k, v]) => (
-                      <tr key={k}>
-                        <td style={{ fontWeight: 600, color: 'var(--color-text)', verticalAlign: 'top' }}>
-                          {translateKeyToZh(k)}
-                        </td>
-                        <td style={{ color: 'var(--color-text-body)', lineHeight: 1.6, wordBreak: 'break-word' }}>
-                          {renderScalarValue(v)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <Table containerClassName="max-w-full overflow-x-auto">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-24 md:w-52.5">核查指标</TableHead>
+                    <TableHead>结果详情</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {remainingEntries.map(([k, v]) => (
+                    <TableRow key={k}>
+                      <TableCell className="align-top font-semibold text-foreground">
+                        {translateKeyToZh(k)}
+                      </TableCell>
+                      <TableCell className="leading-relaxed break-words text-body">
+                        {renderScalarValue(v)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             )}
           </div>
         );
@@ -2635,6 +2636,8 @@ export default function CheckPage() {
   const [setupCollapsed, setSetupCollapsed] = useState(false);
   const [showHistoryTable, setShowHistoryTable] = useState(false);
   const [error, setError] = useState<string>('');
+  // 任务失败时后端可能带回 Python 堆栈与服务器路径：界面只显示可读摘要，原文留在控制台
+  const errorSummary = useMemo(() => summarizeErrorText(error), [error]);
   const [notice, setNotice] = useState<string>('');
   const [reportsLoadError, setReportsLoadError] = useState<string>('');
   const [activeCheck, setActiveCheck] = useState<CheckType>('fullCheck');
@@ -2655,7 +2658,7 @@ export default function CheckPage() {
   // 删除已上传定稿属于破坏性操作，先行内二次确认
   const [confirmClearBid, setConfirmClearBid] = useState(false);
   const projectBidFileRef = useRef<HTMLInputElement>(null);
-  // 报告导出下拉菜单（受控，支持点外部 / Esc 关闭）；值为菜单标识，如 current:<id>、history:<id>
+  // 报告导出下拉菜单（受控，同一时间只打开一个；开始导出或切换项目时收起）；值为菜单标识，如 current:<id>、history:<id>
   const [openExportMenu, setOpenExportMenu] = useState<string | null>(null);
 
   const snapshotKey =
@@ -2760,27 +2763,27 @@ export default function CheckPage() {
   };
 
   const checkOptions: CheckOption[] = [
-    { key: 'fullCheck', label: '全面体检', description: '一次执行 15 项核心审查，并自动汇总 20 项废标自查清单与 5 维综合风险评分', color: '#1a56db' },
-    { key: 'compliance', label: '合规性检查', description: '逐条核对招标文件硬性要求响应情况', color: '#059669' },
-    { key: 'disqualification', label: '废标项检查', description: '排查否决投标与废标红线条款响应', color: '#dc2626' },
-    { key: 'mandatoryReq', label: '★▲参数对照', description: '★ 强制 / ▲ 重要技术参数逐条对照', color: '#dc2626' },
-    { key: 'qualification', label: '资质核查', description: '证书有效期、主体名称与三证合一校验', color: '#d97706' },
-    { key: 'deposit', label: '保证金核查', description: '金额、缴纳形式、到账时间与保函有效期', color: '#d97706' },
-    { key: 'signature', label: '签章核查', description: '法人签字、公章、骑缝章与 CA 要求', color: '#d97706' },
-    { key: 'validity', label: '有效期核查', description: '投标有效期、保函、资质与 CA 期限', color: '#475569' },
-    { key: 'pricing', label: '报价核查', description: '最高限价、算术验算、大小写与安全区间', color: '#475569' },
-    { key: 'consistency', label: '一致性校验', description: '跨章节工期、金额、人员与企业信息核对', color: '#0f766e' },
-    { key: 'duplicate', label: '标书查重', description: '内部重复片段、模板痕迹与改写排查', color: '#0f766e' },
-    { key: 'docIntegrity', label: '文件完整性', description: '正副本份数、密封、页码连续性与附件清单', color: '#be185d' },
-    { key: 'fitScore', label: '贴合度评分', description: '方案针对性、评分覆盖度与通用套话识别', color: '#be185d' },
-    { key: 'selfcheck', label: '废标自查清单', description: '20 项交标前自动检查与线下人工核销清单', color: '#be185d' },
-    { key: 'crossCheck', label: '评分项交叉比对', description: '招标打分细则与标书正文逐项核对', color: '#1a56db' },
-    { key: 'aiTextCheck', label: '文本质量检查', description: '错别字、标点规范与实体名称前后一致', color: '#059669' },
-    { key: 'riskScore', label: '综合风险评分', description: '5 大业务风控维度加权评分与一票否决排查', color: '#dc2626' },
-    { key: 'sampleReport', label: '样品与检测报告', description: '检测机构 CMA/CNAS 资质与报告缺漏核查', color: '#d97706' },
-    { key: 'jointBid', label: '联合投标协议', description: '联合体牵头方分工与各方签章核查', color: '#475569' },
-    { key: 'ebidSubmit', label: '电子投标提交', description: '电子标格式规范与电子签章完整性核查', color: '#0f766e' },
-    { key: 'pricingLogic', label: '报价逻辑闭环', description: '单价×数量算术闭环、人天与成本分摊核验', color: '#be185d' },
+    { key: 'fullCheck', label: '全面体检', description: '一次执行 15 项核心审查，并自动汇总 20 项废标自查清单与 5 维综合风险评分' },
+    { key: 'compliance', label: '合规性检查', description: '逐条核对招标文件硬性要求响应情况' },
+    { key: 'disqualification', label: '废标项检查', description: '排查否决投标与废标红线条款响应' },
+    { key: 'mandatoryReq', label: '★▲参数对照', description: '★ 强制 / ▲ 重要技术参数逐条对照' },
+    { key: 'qualification', label: '资质核查', description: '证书有效期、主体名称与三证合一校验' },
+    { key: 'deposit', label: '保证金核查', description: '金额、缴纳形式、到账时间与保函有效期' },
+    { key: 'signature', label: '签章核查', description: '法人签字、公章、骑缝章与 CA 要求' },
+    { key: 'validity', label: '有效期核查', description: '投标有效期、保函、资质与 CA 期限' },
+    { key: 'pricing', label: '报价核查', description: '最高限价、算术验算、大小写与安全区间' },
+    { key: 'consistency', label: '一致性校验', description: '跨章节工期、金额、人员与企业信息核对' },
+    { key: 'duplicate', label: '标书查重', description: '内部重复片段、模板痕迹与改写排查' },
+    { key: 'docIntegrity', label: '文件完整性', description: '正副本份数、密封、页码连续性与附件清单' },
+    { key: 'fitScore', label: '贴合度评分', description: '方案针对性、评分覆盖度与通用套话识别' },
+    { key: 'selfcheck', label: '废标自查清单', description: '20 项交标前自动检查与线下人工核销清单' },
+    { key: 'crossCheck', label: '评分项交叉比对', description: '招标打分细则与标书正文逐项核对' },
+    { key: 'aiTextCheck', label: '文本质量检查', description: '错别字、标点规范与实体名称前后一致' },
+    { key: 'riskScore', label: '综合风险评分', description: '5 大业务风控维度加权评分与一票否决排查' },
+    { key: 'sampleReport', label: '样品与检测报告', description: '检测机构 CMA/CNAS 资质与报告缺漏核查' },
+    { key: 'jointBid', label: '联合投标协议', description: '联合体牵头方分工与各方签章核查' },
+    { key: 'ebidSubmit', label: '电子投标提交', description: '电子标格式规范与电子签章完整性核查' },
+    { key: 'pricingLogic', label: '报价逻辑闭环', description: '单价×数量算术闭环、人天与成本分摊核验' },
   ];
 
   useEffect(() => {
@@ -2789,25 +2792,6 @@ export default function CheckPage() {
       reportsSeqRef.current += 1;
     };
   }, []);
-
-  useEffect(() => {
-    if (!openExportMenu) return;
-    const handlePointerDown = (e: MouseEvent) => {
-      const target = e.target as Element | null;
-      if (!target?.closest(`[data-export-menu="${openExportMenu}"]`)) {
-        setOpenExportMenu(null);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenExportMenu(null);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [openExportMenu]);
 
   // 当切回页面后，在后台继续运行的单项同步检查完成或失败并写入 snapshot 时，实时回显结果或报错
   useEffect(() => {
@@ -3472,12 +3456,12 @@ export default function CheckPage() {
     }
   };
 
-  const getRiskBadgeClass = (level: string) => {
+  const getRiskBadgeTone = (level: string): Tone => {
     switch (level) {
-      case 'high': return 'bm-badge-danger';
-      case 'medium': return 'bm-badge-warning';
-      case 'low': return 'bm-badge-success';
-      default: return 'bm-badge-neutral';
+      case 'high': return 'danger';
+      case 'medium': return 'warning';
+      case 'low': return 'success';
+      default: return 'neutral';
     }
   };
 
@@ -4020,26 +4004,35 @@ export default function CheckPage() {
     const isDragging = dragOverZone === zoneKey;
     return (
       <div>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
-          <label className="bm-label" style={{ marginBottom: 0 }}>
-            {label} {required && <span style={{ color: 'var(--color-danger)' }}>*</span>}
+        <div className="mb-1.5 flex items-center justify-between">
+          <label className="block text-sm font-medium text-body mb-0">
+            {label} {required && <span className="text-destructive">*</span>}
           </label>
           {file && (
-            <button
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
                 if (ref.current) ref.current.value = '';
                 setFileFn(null);
               }}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
-              style={{ height: '24px', padding: '0 6px', color: 'var(--color-danger)' }}
+              className="h-6 px-1.5 py-0 text-destructive hover:not-disabled:text-destructive"
             >
               移除文件
-            </button>
+            </Button>
           )}
         </div>
         <div
+          className={cn(
+            'cursor-pointer rounded-lg px-4 py-5 text-center transition-all',
+            isDragging
+              ? 'border-[1.5px] border-dashed border-primary bg-primary-soft'
+              : file
+                ? 'border-[1.5px] border-success-border bg-success-soft/50'
+                : 'border-[1.5px] border-dashed border-input bg-muted/50',
+          )}
           role="button"
           tabIndex={0}
           aria-label={file ? `替换${label}：${file.name}` : `上传${label}`}
@@ -4082,33 +4075,22 @@ export default function CheckPage() {
             if (ref.current) ref.current.value = '';
             setFileFn(dropped);
           }}
-          style={{
-            border: isDragging
-              ? '1.5px dashed var(--color-primary)'
-              : file
-                ? '1.5px solid var(--color-success-border)'
-                : '1.5px dashed var(--color-border-strong)',
-            borderRadius: '10px',
-            padding: '20px 16px',
-            textAlign: 'center',
-            cursor: 'pointer',
-            background: isDragging ? '#eff6ff' : file ? '#f7fdf9' : 'var(--color-surface-subtle)',
-            transition: 'all var(--transition-fast)',
-          }}
         >
           <Upload
-            size={22}
-            color={isDragging ? 'var(--color-primary)' : file ? 'var(--color-success)' : 'var(--color-text-muted)'}
-            style={{ margin: '0 auto 8px' }}
+            className={cn(
+              'mx-auto mt-0 mb-2 size-6',
+              isDragging ? 'text-primary' : file ? 'text-success' : 'text-muted-foreground/70',
+            )}
           />
-          <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--color-text)', wordBreak: 'break-all' }}>
+          <div className="text-sm font-medium break-all text-foreground">
             {isDragging ? '松开鼠标即可上传文件' : file ? file.name : '点击或拖拽文件到此处上传'}
           </div>
-          <div style={{ fontSize: '12px', color: file ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '4px' }}>
+          <div className={cn('mt-1 text-xs', file ? 'text-success-strong' : 'text-muted-foreground')}>
             {file ? `${(file.size / 1024).toFixed(1)} KB · 点击或拖拽可替换` : '支持 .docx .doc .wps .pdf .txt .md 格式'}
           </div>
         </div>
         <input
+          className="hidden"
           ref={ref}
           type="file"
           accept={accept}
@@ -4120,7 +4102,6 @@ export default function CheckPage() {
             }
             e.target.value = '';
           }}
-          style={{ display: 'none' }}
         />
       </div>
     );
@@ -4230,74 +4211,76 @@ export default function CheckPage() {
     const isSelfcheckExpanded = Boolean(expandedChecks.__attached_selfcheck);
 
     return (
-      <div style={{ minWidth: 0, maxWidth: '100%' }}>
+      <div className="min-w-0 max-w-full">
         {/* 未传招标文件时的说明条（跳过项数量见下方「未对比」筛选） */}
         {skippedCount > 0 && (
-          <div className="bm-callout bm-callout-info" style={{ marginBottom: '14px' }}>
-            <Info size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>未传招标文件，需对照招标文件的检查已跳过；补传招标文件后重新体检即可完成对比。</span>
-          </div>
+          <Alert variant="info" className="mb-3.5">
+            <Info />
+            <AlertDescription>未传招标文件，需对照招标文件的检查已跳过；补传招标文件后重新体检即可完成对比。</AlertDescription>
+          </Alert>
         )}
 
         {/* 全面体检末尾附带的综合风险评分与自查门禁摘要（支持点击展开明细） */}
         {(attachedRisk || attachedSelfcheck) && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '16px' }}>
+          <div className="mb-4 flex flex-col gap-3">
             <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
-                gap: '12px',
-              }}
+              className="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))]"
             >
               {attachedRisk && (
-                <div className={`bm-callout ${attachedRisk.veto ? 'bm-callout-danger' : 'bm-callout-info'}`} style={{ margin: 0, flexDirection: 'column', gap: '6px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
-                    <div style={{ fontWeight: 700, fontSize: '13.5px', flex: '1 1 240px', minWidth: 0 }}>
-                      综合风险分：{String(attachedRisk.composite_score ?? '-')} 分（越低越安全）
-                      {attachedRisk.veto ? ' · 已触发一票否决' : ''}
-                    </div>
-                    <button
+                <Alert variant={attachedRisk.veto ? 'danger' : 'info'} layout="stacked" className="gap-1.5">
+                  <AlertHeader>
+                    <AlertTitle className="font-bold">
+                      <span>
+                        综合风险分：{String(attachedRisk.composite_score ?? '-')} 分（越低越安全）
+                        {attachedRisk.veto ? ' · 已触发一票否决' : ''}
+                      </span>
+                    </AlertTitle>
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       type="button"
                       onClick={() => toggleExpand('__attached_risk')}
                       aria-expanded={isRiskExpanded}
-                      className="bm-btn bm-btn-ghost bm-btn-sm"
-                      style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                      className="h-6 px-2 py-0 text-xs"
                     >
                       {isRiskExpanded ? '收起风评明细' : '展开风评明细'}
-                    </button>
-                  </div>
+                    </Button>
+                  </AlertHeader>
                   {Array.isArray(attachedRisk.veto_reasons) && attachedRisk.veto_reasons.length > 0 && (
-                    <div style={{ fontSize: '12px' }}>否决原因：{attachedRisk.veto_reasons.map((r) => humanizeCheckText(String(r))).join('；')}</div>
+                    <div className="text-xs">否决原因：{attachedRisk.veto_reasons.map((r) => humanizeCheckText(String(r))).join('；')}</div>
                   )}
-                </div>
+                </Alert>
               )}
               {attachedSelfcheck && (
-                <div className={`bm-callout ${attachedSelfcheck.can_submit ? 'bm-callout-success' : 'bm-callout-warning'}`} style={{ margin: 0, flexDirection: 'column', gap: '6px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
-                    <div style={{ fontWeight: 700, fontSize: '13.5px', flex: '1 1 240px', minWidth: 0 }}>
-                      20 项废标自查：{attachedSelfcheck.can_submit ? '自动项全部通过，可准备投递' : '存在阻断或待检项，暂不建议直接投递'}
-                    </div>
-                    <button
+                <Alert variant={attachedSelfcheck.can_submit ? 'success' : 'warning'} layout="stacked" className="gap-1.5">
+                  <AlertHeader>
+                    <AlertTitle className="font-bold">
+                      <span>
+                        20 项废标自查：{attachedSelfcheck.can_submit ? '自动项全部通过，可准备投递' : '存在阻断或待检项，暂不建议直接投递'}
+                      </span>
+                    </AlertTitle>
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       type="button"
                       onClick={() => toggleExpand('__attached_selfcheck')}
                       aria-expanded={isSelfcheckExpanded}
-                      className="bm-btn bm-btn-ghost bm-btn-sm"
-                      style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                      className="h-6 px-2 py-0 text-xs"
                     >
                       {isSelfcheckExpanded ? '收起自查清单' : '展开 20 项自查'}
-                    </button>
-                  </div>
+                    </Button>
+                  </AlertHeader>
                   {Array.isArray(attachedSelfcheck.blocking_reasons) && attachedSelfcheck.blocking_reasons.length > 0 && (
-                    <div style={{ fontSize: '12px' }}>
+                    <div className="text-xs">
                       阻断原因：{attachedSelfcheck.blocking_reasons.slice(0, 3).map((r) => humanizeCheckText(String(r))).join('；')}
                     </div>
                   )}
-                </div>
+                </Alert>
               )}
             </div>
 
             {attachedRisk && isRiskExpanded && (
-              <div style={{ padding: isMobile ? '12px' : '16px', border: '1px solid var(--color-border)', borderRadius: '10px', background: '#fcfcfd' }}>
+              <div className="rounded-lg border bg-muted/20 p-3 md:p-4">
                 <StructuredCheckView
                   key={`${viewKeyPrefix}-attached-risk`}
                   raw={attachedRisk}
@@ -4308,7 +4291,7 @@ export default function CheckPage() {
             )}
 
             {attachedSelfcheck && isSelfcheckExpanded && (
-              <div style={{ padding: isMobile ? '12px' : '16px', border: '1px solid var(--color-border)', borderRadius: '10px', background: '#fcfcfd' }}>
+              <div className="rounded-lg border bg-muted/20 p-3 md:p-4">
                 <StructuredCheckView
                   key={`${viewKeyPrefix}-attached-selfcheck`}
                   raw={attachedSelfcheck}
@@ -4324,151 +4307,107 @@ export default function CheckPage() {
         )}
 
         {/* 汇总 KPI 卡（仅风险数字 > 0 时语义着色；跳过项数量见「未对比」筛选，执行异常仅在出现时展示） */}
-        <div className="bm-kpi-grid" style={{ marginBottom: '16px' }}>
-          <div className="bm-kpi-card bm-kpi-accent-success">
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">通过项</span>
-              <span className="bm-kpi-icon" style={{ background: 'var(--color-success-light)', color: 'var(--color-success)' }}>
-                <CheckCircle2 size={15} />
-              </span>
-            </div>
-            <div className="bm-kpi-value" style={{ color: passCount > 0 ? 'var(--color-success)' : 'var(--color-text)' }}>
-              {passCount}
-            </div>
-          </div>
-          <div className={`bm-kpi-card ${mediumCount > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'}`}>
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">中风险 / 警告</span>
-              <span
-                className="bm-kpi-icon"
-                style={{
-                  background: mediumCount > 0 ? 'var(--color-warning-light)' : 'var(--color-surface-muted)',
-                  color: mediumCount > 0 ? 'var(--color-warning)' : 'var(--color-text-muted)',
-                }}
-              >
-                <AlertTriangle size={15} />
-              </span>
-            </div>
-            <div className="bm-kpi-value" style={{ color: mediumCount > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>
-              {mediumCount}
-            </div>
-          </div>
-          <div className={`bm-kpi-card ${failCount > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
-            <div className="bm-kpi-head">
-              <span className="bm-kpi-label">高风险 / 存在问题</span>
-              <span
-                className="bm-kpi-icon"
-                style={{
-                  background: failCount > 0 ? 'var(--color-danger-light)' : 'var(--color-surface-muted)',
-                  color: failCount > 0 ? 'var(--color-danger)' : 'var(--color-text-muted)',
-                }}
-              >
-                <XCircle size={15} />
-              </span>
-            </div>
-            <div className="bm-kpi-value" style={{ color: failCount > 0 ? 'var(--color-danger)' : 'var(--color-text)' }}>
-              {failCount}
-            </div>
-          </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 mb-4">
+          <KpiCard
+            label="通过项"
+            value={passCount}
+            icon={<CheckCircle2 />}
+            tone="success"
+            valueTone={passCount > 0 ? 'success' : undefined}
+          />
+          <KpiCard
+            label="中风险 / 警告"
+            value={mediumCount}
+            icon={<AlertTriangle />}
+            tone={mediumCount > 0 ? 'warning' : 'neutral'}
+            valueTone={mediumCount > 0 ? 'warning' : undefined}
+          />
+          <KpiCard
+            label="高风险 / 存在问题"
+            value={failCount}
+            icon={<XCircle />}
+            tone={failCount > 0 ? 'danger' : 'neutral'}
+            valueTone={failCount > 0 ? 'danger' : undefined}
+          />
           {errorCount > 0 && (
-            <div className="bm-kpi-card bm-kpi-accent-warning">
-              <div className="bm-kpi-head">
-                <span className="bm-kpi-label">执行异常</span>
-                <span className="bm-kpi-icon" style={{ background: 'var(--color-warning-light)', color: 'var(--color-warning)' }}>
-                  <Info size={15} />
-                </span>
-              </div>
-              <div className="bm-kpi-value" style={{ color: 'var(--color-warning)' }}>
-                {errorCount}
-              </div>
-            </div>
+            <KpiCard
+              label="执行异常"
+              value={errorCount}
+              icon={<Info />}
+              tone="warning"
+              valueTone="warning"
+            />
           )}
         </div>
 
         {/* 顶部筛选与展开控制栏 */}
-        <div className="bm-toolbar" style={{ marginBottom: '12px' }}>
-          <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="审查项风险筛选">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={fullCheckFilter === 'all'}
-              onClick={() => setFullCheckFilter('all')}
-              className={`bm-segmented-item${fullCheckFilter === 'all' ? ' is-active' : ''}`}
-              style={{ height: '28px', fontSize: '12.5px' }}
-            >
+        <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3 mb-3">
+          <ToggleGroup
+            type="single"
+            variant="segmented"
+            size="sm"
+            rovingFocus={false}
+            aria-label="审查项风险筛选"
+            value={fullCheckFilter}
+            onValueChange={(next) => {
+              // 再次点击已选中项时 Radix 给出空值，筛选始终保持一个取值
+              if (next) setFullCheckFilter(next as typeof fullCheckFilter);
+            }}
+          >
+            <ToggleGroupItem value="all">
               <span>全部检查项</span>
-              <span className="bm-tab-count">{checkItems.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={fullCheckFilter === 'risk'}
-              onClick={() => setFullCheckFilter('risk')}
-              className={`bm-segmented-item${fullCheckFilter === 'risk' ? ' is-active' : ''}`}
-              style={{ height: '28px', fontSize: '12.5px' }}
-            >
+              <TabsCount>{checkItems.length}</TabsCount>
+            </ToggleGroupItem>
+            <ToggleGroupItem value="risk">
               <span>仅看风险 / 异常项</span>
-              <span className="bm-tab-count">{abnormalItems.length}</span>
-            </button>
+              <TabsCount>{abnormalItems.length}</TabsCount>
+            </ToggleGroupItem>
             {skippedCount > 0 && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={fullCheckFilter === 'skipped'}
-                onClick={() => setFullCheckFilter('skipped')}
-                className={`bm-segmented-item${fullCheckFilter === 'skipped' ? ' is-active' : ''}`}
-                style={{ height: '28px', fontSize: '12.5px' }}
-              >
+              <ToggleGroupItem value="skipped">
                 <span>未对比</span>
-                <span className="bm-tab-count">{skippedCount}</span>
-              </button>
+                <TabsCount>{skippedCount}</TabsCount>
+              </ToggleGroupItem>
             )}
-          </div>
-          <div className="bm-filter-bar">
+          </ToggleGroup>
+          <div className="flex flex-wrap items-center gap-2.5 md:gap-2">
             {abnormalItems.length > 0 && (
-              <button
+              <Button
+                variant="secondary"
+                size="sm"
                 type="button"
                 onClick={expandAllAbnormal}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
                 展开全部风险项
-              </button>
+              </Button>
             )}
             {Object.values(expandedChecks).some(Boolean) && (
-              <button
+              <Button
+                variant="ghost"
+                size="sm"
                 type="button"
                 onClick={collapseAll}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
               >
                 全部收起
-              </button>
+              </Button>
             )}
           </div>
         </div>
 
         {/* 可展开的检查项列表（左侧 3px 严重度色条） */}
         {visibleItems.length > 0 ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div className="flex flex-col gap-2.5">
             {visibleItems.map((item) => {
               const isExpanded = Boolean(expandedChecks[item.key]);
-              const accentColor = item.isSkippedNoTender
-                ? 'var(--color-border-strong)'
+              // 左侧色条与状态徽章共用同一色调（未对比为中性灰）
+              const itemTone: Tone = item.isSkippedNoTender
+                ? 'neutral'
                 : !item.success
-                  ? 'var(--color-warning)'
+                  ? 'warning'
                   : item.isHigh
-                    ? 'var(--color-danger)'
+                    ? 'danger'
                     : item.isMedium
-                      ? 'var(--color-warning)'
-                      : 'var(--color-success)';
-              const badgeCls = item.isSkippedNoTender
-                ? 'bm-badge-neutral'
-                : !item.success
-                  ? 'bm-badge-warning'
-                  : item.isHigh
-                    ? 'bm-badge-danger'
-                    : item.isMedium
-                      ? 'bm-badge-warning'
-                      : 'bm-badge-success';
+                      ? 'warning'
+                      : 'success';
               const badgeText = item.isSkippedNoTender
                 ? '未对比'
                 : !item.success
@@ -4480,89 +4419,71 @@ export default function CheckPage() {
                       : '通过';
 
               return (
-                <div
+                <Collapsible
                   key={item.key}
-                  style={{
-                    border: '1px solid var(--color-border)',
-                    borderRadius: '10px',
-                    borderLeft: `3px solid ${accentColor}`,
-                    overflow: 'hidden',
-                    background: 'var(--color-surface)',
-                    boxShadow: 'var(--shadow-xs)',
-                    opacity: item.isSkippedNoTender ? 0.85 : 1,
-                  }}
+                  open={isExpanded}
+                  onOpenChange={() => toggleExpand(item.key)}
+                  className={cn(
+                    'overflow-hidden rounded-lg border border-l-3 bg-card shadow-xs',
+                    toneBorderL[itemTone],
+                    item.isSkippedNoTender ? 'opacity-85' : 'opacity-100',
+                  )}
                 >
-                  <button
+                  <CollapsibleTrigger asChild>
+                  <Button
                     type="button"
-                    onClick={() => toggleExpand(item.key)}
-                    aria-expanded={isExpanded}
-                    style={{
-                      width: '100%',
-                      border: 'none',
-                      font: 'inherit',
-                      color: 'inherit',
-                      textAlign: 'left',
-                      padding: isMobile ? '12px' : '13px 16px',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      flexWrap: isMobile ? 'wrap' : undefined,
-                      gap: isMobile ? '8px' : '12px',
-                      cursor: 'pointer',
-                      background: isExpanded ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
-                      transition: 'background-color var(--transition-fast)',
-                    }}
+                    variant="ghost"
+                    className="h-auto w-full justify-between gap-2 rounded-none bg-card p-3 text-left font-normal whitespace-normal max-md:flex-wrap md:gap-3 md:px-4 md:py-3.5 data-[state=open]:bg-muted/50 hover:not-disabled:bg-muted/50"
                   >
-                    <span style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
-                      {isExpanded ? <ChevronDown size={16} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} /> : <ChevronRight size={16} color="var(--color-text-secondary)" style={{ flexShrink: 0 }} />}
+                    <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                      {isExpanded ? <ChevronDown className="size-4 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-4 shrink-0 text-muted-foreground" />}
                       {item.isSkippedNoTender ? (
-                        <Info size={16} color="var(--color-text-muted)" style={{ flexShrink: 0 }} />
+                        <Info className="size-4 shrink-0 text-muted-foreground/70" />
                       ) : !item.success ? (
-                        <AlertTriangle size={16} color="var(--color-warning)" style={{ flexShrink: 0 }} />
+                        <AlertTriangle className="size-4 shrink-0 text-warning" />
                       ) : item.isHigh ? (
-                        <XCircle size={16} color="var(--color-danger)" style={{ flexShrink: 0 }} />
+                        <XCircle className="size-4 shrink-0 text-destructive" />
                       ) : item.isMedium ? (
-                        <AlertTriangle size={16} color="var(--color-warning)" style={{ flexShrink: 0 }} />
+                        <AlertTriangle className="size-4 shrink-0 text-warning" />
                       ) : (
-                        <CheckCircle2 size={16} color="var(--color-success)" style={{ flexShrink: 0 }} />
+                        <CheckCircle2 className="size-4 shrink-0 text-success" />
                       )}
-                      <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', flexShrink: isMobile ? 1 : 0 }}>
+                      <span className="shrink text-sm font-semibold text-foreground md:shrink-0">
                         {item.label}
                       </span>
                       {item.brief && (
-                        <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span className="truncate text-xs text-muted-foreground">
                           {item.brief}
                         </span>
                       )}
                     </span>
-                    <span className={`bm-badge ${badgeCls}`} style={{ flexShrink: 0 }}>
+                    <Badge variant={itemTone} className="shrink-0">
                       {badgeText}
-                    </span>
-                  </button>
+                    </Badge>
+                  </Button>
+                  </CollapsibleTrigger>
 
-                  {isExpanded && (
-                    <div style={{ padding: isMobile ? '12px' : '16px 18px', borderTop: '1px solid var(--color-border)', background: '#fcfcfd', minWidth: 0, maxWidth: '100%' }}>
-                      <StructuredCheckView
-                        key={`${viewKeyPrefix}-${item.key}`}
-                        raw={item.rawEntry}
-                        checkType={item.key}
-                        compact
-                      />
-                    </div>
-                  )}
-                </div>
+                  <CollapsibleContent className="min-w-0 max-w-full border-t border-t-border bg-muted/20 p-3 md:px-5 md:py-4">
+                    <StructuredCheckView
+                      key={`${viewKeyPrefix}-${item.key}`}
+                      raw={item.rawEntry}
+                      checkType={item.key}
+                      compact
+                    />
+                  </CollapsibleContent>
+                </Collapsible>
               );
             })}
           </div>
         ) : (
-          <div className="bm-callout bm-callout-success">
-            <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>
+          <Alert variant="success">
+            <CheckCircle2 />
+            <AlertDescription>
               {fullCheckFilter === 'risk'
                 ? '已执行的检查项均未发现高风险或执行异常！'
                 : '当前筛选条件下无检查项。'}
-            </span>
-          </div>
+            </AlertDescription>
+          </Alert>
         )}
       </div>
     );
@@ -4741,14 +4662,13 @@ export default function CheckPage() {
   );
 
   return (
-    <div className="bm-page">
+    <PageContainer>
       {/* 统一独立工具页头 */}
-      <div className="bm-page-header">
-        <div className="bm-page-header-main">
-          <h2 className="bm-page-title">标书合规审查</h2>
-          <p className="bm-page-subtitle">交标前核查废标风险与响应完整性</p>
-        </div>
-        <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
+      <PageHeader
+        title="标书合规审查"
+        description="交标前核查废标风险与响应完整性"
+        actions={
+          <>
           <PageHelpGuide moduleKey="check" />
           {checkMode === 'project' && selectedProjectId && (
             <Tooltip
@@ -4761,7 +4681,8 @@ export default function CheckPage() {
                     : '审查完成后导出正式 Word / PDF 标书'
               }
             >
-              <button
+              <Button
+                variant={resultRiskSummary.hasHighRisk ? 'ghost' : 'secondary'}
                 type="button"
                 disabled={!exportStepAccess.unlocked}
                 onClick={() => {
@@ -4769,469 +4690,421 @@ export default function CheckPage() {
                   if (selectedProjectId) setCurrentProject(selectedProjectId);
                   navigate('/export');
                 }}
-                className={`bm-btn ${resultRiskSummary.hasHighRisk ? 'bm-btn-ghost' : 'bm-btn-secondary'}`}
-                style={{ cursor: exportStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
               >
                 <span>前往标书导出</span>
-                {exportStepAccess.unlocked ? <ArrowRight size={14} /> : <Lock size={13} />}
-              </button>
+                {exportStepAccess.unlocked ? <ArrowRight /> : <Lock />}
+              </Button>
             </Tooltip>
           )}
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {/* 统一分段模式切换栏 */}
 
-      <div className="bm-toolbar">
-        <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="标书审查模式">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+        <ToggleGroup
+          type="single"
+          variant="segmented"
+          rovingFocus={false}
+          aria-label="标书审查模式"
+          value={checkMode}
+          onValueChange={(next) => {
+            // 再次点击当前模式时 Radix 给出空值：仍按当前模式处理（清空错误并同步地址栏参数）
+            handleSelectMode((next || checkMode) as CheckMode);
+          }}
+        >
           <Tooltip
             title="外部标书对比"
             content="上传线下投标与招标文件直接审查"
+            wrapperClassName="shrink-0"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={checkMode === 'upload'}
-              onClick={() => handleSelectMode('upload')}
-              className={`bm-segmented-item${checkMode === 'upload' ? ' is-active' : ''}`}
-            >
-              <Upload size={14} />
+            <ToggleGroupItem value="upload">
+              <Upload />
               <span>外部标书对比</span>
-            </button>
+            </ToggleGroupItem>
           </Tooltip>
           <Tooltip
             title="站内项目体检"
             content="直接读取当前项目的招标解读与生成章节"
+            wrapperClassName="shrink-0"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={checkMode === 'project'}
-              onClick={() => handleSelectMode('project')}
-              className={`bm-segmented-item${checkMode === 'project' ? ' is-active' : ''}`}
-            >
-              <FolderOpen size={14} />
+            <ToggleGroupItem value="project">
+              <FolderOpen />
               <span>站内项目体检</span>
-            </button>
+            </ToggleGroupItem>
           </Tooltip>
-        </div>
+        </ToggleGroup>
       </div>
 
       {/* 站内模式未选项目时：展示清晰的二选一引导卡，不再铺开一整页禁用表单 */}
       {checkMode === 'project' && !selectedProjectId ? (
-        <section
-          aria-label="选择项目引导"
-          className="bm-card bm-card-pad"
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '16px',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+        <Card asChild className="gap-4 px-4 md:px-5">
+        <section aria-label="选择项目引导">
+          <div className="flex items-start gap-3">
             <div
-              style={{
-                width: '40px',
-                height: '40px',
-                borderRadius: '10px',
-                background: 'var(--color-primary-light)',
-                color: 'var(--color-primary)',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-              }}
+              className="inline-flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary-soft text-primary"
             >
-              <FolderOpen size={20} />
+              <FolderOpen className="size-5" />
             </div>
-            <div style={{ minWidth: 0, alignSelf: 'center' }}>
-              <h3 style={{ margin: 0, fontSize: '15.5px', fontWeight: 700, color: 'var(--color-text)' }}>
+            <div className="min-w-0 self-center">
+              <h3 className="m-0 text-lg font-bold text-foreground">
                 请先选择要审查的投标项目
               </h3>
             </div>
           </div>
 
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
-              gap: '12px',
-            }}
+            className="grid grid-cols-1 gap-3 md:grid-cols-2"
           >
             <div
-              style={{
-                padding: '14px 16px',
-                borderRadius: '10px',
-                border: '1px solid var(--color-primary-border)',
-                background: '#f8fbff',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: '12px',
-              }}
+              className="flex flex-col justify-between gap-3 rounded-lg border border-primary-border bg-primary-soft/50 px-4 py-3.5"
             >
               <div>
-                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>方式一：审查站内投标项目</div>
-                <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.55 }}>
+                <div className="text-base font-semibold text-foreground">方式一：审查站内投标项目</div>
+                <div className="mt-1 text-xs leading-normal text-muted-foreground">
                   读取项目的招标解读与已生成章节，保留历史报告。
                 </div>
               </div>
               <div>
-                <button
+                <Button
+                  variant="primary"
+                  size="sm"
                   type="button"
                   onClick={() => navigate('/dashboard')}
-                  className="bm-btn bm-btn-primary bm-btn-sm"
                 >
-                  <FolderOpen size={14} />
+                  <FolderOpen />
                   <span>前往工作台选择 / 新建项目</span>
-                  <ArrowRight size={13} />
-                </button>
+                  <ArrowRight />
+                </Button>
               </div>
             </div>
 
             <div
-              style={{
-                padding: '14px 16px',
-                borderRadius: '10px',
-                border: '1px solid var(--color-border)',
-                background: 'var(--color-surface-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: '12px',
-              }}
+              className="flex flex-col justify-between gap-3 rounded-lg border bg-muted/50 px-4 py-3.5"
             >
               <div>
-                <div style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>方式二：外部标书对比</div>
-                <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', marginTop: '4px', lineHeight: 1.55 }}>
+                <div className="text-base font-semibold text-foreground">方式二：外部标书对比</div>
+                <div className="mt-1 text-xs leading-normal text-muted-foreground">
                   无需建项，上传本地标书即可审查。
                 </div>
               </div>
               <div>
-                <button
+                <Button
+                  variant="secondary"
+                  size="sm"
                   type="button"
                   onClick={() => handleSelectMode('upload')}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
-                  <Upload size={14} />
+                  <Upload />
                   <span>切换到外部标书对比</span>
-                </button>
+                </Button>
               </div>
             </div>
           </div>
 
           {projects.filter((p) => p.status !== 'archived').length > 0 && (
-            <div style={{ paddingTop: '12px', borderTop: '1px dashed var(--color-border)', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>快速选择已有项目：</span>
+            <div className="flex flex-wrap items-center gap-2 border-t border-dashed border-t-border pt-3">
+              <span className="text-xs text-muted-foreground">快速选择已有项目：</span>
               {projects
                 .filter((p) => p.status !== 'archived')
                 .slice(0, 5)
                 .map((p) => (
-                  <button
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     key={p.id}
                     type="button"
                     onClick={() => setCurrentProject(p.id)}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
-                    style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                    className="max-w-60"
                   >
-                    {p.name}
-                  </button>
+                    <span className="truncate">{p.name}</span>
+                  </Button>
                 ))}
             </div>
           )}
         </section>
+        </Card>
       ) : showCompactSetupBar ? (
         /* 已有审查结果时支持将配置区折叠为单行摘要条，让审查报告直接呈现于首屏 */
-        <section
-          aria-label="审查配置摘要"
-          className="bm-card bm-card-pad-sm bm-head"
-        >
-          <div className="bm-head-row">
-            <div className="bm-head-title" style={{ fontSize: '12.5px' }}>
-              <ShieldCheck size={15} color="var(--color-primary)" style={{ flexShrink: 0 }} />
-              <span style={{ color: 'var(--color-text-secondary)', flexShrink: 0 }}>审查对象：</span>
+        <Card asChild size="sm" className="px-3.5 data-[size=sm]:gap-2 md:px-4.5">
+        <section aria-label="审查配置摘要">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
+            <div className="flex min-w-0 flex-[1_1_200px] items-center gap-2 text-xs">
+              <ShieldCheck className="size-4 shrink-0 text-primary" />
+              <span className="shrink-0 text-muted-foreground">审查对象：</span>
               <strong
+                className="min-w-0 truncate text-foreground"
                 title={compactSetupTargetName}
-                style={{
-                  color: 'var(--color-text)',
-                  minWidth: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
               >
                 {compactSetupTargetName}
               </strong>
             </div>
-            <div className="bm-head-actions">
-              <button
+            <div className="flex max-w-full flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
                 type="button"
                 onClick={() => setSetupCollapsed(false)}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
               >
-                <ChevronRight size={13} />
+                <ChevronRight />
                 <span>展开修改范围 / 文件</span>
-              </button>
+              </Button>
               {isUploadFileLost || isUploadMissingTenderForActive ? (
-                <button
+                <Button
+                  variant="primary"
+                  size="sm"
                   type="button"
                   onClick={() => setSetupCollapsed(false)}
-                  className="bm-btn bm-btn-primary bm-btn-sm"
                 >
-                  <Upload size={13} />
+                  <Upload />
                   <span>{isUploadFileLost ? '重新选择文件' : '补充招标文件'}</span>
-                </button>
+                </Button>
               ) : (
-                <button
+                <Button
+                  variant="primary"
+                  size="sm"
                   type="button"
                   disabled={runDisabled}
                   onClick={() => void handleCheck()}
-                  className="bm-btn bm-btn-primary bm-btn-sm"
                 >
-                  <ShieldCheck size={13} />
+                  <ShieldCheck />
                   <span>重新执行检查</span>
-                </button>
+                </Button>
               )}
             </div>
           </div>
-          <div className="bm-head-meta">
-            <span className="bm-badge bm-badge-primary">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <Badge variant="primary">
               {activeCheckOption?.label || getReportTypeLabel(activeCheck)}
-            </span>
+            </Badge>
           </div>
         </section>
+        </Card>
       ) : (
       <>
       {/* 审查对象上下文 / 文件上传区 */}
       {checkMode === 'upload' && (
-        <section aria-label="上传待审查标书文件" className="bm-card bm-card-pad">
-          <div className="bm-card-header">
-            <h3 className="bm-section-title">
-              <Upload size={16} color="var(--color-primary)" />
-              <span>上传标书文件</span>
-            </h3>
-            {!bidFile && (uploadFileHints.bidFileName || uploadFileHints.tenderFileName) && (
-              <span className="bm-section-meta">
-                {`上次审查：${uploadFileHints.bidFileName || '未记录'}${uploadFileHints.tenderFileName ? ` / ${uploadFileHints.tenderFileName}` : ''}，重跑需重新选择文件`}
-              </span>
-            )}
-          </div>
+        <Card asChild className="gap-3.5 px-4 md:px-5">
+        <section aria-label="上传待审查标书文件">
+          <SectionHeader
+            icon={<Upload />}
+            title="上传标书文件"
+            actions={
+              !bidFile && (uploadFileHints.bidFileName || uploadFileHints.tenderFileName) ? (
+                <span className="text-xs text-muted-foreground">
+                  {`上次审查：${uploadFileHints.bidFileName || '未记录'}${uploadFileHints.tenderFileName ? ` / ${uploadFileHints.tenderFileName}` : ''}，重跑需重新选择文件`}
+                </span>
+              ) : undefined
+            }
+          />
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
-              gap: isMobile ? '12px' : '16px',
-            }}
+            className="grid grid-cols-1 gap-3 md:grid-cols-2 md:gap-4"
           >
             {renderUploadZone('bid', '投标文件', bidFile, handleSetBidFile, bidFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', true)}
             {renderUploadZone('tender', '招标文件（对比类检查必传）', tenderFile, handleSetTenderFile, tenderFileRef, '.docx,.doc,.wps,.pdf,.txt,.md', false)}
           </div>
           {bidFile && !tenderFile && (
-            <div className="bm-callout bm-callout-info" style={{ marginTop: '12px', marginBottom: 0 }}>
-              <Info size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-              <span>
+            <Alert variant="info">
+              <Info />
+              <AlertDescription>
                 未传招标文件：全面体检只做标书自检（一致性校验、标书查重、文本质量检查），其余需对照招标文件的检查暂不可选。
-              </span>
-            </div>
+              </AlertDescription>
+            </Alert>
           )}
         </section>
+        </Card>
       )}
 
       {checkMode === 'project' && selectedProject && (
-        <section aria-label="当前检查的投标项目" className="bm-card bm-card-pad">
-          <div className="bm-card-header" style={{ marginBottom: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' }}>
-              <h3 className="bm-section-title">
-                <FolderOpen size={16} color="var(--color-primary)" />
-                <span>当前检查的投标项目</span>
-              </h3>
-              <span className="bm-badge bm-badge-success" title={`当前项目：${selectedProject.name}`}>
-                <span className="bm-badge-text">当前项目：{selectedProject.name}</span>
-              </span>
-            </div>
-          </div>
+        <Card asChild className="gap-3 px-4 md:px-5">
+        <section aria-label="当前检查的投标项目">
+          <SectionHeader
+            icon={<FolderOpen />}
+            title="当前检查的投标项目"
+            titleExtra={
+              <Badge variant="success" title={`当前项目：${selectedProject.name}`}>
+                <span className="min-w-0 truncate">当前项目：{selectedProject.name}</span>
+              </Badge>
+            }
+          />
 
-          <details style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px dashed var(--color-border)' }}>
-            <summary style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
-              上传外部定稿覆盖项目章节正文（高级可选）
-            </summary>
-            <div style={{ marginTop: '12px' }}>
-              <div className="bm-filter-bar">
+          <Collapsible className="border-t border-dashed border-t-border pt-3">
+            <CollapsibleTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="-ml-2 h-auto min-h-7 px-2 py-1 text-left font-semibold whitespace-normal [&[data-state=open]>svg]:rotate-90"
+              >
+                <ChevronRight />
+                <span>上传外部定稿覆盖项目章节正文（高级可选）</span>
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-3">
+              <div className="flex flex-wrap items-center gap-2.5 md:gap-2">
                 <input
+                  className="hidden"
                   ref={projectBidFileRef}
                   type="file"
                   accept=".docx,.doc,.wps,.pdf,.txt,.md"
-                  style={{ display: 'none' }}
                   onChange={(e) => {
                     const picked = e.target.files?.[0] || null;
                     if (picked) setProjectBidFile(picked);
                     e.target.value = '';
                   }}
                 />
-                <button
+                <Button
+                  variant="secondary"
+                  size="sm"
                   type="button"
                   onClick={() => projectBidFileRef.current?.click()}
                   disabled={!selectedProjectId || bidUploading}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
-                  <Upload size={13} />
+                  <Upload />
                   <span>{bidUploading ? '上传中...' : '选择投标定稿'}</span>
-                </button>
+                </Button>
                 {projectBidFile && (
                   <>
-                    <span style={{ fontSize: '12.5px', color: 'var(--color-text-body)', fontWeight: 500 }}>
+                    <span className="text-xs font-medium text-body">
                       {projectBidFile.name}
                     </span>
-                    <button
+                    <Button
+                      variant="soft"
+                      size="sm"
                       type="button"
                       onClick={() => void handleUploadBid()}
                       disabled={bidUploading || bidClearing}
-                      className="bm-btn bm-btn-soft bm-btn-sm"
                     >
                       上传到项目
-                    </button>
-                    <button
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       type="button"
                       onClick={() => {
                         setProjectBidFile(null);
                         if (projectBidFileRef.current) projectBidFileRef.current.value = '';
                       }}
-                      className="bm-btn bm-btn-ghost bm-btn-sm"
-                      style={{ color: 'var(--color-danger)' }}
+                      className="text-destructive hover:not-disabled:text-destructive"
                     >
                       取消选择
-                    </button>
+                    </Button>
                   </>
                 )}
                 {confirmClearBid ? (
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '12.5px', color: 'var(--color-danger)', fontWeight: 500 }}>
+                  <div className="inline-flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-medium text-destructive">
                       删除项目中已上传的全部定稿，改用站内章节审查？
                     </span>
-                    <button
+                    <Button
+                      variant="danger"
+                      size="sm"
                       type="button"
                       onClick={() => void handleClearBidDocuments()}
                       disabled={bidClearing}
-                      className="bm-btn bm-btn-danger bm-btn-sm"
                     >
                       {bidClearing ? '删除中...' : '确认删除'}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       type="button"
                       onClick={() => setConfirmClearBid(false)}
                       disabled={bidClearing}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
                     >
                       取消
-                    </button>
+                    </Button>
                   </div>
                 ) : (
-                  <button
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     type="button"
                     onClick={() => {
                       setBidUploadMsg(null);
                       setConfirmClearBid(true);
                     }}
                     disabled={!selectedProjectId || bidUploading || bidClearing}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ color: 'var(--color-danger)' }}
+                    className="text-destructive hover:not-disabled:text-destructive"
                   >
-                    <Trash2 size={13} />
+                    <Trash2 />
                     <span>删除已上传定稿，改用站内章节</span>
-                  </button>
+                  </Button>
                 )}
               </div>
-              <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+              <div className="mt-2 text-xs text-muted-foreground">
                 {bidUploadMsg ? (
-                  <span style={{ color: bidUploadMsg.type === 'success' ? 'var(--color-success)' : 'var(--color-danger)', fontWeight: 500 }}>
+                  <span className={cn('font-medium', bidUploadMsg.type === 'success' ? 'text-success-strong' : 'text-destructive')}>
                     {bidUploadMsg.text}
                   </span>
                 ) : (
                   '默认审查当前项目在「投标生成」中编写的章节；如已导出并在线下定稿，可上传定稿以替代正文参与审查。'
                 )}
               </div>
-            </div>
-          </details>
+            </CollapsibleContent>
+          </Collapsible>
         </section>
+        </Card>
       )}
 
       {/* 审查范围选择器：主界面聚焦「全面体检（推荐）」+ 4 个常用业务场景快捷组，20 项专项默认折叠 */}
-      <section aria-label="审查范围选择器" className="bm-card bm-card-pad">
-        <div className="bm-card-header" style={{ marginBottom: '12px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <h3 className="bm-section-title">
-              <ShieldCheck size={16} color="var(--color-primary)" />
-              <span>选择审查范围</span>
-            </h3>
-            {results && !effectiveLoading && (
-              <button
+      <Card asChild className="gap-3 px-4 md:px-5">
+      <section aria-label="审查范围选择器">
+        <SectionHeader
+          icon={<ShieldCheck />}
+          title="选择审查范围"
+          titleExtra={
+            results && !effectiveLoading ? (
+              <Button
+                variant="ghost"
+                size="sm"
                 type="button"
                 onClick={() => setSetupCollapsed(true)}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-                style={{ height: '24px', padding: '0 8px', fontSize: '12px' }}
+                className="h-6 px-2 py-0 text-xs"
               >
-                <ChevronDown size={12} />
+                <ChevronDown />
                 <span>收起配置区</span>
-              </button>
-            )}
-          </div>
-        </div>
+              </Button>
+            ) : undefined
+          }
+        />
 
         {/* 推荐入口卡片：全面体检 */}
         {(() => {
           const fullOpt = checkOptions.find((o) => o.key === 'fullCheck');
           const isFullSelected = activeCheck === 'fullCheck';
           return (
-            <button
+            <Button
               type="button"
+              variant="secondary"
+              className={cn(
+                'h-auto w-full justify-between gap-3.5 rounded-lg px-4 py-3.5 text-left font-normal whitespace-normal shadow-none',
+                isFullSelected
+                  ? 'border-[1.5px] border-primary bg-primary-soft/50 ring-[3px] ring-ring/10 hover:not-disabled:border-primary hover:not-disabled:bg-primary-soft/50'
+                  : 'border-border hover:not-disabled:border-input hover:not-disabled:bg-card',
+              )}
               onClick={() => handleSelectActiveCheck('fullCheck')}
-              style={{
-                width: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '14px',
-                padding: '14px 16px',
-                borderRadius: '10px',
-                border: isFullSelected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
-                background: isFullSelected ? '#f8fbff' : 'var(--color-surface)',
-                boxShadow: isFullSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
-                cursor: 'pointer',
-                textAlign: 'left',
-                marginBottom: '12px',
-              }}
             >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 }}>
-                <span style={{ fontSize: '14.5px', fontWeight: 700, color: isFullSelected ? 'var(--color-primary)' : 'var(--color-text)' }}>
+              <div className="flex min-w-0 flex-col gap-1">
+                <span className={cn('text-base font-bold', isFullSelected ? 'text-primary' : 'text-foreground')}>
                   全面体检（推荐）
                 </span>
-                <span style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+                <span className="text-xs leading-normal text-muted-foreground">
                   {fullOpt?.description}
                 </span>
               </div>
               <span
+                className={cn('size-3.75 shrink-0 rounded-full bg-card', isFullSelected ? 'border-[4.5px] border-primary' : 'border-[1.5px] border-input')}
                 aria-hidden="true"
-                style={{
-                  width: '15px',
-                  height: '15px',
-                  borderRadius: '50%',
-                  border: isFullSelected ? '4.5px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
-                  background: 'var(--color-surface)',
-                  flexShrink: 0,
-                }}
               />
-            </button>
+            </Button>
           );
         })()}
 
         {/* 4 个常用业务场景快捷组 */}
         <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
-            gap: '10px',
-            marginBottom: '12px',
-          }}
+          className="grid grid-cols-1 gap-2.5 md:grid-cols-2"
         >
           {scenarioGroups.map((group) => {
             const allNeedTender = group.items.every((it) => needsTenderCheck(it.key));
@@ -5240,45 +5113,32 @@ export default function CheckPage() {
 
             return (
               <div
+                className={cn('flex flex-col gap-2 rounded-lg px-3.5 py-3', hasSelectedChild ? 'border-[1.5px] border-primary' : 'border', hasSelectedChild ? 'bg-primary-soft/50' : groupLocked ? 'bg-muted/50' : 'bg-card', groupLocked ? 'opacity-72' : 'opacity-100')}
                 key={group.key}
-                style={{
-                  padding: '12px 14px',
-                  borderRadius: '10px',
-                  border: hasSelectedChild ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
-                  background: hasSelectedChild ? '#f8fbff' : groupLocked ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
-                  opacity: groupLocked ? 0.72 : 1,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '8px',
-                }}
               >
-                <span style={{ fontSize: '13.5px', fontWeight: 600, color: hasSelectedChild ? 'var(--color-primary)' : 'var(--color-text)' }}>
+                <span className={cn('text-sm font-semibold', hasSelectedChild ? 'text-primary' : 'text-foreground')}>
                   {group.title}
                 </span>
-                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
+                <div className="text-xs leading-normal text-muted-foreground">
                   {group.subtitle}
                 </div>
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '2px' }}>
+                <div className="mt-0.5 flex flex-wrap gap-1.5">
                   {group.items.map((item) => {
                     const itemDisabled = checkMode === 'upload' && needsTenderCheck(item.key) && !tenderFile;
                     const isCurrent = activeCheck === item.key;
                     return (
-                      <button
-                        key={item.key}
-                        type="button"
-                        disabled={itemDisabled}
-                        title={itemDisabled ? '需上传招标文件' : undefined}
-                        onClick={() => { if (!itemDisabled) handleSelectActiveCheck(item.key); }}
-                        className={`bm-btn bm-btn-sm ${isCurrent ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
-                        style={{
-                          height: '28px',
-                          padding: '0 10px',
-                          fontSize: '12px',
-                          cursor: itemDisabled ? 'not-allowed' : 'pointer',
-                        }}
-                      >
-                        <span>{item.label}</span>
-                      </button>
+                      <Tooltip key={item.key} disabled={!itemDisabled} content={itemDisabled ? '需上传招标文件' : ''}>
+                        <Button
+                          variant={isCurrent ? 'soft' : 'secondary'}
+                          size="sm"
+                          type="button"
+                          disabled={itemDisabled}
+                          onClick={() => { if (!itemDisabled) handleSelectActiveCheck(item.key); }}
+                          className="h-7 px-2.5 py-0 text-xs"
+                        >
+                          <span>{item.label}</span>
+                        </Button>
+                      </Tooltip>
                     );
                   })}
                 </div>
@@ -5288,50 +5148,31 @@ export default function CheckPage() {
         </div>
 
         {/* 20 项专项检查默认折叠，按需展开 */}
-        <div
-          style={{
-            border: '1px solid var(--color-border)',
-            borderRadius: '10px',
-            background: 'var(--color-surface-subtle)',
-            overflow: 'hidden',
-          }}
+        <Collapsible
+          open={showSpecialistGrid}
+          onOpenChange={setShowSpecialistGrid}
+          className="overflow-hidden rounded-lg border bg-muted/50"
         >
-          <button
-            type="button"
-            onClick={() => setShowSpecialistGrid((prev) => !prev)}
-            aria-expanded={showSpecialistGrid}
-            style={{
-              width: '100%',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px',
-              padding: '10px 14px',
-              border: 'none',
-              background: 'transparent',
-              cursor: 'pointer',
-              textAlign: 'left',
-            }}
-          >
-            {showSpecialistGrid ? (
-              <ChevronDown size={14} color="var(--color-primary)" />
-            ) : (
-              <ChevronRight size={14} color="var(--color-text-secondary)" />
-            )}
-            <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-              按专项检查（20 项）
-            </span>
-          </button>
+          <CollapsibleTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              className="h-auto w-full justify-start gap-2 rounded-none px-3.5 py-2.5 text-left whitespace-normal hover:not-disabled:bg-muted"
+            >
+              {showSpecialistGrid ? (
+                <ChevronDown className="size-3.5 text-primary" />
+              ) : (
+                <ChevronRight className="size-3.5 text-muted-foreground" />
+              )}
+              <span className="text-sm font-semibold text-foreground">
+                按专项检查（20 项）
+              </span>
+            </Button>
+          </CollapsibleTrigger>
 
-          {showSpecialistGrid && (
+          <CollapsibleContent>
             <div
-              style={{
-                padding: '14px',
-                borderTop: '1px solid var(--color-border)',
-                background: 'var(--color-surface)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '16px',
-              }}
+              className="flex flex-col gap-4 border-t border-t-border bg-card p-3.5"
             >
               {checkGroups.map((group) => {
                 const groupOptions = group.keys
@@ -5341,87 +5182,60 @@ export default function CheckPage() {
 
                 return (
                   <div key={group.key}>
-                    <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
-                      <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
+                    <div className="mb-2.5 flex flex-wrap items-baseline gap-2">
+                      <span className="text-sm font-semibold text-foreground">
                         {group.title}
                       </span>
-                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                      <span className="text-xs text-muted-foreground">
                         {group.subtitle}（{groupOptions.length} 项）
                       </span>
                     </div>
 
                     <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fill, minmax(min(100%, 212px), 1fr))',
-                        gap: '10px',
-                      }}
+                      className="grid grid-cols-1 gap-2.5 md:grid-cols-[repeat(auto-fill,minmax(min(100%,212px),1fr))]"
                     >
                       {groupOptions.map((opt) => {
                         const disabled = checkMode === 'upload' && needsTenderCheck(opt.key) && !tenderFile;
                         const isSelected = activeCheck === opt.key;
 
                         return (
-                          <button
+                          <Tooltip
                             key={opt.key}
-                            type="button"
-                            disabled={disabled}
-                            title={disabled ? '需上传招标文件' : undefined}
-                            onClick={() => { if (!disabled) handleSelectActiveCheck(opt.key); }}
-                            style={{
-                              width: '100%',
-                              height: '100%',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              alignItems: 'flex-start',
-                              gap: '4px',
-                              padding: '11px 13px',
-                              borderRadius: '9px',
-                              border: isSelected
-                                ? '1.5px solid var(--color-primary)'
-                                : '1px solid var(--color-border)',
-                              background: isSelected
-                                ? '#f8fbff'
-                                : disabled
-                                  ? 'var(--color-surface-subtle)'
-                                  : 'var(--color-surface)',
-                              boxShadow: isSelected ? '0 0 0 3px rgba(37, 99, 235, 0.10)' : 'none',
-                              cursor: disabled ? 'not-allowed' : 'pointer',
-                              textAlign: 'left',
-                              opacity: disabled ? 0.58 : 1,
-                              transition: 'all var(--transition-fast)',
-                            }}
+                            display="block"
+                            wrapperClassName="h-full"
+                            disabled={!disabled}
+                            content={disabled ? '需上传招标文件' : ''}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', width: '100%' }}>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            disabled={disabled}
+                            onClick={() => { if (!disabled) handleSelectActiveCheck(opt.key); }}
+                            className={cn(
+                              'h-full w-full flex-col items-start justify-start gap-1 rounded-md px-3.5 py-3 text-left font-normal whitespace-normal shadow-none',
+                              isSelected
+                                ? 'border-[1.5px] border-primary bg-primary-soft/50 ring-[3px] ring-ring/10 hover:not-disabled:border-primary hover:not-disabled:bg-primary-soft/50'
+                                : disabled
+                                  ? 'border-border bg-muted/50'
+                                  : 'border-border hover:not-disabled:border-input hover:not-disabled:bg-card',
+                            )}
+                          >
+                            <div className="flex w-full items-center justify-between gap-2">
                               <span
-                                style={{
-                                  fontSize: '13px',
-                                  fontWeight: 600,
-                                  color: isSelected
-                                    ? 'var(--color-primary)'
-                                    : disabled
-                                      ? 'var(--color-text-muted)'
-                                      : 'var(--color-text)',
-                                }}
+                                className={cn('text-sm font-semibold', isSelected ? 'text-primary' : disabled ? 'text-muted-foreground' : 'text-foreground')}
                               >
                                 {opt.label}
                               </span>
                               <span
+                                className={cn('size-3.25 shrink-0 rounded-full bg-card', isSelected ? 'border-4 border-primary' : 'border-[1.5px] border-input')}
                                 aria-hidden="true"
-                                style={{
-                                  width: '13px',
-                                  height: '13px',
-                                  borderRadius: '50%',
-                                  border: isSelected ? '4px solid var(--color-primary)' : '1.5px solid var(--color-border-strong)',
-                                  background: 'var(--color-surface)',
-                                  flexShrink: 0,
-                                }}
                               />
                             </div>
-                            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.45 }}>
+                            <div className="text-xs leading-normal text-muted-foreground">
                               {opt.description}
                             </div>
-                          </button>
+                          </Button>
+                          </Tooltip>
                         );
                       })}
                     </div>
@@ -5429,166 +5243,146 @@ export default function CheckPage() {
                 );
               })}
             </div>
-          )}
-        </div>
+          </CollapsibleContent>
+        </Collapsible>
 
         {/* 底部统一主行动栏（按钮文案已含所选审查项） */}
         <div
-          className="bm-toolbar"
-          style={{
-            marginTop: '14px',
-            paddingTop: '14px',
-            borderTop: '1px solid var(--color-border)',
-            justifyContent: 'flex-end',
-          }}
+          className="mt-0.5 flex flex-wrap items-center justify-end gap-2.5 border-t border-t-border pt-3.5 md:gap-3"
         >
-          <button
-            type="button"
-            onClick={() => {
-              setShowSpecialistGrid(false);
-              void handleCheck();
-            }}
-            disabled={runDisabled}
-            title={isUploadMissingTenderForActive ? '需上传招标文件' : undefined}
-            className="bm-btn bm-btn-primary bm-btn-lg"
-            style={isMobile ? { width: '100%', justifyContent: 'center' } : undefined}
+          <Tooltip
+            wrapperClassName="max-md:w-full"
+            disabled={!isUploadMissingTenderForActive}
+            content={isUploadMissingTenderForActive ? '需上传招标文件' : ''}
           >
-            <ShieldCheck size={16} />
-            <span>
-              {effectiveLoading
-                ? '审查执行中...'
-                : activeCheck === 'fullCheck'
-                  ? '开始全面体检'
-                  : `执行专项审查 · ${activeCheckOption?.label || '检查'}`}
-            </span>
-          </button>
+            <Button
+              variant="primary"
+              size="lg"
+              type="button"
+              onClick={() => {
+                setShowSpecialistGrid(false);
+                void handleCheck();
+              }}
+              disabled={runDisabled}
+              className="max-md:w-full max-md:justify-center"
+            >
+              <ShieldCheck />
+              <span>
+                {effectiveLoading
+                  ? '审查执行中...'
+                  : activeCheck === 'fullCheck'
+                    ? '开始全面体检'
+                    : `执行专项审查 · ${activeCheckOption?.label || '检查'}`}
+              </span>
+            </Button>
+          </Tooltip>
         </div>
       </section>
+      </Card>
       </>
       )}
 
       {!taskProgress && isBgSingleCheckRunning && (
-        <section aria-label="单项审查后台执行中" className="bm-card bm-card-pad">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '14px', color: 'var(--color-text)' }}>
-            <Loader2 size={16} className="animate-spin" color="var(--color-primary)" />
+        <Card asChild className="px-4 md:px-5">
+        <section aria-label="单项审查后台执行中">
+          <div className="flex items-center gap-2 text-base font-semibold text-foreground">
+            <Spinner aria-hidden="true" className="size-4 text-primary" />
             <span>
               专项审查「{currentSnapshot?.singleCheckLabel || activeCheckOption?.label || '合规检查'}」正在后台执行，完成后将自动回显结果...
             </span>
           </div>
         </section>
+        </Card>
       )}
 
       {taskProgress && (
-        <section aria-label="检查任务进度" className="bm-card bm-card-pad">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '10px', flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '14px' }}>
-              <Loader2 size={16} className="animate-spin" color="var(--color-primary)" />
+        <Card asChild className="gap-0 px-4 md:px-5">
+        <section aria-label="检查任务进度">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-base font-semibold">
+              <Spinner aria-hidden="true" className="size-4 text-primary" />
               <span>{taskProgress.title}后台执行中...</span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <span className="bm-badge bm-badge-primary">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="primary">
                 {taskProgress.progress}% · 已耗时 {taskProgress.elapsed}s
-              </span>
-              <button
+              </Badge>
+              <Button
+                variant="secondary"
+                size="sm"
                 type="button"
                 disabled={cancellingTask}
                 onClick={() => void handleCancelCheckTask()}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-                style={{ color: 'var(--color-danger)' }}
+                className="text-destructive hover:not-disabled:text-destructive"
               >
-                <X size={13} />
+                <X />
                 <span>{cancellingTask ? '取消中...' : '取消检查'}</span>
-              </button>
+              </Button>
             </div>
           </div>
-          <div style={{ height: '8px', background: 'var(--color-surface-muted)', borderRadius: '999px', overflow: 'hidden', marginBottom: '8px' }}>
-            <div
-              style={{
-                width: `${Math.min(100, Math.max(5, taskProgress.progress))}%`,
-                height: '100%',
-                background: 'var(--color-primary)',
-                transition: 'width 0.35s ease',
-              }}
-            />
-          </div>
-          <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
+          <Progress
+            aria-label="检查任务进度"
+            value={Math.min(100, Math.max(5, taskProgress.progress))}
+            track="muted"
+            className="mb-2"
+          />
+          <div className="text-xs text-muted-foreground">
             {taskProgress.message}
           </div>
         </section>
+        </Card>
       )}
 
       {/* 中性提示条（用于取消检查任务、人工核销保存成功等非报错反馈） */}
       {notice && (
-        <div className="bm-callout bm-callout-info" style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Info size={16} style={{ flexShrink: 0 }} />
-            <span>{notice}</span>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭提示"
-            onClick={() => setNotice('')}
-            className="bm-btn bm-btn-ghost bm-btn-sm"
-            style={{ height: '24px', padding: '0 6px' }}
-          >
-            <X size={13} />
-          </button>
-        </div>
+        <Alert variant="info">
+          <Info />
+          <AlertDescription>{notice}</AlertDescription>
+          <AlertClose onClick={() => setNotice('')} />
+        </Alert>
       )}
 
       {/* 异常报错条（附带清晰重试指引与操作按钮） */}
       {error && (
-        <div className="bm-callout bm-callout-danger" style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', flex: 1, minWidth: '200px' }}>
-            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>{error}</span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-            {!effectiveLoading && !runDisabled && (
-              <button
-                type="button"
-                onClick={() => void handleCheck()}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                <RefreshCw size={12} />
-                <span>重新检查</span>
-              </button>
-            )}
-            {checkMode === 'project' && selectedProjectId && (
-              <button
-                type="button"
-                onClick={() => void loadReports(selectedProjectId)}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-              >
-                <span>刷新历史报告</span>
-              </button>
-            )}
-            <button
-              type="button"
-              aria-label="关闭报错"
-              onClick={() => setError('')}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
-              style={{ height: '24px', padding: '0 6px' }}
-            >
-              <X size={13} />
-            </button>
-          </div>
-        </div>
+        <Alert variant="danger">
+          <AlertTriangle />
+          <AlertDescription>{errorSummary}</AlertDescription>
+          {((!effectiveLoading && !runDisabled) || (checkMode === 'project' && selectedProjectId)) && (
+            <AlertAction>
+              {!effectiveLoading && !runDisabled && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => void handleCheck()}
+                >
+                  <RefreshCw />
+                  <span>重新检查</span>
+                </Button>
+              )}
+              {checkMode === 'project' && selectedProjectId && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  onClick={() => void loadReports(selectedProjectId)}
+                >
+                  <span>刷新历史报告</span>
+                </Button>
+              )}
+            </AlertAction>
+          )}
+          <AlertClose onClick={() => setError('')} aria-label="关闭报错" />
+        </Alert>
       )}
 
       {results && (
-        <section ref={resultsSectionRef} aria-label="审查结果详情" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
-          <div className="bm-head" style={{ marginBottom: '14px' }}>
-            <div className="bm-head-row">
-              <div className="bm-head-title">
-                <h3 className="bm-section-title">
-                  <span>
-                    检查结果 · {reportMeta?.typeLabel || checkOptions.find(o => o.key === resultCheckType)?.label || getReportTypeLabel(resultCheckType)}
-                  </span>
-                </h3>
-              </div>
-
-              <div className="bm-head-actions">
+        <Card asChild className="min-w-0 max-w-full gap-3.5 px-4 md:px-5">
+        <section ref={resultsSectionRef} aria-label="审查结果详情">
+          <SectionHeader
+            title={`检查结果 · ${reportMeta?.typeLabel || checkOptions.find(o => o.key === resultCheckType)?.label || getReportTypeLabel(resultCheckType)}`}
+            actions={
+              <>
                 {checkMode === 'project' && selectedProjectId && (
                   <Tooltip
                     title="前往投标生成修改"
@@ -5598,392 +5392,320 @@ export default function CheckPage() {
                         : generateStepAccess.disabledReason
                     }
                   >
-                    <button
+                    <Button
                       type="button"
+                      variant={resultRiskSummary.hasHighRisk ? 'primary' : resultRiskSummary.hasAnyIssues ? 'soft' : 'secondary'}
+                      size="sm"
                       disabled={!generateStepAccess.unlocked}
                       onClick={() => {
                         if (!generateStepAccess.unlocked) return;
                         setCurrentProject(selectedProjectId);
                         navigate('/generate');
                       }}
-                      className={`bm-btn bm-btn-sm ${
-                        resultRiskSummary.hasHighRisk
-                          ? 'bm-btn-primary'
-                          : resultRiskSummary.hasAnyIssues
-                            ? 'bm-btn-soft'
-                            : 'bm-btn-secondary'
-                      }`}
-                      style={{ cursor: generateStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
                     >
-                      <Edit3 size={13} />
+                      <Edit3 />
                       <span>去修改</span>
-                      {generateStepAccess.unlocked ? <ArrowRight size={13} /> : <Lock size={12} />}
-                    </button>
+                      {generateStepAccess.unlocked ? <ArrowRight /> : <Lock />}
+                    </Button>
                   </Tooltip>
                 )}
 
                 {checkMode === 'project' && reportMeta?.reportId && (() => {
                   const currentReportId = reportMeta.reportId;
                   const menuKey = `current:${currentReportId}`;
-                  const isMenuOpen = openExportMenu === menuKey;
                   return (
-                    <div data-export-menu={menuKey} style={{ position: 'relative' }}>
-                      <button
-                        type="button"
-                        disabled={Boolean(exportingKey)}
-                        aria-haspopup="menu"
-                        aria-expanded={isMenuOpen}
-                        onClick={() => setOpenExportMenu(isMenuOpen ? null : menuKey)}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
-                      >
-                        {isCurrentReportExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
-                        <span>{isCurrentReportExporting ? '导出中...' : '导出当前报告'}</span>
-                        <ChevronDown size={12} />
-                      </button>
-                      {isMenuOpen && (
-                        <div
-                          role="menu"
-                          className="bm-popover"
-                          style={{
-                            position: 'absolute',
-                            right: 0,
-                            top: 'calc(100% + 6px)',
-                            minWidth: '156px',
-                            padding: '6px',
-                            zIndex: 40,
-                          }}
+                    <DropdownMenu
+                      open={openExportMenu === menuKey}
+                      onOpenChange={(open) => setOpenExportMenu(open ? menuKey : null)}
+                    >
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          type="button"
+                          disabled={Boolean(exportingKey)}
                         >
-                          <button
-                            type="button"
-                            role="menuitem"
-                            disabled={Boolean(exportingKey)}
-                            onClick={() => void handleExportReport(currentReportId, 'pdf')}
-                            className="bm-menu-item"
-                          >
-                            <Download size={12} />
-                            <span>PDF 报告</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            disabled={Boolean(exportingKey)}
-                            onClick={() => void handleExportReport(currentReportId, 'html')}
-                            className="bm-menu-item"
-                          >
-                            <Download size={12} />
-                            <span>HTML 网页报告</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            disabled={Boolean(exportingKey)}
-                            onClick={() => void handleExportReport(currentReportId, 'markdown')}
-                            className="bm-menu-item"
-                          >
-                            <Download size={12} />
-                            <span>Markdown 报告</span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
+                          {isCurrentReportExporting ? <Spinner aria-hidden="true" /> : <Download />}
+                          <span>{isCurrentReportExporting ? '导出中...' : '导出当前报告'}</span>
+                          <ChevronDown />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="min-w-39">
+                        <DropdownMenuItem
+                          disabled={Boolean(exportingKey)}
+                          onSelect={() => void handleExportReport(currentReportId, 'pdf')}
+                        >
+                          <Download />
+                          <span>PDF 报告</span>
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={Boolean(exportingKey)}
+                          onSelect={() => void handleExportReport(currentReportId, 'html')}
+                        >
+                          <Download />
+                          <span>HTML 网页报告</span>
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={Boolean(exportingKey)}
+                          onSelect={() => void handleExportReport(currentReportId, 'markdown')}
+                        >
+                          <Download />
+                          <span>Markdown 报告</span>
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
                   );
                 })()}
-              </div>
-            </div>
-
-            <div className="bm-head-meta">
+              </>
+            }
+            meta={
+              <>
               {reportMeta && reportMeta.source !== 'live' && reportMeta.createdAt && (
-                <span className="bm-badge bm-badge-neutral">
-                  <span className="bm-badge-text">
+                <Badge variant="neutral">
+                  <span className="min-w-0 truncate">
                     生成于 {new Date(reportMeta.createdAt).toLocaleString()}
                   </span>
-                </span>
+                </Badge>
               )}
               {(results as Record<string, unknown>).source === 'upload' && (
-                <span
-                  className="bm-badge bm-badge-neutral"
+                <Badge
+                  variant="neutral"
                   title={
                     typeof (results as Record<string, unknown>).bid_filename === 'string'
                       ? String((results as Record<string, unknown>).bid_filename)
                       : undefined
                   }
                 >
-                  <span className="bm-badge-text">
+                  <span className="min-w-0 truncate">
                     上传文件
                     {typeof (results as Record<string, unknown>).bid_filename === 'string' && ` · ${String((results as Record<string, unknown>).bid_filename)}`}
                   </span>
-                </span>
+                </Badge>
               )}
-            </div>
-          </div>
+              </>
+            }
+          />
 
           {/* 报告导出反馈移至结果区顶栏醒目位置，成功/失败立即可见 */}
           {reportExportMsg && (
-            <div
-              className={`bm-callout ${reportExportMsg.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-              style={{ marginBottom: '12px', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                {reportExportMsg.type === 'success' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
-                <span>{reportExportMsg.text}</span>
-              </div>
-              <button
-                type="button"
-                aria-label="关闭导出提示"
-                onClick={() => setReportExportMsg(null)}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-                style={{ height: '24px', padding: '0 6px' }}
-              >
-                <X size={13} />
-              </button>
-            </div>
+            <Alert variant={reportExportMsg.type === 'success' ? 'success' : 'danger'}>
+              {reportExportMsg.type === 'success' ? <CheckCircle2 /> : <AlertTriangle />}
+              <AlertDescription>{reportExportMsg.text}</AlertDescription>
+              <AlertClose onClick={() => setReportExportMsg(null)} aria-label="关闭导出提示" />
+            </Alert>
           )}
 
           {/* 高风险/废标问题提示条（站内模式；修改入口为结果区顶栏的「去修改」） */}
           {checkMode === 'project' && selectedProjectId && resultRiskSummary.hasHighRisk && generateStepAccess.unlocked && (
-            <div className="bm-callout bm-callout-warning" style={{ marginBottom: '14px', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
-              <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-              <span>检出高风险或废标隐患，建议修改后再导出。</span>
-            </div>
+            <Alert variant="warning">
+              <AlertTriangle />
+              <AlertDescription>检出高风险或废标隐患，建议修改后再导出。</AlertDescription>
+            </Alert>
           )}
 
           {resultCheckType === 'fullCheck' && typeof results === 'object' && results !== null && 'data' in results && results.data && typeof results.data === 'object' && !Array.isArray(results.data)
             ? renderFullCheckSummary(results.data as Record<string, unknown>, results as Record<string, unknown>)
             : renderSingleCheckResult(results as Record<string, unknown>, resultCheckType)}
         </section>
+        </Card>
       )}
 
       {/* 历史检查报告加载失败时的轻量非阻塞提示（不再静默吞错） */}
       {checkMode === 'project' && selectedProjectId && reportsLoadError && (
-        <div
-          className="bm-callout bm-callout-warning"
-          style={{ alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', flex: '1 1 240px', minWidth: 0 }}>
-            <AlertTriangle size={15} style={{ flexShrink: 0 }} />
-            <span>历史检查报告加载失败：{reportsLoadError}</span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <button
+        <Alert variant="warning">
+          <AlertTriangle />
+          <AlertDescription>历史检查报告加载失败：{reportsLoadError}</AlertDescription>
+          <AlertAction>
+            <Button
+              variant="secondary"
+              size="sm"
               type="button"
               onClick={() => void loadReports(selectedProjectId)}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
-              <RefreshCw size={12} />
+              <RefreshCw />
               <span>重新加载</span>
-            </button>
-            <button
-              type="button"
-              aria-label="关闭历史加载提示"
-              onClick={() => setReportsLoadError('')}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
-              style={{ height: '24px', padding: '0 6px' }}
-            >
-              <X size={13} />
-            </button>
-          </div>
-        </div>
+            </Button>
+          </AlertAction>
+          <AlertClose onClick={() => setReportsLoadError('')} aria-label="关闭历史加载提示" />
+        </Alert>
       )}
 
       {checkMode === 'project' && selectedProjectId && reports.length > 0 && (() => {
         const isHistoryOpen = showHistoryTable || !results;
+
+        // 单份报告的“查看”按钮与“导出”菜单：桌面表格与手机卡片共用
+        const renderReportActions = (report: (typeof reports)[number]) => {
+          const isCurrentViewed = reportMeta?.reportId === report.id;
+          const isRowLoading = loadingReportId === report.id;
+          const isRowExporting = Boolean(exportingKey?.startsWith(`${report.id}:`));
+          const rowMenuKey = `history:${report.id}`;
+          return (
+            <>
+              <Button
+                variant={isCurrentViewed ? 'soft' : 'secondary'}
+                size="sm"
+                type="button"
+                disabled={isRowLoading}
+                onClick={() => void handleViewReportDetail(report.id)}
+              >
+                {isRowLoading ? <Spinner aria-hidden="true" /> : <Eye />}
+                <span>{isRowLoading ? '加载中...' : '查看'}</span>
+              </Button>
+              <DropdownMenu
+                open={openExportMenu === rowMenuKey}
+                onOpenChange={(open) => setOpenExportMenu(open ? rowMenuKey : null)}
+              >
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    disabled={Boolean(exportingKey)}
+                  >
+                    {isRowExporting ? <Spinner aria-hidden="true" /> : <Download />}
+                    <span>{isRowExporting ? '导出中...' : '导出'}</span>
+                    <ChevronDown />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-33">
+                  <DropdownMenuItem
+                    disabled={Boolean(exportingKey)}
+                    onSelect={() => void handleExportReport(report.id, 'pdf')}
+                  >
+                    <Download />
+                    <span>PDF</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={Boolean(exportingKey)}
+                    onSelect={() => void handleExportReport(report.id, 'html')}
+                  >
+                    <Download />
+                    <span>HTML</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={Boolean(exportingKey)}
+                    onSelect={() => void handleExportReport(report.id, 'markdown')}
+                  >
+                    <Download />
+                    <span>Markdown</span>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </>
+          );
+        };
+
+        const getRiskLabel = (level: string) => (level === 'high' ? '高风险' : level === 'medium' ? '中风险' : '低风险');
+
         return (
-        <section aria-label="历史检查报告" className="bm-card bm-card-pad" style={{ minWidth: 0, maxWidth: '100%' }}>
-          <div className="bm-card-header" style={{ marginBottom: isHistoryOpen ? '12px' : 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <h3 className="bm-section-title">历史检查报告</h3>
-              <span className="bm-badge bm-badge-neutral">{reports.length} 份</span>
-            </div>
-            {results && (
-              <button
-                type="button"
-                onClick={() => setShowHistoryTable((prev) => !prev)}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                {isHistoryOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                <span>{isHistoryOpen ? '收起历史列表' : '展开历史报告'}</span>
-              </button>
-            )}
-          </div>
-          {!results && reportExportMsg && (
-            <div
-              className={`bm-callout ${reportExportMsg.type === 'success' ? 'bm-callout-success' : 'bm-callout-danger'}`}
-              style={{ marginBottom: '12px', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                {reportExportMsg.type === 'success' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
-                <span>{reportExportMsg.text}</span>
-              </div>
-              <button
-                type="button"
-                aria-label="关闭导出提示"
-                onClick={() => setReportExportMsg(null)}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-                style={{ height: '24px', padding: '0 6px' }}
-              >
-                <X size={13} />
-              </button>
-            </div>
-          )}
-          {isHistoryOpen && (
-          <div
-            className="bm-table-wrap"
-            style={
-              isMobile
-                ? { overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }
-                : { overflow: 'visible' }
+        <Card asChild className="min-w-0 max-w-full gap-3 px-4 md:px-5">
+        <section aria-label="历史检查报告">
+          <SectionHeader
+            title="历史检查报告"
+            titleExtra={<Badge variant="neutral">{reports.length} 份</Badge>}
+            actions={
+              results ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => setShowHistoryTable((prev) => !prev)}
+                >
+                  {isHistoryOpen ? <ChevronDown /> : <ChevronRight />}
+                  <span>{isHistoryOpen ? '收起历史列表' : '展开历史报告'}</span>
+                </Button>
+              ) : undefined
             }
-          >
-            <table className="bm-table">
-              <thead>
-                <tr>
-                  <th>检查类型</th>
-                  <th style={{ width: '110px' }}>风险等级</th>
-                  <th style={{ width: '190px' }}>生成时间</th>
-                  <th style={{ width: '220px', textAlign: 'right' }}>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {reports.map(report => {
-                  const isCurrentViewed = reportMeta?.reportId === report.id;
-                  const isRowLoading = loadingReportId === report.id;
-                  const isRowExporting = Boolean(exportingKey?.startsWith(`${report.id}:`));
-                  const rowMenuKey = `history:${report.id}`;
-                  const isRowMenuOpen = openExportMenu === rowMenuKey;
-                  return (
-                    <tr
-                      key={report.id}
-                      style={isCurrentViewed ? { background: '#f8fbff' } : undefined}
-                    >
-                      <td style={{ fontWeight: 500, color: 'var(--color-text)' }}>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-                          <span>{getReportTypeLabel(report.type)}</span>
-                          {isCurrentViewed && (
-                            <span className="bm-badge bm-badge-primary">当前展示</span>
-                          )}
-                        </div>
-                      </td>
-                      <td>
-                        <span className={`bm-badge ${getRiskBadgeClass(report.risk_level)}`}>
-                          {report.risk_level === 'high' ? '高风险' : report.risk_level === 'medium' ? '中风险' : '低风险'}
-                        </span>
-                      </td>
-                      <td style={{ color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-                        {report.created_at ? new Date(report.created_at).toLocaleString() : '-'}
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', justifyContent: 'flex-end' }}>
-                          <button
-                            type="button"
-                            disabled={isRowLoading}
-                            onClick={() => void handleViewReportDetail(report.id)}
-                            className={`bm-btn bm-btn-sm ${isCurrentViewed ? 'bm-btn-soft' : 'bm-btn-secondary'}`}
-                          >
-                            {isRowLoading ? <Loader2 size={12} className="animate-spin" /> : <Eye size={12} />}
-                            <span>{isRowLoading ? '加载中...' : '查看'}</span>
-                          </button>
-                          {isMobile ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={Boolean(exportingKey)}
-                                onClick={() => void handleExportReport(report.id, 'pdf')}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                              >
-                                {isRowExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
-                                <span>PDF</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={Boolean(exportingKey)}
-                                onClick={() => void handleExportReport(report.id, 'html')}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                              >
-                                <span>HTML</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={Boolean(exportingKey)}
-                                onClick={() => void handleExportReport(report.id, 'markdown')}
-                                className="bm-btn bm-btn-secondary bm-btn-sm"
-                              >
-                                <span>MD</span>
-                              </button>
-                            </>
-                          ) : (
-                          <div data-export-menu={rowMenuKey} style={{ position: 'relative' }}>
-                            <button
-                              type="button"
-                              disabled={Boolean(exportingKey)}
-                              aria-haspopup="menu"
-                              aria-expanded={isRowMenuOpen}
-                              onClick={() => setOpenExportMenu(isRowMenuOpen ? null : rowMenuKey)}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
-                            >
-                              {isRowExporting ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
-                              <span>{isRowExporting ? '导出中...' : '导出'}</span>
-                              <ChevronDown size={11} />
-                            </button>
-                            {isRowMenuOpen && (
-                              <div
-                                role="menu"
-                                className="bm-popover"
-                                style={{
-                                  position: 'absolute',
-                                  right: 0,
-                                  top: 'calc(100% + 4px)',
-                                  minWidth: '132px',
-                                  padding: '5px',
-                                  zIndex: 40,
-                                  textAlign: 'left',
-                                }}
-                              >
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  disabled={Boolean(exportingKey)}
-                                  onClick={() => void handleExportReport(report.id, 'pdf')}
-                                  className="bm-menu-item"
-                                >
-                                  <Download size={12} />
-                                  <span>PDF</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  disabled={Boolean(exportingKey)}
-                                  onClick={() => void handleExportReport(report.id, 'html')}
-                                  className="bm-menu-item"
-                                >
-                                  <Download size={12} />
-                                  <span>HTML</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  disabled={Boolean(exportingKey)}
-                                  onClick={() => void handleExportReport(report.id, 'markdown')}
-                                  className="bm-menu-item"
-                                >
-                                  <Download size={12} />
-                                  <span>Markdown</span>
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          />
+          {!results && reportExportMsg && (
+            <Alert variant={reportExportMsg.type === 'success' ? 'success' : 'danger'}>
+              {reportExportMsg.type === 'success' ? <CheckCircle2 /> : <AlertTriangle />}
+              <AlertDescription>{reportExportMsg.text}</AlertDescription>
+              <AlertClose onClick={() => setReportExportMsg(null)} aria-label="关闭导出提示" />
+            </Alert>
           )}
+          {isHistoryOpen && (isMobile ? (
+            // 手机端：每份报告一张卡片，第一行类型与风险，第二行生成时间与操作（操作整组靠右，放不下时整组换行）
+            <ItemGroup>
+              {reports.map((report) => {
+                const isCurrentViewed = reportMeta?.reportId === report.id;
+                return (
+                  <Item
+                    key={report.id}
+                    role="listitem"
+                    variant="outline"
+                    size="sm"
+                    data-active={isCurrentViewed || undefined}
+                    className="gap-y-2"
+                  >
+                    <ItemContent className="basis-full">
+                      <ItemTitle className="flex-wrap text-sm font-medium">
+                        <span>{getReportTypeLabel(report.type)}</span>
+                        {isCurrentViewed && <Badge variant="primary">当前展示</Badge>}
+                        <Badge variant={getRiskBadgeTone(report.risk_level)} className="ml-auto">
+                          {getRiskLabel(report.risk_level)}
+                        </Badge>
+                      </ItemTitle>
+                    </ItemContent>
+                    <ItemDescription className="tabular-nums">
+                      {report.created_at ? new Date(report.created_at).toLocaleString() : '-'}
+                    </ItemDescription>
+                    <ItemActions className="ml-auto flex-nowrap">
+                      {renderReportActions(report)}
+                    </ItemActions>
+                  </Item>
+                );
+              })}
+            </ItemGroup>
+          ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>检查类型</TableHead>
+                <TableHead className="w-27.5">风险等级</TableHead>
+                <TableHead className="w-47.5">生成时间</TableHead>
+                <TableHead className="w-55 text-right">操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {reports.map(report => {
+                const isCurrentViewed = reportMeta?.reportId === report.id;
+                return (
+                  <TableRow
+                    key={report.id}
+                    data-state={isCurrentViewed ? 'selected' : undefined}
+                  >
+                    <TableCell className="font-medium text-foreground">
+                      <div className="inline-flex items-center gap-2">
+                        <span>{getReportTypeLabel(report.type)}</span>
+                        {isCurrentViewed && (
+                          <Badge variant="primary">当前展示</Badge>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={getRiskBadgeTone(report.risk_level)}>
+                        {getRiskLabel(report.risk_level)}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-muted-foreground tabular-nums">
+                      {report.created_at ? new Date(report.created_at).toLocaleString() : '-'}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {renderReportActions(report)}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+          ))}
         </section>
+        </Card>
         );
       })()}
-    </div>
+    </PageContainer>
   );
 }

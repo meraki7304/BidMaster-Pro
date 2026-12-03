@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { AdminStageDistributionItem } from '../../services/api';
 import { formatCompactNumber, formatCost, formatExactNumber } from './adminFormatters';
+import { Empty, EmptyDescription } from '@/components/ui/empty';
+import { cn } from '@/lib/utils';
+
+// 图表配色：值是设计令牌引用（styles/globals.css 的 --chart-N 等），通过 style 的 fill / stroke / background
+// 整值使用；需要半透明时用 color-mix，不要拼接十六进制透明度
 
 /* ==========================================================================
    1. 响应式双轴面积 + 折线趋势图（纯手写 SVG，支持总览/用量两种指标模式）
@@ -29,7 +34,7 @@ export function TrendDualAxisChart({
   points,
   secondaryLabel,
   secondaryFormat = 'number',
-  secondaryColor = '#059669',
+  secondaryColor = 'var(--chart-2)',
   emptyText = '当前时间范围内暂无趋势数据',
   height = 240,
 }: TrendDualAxisChartProps) {
@@ -110,18 +115,9 @@ export function TrendDualAxisChart({
 
   if (!computed || safePoints.length === 0) {
     return (
-      <div
-        className="bm-empty"
-        style={{
-          height: `${height}px`,
-          padding: '24px',
-          background: 'var(--color-surface-subtle)',
-          borderRadius: '10px',
-          border: '1px dashed var(--color-border)',
-        }}
-      >
-        <div style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>{emptyText}</div>
-      </div>
+      <Empty className="rounded-lg border border-dashed bg-muted/50 p-6" style={{ height: `${height}px` }}>
+        <div className="text-sm font-medium text-muted-foreground">{emptyText}</div>
+      </Empty>
     );
   }
 
@@ -150,59 +146,32 @@ export function TrendDualAxisChart({
       : formatCompactNumber(v);
 
   return (
-    <div ref={setContainerEl} style={{ position: 'relative', width: '100%' }}>
+    <div className="relative w-full" ref={setContainerEl}>
       <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: '10px',
-          marginBottom: '10px',
-          fontSize: '12px',
-        }}
+        className="mb-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--color-text-body)' }}>
-            <span
-              style={{
-                width: '10px',
-                height: '10px',
-                borderRadius: '3px',
-                background: 'linear-gradient(180deg, #2563eb 0%, #93c5fd 100%)',
-              }}
-            />
+        <div className="flex flex-wrap items-center gap-3.5">
+          <span className="inline-flex items-center gap-1.5 text-body">
+            <span className="size-2.5 rounded-xs bg-linear-to-b from-chart-1 to-chart-1/45" />
             <span>Token 消耗（左轴）</span>
           </span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--color-text-body)' }}>
-            <span style={{ width: '14px', height: '2.5px', borderRadius: '2px', background: secondaryColor }} />
+          <span className="inline-flex items-center gap-1.5 text-body">
+            <span className="h-[2.5px] w-3.5 rounded-xs" style={{ background: secondaryColor }} />
             <span>{secondaryLabel}（右轴）</span>
           </span>
         </div>
 
         {activePoint && (
           <div
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: '4px 10px',
-              minHeight: '22px',
-              padding: '2px 10px',
-              borderRadius: '10px',
-              background: 'var(--color-surface-subtle)',
-              border: '1px solid var(--color-border)',
-              fontVariantNumeric: 'tabular-nums',
-              color: 'var(--color-text-secondary)',
-            }}
+            className="inline-flex min-h-5.5 flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border bg-muted/50 px-2.5 py-0.5 text-muted-foreground tabular-nums"
           >
-            <strong style={{ color: 'var(--color-text)' }}>{activePoint.date}</strong>
+            <strong className="text-foreground">{activePoint.date}</strong>
             <span>
-              Token <strong style={{ color: '#2563eb' }}>{formatExactNumber(activePoint.tokens)}</strong>
+              Token <strong className="text-primary">{formatExactNumber(activePoint.tokens)}</strong>
             </span>
             {typeof activePoint.cost === 'number' && (
               <span>
-                费用 <strong style={{ color: '#0f766e' }}>{formatCost(activePoint.cost)}</strong>
+                费用 <strong className="text-teal">{formatCost(activePoint.cost)}</strong>
               </span>
             )}
             {typeof activePoint.projects_created === 'number' && (
@@ -225,8 +194,8 @@ export function TrendDualAxisChart({
       </div>
 
       <svg
+        className="block h-auto w-full cursor-crosshair overflow-visible"
         viewBox={`0 0 ${width} ${height}`}
-        style={{ width: '100%', height: 'auto', display: 'block', overflow: 'visible', cursor: 'crosshair' }}
         role="img"
         aria-label={`每日 Token 消耗与${secondaryLabel}趋势图`}
         onPointerMove={(e) => {
@@ -239,9 +208,10 @@ export function TrendDualAxisChart({
         }}
       >
         <defs>
-          <linearGradient id="bmAdminV2TokenArea" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#2563eb" stopOpacity="0.2" />
-            <stop offset="100%" stopColor="#2563eb" stopOpacity="0.01" />
+          {/* 渐变色标取 currentColor，颜色由 linearGradient 上的 text-chart-1 提供 */}
+          <linearGradient id="bmAdminV2TokenArea" x1="0" y1="0" x2="0" y2="1" className="text-chart-1">
+            <stop offset="0%" stopColor="currentColor" stopOpacity="0.2" />
+            <stop offset="100%" stopColor="currentColor" stopOpacity="0.01" />
           </linearGradient>
         </defs>
 
@@ -252,27 +222,26 @@ export function TrendDualAxisChart({
               y1={tick.y}
               x2={width - padRight}
               y2={tick.y}
-              stroke={idx === 0 ? '#cbd5e1' : '#e2e8f0'}
+              className={idx === 0 ? 'stroke-input' : 'stroke-border'}
               strokeDasharray={idx === 0 ? undefined : '3 3'}
               strokeWidth={1}
             />
             <text
+              className="fill-muted-foreground tabular-nums"
               x={padLeft - 8}
               y={tick.y + 3.5}
               textAnchor="end"
               fontSize="10.5"
-              fill="#64748b"
-              style={{ fontVariantNumeric: 'tabular-nums' }}
             >
               {formatCompactNumber(tick.tokenVal)}
             </text>
             <text
+              className="tabular-nums"
               x={width - padRight + 8}
               y={tick.y + 3.5}
               textAnchor="start"
               fontSize="10.5"
-              fill={secondaryColor}
-              style={{ fontVariantNumeric: 'tabular-nums' }}
+              style={{ fill: secondaryColor }}
             >
               {formatSecTick(tick.secVal)}
             </text>
@@ -283,7 +252,7 @@ export function TrendDualAxisChart({
         <path
           d={computed.tokenLinePath}
           fill="none"
-          stroke="#2563eb"
+          className="stroke-chart-1"
           strokeWidth={2.2}
           strokeLinejoin="round"
           strokeLinecap="round"
@@ -291,7 +260,7 @@ export function TrendDualAxisChart({
         <path
           d={computed.secLinePath}
           fill="none"
-          stroke={secondaryColor}
+          style={{ stroke: secondaryColor }}
           strokeWidth={2}
           strokeDasharray="4 2"
           strokeLinejoin="round"
@@ -304,7 +273,7 @@ export function TrendDualAxisChart({
             y1={padTop}
             x2={activeCoord.x}
             y2={padTop + plotH}
-            stroke="#94a3b8"
+            className="stroke-muted-foreground/70"
             strokeDasharray="3 3"
             strokeWidth={1}
           />
@@ -323,7 +292,7 @@ export function TrendDualAxisChart({
                   y={height - 8}
                   textAnchor="middle"
                   fontSize="10.5"
-                  fill={isHovered ? '#0f172a' : '#64748b'}
+                  className={isHovered ? 'fill-foreground' : 'fill-muted-foreground'}
                   fontWeight={isHovered ? 600 : 400}
                 >
                   {shortDate}
@@ -335,16 +304,15 @@ export function TrendDualAxisChart({
                     cx={c.x}
                     cy={c.yTokens}
                     r={isHovered ? 4.5 : 2.5}
-                    fill="#ffffff"
-                    stroke="#2563eb"
+                    className="fill-card stroke-chart-1"
                     strokeWidth={isHovered ? 2.4 : 1.7}
                   />
                   <circle
                     cx={c.x}
                     cy={c.ySec}
                     r={isHovered ? 4.2 : 2.2}
-                    fill="#ffffff"
-                    stroke={secondaryColor}
+                    className="fill-card"
+                    style={{ stroke: secondaryColor }}
                     strokeWidth={isHovered ? 2.2 : 1.6}
                   />
                 </>
@@ -361,15 +329,23 @@ export function TrendDualAxisChart({
    2. 项目阶段分布条
    ========================================================================== */
 
-const STAGE_COLORS = ['#2563eb', '#0284c7', '#0891b2', '#059669', '#0f766e', '#64748b'];
+// 依次对应已创建 → 已解读 → 已建大纲 → 编写中 → 已完成 → 已归档，冷色由蓝到青绿渐进；第二档取主色与青色的中间色
+const STAGE_COLORS = [
+  'var(--chart-1)',
+  'color-mix(in srgb, var(--chart-1) 50%, var(--chart-3))',
+  'var(--chart-3)',
+  'var(--chart-2)',
+  'var(--teal)',
+  'var(--muted-foreground)',
+];
 
 export function StageDistributionBars({ stages }: { stages: AdminStageDistributionItem[] }) {
   const safeStages = Array.isArray(stages) ? stages : [];
   if (safeStages.length === 0) {
     return (
-      <div className="bm-empty" style={{ padding: '28px 16px' }}>
-        <span style={{ fontSize: '13px', color: 'var(--color-text-muted)' }}>暂无阶段分布数据</span>
-      </div>
+      <Empty className="px-4 py-8">
+        <EmptyDescription>暂无阶段分布数据</EmptyDescription>
+      </Empty>
     );
   }
 
@@ -377,55 +353,34 @@ export function StageDistributionBars({ stages }: { stages: AdminStageDistributi
   const totalBase = Math.max(1, safeStages.reduce((acc, s) => acc + (s.count || 0), 0));
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+    <div className="flex flex-col gap-3">
       {safeStages.map((stage, idx) => {
         const count = stage.count || 0;
         const barPct = Math.max(count > 0 ? 4 : 0, Math.round((count / maxCount) * 100));
         const sharePct = Math.round((count / totalBase) * 100);
         const color = STAGE_COLORS[idx % STAGE_COLORS.length];
         return (
-          <div key={stage.stage || idx} style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+          <div className="flex flex-col gap-1.5" key={stage.stage || idx}>
             <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '8px',
-                fontSize: '12.5px',
-              }}
+              className="flex items-center justify-between gap-2 text-xs"
             >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontWeight: 500, color: 'var(--color-text)' }}>
-                <span
-                  style={{
-                    width: '8px',
-                    height: '8px',
-                    borderRadius: '50%',
-                    background: color,
-                    flexShrink: 0,
-                  }}
-                />
+              <span className="inline-flex items-center gap-2 font-medium text-foreground">
+                <span className="size-2 shrink-0 rounded-full" style={{ background: color }} />
                 <span>{stage.label || stage.stage}</span>
               </span>
-              <span style={{ fontVariantNumeric: 'tabular-nums', color: 'var(--color-text-secondary)' }}>
-                <strong style={{ color: 'var(--color-text)' }}>{formatExactNumber(count)}</strong> 个
-                <span style={{ color: 'var(--color-text-muted)', marginLeft: '6px' }}>({sharePct}%)</span>
+              <span className="text-muted-foreground tabular-nums">
+                <strong className="text-foreground">{formatExactNumber(count)}</strong> 个
+                <span className="ml-1.5 text-muted-foreground">({sharePct}%)</span>
               </span>
             </div>
             <div
-              style={{
-                height: '7px',
-                borderRadius: '999px',
-                background: 'var(--color-surface-muted)',
-                overflow: 'hidden',
-              }}
+              className="h-1.75 overflow-hidden rounded-full bg-muted"
             >
               <div
+                className="h-full rounded-full transition-[width] duration-260"
                 style={{
                   width: `${barPct}%`,
-                  height: '100%',
-                  borderRadius: '999px',
-                  background: `linear-gradient(90deg, ${color} 0%, ${color}cc 100%)`,
-                  transition: 'width 260ms ease',
+                  background: `linear-gradient(90deg, ${color} 0%, color-mix(in srgb, ${color} 80%, transparent) 100%)`,
                 }}
               />
             </div>
@@ -450,7 +405,14 @@ export interface ShareBarItem {
   color?: string;
 }
 
-const SHARE_PALETTE = ['#2563eb', '#059669', '#0891b2', '#7c3aed', '#d97706', '#475569'];
+const SHARE_PALETTE = [
+  'var(--chart-1)',
+  'var(--chart-2)',
+  'var(--chart-3)',
+  'var(--chart-4)',
+  'var(--chart-5)',
+  'var(--chart-7)',
+];
 
 export function HorizontalShareBars({
   items,
@@ -463,16 +425,16 @@ export function HorizontalShareBars({
 }) {
   if (!items || items.length === 0) {
     return (
-      <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '12.5px' }}>
-        {emptyText}
-      </div>
+      <Empty className="px-3 py-6">
+        <EmptyDescription className="text-xs">{emptyText}</EmptyDescription>
+      </Empty>
     );
   }
   const total = Math.max(1, items.reduce((sum, item) => sum + Math.max(0, item.value || 0), 0));
   const maxVal = Math.max(1, ...items.map((item) => Math.max(0, item.value || 0)));
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '11px' }}>
+    <div className="flex flex-col gap-3">
       {items.map((item, idx) => {
         const val = Math.max(0, item.value || 0);
         const pctOfTotal = Math.round((val / total) * 1000) / 10;
@@ -480,57 +442,39 @@ export function HorizontalShareBars({
         const color = item.color || SHARE_PALETTE[idx % SHARE_PALETTE.length];
         return (
           <div
+            className={cn('flex flex-col gap-1', onSelect ? 'cursor-pointer' : 'cursor-default')}
             key={item.key}
             onClick={onSelect ? () => onSelect(item.key) : undefined}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '4px',
-              cursor: onSelect ? 'pointer' : 'default',
-            }}
           >
-            <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '8px' }}>
-              <div style={{ minWidth: 0, flex: 1, display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <div className="flex items-baseline justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
                 <span
-                  style={{
-                    fontSize: '12.5px',
-                    fontWeight: 500,
-                    color: 'var(--color-text)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
+                  className="truncate text-xs font-medium text-foreground"
                   title={item.label}
                 >
                   {item.label}
                 </span>
                 {item.sublabel && (
-                  <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', flexShrink: 0 }}>
+                  <span className="shrink-0 text-2xs text-muted-foreground">
                     {item.sublabel}
                   </span>
                 )}
               </div>
               <div
-                style={{
-                  fontSize: '12px',
-                  fontVariantNumeric: 'tabular-nums',
-                  color: 'var(--color-text-secondary)',
-                  flexShrink: 0,
-                  whiteSpace: 'nowrap',
-                }}
+                className="shrink-0 text-xs whitespace-nowrap text-muted-foreground tabular-nums"
               >
-                <strong style={{ color: 'var(--color-text)' }}>{item.displayValue}</strong>
+                <strong className="text-foreground">{item.displayValue}</strong>
                 {item.secondaryValue && (
-                  <span style={{ color: '#0f766e', marginLeft: '6px', fontWeight: 500 }}>
+                  <span className="ml-1.5 font-medium text-teal">
                     {item.secondaryValue}
                   </span>
                 )}
-                <span style={{ color: 'var(--color-text-muted)', marginLeft: '6px' }}>{pctOfTotal}%</span>
+                <span className="ml-1.5 text-muted-foreground">{pctOfTotal}%</span>
               </div>
             </div>
             <svg width="100%" height="6" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
-              <rect x="0" y="0" width="100" height="6" rx="3" fill="#f1f5f9" />
-              <rect x="0" y="0" width={barWidth} height="6" rx="3" fill={color} />
+              <rect x="0" y="0" width="100" height="6" rx="3" className="fill-muted" />
+              <rect x="0" y="0" width={barWidth} height="6" rx="3" style={{ fill: color }} />
             </svg>
           </div>
         );
@@ -545,7 +489,7 @@ export function HorizontalShareBars({
 
 export function MiniSparkline({
   values,
-  color = '#2563eb',
+  color = 'var(--chart-1)',
   height = 46,
 }: {
   values: number[];
@@ -555,7 +499,7 @@ export function MiniSparkline({
   const width = 280;
   if (!values || values.length === 0) {
     return (
-      <div style={{ height: `${height}px`, display: 'flex', alignItems: 'center', fontSize: '12px', color: 'var(--color-text-muted)' }}>
+      <div className="flex items-center text-xs text-muted-foreground" style={{ height: `${height}px` }}>
         暂无日趋势数据
       </div>
     );
@@ -571,9 +515,16 @@ export function MiniSparkline({
   const areaPts = `${pad},${height - pad} ${pts.join(' ')} ${values.length > 1 ? width - pad : width / 2},${height - pad}`;
 
   return (
-    <svg viewBox={`0 0 ${width} ${height}`} style={{ width: '100%', height: `${height}px`, display: 'block' }} aria-hidden="true">
-      <polygon points={areaPts} fill={color} fillOpacity="0.12" />
-      <polyline points={pts.join(' ')} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+    <svg className="block w-full" viewBox={`0 0 ${width} ${height}`} style={{ height: `${height}px` }} aria-hidden="true">
+      <polygon points={areaPts} style={{ fill: color }} fillOpacity="0.12" />
+      <polyline
+        points={pts.join(' ')}
+        fill="none"
+        style={{ stroke: color }}
+        strokeWidth="2"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }

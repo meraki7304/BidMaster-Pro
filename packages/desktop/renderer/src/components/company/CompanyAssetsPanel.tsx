@@ -8,14 +8,12 @@ import {
   Check,
   Trash2,
   Edit3,
-  ChevronLeft,
   ChevronRight,
   ChevronDown,
   ChevronUp,
   ZoomIn,
   X,
   Plus,
-  Loader2,
   Search,
   Building2,
   HelpCircle,
@@ -40,6 +38,26 @@ import {
 } from '../../services/companyApi';
 import { useAppStore } from '../../stores/appStore';
 import { useResponsive } from '../../hooks/useResponsive';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Spinner } from '@/components/ui/spinner';
+import { Badge } from '@/components/ui/badge';
+import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert';
+import { Card, CardContent, CardHeader } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Field, FieldDescription, FieldGroup, FieldLabel, FieldTitle } from '@/components/ui/field';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
+import { Label } from '@/components/ui/label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { TabsCount } from '@/components/ui/tabs';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import PaginationBar from '@/components/common/PaginationBar';
+import SectionHeader from '@/components/common/SectionHeader';
+import Tooltip from '@/components/common/Tooltip';
+import { cn } from '@/lib/utils';
 
 interface CompanyAssetsPanelProps {
   profiles: CompanyProfile[];
@@ -125,6 +143,9 @@ const MAX_ASSET_BYTES = 50 * 1024 * 1024;
 const CUSTOM_SLOT_OPTION = '__custom__';
 
 const CUSTOM_CATEGORY = '自定义证照';
+
+// 「复制引用标签」小芯片（Button variant="chip"）：长标签在窄屏折行
+const COPY_CHIP_CLASS = 'h-auto min-h-7.5 max-w-full flex-wrap gap-1.5 py-1 text-left text-2xs whitespace-normal';
 
 const CATEGORY_ORDER = [
   '基础核心证照',
@@ -676,1462 +697,1264 @@ export default function CompanyAssetsPanel({
     }
   };
 
-  // 灯箱打开时支持 Esc 关闭
-  useEffect(() => {
-    if (!lightbox) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setLightbox(null);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [lightbox]);
-
   if (profiles.length === 0) {
     return (
-      <section className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
-        <FileImage size={42} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
-        <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: canWrite ? '18px' : '6px' }}>
-          {canWrite ? '请先创建企业基础档案，再上传证照原件' : '尚未建立企业证照库'}
-        </div>
-        {!canWrite && (
-          <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '18px' }}>
-            管理员上传证照后，编写与导出标书时可直接引用。
-          </div>
-        )}
-        {onSwitchToProfile && (
-          <button type="button" onClick={onSwitchToProfile} className="bm-btn bm-btn-primary">
-            <Building2 size={14} />
-            <span>{canWrite ? '前往创建企业档案' : '查看企业基础档案'}</span>
-          </button>
-        )}
-      </section>
+      <Card asChild>
+        <section>
+          <Empty>
+            <EmptyHeader>
+              <EmptyMedia>
+                <FileImage className="size-10.5 text-muted-foreground/50" />
+              </EmptyMedia>
+              <EmptyTitle>
+                {canWrite ? '请先创建企业基础档案，再上传证照原件' : '尚未建立企业证照库'}
+              </EmptyTitle>
+              {!canWrite && (
+                <EmptyDescription>管理员上传证照后，编写与导出标书时可直接引用。</EmptyDescription>
+              )}
+            </EmptyHeader>
+            {onSwitchToProfile && (
+              <EmptyContent>
+                <Button variant="primary" type="button" onClick={onSwitchToProfile}>
+                  <Building2 />
+                  <span>{canWrite ? '前往创建企业档案' : '查看企业基础档案'}</span>
+                </Button>
+              </EmptyContent>
+            )}
+          </Empty>
+        </section>
+      </Card>
     );
   }
 
   // 上传表单的有效期字段：需要有效期的分类直接展示，其余分类收在「更多选填项」里
   const uploadExpiryField = (
-    <div>
-      <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
-        <span>有效期至</span>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', fontWeight: 400, cursor: 'pointer' }}>
-          <input
-            type="checkbox"
+    <Field>
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <FieldLabel htmlFor="company-asset-upload-expires-at">有效期至</FieldLabel>
+        <div className="inline-flex items-center gap-1.5">
+          <Checkbox
+            id="company-asset-upload-permanent"
             checked={uploadPermanent}
-            onChange={(e) => {
-              setUploadPermanent(e.target.checked);
-              if (e.target.checked) setUploadExpiresAt('');
+            onCheckedChange={(value) => {
+              const checked = value === true;
+              setUploadPermanent(checked);
+              if (checked) setUploadExpiresAt('');
             }}
           />
-          <span>长期有效</span>
-        </label>
-      </label>
-      <input
+          <Label htmlFor="company-asset-upload-permanent" className="cursor-pointer text-2xs font-normal">
+            长期有效
+          </Label>
+        </div>
+      </div>
+      <Input
+        id="company-asset-upload-expires-at"
+        size="sm"
         type="date"
         aria-label="有效期至"
         value={uploadExpiresAt}
         disabled={uploadPermanent}
         onChange={(e) => setUploadExpiresAt(e.target.value)}
-        className="bm-input bm-input-sm"
       />
-    </div>
+    </Field>
   );
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div className="flex flex-col gap-4">
       {/* 顶部企业档案选择器 */}
-      <section className="bm-card bm-card-pad-sm">
-        <div className="bm-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
-            <FileImage size={16} color="var(--color-primary)" />
-            <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-              当前企业证照库
-            </span>
-            <select
-              aria-label="切换企业档案"
-              value={selectedProfileId}
-              onChange={(e) => onSelectProfile(e.target.value)}
-              className="bm-select bm-select-sm"
-              style={{
-                width: isMobile ? '100%' : 'auto',
-                minWidth: isMobile ? 0 : '220px',
-                maxWidth: isMobile ? '100%' : '340px',
-                fontWeight: 600,
-              }}
-            >
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                  {p.is_default ? '（默认）' : ''}
-                </option>
-              ))}
-            </select>
-          </div>
+      <Card asChild size="sm">
+        <section>
+          <CardContent>
+            <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+              <div className="flex min-w-0 flex-wrap flex-[1_1_240px] items-center gap-2.5">
+                <FileImage className="size-4 text-primary" />
+                <span className="text-base font-semibold text-foreground">
+                  当前企业证照库
+                </span>
+                <Select value={selectedProfileId} onValueChange={onSelectProfile}>
+                  <SelectTrigger
+                    size="sm"
+                    aria-label="切换企业档案"
+                    className="w-full min-w-0 max-w-full font-semibold md:w-auto md:min-w-55 md:max-w-85"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {profiles.map((p) => (
+                      <SelectItem key={p.id} value={p.id}>
+                        {p.name}
+                        {p.is_default ? '（默认）' : ''}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              onClick={() => void loadAssets(selectedProfileId)}
-              disabled={loadingAssets}
-              title="刷新证照列表"
-              aria-label="刷新证照列表"
-              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-            >
-              <RefreshCw size={13} style={loadingAssets ? { animation: 'spin 1s linear infinite' } : undefined} />
-            </button>
-            {onOpenAdvisor && (
-              <button
-                type="button"
-                onClick={onOpenAdvisor}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-              >
-                <HelpCircle size={13} />
-                <span>文件放哪儿？</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Tooltip content="刷新证照列表">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    type="button"
+                    onClick={() => void loadAssets(selectedProfileId)}
+                    disabled={loadingAssets}
+                    aria-label="刷新证照列表"
+                  >
+                    <RefreshCw className={cn(loadingAssets && 'animate-spin')} />
+                  </Button>
+                </Tooltip>
+                {onOpenAdvisor && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    onClick={onOpenAdvisor}
+                  >
+                    <HelpCircle />
+                    <span>文件放哪儿？</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+            {!canWrite && (
+              <div className="text-xs text-muted-foreground mt-2">
+                只读，如需修改请联系管理员
+              </div>
             )}
-          </div>
-        </div>
-        {!canWrite && (
-          <div className="bm-section-meta" style={{ marginTop: '8px' }}>
-            只读，如需修改请联系管理员
-          </div>
-        )}
-      </section>
+          </CardContent>
+        </section>
+      </Card>
 
       {/* 加载失败单独提示，不把失败显示成「全部未上传」 */}
       {loadError ? (
-        <div
-          className="bm-callout bm-callout-danger"
-          style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
-            <ShieldAlert size={15} style={{ flexShrink: 0 }} />
-            <span>{loadError}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => void loadAssets(selectedProfileId)}
-            disabled={loadingAssets}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-          >
-            <RefreshCw size={12} style={loadingAssets ? { animation: 'spin 1s linear infinite' } : undefined} />
-            <span>重试加载</span>
-          </button>
-        </div>
+        <Alert variant="danger">
+          <ShieldAlert />
+          <AlertDescription>{loadError}</AlertDescription>
+          <AlertAction>
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              onClick={() => void loadAssets(selectedProfileId)}
+              disabled={loadingAssets}
+            >
+              <RefreshCw className={cn(loadingAssets && 'animate-spin')} />
+              <span>重试加载</span>
+            </Button>
+          </AlertAction>
+        </Alert>
       ) : (
       <>
       {/* 筛选与搜索条 */}
-      <div className="bm-toolbar">
-        <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="证照状态筛选">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+        <ToggleGroup
+          type="single"
+          variant="segmented"
+          rovingFocus={false}
+          aria-label="证照状态筛选"
+          value={filterMode}
+          onValueChange={(next) => {
+            // 再次点击已选中项时 Radix 给出空值，筛选始终保持一个取值
+            if (next) setFilterMode(next as AssetFilterMode);
+          }}
+        >
           {FILTER_OPTIONS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={filterMode === item.id}
-              onClick={() => setFilterMode(item.id)}
-              className={`bm-segmented-item${filterMode === item.id ? ' is-active' : ''}`}
-            >
+            <ToggleGroupItem key={item.id} value={item.id}>
               <span>{item.label}</span>
-              {item.id !== 'all' && <span className="bm-tab-count">{filterCounts[item.id]}</span>}
-            </button>
+              {item.id !== 'all' && <TabsCount>{filterCounts[item.id]}</TabsCount>}
+            </ToggleGroupItem>
           ))}
-        </div>
+        </ToggleGroup>
 
-        <div className="bm-search-box" style={{ width: isMobile ? '100%' : '240px', minWidth: isMobile ? 0 : undefined }}>
-          <span className="bm-search-icon">
-            <Search size={13} />
-          </span>
-          <input
+        <InputGroup size="sm" className="max-md:min-w-0 md:w-60">
+          <InputGroupAddon>
+            <Search />
+          </InputGroupAddon>
+          <InputGroupInput
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             placeholder="搜索证照名称或编号..."
-            className="bm-input bm-input-sm"
           />
-        </div>
+        </InputGroup>
       </div>
 
       {/* 主体两栏：左侧证照分类网格 + 右侧所选分类详情/上传/预览 */}
       <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'minmax(0, 1.35fr) minmax(340px, 1fr)',
-          gap: isMobile ? '14px' : '18px',
-          alignItems: 'start',
-        }}
+        className="grid grid-cols-1 items-start gap-3.5 md:grid-cols-[minmax(0,1.35fr)_minmax(340px,1fr)] md:gap-5"
       >
         {/* 左栏：分组证照槽位卡片 */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
+        <div className="flex min-w-0 flex-col gap-4">
           {loadingAssets && assets.length === 0 ? (
-            <section className="bm-card bm-empty" style={{ padding: '44px 16px' }}>
-              <Loader2 size={22} style={{ marginBottom: '8px', animation: 'spin 1s linear infinite' }} />
-              <span style={{ fontSize: '13px' }}>正在加载企业证照原件...</span>
-            </section>
+            <Card asChild className="py-0 md:py-0">
+              <section>
+                <Empty className="gap-2 py-12">
+                  <Spinner className="size-6 text-primary" aria-hidden="true" />
+                  <p className="text-sm text-muted-foreground">正在加载企业证照原件...</p>
+                </Empty>
+              </section>
+            </Card>
           ) : groupedSlots.length === 0 ? (
-            <section className="bm-card bm-empty" style={{ padding: '44px 16px', fontSize: '13px' }}>
-              当前筛选条件下没有匹配的证照
-            </section>
+            <Card asChild className="py-0 md:py-0">
+              <section>
+                <Empty className="py-12">
+                  <EmptyDescription>当前筛选条件下没有匹配的证照</EmptyDescription>
+                </Empty>
+              </section>
+            </Card>
           ) : (
             groupedSlots.map(([category, categorySlots]) => (
-              <section key={category} className="bm-card bm-card-pad-sm">
-                <div className="bm-card-header" style={{ marginBottom: '10px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <h3 className="bm-section-title" style={{ fontSize: '14px' }}>
-                      {category === '身份敏感原件' && (
-                        <Lock size={14} color="var(--color-warning-hover)" />
-                      )}
-                      <span>{category}</span>
-                    </h3>
-                    <span className="bm-tab-count">{categorySlots.length}</span>
-                  </div>
-                </div>
+              <Card asChild size="sm" key={category}>
+                <section>
+                  <CardHeader>
+                    <SectionHeader
+                      icon={category === '身份敏感原件' ? <Lock /> : undefined}
+                      iconTone="warning"
+                      title={category}
+                      titleExtra={<TabsCount>{categorySlots.length}</TabsCount>}
+                    />
+                  </CardHeader>
 
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fill, minmax(min(100%, 225px), 1fr))',
-                    gap: '10px',
-                  }}
-                >
-                  {categorySlots.map((slot) => {
-                    const slotList = assetsBySlot.get(slot.slot_key) || [];
-                    const isSelected = slot.slot_key === selectedSlotKey;
-                    const firstAsset = slotList[0] || null;
-                    const slotStatuses = slotList.map((a) => getAssetExpiry(a)?.status);
-                    const hasExpired = slotStatuses.includes('expired');
-                    const hasSoon = slotStatuses.includes('expiring_soon');
-                    const hasUnset = slotStatuses.includes('unset');
-                    const canPreviewThumb =
-                      firstAsset && !(authRequired && !canSensitive && firstAsset.is_sensitive);
+                  <CardContent
+                    className="grid grid-cols-1 gap-2.5 md:grid-cols-[repeat(auto-fill,minmax(min(100%,225px),1fr))]"
+                  >
+                    {categorySlots.map((slot) => {
+                      const slotList = assetsBySlot.get(slot.slot_key) || [];
+                      const isSelected = slot.slot_key === selectedSlotKey;
+                      const firstAsset = slotList[0] || null;
+                      const slotStatuses = slotList.map((a) => getAssetExpiry(a)?.status);
+                      const hasExpired = slotStatuses.includes('expired');
+                      const hasSoon = slotStatuses.includes('expiring_soon');
+                      const hasUnset = slotStatuses.includes('unset');
+                      const canPreviewThumb =
+                        firstAsset && !(authRequired && !canSensitive && firstAsset.is_sensitive);
 
-                    return (
-                      <div
-                        key={slot.slot_key}
-                        onClick={() => handleSelectSlot(slot, false)}
-                        role="button"
-                        tabIndex={0}
-                        aria-pressed={isSelected}
-                        onKeyDown={(e) => {
-                          // 仅响应卡片自身的按键，卡片内按钮的 Enter/空格交给按钮处理
-                          if (e.target !== e.currentTarget) return;
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            handleSelectSlot(slot, false);
-                          }
-                        }}
-                        style={{
-                          padding: '11px 12px',
-                          borderRadius: 'var(--radius-md)',
-                          border: `1px solid ${
+                      return (
+                        <div
+                          className={cn(
+                            'flex cursor-pointer flex-col gap-2 rounded-md border p-3 transition-all',
                             isSelected
-                              ? 'var(--color-primary)'
+                              ? 'border-primary bg-primary-soft/50 ring-2 ring-primary/12'
                               : hasExpired
-                                ? 'var(--color-danger-border)'
+                                ? 'border-destructive-border bg-card'
                                 : slotList.length > 0
-                                  ? 'var(--color-border-strong)'
-                                  : 'var(--color-border)'
-                          }`,
-                          background: isSelected ? '#f8fbff' : 'var(--color-surface)',
-                          boxShadow: isSelected ? '0 0 0 2px rgba(37, 99, 235, 0.12)' : 'none',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '8px',
-                          transition: 'all var(--transition-fast)',
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '6px' }}>
-                          <div style={{ minWidth: 0 }}>
-                            <div
-                              style={{
-                                fontSize: '13px',
-                                fontWeight: 600,
-                                color: 'var(--color-text)',
-                                lineHeight: 1.35,
-                              }}
-                            >
-                              {slot.label}
+                                  ? 'border-input bg-card'
+                                  : 'border-border bg-card',
+                          )}
+                          key={slot.slot_key}
+                          onClick={() => handleSelectSlot(slot, false)}
+                          role="button"
+                          tabIndex={0}
+                          aria-pressed={isSelected}
+                          onKeyDown={(e) => {
+                            // 仅响应卡片自身的按键，卡片内按钮的 Enter/空格交给按钮处理
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleSelectSlot(slot, false);
+                            }
+                          }}
+                        >
+                          <div className="flex justify-between items-start gap-1.5">
+                            <div className="min-w-0">
+                              <div
+                                className="text-sm leading-snug font-semibold text-foreground"
+                              >
+                                {slot.label}
+                              </div>
                             </div>
+
+                            {slotList.length === 0 ? (
+                              <Badge variant="neutral">未上传</Badge>
+                            ) : hasExpired ? (
+                              <Badge variant="danger">已过期</Badge>
+                            ) : hasSoon ? (
+                              <Badge variant="warning">即将到期</Badge>
+                            ) : hasUnset ? (
+                              <Badge variant="warning">未填有效期</Badge>
+                            ) : (
+                              <Badge variant="success">
+                                已传{slotList.length > 1 ? ` ${slotList.length} 份` : ''}
+                              </Badge>
+                            )}
                           </div>
 
-                          {slotList.length === 0 ? (
-                            <span className="bm-badge bm-badge-neutral">未上传</span>
-                          ) : hasExpired ? (
-                            <span className="bm-badge bm-badge-danger">已过期</span>
-                          ) : hasSoon ? (
-                            <span className="bm-badge bm-badge-warning">即将到期</span>
-                          ) : hasUnset ? (
-                            <span className="bm-badge bm-badge-warning">未填有效期</span>
+                          {/* 缩略图预览区 */}
+                          {firstAsset ? (
+                            canPreviewThumb ? (
+                              <div
+                                className="relative flex h-20.5 items-center justify-center overflow-hidden rounded-sm border bg-muted/50"
+                              >
+                                {brokenImgKeys[`thumb:${firstAsset.id}`] ? (
+                                  <div className="p-1.5 text-center text-2xs text-muted-foreground">
+                                    <FileImage className="mx-auto mt-0 mb-1 size-5" />
+                                    <div>预览加载失败</div>
+                                  </div>
+                                ) : (
+                                  <img
+                                    className="max-w-full max-h-full object-contain"
+                                    src={companyApi.getAssetPageUrl(
+                                      firstAsset.id,
+                                      1,
+                                      firstAsset.updated_at || firstAsset.created_at || undefined,
+                                    )}
+                                    alt={firstAsset.title}
+                                    onError={() =>
+                                      setBrokenImgKeys((prev) => ({ ...prev, [`thumb:${firstAsset.id}`]: true }))
+                                    }
+                                    loading="lazy"
+                                  />
+                                )}
+                                {firstAsset.page_count > 1 && (
+                                  <span className="absolute right-1.25 bottom-1.25 rounded-full bg-foreground/70 px-1.5 py-0.5 text-2xs text-primary-foreground">
+                                    共 {firstAsset.page_count} 页
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <div
+                                className="flex h-20.5 flex-col items-center justify-center gap-1 rounded-sm border border-dashed border-warning-border bg-warning-soft text-2xs text-warning-strong"
+                              >
+                                <Lock className="size-4" />
+                                <span>敏感身份原件已受隐私保护</span>
+                              </div>
+                            )
                           ) : (
-                            <span className="bm-badge bm-badge-success">
-                              已传{slotList.length > 1 ? ` ${slotList.length} 份` : ''}
-                            </span>
+                            <div
+                              className="min-h-8.5 text-2xs leading-normal text-muted-foreground"
+                            >
+                              {slot.description}
+                            </div>
+                          )}
+
+                          {canWrite && (
+                            <div className="mt-auto flex justify-end">
+                              <Button
+                                variant="soft"
+                                size="sm"
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSelectSlot(slot, true);
+                                }}
+                                className="h-6 px-2 py-0 text-2xs"
+                              >
+                                {slotList.length > 0 ? (slot.multi_allowed ? '新增' : '替换') : '上传'}
+                              </Button>
+                            </div>
                           )}
                         </div>
-
-                        {/* 缩略图预览区 */}
-                        {firstAsset ? (
-                          canPreviewThumb ? (
-                            <div
-                              style={{
-                                height: '82px',
-                                borderRadius: 'var(--radius-sm)',
-                                border: '1px solid var(--color-border)',
-                                background: 'var(--color-surface-subtle)',
-                                overflow: 'hidden',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                position: 'relative',
-                              }}
-                            >
-                              {brokenImgKeys[`thumb:${firstAsset.id}`] ? (
-                                <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', textAlign: 'center', padding: '6px' }}>
-                                  <FileImage size={18} style={{ margin: '0 auto 4px' }} />
-                                  <div>预览加载失败</div>
-                                </div>
-                              ) : (
-                                <img
-                                  src={companyApi.getAssetPageUrl(
-                                    firstAsset.id,
-                                    1,
-                                    firstAsset.updated_at || firstAsset.created_at || undefined,
-                                  )}
-                                  alt={firstAsset.title}
-                                  onError={() =>
-                                    setBrokenImgKeys((prev) => ({ ...prev, [`thumb:${firstAsset.id}`]: true }))
-                                  }
-                                  style={{
-                                    maxWidth: '100%',
-                                    maxHeight: '100%',
-                                    objectFit: 'contain',
-                                  }}
-                                  loading="lazy"
-                                />
-                              )}
-                              {firstAsset.page_count > 1 && (
-                                <span
-                                  style={{
-                                    position: 'absolute',
-                                    right: '5px',
-                                    bottom: '5px',
-                                    fontSize: '10.5px',
-                                    padding: '1px 6px',
-                                    borderRadius: '999px',
-                                    background: 'rgba(15, 23, 42, 0.72)',
-                                    color: '#ffffff',
-                                  }}
-                                >
-                                  共 {firstAsset.page_count} 页
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            <div
-                              style={{
-                                height: '82px',
-                                borderRadius: 'var(--radius-sm)',
-                                border: '1px dashed var(--color-warning-border)',
-                                background: 'var(--color-warning-light)',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                gap: '4px',
-                                fontSize: '11.5px',
-                                color: 'var(--color-warning-hover)',
-                              }}
-                            >
-                              <Lock size={15} />
-                              <span>敏感身份原件已受隐私保护</span>
-                            </div>
-                          )
-                        ) : (
-                          <div
-                            style={{
-                              fontSize: '11.5px',
-                              color: 'var(--color-text-secondary)',
-                              lineHeight: 1.45,
-                              minHeight: '34px',
-                            }}
-                          >
-                            {slot.description}
-                          </div>
-                        )}
-
-                        {canWrite && (
-                          <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 'auto' }}>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleSelectSlot(slot, true);
-                              }}
-                              className="bm-btn bm-btn-soft bm-btn-sm"
-                              style={{ height: '24px', padding: '0 7px', fontSize: '11px' }}
-                            >
-                              {slotList.length > 0 ? (slot.multi_allowed ? '新增' : '替换') : '上传'}
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
+                      );
+                    })}
+                  </CardContent>
+                </section>
+              </Card>
             ))
           )}
         </div>
 
         {/* 右栏：当前槽位详情、上传表单与多页预览 */}
         <div
+          className="static flex min-w-0 flex-col gap-3.5 md:sticky md:top-3"
           ref={detailPanelRef}
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '14px',
-            minWidth: 0,
-            position: isMobile ? 'static' : 'sticky',
-            top: isMobile ? undefined : '12px',
-          }}
         >
           {/* 所选槽位标题卡 + 一键复制证照标签 */}
-          <section className="bm-card bm-card-pad-sm">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '8px' }}>
-              <div style={{ flex: '1 1 240px', minWidth: 0 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                  <h3 style={{ fontSize: '15px', fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
-                    {selectedSlotMeta.label}
-                  </h3>
-                  {selectedSlotMeta.multi_allowed && (
-                    <span className="bm-badge bm-badge-neutral">支持多份</span>
+          <Card asChild size="sm">
+            <section>
+              <CardContent>
+                {/* 标题与说明占左侧剩余宽度（说明在窄屏上折行），「上传原件 / 收起上传」固定在标题行右侧 */}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h3 className="m-0 text-base font-bold text-foreground">
+                        {selectedSlotMeta.label}
+                      </h3>
+                      {selectedSlotMeta.multi_allowed && (
+                        <Badge variant="neutral">支持多份</Badge>
+                      )}
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {selectedSlotMeta.description}
+                    </p>
+                  </div>
+                  {/* 上传区唯一的开关入口 */}
+                  {canWrite && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      type="button"
+                      onClick={() => {
+                        setShowUploadBox((v) => !v);
+                        setUploadError(null);
+                        setUploadSuccess(null);
+                      }}
+                      aria-expanded={showUploadBox}
+                    >
+                      {showUploadBox ? <X /> : <Plus />}
+                      <span>{showUploadBox ? '收起上传' : '上传原件'}</span>
+                    </Button>
                   )}
                 </div>
-                <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                  {selectedSlotMeta.description}
-                </p>
-              </div>
-              {/* 上传区唯一的开关入口 */}
-              {canWrite && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowUploadBox((v) => !v);
-                    setUploadError(null);
-                    setUploadSuccess(null);
-                  }}
-                  aria-expanded={showUploadBox}
-                  className="bm-btn bm-btn-sm bm-btn-secondary"
+
+                <Collapsible
+                  open={showManualTags}
+                  onOpenChange={setShowManualTags}
+                  className="mt-2.5 border-t border-t-muted pt-2.5"
                 >
-                  {showUploadBox ? <X size={13} /> : <Plus size={13} />}
-                  <span>{showUploadBox ? '收起上传' : '上传原件'}</span>
-                </button>
-              )}
-            </div>
-
-            <div
-              style={{
-                marginTop: '10px',
-                paddingTop: '10px',
-                borderTop: '1px solid var(--color-surface-muted)',
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => setShowManualTags((v) => !v)}
-                aria-expanded={showManualTags}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-                style={{
-                  width: '100%',
-                  justifyContent: 'space-between',
-                  padding: '2px 4px',
-                  height: 'auto',
-                  fontSize: '12px',
-                  color: 'var(--color-text-secondary)',
-                }}
-              >
-                <span>高级：复制引用标签</span>
-                {showManualTags ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-              </button>
-
-              {copyError && (
-                <div className="bm-callout bm-callout-warning" style={{ marginTop: '8px', padding: '6px 9px', fontSize: '11.5px' }}>
-                  <span>{copyError}</span>
-                </div>
-              )}
-
-              {showManualTags && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' }}>
-                  <div style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', lineHeight: 1.5 }}>
-                    导出时会自动贴图；如需在「投标生成」正文中指定位置插图，复制下方标签粘贴即可。
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                    <button
+                  <CollapsibleTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       type="button"
-                      onClick={() => void handleCopy(buildCertTag(selectedSlotMeta.slot_key))}
-                      className="bm-quick-chip"
-                      style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px', maxWidth: '100%', flexWrap: 'wrap' }}
+                      className="h-auto w-full justify-between px-1 py-0.5 text-xs text-muted-foreground hover:not-disabled:text-muted-foreground"
                     >
-                      <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
-                        {buildCertTag(selectedSlotMeta.slot_key)}
-                      </code>
-                      {copiedText === buildCertTag(selectedSlotMeta.slot_key) ? (
-                        <Check size={12} color="var(--color-success)" />
-                      ) : (
-                        <Copy size={12} color="var(--color-text-muted)" />
-                      )}
-                    </button>
+                      <span>高级：复制引用标签</span>
+                      {showManualTags ? <ChevronUp /> : <ChevronDown />}
+                    </Button>
+                  </CollapsibleTrigger>
 
-                    {getCompositeIdTag(selectedSlotMeta.slot_key) && (
-                      <button
+                  {copyError && (
+                    <Alert variant="warning" size="sm" className="mt-2 px-2.5 py-1.5 text-2xs">
+                      <AlertDescription>{copyError}</AlertDescription>
+                    </Alert>
+                  )}
+
+                  <CollapsibleContent className="mt-2 flex flex-col gap-2">
+                    <div className="text-2xs leading-normal text-muted-foreground">
+                      导出时会自动贴图；如需在「投标生成」正文中指定位置插图，复制下方标签粘贴即可。
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        variant="chip"
+                        size="sm"
                         type="button"
-                        onClick={() => void handleCopy(getCompositeIdTag(selectedSlotMeta.slot_key)!)}
-                        className="bm-quick-chip"
-                        style={{ padding: '4px 9px', fontSize: '11.5px', gap: '5px', maxWidth: '100%', flexWrap: 'wrap' }}
-                        title="正反面自动同页成对贴图快捷标签"
+                        onClick={() => void handleCopy(buildCertTag(selectedSlotMeta.slot_key))}
+                        className={COPY_CHIP_CLASS}
                       >
-                        <span>正反面成对：</span>
-                        <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
-                          {getCompositeIdTag(selectedSlotMeta.slot_key)}
+                        <code className="font-mono break-all text-primary">
+                          {buildCertTag(selectedSlotMeta.slot_key)}
                         </code>
-                        {copiedText === getCompositeIdTag(selectedSlotMeta.slot_key) ? (
-                          <Check size={12} color="var(--color-success)" />
+                        {copiedText === buildCertTag(selectedSlotMeta.slot_key) ? (
+                          <Check className="size-3 text-success" />
                         ) : (
-                          <Copy size={12} color="var(--color-text-muted)" />
+                          <Copy className="size-3 text-muted-foreground/70" />
                         )}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          </section>
+                      </Button>
+
+                      {getCompositeIdTag(selectedSlotMeta.slot_key) && (
+                        <Tooltip content="正反面自动同页成对贴图快捷标签" wrapperClassName="max-w-full">
+                          <Button
+                            variant="chip"
+                            size="sm"
+                            type="button"
+                            onClick={() => void handleCopy(getCompositeIdTag(selectedSlotMeta.slot_key)!)}
+                            className={COPY_CHIP_CLASS}
+                          >
+                            <span>正反面成对：</span>
+                            <code className="font-mono break-all text-primary">
+                              {getCompositeIdTag(selectedSlotMeta.slot_key)}
+                            </code>
+                            {copiedText === getCompositeIdTag(selectedSlotMeta.slot_key) ? (
+                              <Check className="size-3 text-success" />
+                            ) : (
+                              <Copy className="size-3 text-muted-foreground/70" />
+                            )}
+                          </Button>
+                        </Tooltip>
+                      )}
+                    </div>
+                  </CollapsibleContent>
+                </Collapsible>
+              </CardContent>
+            </section>
+          </Card>
 
           {/* 上传证照原件表单（3 步上传流；需要有效期的分类直接展示有效期，其余选填项默认折叠） */}
           {showUploadBox && canWrite && (
-            <section className="bm-card bm-card-pad-sm" style={{ borderColor: 'var(--color-primary-border)' }}>
-              <div className="bm-card-header" style={{ marginBottom: '8px' }}>
-                <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
-                  <Upload size={14} color="var(--color-primary)" />
-                  <span>上传证照 / 审计扫描件</span>
-                </h4>
-              </div>
+            <Card asChild size="sm" className="border-primary-border">
+              <section>
+                <CardHeader>
+                  <h4 className="m-0 inline-flex items-center gap-2 text-sm leading-snug font-semibold text-foreground">
+                    <Upload className="size-3.5 text-primary" />
+                    <span>上传证照 / 审计扫描件</span>
+                  </h4>
+                </CardHeader>
 
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept={ALLOWED_ASSET_EXTS.join(',')}
-                onChange={(e) => {
-                  const picked = e.target.files?.[0] || null;
-                  e.target.value = '';
-                  handlePickFile(picked);
-                }}
-                style={{ display: 'none' }}
-              />
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <div>
-                  <label className="bm-label">① 归属证照分类</label>
-                  <select
-                    value={uploadSlotSelect}
+                <CardContent>
+                  <input
+                    className="hidden"
+                    ref={fileInputRef}
+                    type="file"
+                    accept={ALLOWED_ASSET_EXTS.join(',')}
                     onChange={(e) => {
-                      const val = e.target.value;
-                      setUploadSlotSelect(val);
-                      setUploadError(null);
-                      if (val === CUSTOM_SLOT_OPTION) {
-                        setCustomSlotName('');
-                        setCustomSlotKey('');
-                        setUploadSensitive(false);
-                        setUploadReplaceExisting(false);
-                        return;
-                      }
-                      const m = slotMap.get(val);
-                      if (m) {
-                        setSelectedSlotKey(m.slot_key);
-                        setUploadTitle(
-                          uploadFile && m.multi_allowed
-                            ? uploadFile.name.replace(/\.[^.]+$/, '')
-                            : m.label,
-                        );
-                        setUploadSensitive(m.sensitive);
-                        setUploadReplaceExisting(!m.multi_allowed);
-                      }
+                      const picked = e.target.files?.[0] || null;
+                      e.target.value = '';
+                      handlePickFile(picked);
                     }}
-                    className="bm-select bm-select-sm"
-                  >
-                    {allSlots.map((s) => (
-                      <option key={s.slot_key} value={s.slot_key}>
-                        {s.label}{s.sensitive ? ' [敏感保密]' : ''}
-                      </option>
-                    ))}
-                    <option value={CUSTOM_SLOT_OPTION}>+ 新增自定义分类...</option>
-                  </select>
-                </div>
+                  />
 
-                {uploadSlotSelect === CUSTOM_SLOT_OPTION && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    <div>
-                      <label className="bm-label">
-                        自定义分类名称 <span style={{ color: 'var(--color-danger)' }}>*</span>
-                      </label>
-                      <input
-                        type="text"
-                        value={customSlotName}
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          setCustomSlotName(v);
-                          if (!uploadTitle.trim() || uploadTitle === customSlotName) {
-                            setUploadTitle(v);
+                  <FieldGroup className="gap-2.5">
+                    <Field>
+                      <FieldLabel htmlFor="company-asset-upload-slot">① 归属证照分类</FieldLabel>
+                      <Select
+                        value={uploadSlotSelect}
+                        onValueChange={(val) => {
+                          setUploadSlotSelect(val);
+                          setUploadError(null);
+                          if (val === CUSTOM_SLOT_OPTION) {
+                            setCustomSlotName('');
+                            setCustomSlotKey('');
+                            setUploadSensitive(false);
+                            setUploadReplaceExisting(false);
+                            return;
+                          }
+                          const m = slotMap.get(val);
+                          if (m) {
+                            setSelectedSlotKey(m.slot_key);
+                            setUploadTitle(
+                              uploadFile && m.multi_allowed
+                                ? uploadFile.name.replace(/\.[^.]+$/, '')
+                                : m.label,
+                            );
+                            setUploadSensitive(m.sensitive);
+                            setUploadReplaceExisting(!m.multi_allowed);
                           }
                         }}
-                        placeholder="直接填中文名称，如：软件著作权登记证书"
-                        className="bm-input bm-input-sm"
-                      />
-                    </div>
-                    <details style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
-                      <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
-                        高级：指定自定义内部编号（可选，默认自动生成）
-                      </summary>
-                      <input
-                        type="text"
-                        value={customSlotKey}
-                        onChange={(e) => setCustomSlotKey(e.target.value)}
-                        placeholder="留空自动生成；手动填写仅支持小写字母/数字/下划线"
-                        className="bm-input bm-input-sm"
-                        style={{ marginTop: '6px', fontFamily: 'var(--font-mono)' }}
-                      />
-                    </details>
-                  </div>
-                )}
+                      >
+                        <SelectTrigger id="company-asset-upload-slot" size="sm">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {allSlots.map((s) => (
+                            <SelectItem key={s.slot_key} value={s.slot_key}>
+                              {s.label}{s.sensitive ? ' [敏感保密]' : ''}
+                            </SelectItem>
+                          ))}
+                          <SelectItem value={CUSTOM_SLOT_OPTION}>+ 新增自定义分类...</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </Field>
 
-                <div>
-                  <label className="bm-label">② 选择图片或扫描版 PDF</label>
-                  <div
-                    role="button"
-                    tabIndex={uploading ? -1 : 0}
-                    aria-disabled={uploading}
-                    aria-label={uploadFile ? `已选择 ${uploadFile.name}，点击更换文件` : '选择证照文件'}
-                    onClick={() => !uploading && fileInputRef.current?.click()}
-                    onKeyDown={(e) => {
-                      if (uploading || (e.key !== 'Enter' && e.key !== ' ')) return;
-                      e.preventDefault();
-                      fileInputRef.current?.click();
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      if (!uploading) setIsDragOver(true);
-                    }}
-                    onDragLeave={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setIsDragOver(false);
-                    }}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setIsDragOver(false);
-                      if (!uploading && e.dataTransfer.files?.[0]) {
-                        handlePickFile(e.dataTransfer.files[0]);
-                      }
-                    }}
-                    style={{
-                      border: `1.5px dashed ${isDragOver ? 'var(--color-primary)' : uploadFile ? 'var(--color-primary-border)' : 'var(--color-border-strong)'}`,
-                      borderRadius: 'var(--radius-md)',
-                      padding: '14px 12px',
-                      textAlign: 'center',
-                      background: isDragOver ? 'var(--color-primary-light)' : uploadFile ? '#f8fbff' : 'var(--color-surface-subtle)',
-                      cursor: uploading ? 'not-allowed' : 'pointer',
-                    }}
-                  >
-                    {uploadFile ? (
-                      <div>
-                        <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-primary-hover)', wordBreak: 'break-all' }}>
-                          {uploadFile.name}
-                        </div>
-                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
-                          {formatBytes(uploadFile.size)} · 点此可更换文件
-                        </div>
+                    {uploadSlotSelect === CUSTOM_SLOT_OPTION && (
+                      <div className="flex flex-col gap-1.5">
+                        <Field>
+                          <FieldLabel htmlFor="company-asset-custom-slot-name">
+                            自定义分类名称 <span className="text-destructive">*</span>
+                          </FieldLabel>
+                          <Input
+                            id="company-asset-custom-slot-name"
+                            size="sm"
+                            type="text"
+                            value={customSlotName}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setCustomSlotName(v);
+                              if (!uploadTitle.trim() || uploadTitle === customSlotName) {
+                                setUploadTitle(v);
+                              }
+                            }}
+                            placeholder="直接填中文名称，如：软件著作权登记证书"
+                          />
+                        </Field>
+                        <Collapsible>
+                          <CollapsibleTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              className="h-auto justify-start px-0 py-0.5 text-left text-2xs font-normal whitespace-normal text-muted-foreground hover:not-disabled:bg-transparent [&[data-state=open]>svg]:rotate-90"
+                            >
+                              <ChevronRight className="size-3" />
+                              <span>高级：指定自定义内部编号（可选，默认自动生成）</span>
+                            </Button>
+                          </CollapsibleTrigger>
+                          <CollapsibleContent>
+                            <Input
+                              size="sm"
+                              type="text"
+                              aria-label="自定义内部编号"
+                              value={customSlotKey}
+                              onChange={(e) => setCustomSlotKey(e.target.value)}
+                              placeholder="留空自动生成；手动填写仅支持小写字母/数字/下划线"
+                              className="mt-1.5 font-mono"
+                            />
+                          </CollapsibleContent>
+                        </Collapsible>
                       </div>
-                    ) : (
-                      <>
-                        <Upload size={20} color="var(--color-text-secondary)" style={{ margin: '0 auto 6px' }} />
-                        <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)' }}>
-                          点击选择或拖拽证照/审计文件至此处
-                        </div>
-                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '3px', lineHeight: 1.45 }}>
-                          支持 PNG / JPG / WEBP / PDF（≤50MB，当前分类单份最多 {currentUploadMaxPdfPages} 页，支持按页码范围截取）
-                        </div>
-                      </>
                     )}
-                  </div>
-                </div>
 
-                {(isSelectedPdfFile || uploadSlotSelect === 'audit_report') && (
-                  <div>
-                    <label className="bm-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-                      <span>PDF 页码范围（选填，留空传全本）</span>
-                      {uploadPageRange.trim() && (
-                        <button
-                          type="button"
-                          onClick={() => setUploadPageRange('')}
-                          style={{
-                            border: 'none',
-                            background: 'transparent',
-                            color: 'var(--color-text-muted)',
-                            fontSize: '11px',
-                            cursor: 'pointer',
-                            padding: 0,
+                    <Field>
+                      <FieldTitle>② 选择图片或扫描版 PDF</FieldTitle>
+                      <div
+                        className={cn(
+                          'rounded-md border-[1.5px] border-dashed px-3 py-3.5 text-center',
+                          isDragOver
+                            ? 'border-primary bg-primary-soft'
+                            : uploadFile
+                              ? 'border-primary-border bg-primary-soft/50'
+                              : 'border-input bg-muted/50',
+                          uploading ? 'cursor-not-allowed' : 'cursor-pointer',
+                        )}
+                        role="button"
+                        tabIndex={uploading ? -1 : 0}
+                        aria-disabled={uploading}
+                        aria-label={uploadFile ? `已选择 ${uploadFile.name}，点击更换文件` : '选择证照文件'}
+                        onClick={() => !uploading && fileInputRef.current?.click()}
+                        onKeyDown={(e) => {
+                          if (uploading || (e.key !== 'Enter' && e.key !== ' ')) return;
+                          e.preventDefault();
+                          fileInputRef.current?.click();
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!uploading) setIsDragOver(true);
+                        }}
+                        onDragLeave={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setIsDragOver(false);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setIsDragOver(false);
+                          if (!uploading && e.dataTransfer.files?.[0]) {
+                            handlePickFile(e.dataTransfer.files[0]);
+                          }
+                        }}
+                      >
+                        {uploadFile ? (
+                          <div>
+                            <div className="text-sm font-semibold break-all text-primary-strong">
+                              {uploadFile.name}
+                            </div>
+                            <div className="mt-1 text-2xs text-muted-foreground">
+                              {formatBytes(uploadFile.size)} · 点此可更换文件
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <Upload className="mx-auto mt-0 mb-1.5 size-5 text-muted-foreground" />
+                            <div className="text-sm font-semibold text-foreground">
+                              点击选择或拖拽证照/审计文件至此处
+                            </div>
+                            <div className="mt-1 text-2xs leading-normal text-muted-foreground">
+                              支持 PNG / JPG / WEBP / PDF（≤50MB，当前分类单份最多 {currentUploadMaxPdfPages} 页，支持按页码范围截取）
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </Field>
+
+                    {(isSelectedPdfFile || uploadSlotSelect === 'audit_report') && (
+                      <Field>
+                        <div className="flex items-center justify-between gap-1.5">
+                          <FieldLabel htmlFor="company-asset-upload-page-range">
+                            PDF 页码范围（选填，留空传全本）
+                          </FieldLabel>
+                          {uploadPageRange.trim() && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              onClick={() => setUploadPageRange('')}
+                              className="shrink-0 h-6 px-1.5 py-0 text-2xs font-normal"
+                            >
+                              清空（传全本）
+                            </Button>
+                          )}
+                        </div>
+                        <Input
+                          id="company-asset-upload-page-range"
+                          size="sm"
+                          type="text"
+                          value={uploadPageRange}
+                          onChange={(e) => {
+                            setUploadPageRange(e.target.value);
+                            if (uploadError) setUploadError(null);
                           }}
-                        >
-                          清空（传全本）
-                        </button>
-                      )}
-                    </label>
-                    <input
-                      type="text"
-                      value={uploadPageRange}
-                      onChange={(e) => {
-                        setUploadPageRange(e.target.value);
-                        if (uploadError) setUploadError(null);
-                      }}
-                      placeholder={`如 1-8,38-40（留空传全本，当前分类最多 ${currentUploadMaxPdfPages} 页）`}
-                      className="bm-input bm-input-sm"
-                    />
-                    <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '3px', lineHeight: 1.45 }}>
-                      {uploadSlotSelect === 'audit_report'
-                        ? `审计报告支持整本上传（≤${currentUploadMaxPdfPages} 页）；若标书只需审计意见、三表与注会证，填页码范围即可直接截取，无需额外拆分 PDF。`
-                        : `当前分类单份最多 ${currentUploadMaxPdfPages} 页；长 PDF 可直接输入页码范围（如 1-5,18-20）只保留关键盖章页。`}
-                    </div>
-                  </div>
-                )}
-
-                <div>
-                  <label className="bm-label">显示标题（选填，用于 Word 图题注）</label>
-                  <input
-                    type="text"
-                    value={uploadTitle}
-                    onChange={(e) => setUploadTitle(e.target.value)}
-                    placeholder="如：2023年度财务审计报告 / 营业执照副本"
-                    className="bm-input bm-input-sm"
-                  />
-                </div>
-
-                {uploadExpiryTracked && uploadExpiryField}
-
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px' }}>
-                  <span style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)' }}>
-                    {uploadReplaceExisting ? '覆盖同分类旧件' : '保留旧件并追加'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowMoreUploadFields((v) => !v)}
-                    aria-expanded={showMoreUploadFields}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ height: '24px', padding: '0 6px', fontSize: '11.5px' }}
-                  >
-                    <span>{showMoreUploadFields ? '收起选填项' : '更多选填项'}</span>
-                    {showMoreUploadFields ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                  </button>
-                </div>
-
-                {showMoreUploadFields && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '9px',
-                      padding: '10px',
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--color-surface-subtle)',
-                      border: '1px solid var(--color-border)',
-                    }}
-                  >
-                    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '8px' }}>
-                      <div>
-                        <label className="bm-label">证书编号（选填）</label>
-                        <input
-                          type="text"
-                          value={uploadCertNo}
-                          onChange={(e) => setUploadCertNo(e.target.value)}
-                          placeholder="证书编号/注册号"
-                          className="bm-input bm-input-sm"
+                          placeholder={`如 1-8,38-40（留空传全本，当前分类最多 ${currentUploadMaxPdfPages} 页）`}
                         />
-                      </div>
-                      <div>
-                        <label className="bm-label">发证机构（选填）</label>
-                        <input
-                          type="text"
-                          value={uploadIssuedBy}
-                          onChange={(e) => setUploadIssuedBy(e.target.value)}
-                          placeholder="发证单位/会计师事务所"
-                          className="bm-input bm-input-sm"
-                        />
-                      </div>
-                    </div>
+                        <FieldDescription className="text-2xs">
+                          {uploadSlotSelect === 'audit_report'
+                            ? `审计报告支持整本上传（≤${currentUploadMaxPdfPages} 页）；若标书只需审计意见、三表与注会证，填页码范围即可直接截取，无需额外拆分 PDF。`
+                            : `当前分类单份最多 ${currentUploadMaxPdfPages} 页；长 PDF 可直接输入页码范围（如 1-5,18-20）只保留关键盖章页。`}
+                        </FieldDescription>
+                      </Field>
+                    )}
 
-                    <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '8px' }}>
-                      <div>
-                        <label className="bm-label">发证/出具日期</label>
-                        <input
-                          type="date"
-                          value={uploadIssueDate}
-                          onChange={(e) => setUploadIssueDate(e.target.value)}
-                          className="bm-input bm-input-sm"
-                        />
-                      </div>
-                      {!uploadExpiryTracked && uploadExpiryField}
-                    </div>
-
-                    <div>
-                      <label className="bm-label">备注（选填，多份证照可用关键词区分）</label>
-                      <input
+                    <Field>
+                      <FieldLabel htmlFor="company-asset-upload-title">显示标题（选填，用于 Word 图题注）</FieldLabel>
+                      <Input
+                        id="company-asset-upload-title"
+                        size="sm"
                         type="text"
-                        value={uploadNotes}
-                        onChange={(e) => setUploadNotes(e.target.value)}
-                        placeholder="如：2023年度审计报告 / 电子与智能化一级"
-                        className="bm-input bm-input-sm"
+                        value={uploadTitle}
+                        onChange={(e) => setUploadTitle(e.target.value)}
+                        placeholder="如：2023年度财务审计报告 / 营业执照副本"
                       />
-                    </div>
+                    </Field>
 
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: 'var(--color-text-body)' }}>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-                        <input
-                          type="checkbox"
-                          checked={uploadSensitive}
-                          onChange={(e) => setUploadSensitive(e.target.checked)}
-                        />
-                        <span>标记为敏感原件（团队模式下限制无权成员预览，不向 AI 暴露编号备注）</span>
-                      </label>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}>
-                        <input
-                          type="checkbox"
-                          checked={uploadReplaceExisting}
-                          onChange={(e) => setUploadReplaceExisting(e.target.checked)}
-                        />
-                        <span>替换同分类旧证照（关闭则保留并追加一份）</span>
-                      </label>
-                    </div>
-                  </div>
-                )}
+                    {uploadExpiryTracked && uploadExpiryField}
 
-                {uploadError && (
-                  <div className="bm-callout bm-callout-danger" style={{ padding: '8px 10px', fontSize: '12px', lineHeight: 1.5 }}>
-                    <span>{uploadError}</span>
-                  </div>
-                )}
+                    <Collapsible
+                      open={showMoreUploadFields}
+                      onOpenChange={setShowMoreUploadFields}
+                      className="flex flex-col gap-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="text-2xs text-muted-foreground">
+                          {uploadReplaceExisting ? '覆盖同分类旧件' : '保留旧件并追加'}
+                        </span>
+                        <CollapsibleTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            className="h-6 px-1.5 py-0 text-2xs"
+                          >
+                            <span>{showMoreUploadFields ? '收起选填项' : '更多选填项'}</span>
+                            {showMoreUploadFields ? <ChevronUp /> : <ChevronDown />}
+                          </Button>
+                        </CollapsibleTrigger>
+                      </div>
 
-                {uploadSuccess && (
-                  <div className="bm-callout bm-callout-success" style={{ padding: '8px 10px', fontSize: '12px', lineHeight: 1.5 }}>
-                    <span>{uploadSuccess}</span>
-                  </div>
-                )}
+                      <CollapsibleContent className="flex flex-col gap-2.5 rounded-sm border bg-muted/50 p-2.5">
+                        <div className="grid grid-cols-1 gap-2 md:grid-cols-[1fr_1fr]">
+                          <Field>
+                            <FieldLabel htmlFor="company-asset-upload-cert-no">证书编号（选填）</FieldLabel>
+                            <Input
+                              id="company-asset-upload-cert-no"
+                              size="sm"
+                              type="text"
+                              value={uploadCertNo}
+                              onChange={(e) => setUploadCertNo(e.target.value)}
+                              placeholder="证书编号/注册号"
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="company-asset-upload-issued-by">发证机构（选填）</FieldLabel>
+                            <Input
+                              id="company-asset-upload-issued-by"
+                              size="sm"
+                              type="text"
+                              value={uploadIssuedBy}
+                              onChange={(e) => setUploadIssuedBy(e.target.value)}
+                              placeholder="发证单位/会计师事务所"
+                            />
+                          </Field>
+                        </div>
 
-                <button
-                  type="button"
-                  onClick={() => void handleUploadSubmit()}
-                  disabled={uploading || !uploadFile}
-                  className="bm-btn bm-btn-primary"
-                  style={{ width: '100%' }}
-                >
-                  {uploading ? (
-                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                  ) : (
-                    <Upload size={14} />
-                  )}
-                  <span>
-                    {uploading
-                      ? '正在处理并生成页图...'
-                      : uploadFile
-                        ? '③ 确认上传到资质证照库'
-                        : '请先在上方选择文件'}
-                  </span>
-                </button>
-              </div>
-            </section>
+                        <div className="grid grid-cols-1 gap-2 md:grid-cols-[1fr_1fr]">
+                          <Field>
+                            <FieldLabel htmlFor="company-asset-upload-issue-date">发证/出具日期</FieldLabel>
+                            <Input
+                              id="company-asset-upload-issue-date"
+                              size="sm"
+                              type="date"
+                              value={uploadIssueDate}
+                              onChange={(e) => setUploadIssueDate(e.target.value)}
+                            />
+                          </Field>
+                          {!uploadExpiryTracked && uploadExpiryField}
+                        </div>
+
+                        <Field>
+                          <FieldLabel htmlFor="company-asset-upload-notes">备注（选填，多份证照可用关键词区分）</FieldLabel>
+                          <Input
+                            id="company-asset-upload-notes"
+                            size="sm"
+                            type="text"
+                            value={uploadNotes}
+                            onChange={(e) => setUploadNotes(e.target.value)}
+                            placeholder="如：2023年度审计报告 / 电子与智能化一级"
+                          />
+                        </Field>
+
+                        <div className="flex flex-col gap-1.5">
+                          <Field orientation="horizontal" className="items-start gap-1.5">
+                            <Checkbox
+                              id="company-asset-upload-sensitive"
+                              checked={uploadSensitive}
+                              onCheckedChange={(value) => setUploadSensitive(value === true)}
+                              className="mt-0.5"
+                            />
+                            <FieldLabel htmlFor="company-asset-upload-sensitive" className="cursor-pointer text-xs font-normal">
+                              标记为敏感原件（团队模式下限制无权成员预览，不向 AI 暴露编号备注）
+                            </FieldLabel>
+                          </Field>
+                          <Field orientation="horizontal" className="items-start gap-1.5">
+                            <Checkbox
+                              id="company-asset-upload-replace"
+                              checked={uploadReplaceExisting}
+                              onCheckedChange={(value) => setUploadReplaceExisting(value === true)}
+                              className="mt-0.5"
+                            />
+                            <FieldLabel htmlFor="company-asset-upload-replace" className="cursor-pointer text-xs font-normal">
+                              替换同分类旧证照（关闭则保留并追加一份）
+                            </FieldLabel>
+                          </Field>
+                        </div>
+                      </CollapsibleContent>
+                    </Collapsible>
+
+                    {uploadError && (
+                      <Alert variant="danger" size="sm">
+                        <AlertDescription>{uploadError}</AlertDescription>
+                      </Alert>
+                    )}
+
+                    {uploadSuccess && (
+                      <Alert variant="success" size="sm">
+                        <AlertDescription>{uploadSuccess}</AlertDescription>
+                      </Alert>
+                    )}
+
+                    <Button
+                      variant="primary"
+                      type="button"
+                      onClick={() => void handleUploadSubmit()}
+                      disabled={uploading || !uploadFile}
+                      className="w-full"
+                    >
+                      {uploading ? (
+                        <Spinner className="size-3.5" aria-hidden="true" />
+                      ) : (
+                        <Upload />
+                      )}
+                      <span>
+                        {uploading
+                          ? '正在处理并生成页图...'
+                          : uploadFile
+                            ? '③ 确认上传到资质证照库'
+                            : '请先在上方选择文件'}
+                      </span>
+                    </Button>
+                  </FieldGroup>
+                </CardContent>
+              </section>
+            </Card>
           )}
 
           {/* 当前分类已上传证照列表与多页预览 */}
-          <section className="bm-card bm-card-pad-sm">
-            <div className="bm-card-header" style={{ marginBottom: '10px' }}>
-              <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                已上传原件（{selectedSlotAssets.length}）
-              </span>
-            </div>
+          <Card asChild size="sm">
+            <section>
+              <CardHeader>
+                <span className="text-sm font-semibold text-foreground">
+                  已上传原件（{selectedSlotAssets.length}）
+                </span>
+              </CardHeader>
 
-            {loadingAssets && selectedSlotAssets.length === 0 ? (
-              <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '12.5px' }}>
-                <Loader2 size={18} style={{ marginBottom: '6px', animation: 'spin 1s linear infinite' }} />
-                <div>正在加载...</div>
-              </div>
-            ) : selectedSlotAssets.length === 0 ? (
-              <div className="bm-empty" style={{ padding: '24px 12px', fontSize: '12.5px' }}>
-                <FileImage size={26} color="var(--color-border-strong)" style={{ marginBottom: '8px' }} />
-                <div>尚未上传</div>
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {selectedSlotAssets.map((asset) => {
-                  const expiry = getAssetExpiry(asset);
-                  const totalPages = Math.max(1, asset.page_count || 1);
-                  const currentPage = Math.min(totalPages, Math.max(1, pageByAssetId[asset.id] || 1));
-                  const blockedPreview = authRequired && !canSensitive && asset.is_sensitive;
-                  const isEditing = editingAssetId === asset.id;
-                  const confirmingDelete = deleteConfirmId === asset.id;
+              <CardContent>
+                {loadingAssets && selectedSlotAssets.length === 0 ? (
+                  <Empty className="gap-1.5 px-3 py-6">
+                    <Spinner className="size-5 text-primary" aria-hidden="true" />
+                    <p className="text-xs text-muted-foreground">正在加载...</p>
+                  </Empty>
+                ) : selectedSlotAssets.length === 0 ? (
+                  <Empty className="gap-2 px-3 py-6">
+                    <FileImage className="size-7 text-muted-foreground/50" />
+                    <p className="text-xs text-muted-foreground">尚未上传</p>
+                  </Empty>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    {selectedSlotAssets.map((asset) => {
+                      const expiry = getAssetExpiry(asset);
+                      const totalPages = Math.max(1, asset.page_count || 1);
+                      const currentPage = Math.min(totalPages, Math.max(1, pageByAssetId[asset.id] || 1));
+                      const blockedPreview = authRequired && !canSensitive && asset.is_sensitive;
+                      const isEditing = editingAssetId === asset.id;
+                      const confirmingDelete = deleteConfirmId === asset.id;
 
-                  return (
-                    <div
-                      key={asset.id}
-                      style={{
-                        border: '1px solid var(--color-border)',
-                        borderRadius: 'var(--radius-md)',
-                        padding: '12px',
-                        background: 'var(--color-surface)',
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', marginBottom: '8px' }}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-word' }}>
-                            {asset.title}
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
-                            {expiry && <span className={`bm-badge ${expiry.badgeClass}`}>{expiry.label}</span>}
-                            {/* 分类本身已标注敏感时不再重复，仅提示手动标记为敏感的证照 */}
-                            {asset.is_sensitive && !selectedSlotMeta.sensitive && (
-                              <span className="bm-badge bm-badge-warning">
-                                <Lock size={10} />
-                                敏感
-                              </span>
-                            )}
-                            <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
-                              {totalPages} 页{asset.file_size ? ` · ${formatBytes(asset.file_size)}` : ''}
-                            </span>
-                          </div>
-                        </div>
-
-                        {canWrite && (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isEditing) {
-                                  setEditingAssetId(null);
-                                  setAssetActionError(null);
-                                } else {
-                                  handleStartEditAsset(asset);
-                                }
-                              }}
-                              title="编辑证照信息"
-                              aria-label={`编辑证照「${asset.title}」`}
-                              aria-expanded={isEditing}
-                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                              style={{ width: '26px', height: '26px' }}
-                            >
-                              <Edit3 size={13} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setDeleteConfirmId(confirmingDelete ? null : asset.id);
-                                setAssetActionError(null);
-                              }}
-                              title="删除证照"
-                              aria-label={`删除证照「${asset.title}」`}
-                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                              style={{ width: '26px', height: '26px' }}
-                            >
-                              <Trash2 size={13} color="var(--color-danger)" />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* 多页图片预览 */}
-                      {blockedPreview ? (
+                      return (
                         <div
-                          style={{
-                            padding: '22px 12px',
-                            borderRadius: 'var(--radius-sm)',
-                            border: '1px dashed var(--color-warning-border)',
-                            background: 'var(--color-warning-light)',
-                            textAlign: 'center',
-                            fontSize: '12px',
-                            color: 'var(--color-warning-hover)',
-                            marginBottom: '8px',
-                          }}
+                          className="rounded-md border bg-card p-3"
+                          key={asset.id}
                         >
-                          <Lock size={18} style={{ margin: '0 auto 6px' }} />
-                          <div>敏感身份原件已受隐私保护，导出标书时系统将自动完成贴图</div>
-                        </div>
-                      ) : (
-                        <div
-                          style={{
-                            borderRadius: 'var(--radius-sm)',
-                            border: '1px solid var(--color-border)',
-                            background: 'var(--color-surface-subtle)',
-                            overflow: 'hidden',
-                            marginBottom: '8px',
-                          }}
-                        >
-                          <div
-                            role="button"
-                            tabIndex={0}
-                            aria-label={`放大查看「${asset.title}」第 ${currentPage} 页`}
-                            onClick={() => setLightbox({ asset, pageNo: currentPage })}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                setLightbox({ asset, pageNo: currentPage });
-                              }
-                            }}
-                            style={{
-                              height: '190px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              cursor: 'zoom-in',
-                              position: 'relative',
-                              padding: '6px',
-                            }}
-                          >
-                            {brokenImgKeys[`detail:${asset.id}:${currentPage}`] ? (
-                              <div style={{ fontSize: '12px', color: 'var(--color-text-muted)', textAlign: 'center' }}>
-                                <FileImage size={24} style={{ margin: '0 auto 6px' }} />
-                                <div>图片预览暂时无法加载，请点击上方刷新重试</div>
+                          <div className="mb-2 flex justify-between items-start gap-2">
+                            <div className="min-w-0">
+                              <div className="text-sm font-semibold break-words text-foreground">
+                                {asset.title}
                               </div>
-                            ) : (
-                              <img
-                                src={companyApi.getAssetPageUrl(
-                                  asset.id,
-                                  currentPage,
-                                  asset.updated_at || asset.created_at || undefined,
+                              <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                {expiry && <Badge variant={expiry.tone}>{expiry.label}</Badge>}
+                                {/* 分类本身已标注敏感时不再重复，仅提示手动标记为敏感的证照 */}
+                                {asset.is_sensitive && !selectedSlotMeta.sensitive && (
+                                  <Badge variant="warning">
+                                    <Lock />
+                                    敏感
+                                  </Badge>
                                 )}
-                                alt={`${asset.title} 第 ${currentPage} 页`}
-                                onError={() =>
-                                  setBrokenImgKeys((prev) => ({
-                                    ...prev,
-                                    [`detail:${asset.id}:${currentPage}`]: true,
-                                  }))
-                                }
-                                style={{
-                                  maxWidth: '100%',
-                                  maxHeight: '100%',
-                                  objectFit: 'contain',
-                                }}
-                              />
+                                <span className="text-2xs text-muted-foreground">
+                                  {totalPages} 页{asset.file_size ? ` · ${formatBytes(asset.file_size)}` : ''}
+                                </span>
+                              </div>
+                            </div>
+
+                            {canWrite && (
+                              <div className="flex shrink-0 items-center gap-1">
+                                <Tooltip content="编辑证照信息">
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    type="button"
+                                    onClick={() => {
+                                      if (isEditing) {
+                                        setEditingAssetId(null);
+                                        setAssetActionError(null);
+                                      } else {
+                                        handleStartEditAsset(asset);
+                                      }
+                                    }}
+                                    aria-label={`编辑证照「${asset.title}」`}
+                                    aria-expanded={isEditing}
+                                    className="size-6.5"
+                                  >
+                                    <Edit3 />
+                                  </Button>
+                                </Tooltip>
+                                <Tooltip content="删除证照">
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    type="button"
+                                    onClick={() => {
+                                      setDeleteConfirmId(confirmingDelete ? null : asset.id);
+                                      setAssetActionError(null);
+                                    }}
+                                    aria-label={`删除证照「${asset.title}」`}
+                                    className="size-6.5"
+                                  >
+                                    <Trash2 className="text-destructive" />
+                                  </Button>
+                                </Tooltip>
+                              </div>
                             )}
-                            <span
-                              style={{
-                                position: 'absolute',
-                                right: '8px',
-                                top: '8px',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '3px',
-                                padding: '2px 7px',
-                                borderRadius: '999px',
-                                background: 'rgba(15, 23, 42, 0.65)',
-                                color: '#ffffff',
-                                fontSize: '11px',
-                              }}
-                            >
-                              <ZoomIn size={11} />
-                              放大
-                            </span>
                           </div>
 
-                          {totalPages > 1 && (
+                          {/* 多页图片预览 */}
+                          {blockedPreview ? (
                             <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                padding: '5px 8px',
-                                borderTop: '1px solid var(--color-border)',
-                                background: 'var(--color-surface)',
-                                fontSize: '12px',
-                              }}
+                              className="mb-2 rounded-sm border border-dashed border-warning-border bg-warning-soft px-3 py-6 text-center text-xs text-warning-strong"
                             >
-                              <button
-                                type="button"
-                                disabled={currentPage <= 1}
-                                onClick={() =>
-                                  setPageByAssetId((prev) => ({
-                                    ...prev,
-                                    [asset.id]: Math.max(1, currentPage - 1),
-                                  }))
-                                }
-                                className="bm-btn bm-btn-ghost bm-btn-sm"
-                                style={{ height: '24px', padding: '0 6px' }}
-                              >
-                                <ChevronLeft size={13} />
-                                上一页
-                              </button>
-                              <span style={{ color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-                                第 {currentPage} / {totalPages} 页
-                              </span>
-                              <button
-                                type="button"
-                                disabled={currentPage >= totalPages}
-                                onClick={() =>
-                                  setPageByAssetId((prev) => ({
-                                    ...prev,
-                                    [asset.id]: Math.min(totalPages, currentPage + 1),
-                                  }))
-                                }
-                                className="bm-btn bm-btn-ghost bm-btn-sm"
-                                style={{ height: '24px', padding: '0 6px' }}
-                              >
-                                下一页
-                                <ChevronRight size={13} />
-                              </button>
+                              <Lock className="mx-auto mt-0 mb-1.5 size-5" />
+                              <div>敏感身份原件已受隐私保护，导出标书时系统将自动完成贴图</div>
                             </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* 元数据展示或编辑 */}
-                      {isEditing ? (
-                        <div
-                          style={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: '8px',
-                            paddingTop: '8px',
-                            borderTop: '1px solid var(--color-surface-muted)',
-                          }}
-                        >
-                          <input
-                            type="text"
-                            value={editDraft.title || ''}
-                            onChange={(e) => setEditDraft((p) => ({ ...p, title: e.target.value }))}
-                            placeholder="证照标题"
-                            className="bm-input bm-input-sm"
-                          />
-                          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '6px' }}>
-                            <input
-                              type="text"
-                              value={editDraft.cert_no || ''}
-                              onChange={(e) => setEditDraft((p) => ({ ...p, cert_no: e.target.value }))}
-                              placeholder="证书编号"
-                              className="bm-input bm-input-sm"
-                            />
-                            <input
-                              type="text"
-                              value={editDraft.issued_by || ''}
-                              onChange={(e) => setEditDraft((p) => ({ ...p, issued_by: e.target.value }))}
-                              placeholder="发证机构"
-                              className="bm-input bm-input-sm"
-                            />
-                          </div>
-                          <div style={{ display: 'grid', gridTemplateColumns: isMobile ? '1fr' : '1fr 1fr', gap: '6px' }}>
-                            <div>
-                              <label className="bm-label" style={{ fontSize: '11px', marginBottom: '3px' }}>发证日期</label>
-                              <input
-                                type="date"
-                                value={/^\d{4}-\d{2}-\d{2}$/.test(editDraft.issue_date || '') ? editDraft.issue_date || '' : ''}
-                                onChange={(e) => setEditDraft((p) => ({ ...p, issue_date: e.target.value }))}
-                                className="bm-input bm-input-sm"
-                              />
-                            </div>
-                            <div>
-                              <label
-                                className="bm-label"
-                                style={{
-                                  fontSize: '11px',
-                                  marginBottom: '3px',
-                                  display: 'flex',
-                                  justifyContent: 'space-between',
-                                  alignItems: 'center',
+                          ) : (
+                            <div
+                              className="mb-2 overflow-hidden rounded-sm border bg-muted/50"
+                            >
+                              <div
+                                className="relative flex h-47.5 items-center justify-center p-1.5 cursor-zoom-in"
+                                role="button"
+                                tabIndex={0}
+                                aria-label={`放大查看「${asset.title}」第 ${currentPage} 页`}
+                                onClick={() => setLightbox({ asset, pageNo: currentPage })}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    setLightbox({ asset, pageNo: currentPage });
+                                  }
                                 }}
                               >
-                                <span>有效期至</span>
-                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', fontWeight: 400, cursor: 'pointer' }}>
-                                  <input
-                                    type="checkbox"
-                                    checked={editDraft.expires_at === '长期' || editDraft.expires_at === '长期有效'}
-                                    onChange={(e) =>
-                                      setEditDraft((p) => ({
-                                        ...p,
-                                        expires_at: e.target.checked ? '长期' : '',
+                                {brokenImgKeys[`detail:${asset.id}:${currentPage}`] ? (
+                                  <div className="text-center text-xs text-muted-foreground">
+                                    <FileImage className="mx-auto mt-0 mb-1.5 size-6" />
+                                    <div>图片预览暂时无法加载，请点击上方刷新重试</div>
+                                  </div>
+                                ) : (
+                                  <img
+                                    className="max-w-full max-h-full object-contain"
+                                    src={companyApi.getAssetPageUrl(
+                                      asset.id,
+                                      currentPage,
+                                      asset.updated_at || asset.created_at || undefined,
+                                    )}
+                                    alt={`${asset.title} 第 ${currentPage} 页`}
+                                    onError={() =>
+                                      setBrokenImgKeys((prev) => ({
+                                        ...prev,
+                                        [`detail:${asset.id}:${currentPage}`]: true,
                                       }))
                                     }
                                   />
-                                  <span>长期有效</span>
-                                </label>
-                              </label>
-                              <input
-                                type="date"
-                                disabled={editDraft.expires_at === '长期' || editDraft.expires_at === '长期有效'}
-                                value={/^\d{4}-\d{2}-\d{2}$/.test(editDraft.expires_at || '') ? editDraft.expires_at || '' : ''}
-                                onChange={(e) => setEditDraft((p) => ({ ...p, expires_at: e.target.value }))}
-                                className="bm-input bm-input-sm"
-                              />
-                            </div>
-                          </div>
-                          <input
-                            type="text"
-                            value={editDraft.notes || ''}
-                            onChange={(e) => setEditDraft((p) => ({ ...p, notes: e.target.value }))}
-                            placeholder="备注"
-                            className="bm-input bm-input-sm"
-                          />
-                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--color-text-body)', cursor: 'pointer' }}>
-                            <input
-                              type="checkbox"
-                              checked={Boolean(editDraft.is_sensitive)}
-                              onChange={(e) => setEditDraft((p) => ({ ...p, is_sensitive: e.target.checked }))}
-                            />
-                            <span>标记为敏感身份原件（团队模式下限制无权成员预览）</span>
-                          </label>
-                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
-                            <button
-                              type="button"
-                              disabled={savingEdit}
-                              onClick={() => {
-                                setEditingAssetId(null);
-                                setAssetActionError(null);
-                              }}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
-                            >
-                              取消
-                            </button>
-                            <button
-                              type="button"
-                              disabled={savingEdit}
-                              onClick={() => void handleSaveEditAsset(asset.id)}
-                              className="bm-btn bm-btn-primary bm-btn-sm"
-                            >
-                              {savingEdit ? '保存中...' : '保存'}
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                          {asset.cert_no && <div>编号：{asset.cert_no}</div>}
-                          {asset.issued_by && <div>发证机构：{asset.issued_by}</div>}
-                          {asset.issue_date && <div>发证日期：{asset.issue_date}</div>}
-                          {asset.notes && <div>备注：{asset.notes}</div>}
-                          {selectedSlotMeta.multi_allowed && asset.title && (
-                            <div style={{ marginTop: '4px' }}>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleCopy(`[[证照:${asset.slot_key}:${asset.title}]]`)
-                                }
-                                className="bm-quick-chip"
-                                style={{ padding: '2px 7px', fontSize: '11px', gap: '4px', maxWidth: '100%', flexWrap: 'wrap' }}
-                              >
-                                <span>精准引用：</span>
-                                <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-primary)', wordBreak: 'break-all' }}>
-                                  {`[[证照:${asset.slot_key}:${asset.title}]]`}
-                                </code>
-                                {copiedText === `[[证照:${asset.slot_key}:${asset.title}]]` ? (
-                                  <Check size={11} color="var(--color-success)" />
-                                ) : (
-                                  <Copy size={11} color="var(--color-text-muted)" />
                                 )}
-                              </button>
+                                <span className="absolute top-2 right-2 inline-flex items-center gap-1 rounded-full bg-foreground/65 px-2 py-0.5 text-2xs text-primary-foreground">
+                                  <ZoomIn className="size-3" />
+                                  放大
+                                </span>
+                              </div>
+
+                              {totalPages > 1 && (
+                                <PaginationBar
+                                  page={currentPage}
+                                  totalPages={totalPages}
+                                  onPageChange={(pageNo) =>
+                                    setPageByAssetId((prev) => ({
+                                      ...prev,
+                                      [asset.id]: pageNo,
+                                    }))
+                                  }
+                                  className="border-t bg-card px-2 py-1.5"
+                                  aria-label={`「${asset.title}」页码`}
+                                />
+                              )}
                             </div>
                           )}
-                        </div>
-                      )}
 
-                      {confirmingDelete && (
-                        <div
-                          style={{
-                            marginTop: '10px',
-                            paddingTop: '8px',
-                            borderTop: '1px dashed var(--color-danger-border)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: '8px',
-                          }}
-                        >
-                          <span style={{ fontSize: '12px', color: 'var(--color-danger)' }}>
-                            确认永久删除此证照原件？
-                          </span>
-                          <div style={{ display: 'flex', gap: '6px' }}>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteAsset(asset.id)}
-                              disabled={deletingId === asset.id}
-                              className="bm-btn bm-btn-danger bm-btn-sm"
-                              style={{ height: '24px', padding: '0 8px' }}
+                          {/* 元数据展示或编辑 */}
+                          {isEditing ? (
+                            <div
+                              className="flex flex-col gap-2 border-t border-t-muted pt-2"
                             >
-                              {deletingId === asset.id ? '删除中' : '确认'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeleteConfirmId(null)}
-                              disabled={deletingId === asset.id}
-                              className="bm-btn bm-btn-secondary bm-btn-sm"
-                              style={{ height: '24px', padding: '0 8px' }}
-                            >
-                              取消
-                            </button>
-                          </div>
-                        </div>
-                      )}
+                              <Input
+                                size="sm"
+                                type="text"
+                                aria-label="证照标题"
+                                value={editDraft.title || ''}
+                                onChange={(e) => setEditDraft((p) => ({ ...p, title: e.target.value }))}
+                                placeholder="证照标题"
+                              />
+                              <div className="grid grid-cols-1 gap-1.5 md:grid-cols-[1fr_1fr]">
+                                <Input
+                                  size="sm"
+                                  type="text"
+                                  aria-label="证书编号"
+                                  value={editDraft.cert_no || ''}
+                                  onChange={(e) => setEditDraft((p) => ({ ...p, cert_no: e.target.value }))}
+                                  placeholder="证书编号"
+                                />
+                                <Input
+                                  size="sm"
+                                  type="text"
+                                  aria-label="发证机构"
+                                  value={editDraft.issued_by || ''}
+                                  onChange={(e) => setEditDraft((p) => ({ ...p, issued_by: e.target.value }))}
+                                  placeholder="发证机构"
+                                />
+                              </div>
+                              <div className="grid grid-cols-1 gap-1.5 md:grid-cols-[1fr_1fr]">
+                                <Field className="gap-1">
+                                  <FieldLabel htmlFor={`company-asset-edit-issue-date-${asset.id}`} className="text-2xs">
+                                    发证日期
+                                  </FieldLabel>
+                                  <Input
+                                    id={`company-asset-edit-issue-date-${asset.id}`}
+                                    size="sm"
+                                    type="date"
+                                    value={/^\d{4}-\d{2}-\d{2}$/.test(editDraft.issue_date || '') ? editDraft.issue_date || '' : ''}
+                                    onChange={(e) => setEditDraft((p) => ({ ...p, issue_date: e.target.value }))}
+                                  />
+                                </Field>
+                                <Field className="gap-1">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <FieldLabel htmlFor={`company-asset-edit-expires-at-${asset.id}`} className="text-2xs">
+                                      有效期至
+                                    </FieldLabel>
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <Checkbox
+                                        id={`company-asset-edit-permanent-${asset.id}`}
+                                        checked={editDraft.expires_at === '长期' || editDraft.expires_at === '长期有效'}
+                                        onCheckedChange={(value) =>
+                                          setEditDraft((p) => ({
+                                            ...p,
+                                            expires_at: value === true ? '长期' : '',
+                                          }))
+                                        }
+                                      />
+                                      <Label
+                                        htmlFor={`company-asset-edit-permanent-${asset.id}`}
+                                        className="cursor-pointer text-2xs font-normal"
+                                      >
+                                        长期有效
+                                      </Label>
+                                    </div>
+                                  </div>
+                                  <Input
+                                    id={`company-asset-edit-expires-at-${asset.id}`}
+                                    size="sm"
+                                    type="date"
+                                    disabled={editDraft.expires_at === '长期' || editDraft.expires_at === '长期有效'}
+                                    value={/^\d{4}-\d{2}-\d{2}$/.test(editDraft.expires_at || '') ? editDraft.expires_at || '' : ''}
+                                    onChange={(e) => setEditDraft((p) => ({ ...p, expires_at: e.target.value }))}
+                                  />
+                                </Field>
+                              </div>
+                              <Input
+                                size="sm"
+                                type="text"
+                                aria-label="备注"
+                                value={editDraft.notes || ''}
+                                onChange={(e) => setEditDraft((p) => ({ ...p, notes: e.target.value }))}
+                                placeholder="备注"
+                              />
+                              <Field orientation="horizontal" className="items-start gap-1.5">
+                                <Checkbox
+                                  id={`company-asset-edit-sensitive-${asset.id}`}
+                                  checked={Boolean(editDraft.is_sensitive)}
+                                  onCheckedChange={(value) => setEditDraft((p) => ({ ...p, is_sensitive: value === true }))}
+                                  className="mt-0.5"
+                                />
+                                <FieldLabel
+                                  htmlFor={`company-asset-edit-sensitive-${asset.id}`}
+                                  className="cursor-pointer text-xs font-normal"
+                                >
+                                  标记为敏感身份原件（团队模式下限制无权成员预览）
+                                </FieldLabel>
+                              </Field>
+                              <div className="flex justify-end gap-1.5">
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  type="button"
+                                  disabled={savingEdit}
+                                  onClick={() => {
+                                    setEditingAssetId(null);
+                                    setAssetActionError(null);
+                                  }}
+                                >
+                                  取消
+                                </Button>
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  type="button"
+                                  disabled={savingEdit}
+                                  onClick={() => void handleSaveEditAsset(asset.id)}
+                                >
+                                  {savingEdit ? '保存中...' : '保存'}
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+                              {asset.cert_no && <div>编号：{asset.cert_no}</div>}
+                              {asset.issued_by && <div>发证机构：{asset.issued_by}</div>}
+                              {asset.issue_date && <div>发证日期：{asset.issue_date}</div>}
+                              {asset.notes && <div>备注：{asset.notes}</div>}
+                              {selectedSlotMeta.multi_allowed && asset.title && (
+                                <div className="mt-1">
+                                  <Button
+                                    variant="chip"
+                                    size="sm"
+                                    type="button"
+                                    onClick={() =>
+                                      void handleCopy(`[[证照:${asset.slot_key}:${asset.title}]]`)
+                                    }
+                                    className={cn(COPY_CHIP_CLASS, 'gap-1 px-2 py-0.5')}
+                                  >
+                                    <span>精准引用：</span>
+                                    <code className="font-mono break-all text-primary">
+                                      {`[[证照:${asset.slot_key}:${asset.title}]]`}
+                                    </code>
+                                    {copiedText === `[[证照:${asset.slot_key}:${asset.title}]]` ? (
+                                      <Check className="size-3 text-success" />
+                                    ) : (
+                                      <Copy className="size-3 text-muted-foreground/70" />
+                                    )}
+                                  </Button>
+                                </div>
+                              )}
+                            </div>
+                          )}
 
-                      {/* 编辑/保存/删除失败提示就近显示在本卡片内 */}
-                      {assetActionError?.assetId === asset.id && (
-                        <div
-                          className="bm-callout bm-callout-danger"
-                          role="alert"
-                          style={{ marginTop: '8px', padding: '7px 10px', fontSize: '12px', lineHeight: 1.5 }}
-                        >
-                          <span>{assetActionError.message}</span>
+                          {confirmingDelete && (
+                            <div
+                              className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-t-destructive-border pt-2"
+                            >
+                              <span className="text-xs text-destructive">
+                                确认永久删除此证照原件？
+                              </span>
+                              <div className="flex gap-1.5">
+                                <Button
+                                  variant="danger"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() => void handleDeleteAsset(asset.id)}
+                                  disabled={deletingId === asset.id}
+                                  className="h-6 px-2 py-0"
+                                >
+                                  {deletingId === asset.id ? '删除中' : '确认'}
+                                </Button>
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() => setDeleteConfirmId(null)}
+                                  disabled={deletingId === asset.id}
+                                  className="h-6 px-2 py-0"
+                                >
+                                  取消
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* 编辑/保存/删除失败提示就近显示在本卡片内 */}
+                          {assetActionError?.assetId === asset.id && (
+                            <Alert variant="danger" size="sm" className="mt-2" role="alert">
+                              <AlertDescription>{assetActionError.message}</AlertDescription>
+                            </Alert>
+                          )}
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+                      );
+                    })}
+                  </div>
+                )}
+              </CardContent>
+            </section>
+          </Card>
         </div>
       </div>
       </>
       )}
 
-      {/* 原件大图灯箱预览模态框 */}
-      {lightbox && (
-        <div
-          onClick={() => setLightbox(null)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15, 23, 42, 0.72)',
-            zIndex: 300,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: isMobile ? '12px' : '24px',
-          }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-label={`${lightbox.asset.title} 原件预览`}
-            className="bm-card"
-            style={{
-              maxWidth: 'min(960px, calc(100vw - 24px))',
-              width: '100%',
-              maxHeight: '90dvh',
-              display: 'flex',
-              flexDirection: 'column',
-              overflow: 'hidden',
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '8px',
-                padding: isMobile ? '10px 12px' : '12px 16px',
-                borderBottom: '1px solid var(--color-border)',
-                background: 'var(--color-surface-subtle)',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 }}>
-                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-word' }}>
-                  {lightbox.asset.title}
-                </span>
-                <span className="bm-badge bm-badge-neutral">
-                  第 {lightbox.pageNo} / {Math.max(1, lightbox.asset.page_count || 1)} 页
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLightbox(null)}
-                aria-label="关闭预览"
-                title="关闭 (Esc)"
-                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-              >
-                <X size={16} />
-              </button>
-            </div>
+      {/* 原件大图灯箱预览 */}
+      <Dialog
+        open={Boolean(lightbox)}
+        onOpenChange={(next) => {
+          if (!next) setLightbox(null);
+        }}
+      >
+        {lightbox && (
+          <DialogContent size="xl" closeLabel="关闭预览">
+            <DialogHeader className="flex-row flex-wrap items-center gap-2">
+              <DialogTitle className="min-w-0 break-words md:text-base">
+                {lightbox.asset.title}
+                <span className="sr-only"> 原件预览</span>
+              </DialogTitle>
+              <Badge variant="neutral">
+                第 {lightbox.pageNo} / {Math.max(1, lightbox.asset.page_count || 1)} 页
+              </Badge>
+            </DialogHeader>
 
-            <div
-              style={{
-                flex: 1,
-                overflow: 'auto',
-                padding: isMobile ? '10px' : '16px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                background: '#0f172a',
-              }}
-            >
+            <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-foreground p-2.5 md:p-4">
               <img
+                className="max-h-[72vh] max-w-full object-contain"
                 src={companyApi.getAssetPageUrl(
                   lightbox.asset.id,
                   lightbox.pageNo,
                   lightbox.asset.updated_at || lightbox.asset.created_at || undefined,
                 )}
                 alt={`${lightbox.asset.title} 第 ${lightbox.pageNo} 页`}
-                style={{ maxWidth: '100%', maxHeight: '72vh', objectFit: 'contain' }}
               />
             </div>
 
             {(lightbox.asset.page_count || 1) > 1 && (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '12px',
-                  padding: '10px 16px',
-                  borderTop: '1px solid var(--color-border)',
-                  background: 'var(--color-surface)',
-                }}
-              >
-                <button
-                  type="button"
-                  disabled={lightbox.pageNo <= 1}
-                  onClick={() =>
-                    setLightbox((prev) =>
-                      prev ? { ...prev, pageNo: Math.max(1, prev.pageNo - 1) } : null,
-                    )
-                  }
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  <ChevronLeft size={14} />
-                  <span>上一页</span>
-                </button>
-                <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-                  第 {lightbox.pageNo} / {lightbox.asset.page_count} 页
-                </span>
-                <button
-                  type="button"
-                  disabled={lightbox.pageNo >= (lightbox.asset.page_count || 1)}
-                  onClick={() =>
-                    setLightbox((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            pageNo: Math.min(prev.asset.page_count || 1, prev.pageNo + 1),
-                          }
-                        : null,
-                    )
-                  }
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
-                >
-                  <span>下一页</span>
-                  <ChevronRight size={14} />
-                </button>
-              </div>
+              <PaginationBar
+                page={lightbox.pageNo}
+                totalPages={lightbox.asset.page_count || 1}
+                onPageChange={(pageNo) =>
+                  setLightbox((prev) => (prev ? { ...prev, pageNo } : null))
+                }
+                className="shrink-0 border-t bg-card px-4 py-2.5"
+                aria-label="预览页码"
+              />
             )}
-          </div>
-        </div>
-      )}
+          </DialogContent>
+        )}
+      </Dialog>
     </div>
   );
 }

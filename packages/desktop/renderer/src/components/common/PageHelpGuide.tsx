@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
 import { CircleHelp } from 'lucide-react';
-import { useResponsive } from '../../hooks/useResponsive';
+import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
+import { useResponsive } from '@/hooks/useResponsive';
 
 export interface GuideStepItem {
   /** 具体操作标题 */
@@ -219,127 +221,70 @@ export interface PageHelpGuideProps {
   moduleKey: ModuleHelpKey;
 }
 
+function GuideSteps({ steps }: { steps: GuideStepItem[] }) {
+  return (
+    <>
+      <ol className="flex flex-col gap-3">
+        {steps.map((step, idx) => (
+          <li key={step.title} className="flex items-start gap-2.5">
+            <span className="mt-px inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary-soft text-2xs font-bold text-primary tabular-nums">
+              {idx + 1}
+            </span>
+            <div className="min-w-0">
+              <div className="text-sm leading-snug font-semibold text-foreground">{step.title}</div>
+              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{step.detail}</p>
+            </div>
+          </li>
+        ))}
+      </ol>
+      <div className="mt-3 border-t pt-2.5 text-xs text-muted-foreground">其它问题可直接问右下角「AI 助手」。</div>
+    </>
+  );
+}
+
 /**
  * 页头「使用说明」按钮：点开后列出本页操作步骤。
  * 平时不占版面；更具体的问题交给右下角 AI 助手解答。
+ * 桌面端为按钮下方的弹出层，手机端为底部抽屉（内容较长，弹出层放不下）。
  */
 export default function PageHelpGuide({ moduleKey }: PageHelpGuideProps) {
   const { isMobile } = useResponsive();
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
   const steps = MODULE_HELP_STEPS[moduleKey];
 
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) setOpen(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
+  const trigger = (
+    <Button type="button" variant="ghost" size="sm">
+      <CircleHelp />
+      <span>使用说明</span>
+    </Button>
+  );
+
+  if (isMobile) {
+    return (
+      <Sheet>
+        <SheetTrigger asChild>{trigger}</SheetTrigger>
+        <SheetContent side="bottom">
+          <SheetHeader>
+            <SheetTitle>使用说明</SheetTitle>
+            <SheetDescription className="sr-only">本页的操作步骤</SheetDescription>
+          </SheetHeader>
+          <SheetBody>
+            <GuideSteps steps={steps} />
+          </SheetBody>
+        </SheetContent>
+      </Sheet>
+    );
+  }
 
   return (
-    <div ref={wrapRef} style={{ position: 'relative', flexShrink: 0 }}>
-      <button
-        type="button"
-        onClick={() => setOpen((prev) => !prev)}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        className="bm-btn bm-btn-ghost bm-btn-sm"
+    <Popover>
+      <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+      <PopoverContent
+        align="end"
+        aria-label="使用说明"
+        className="max-h-[min(70vh,var(--radix-popover-content-available-height))] w-[min(420px,calc(100vw-1.5rem))] px-4 py-3.5"
       >
-        <CircleHelp size={14} />
-        <span>使用说明</span>
-      </button>
-
-      {open && (
-        <>
-          {isMobile && (
-            <div
-              aria-hidden="true"
-              onClick={() => setOpen(false)}
-              style={{ position: 'fixed', inset: 0, zIndex: 139, background: 'rgba(15, 23, 42, 0.35)' }}
-            />
-          )}
-          <div
-            role="dialog"
-            aria-label="使用说明"
-            className="bm-popover"
-            style={{
-              ...(isMobile
-                ? {
-                    position: 'fixed',
-                    left: '12px',
-                    right: '12px',
-                    bottom: 'calc(12px + env(safe-area-inset-bottom, 0px))',
-                    zIndex: 140,
-                  }
-                : {
-                    position: 'absolute',
-                    right: 0,
-                    top: 'calc(100% + 6px)',
-                    width: 'min(420px, calc(100vw - 24px))',
-                    zIndex: 60,
-                  }),
-              maxHeight: '70vh',
-              overflowY: 'auto',
-              padding: '14px 16px',
-              textAlign: 'left',
-            }}
-          >
-            <ol style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              {steps.map((step, idx) => (
-                <li key={step.title} style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
-                  <span
-                    style={{
-                      width: '20px',
-                      height: '20px',
-                      borderRadius: '50%',
-                      flexShrink: 0,
-                      marginTop: '1px',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      background: 'var(--color-primary-light)',
-                      color: 'var(--color-primary)',
-                      fontSize: '11.5px',
-                      fontWeight: 700,
-                      fontVariantNumeric: 'tabular-nums',
-                    }}
-                  >
-                    {idx + 1}
-                  </span>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', lineHeight: 1.45 }}>
-                      {step.title}
-                    </div>
-                    <p style={{ margin: '3px 0 0', fontSize: '12.5px', lineHeight: 1.6, color: 'var(--color-text-secondary)' }}>
-                      {step.detail}
-                    </p>
-                  </div>
-                </li>
-              ))}
-            </ol>
-            <div
-              style={{
-                marginTop: '12px',
-                paddingTop: '10px',
-                borderTop: '1px solid var(--color-border)',
-                fontSize: '12px',
-                color: 'var(--color-text-muted)',
-              }}
-            >
-              其它问题可直接问右下角「AI 助手」。
-            </div>
-          </div>
-        </>
-      )}
-    </div>
+        <GuideSteps steps={steps} />
+      </PopoverContent>
+    </Popover>
   );
 }

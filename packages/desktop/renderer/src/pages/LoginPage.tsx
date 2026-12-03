@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   CheckCircle2,
@@ -7,7 +7,6 @@ import {
   Eye,
   EyeOff,
   Laptop,
-  Loader2,
   Pencil,
   Server,
 } from 'lucide-react';
@@ -26,10 +25,50 @@ import {
   type LoginUser,
 } from '../services/api';
 import { DEFAULT_LOCAL_USER, useAppStore } from '../stores/appStore';
-import { useResponsive } from '../hooks/useResponsive';
+import { getLoginRedirectFrom, resolvePostLoginPath } from '../utils/loginRedirect';
+import Tooltip from '@/components/common/Tooltip';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
+import { Spinner } from '@/components/ui/spinner';
+import { cn } from '@/lib/utils';
+
+/** 飞书品牌色：第三方品牌标识，不随界面主题变化 */
+const FEISHU_LOGO_COLORS = {
+  teal: '#00D6B9', // ui-gate-allow: 飞书品牌图标色
+  blue: '#3370FF', // ui-gate-allow: 飞书品牌图标色
+  deepBlue: '#1456F0', // ui-gate-allow: 飞书品牌图标色
+};
+
+/** 只开放飞书登录时，飞书按钮作为唯一主按钮使用飞书品牌蓝（悬停不变色，与原样式一致） */
+const FEISHU_PRIMARY_BUTTON_CLASS =
+  'border-[#3370ff] bg-[#3370ff] text-primary-foreground hover:not-disabled:border-[#3370ff] hover:not-disabled:bg-[#3370ff]'; // ui-gate-allow: 飞书品牌按钮色
 
 // 防止 React StrictMode 双重触发把一次性 feishu_ticket 重复提交消费
 const consumedFeishuTickets = new Set<string>();
+
+// 网页端飞书登录会整页跳到飞书授权页再回到 /login，路由 state 随之丢失，
+// 所以跳转前把登录后要回到的地址暂存在本标签页，登录完成时取出（取出即清除）
+const LOGIN_REDIRECT_STORAGE_KEY = 'bidmaster_login_redirect';
+
+function rememberLoginRedirect(from: string) {
+  try {
+    sessionStorage.setItem(LOGIN_REDIRECT_STORAGE_KEY, from);
+  } catch {
+    // 存储不可用时只是登录后回到工作台
+  }
+}
+
+function takeRememberedLoginRedirect(): string | null {
+  try {
+    const from = sessionStorage.getItem(LOGIN_REDIRECT_STORAGE_KEY);
+    sessionStorage.removeItem(LOGIN_REDIRECT_STORAGE_KEY);
+    return from;
+  } catch {
+    return null;
+  }
+}
 
 function formatServerAddressForDisplay(apiBase: string): string {
   const trimmed = String(apiBase || '').trim();
@@ -37,28 +76,19 @@ function formatServerAddressForDisplay(apiBase: string): string {
   return trimmed.replace(/\/api\/?$/i, '');
 }
 
-function FeishuLogoIcon({ size = 16 }: { size?: number }) {
+function FeishuLogoIcon({ className }: { className?: string }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path
-        d="M4.2 5.2L15.4 10.7L11.2 14.3L4.2 5.2Z"
-        fill="#00D6B9"
-      />
-      <path
-        d="M4.2 5.2L11.2 14.3L8.2 18.8C6.1 15.1 4.6 10.6 4.2 5.2Z"
-        fill="#3370FF"
-      />
-      <path
-        d="M19.8 8.3L11.2 14.3L8.2 18.8C12.8 18.5 16.9 15.6 19.8 8.3Z"
-        fill="#1456F0"
-      />
+    <svg className={className} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M4.2 5.2L15.4 10.7L11.2 14.3L4.2 5.2Z" fill={FEISHU_LOGO_COLORS.teal} />
+      <path d="M4.2 5.2L11.2 14.3L8.2 18.8C6.1 15.1 4.6 10.6 4.2 5.2Z" fill={FEISHU_LOGO_COLORS.blue} />
+      <path d="M19.8 8.3L11.2 14.3L8.2 18.8C12.8 18.5 16.9 15.6 19.8 8.3Z" fill={FEISHU_LOGO_COLORS.deepBlue} />
     </svg>
   );
 }
 
 export default function LoginPage() {
   const navigate = useNavigate();
-  const { isMobile } = useResponsive();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const { setUser, setToken, setAuthRequired, setDbType, resetProjects, logout } = useAppStore();
 
@@ -109,6 +139,9 @@ export default function LoginPage() {
     }
   }, []);
 
+  // 被鉴权守卫拦截前原本要去的站内地址（路由 state 里带来的）
+  const redirectFrom = getLoginRedirectFrom(location.state);
+
   const completeLogin = useCallback(
     (nextToken: string, nextUser: LoginUser) => {
       clearPollTimer();
@@ -118,9 +151,11 @@ export default function LoginPage() {
       localStorage.setItem('bidmaster_user', JSON.stringify(nextUser));
       setToken(nextToken);
       setUser(nextUser);
-      navigate('/dashboard', { replace: true });
+      // 回到原本要去的路由（含查询参数）；从飞书授权页回来时路由 state 已丢失，取跳转前暂存的地址；都没有时去工作台
+      const remembered = takeRememberedLoginRedirect();
+      navigate(resolvePostLoginPath(redirectFrom ?? remembered), { replace: true });
     },
-    [clearPollTimer, navigate, resetProjects, setToken, setUser],
+    [clearPollTimer, navigate, redirectFrom, resetProjects, setToken, setUser],
   );
 
   // 同步当前连接的服务器地址（Electron 远程模式下支持就地查看与修改）
@@ -307,6 +342,9 @@ export default function LoginPage() {
           window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
         }
       } else {
+        if (redirectFrom) {
+          rememberLoginRedirect(redirectFrom);
+        }
         window.location.assign(authorizeUrl);
       }
     } catch (err: unknown) {
@@ -422,177 +460,83 @@ export default function LoginPage() {
 
   return (
     <div
-      style={{
-        minHeight: '100dvh',
-        position: 'relative',
-        overflowY: 'auto',
-        overflowX: 'hidden',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: isElectron
-          ? '48px 16px 28px'
-          : isMobile
-            ? '20px 14px calc(24px + env(safe-area-inset-bottom, 0px))'
-            : '28px 16px',
-        background: 'var(--color-bg)',
-      }}
+      className={cn(
+        'relative flex min-h-[100dvh] items-center justify-center overflow-x-hidden overflow-y-auto bg-background',
+        isElectron
+          ? 'px-4 pt-12 pb-8'
+          : 'px-3.5 pt-5 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] md:px-4 md:py-8',
+      )}
     >
-      {/* Integrated Frameless Titlebar Drag Strip & Window Controls (Electron only) */}
+      {/* Electron 无边框窗口：顶部拖拽条与窗口控制按钮（固定在窗口顶部，不随内容滚动） */}
       {isElectron && (
-        <div
-          className="bm-titlebar-drag"
-          style={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            height: '40px',
-            zIndex: 50,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'flex-end',
-          }}
-        >
-          <WindowControls height="40px" />
+        <div className="bm-titlebar-drag fixed inset-x-0 top-0 z-sticky flex h-10 items-center justify-end">
+          <WindowControls />
         </div>
       )}
 
-      {/* Subtle SVG Background */}
-      <img
-        src={loginBgSrc}
-        alt=""
-        style={{ position: 'fixed', inset: 0, width: '100%', height: '100%', objectFit: 'cover', zIndex: 0 }}
-      />
+      {/* 装饰性背景图与光晕：铺满窗口、不随内容滚动，叠放在登录卡片之下 */}
+      <img className="pointer-events-none fixed inset-0 size-full object-cover" src={loginBgSrc} alt="" />
 
-      {/* Restrained ambient glow */}
-      <div style={{ position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 1 }}>
-        <div
-          style={{
-            position: 'absolute',
-            top: '12%',
-            right: '10%',
-            width: '220px',
-            height: '220px',
-            borderRadius: '50%',
-            background: 'radial-gradient(circle, rgba(37,99,235,0.08) 0%, transparent 70%)',
-            animation: 'loginFloat1 9s ease-in-out infinite',
-          }}
-        />
-        <div
-          style={{
-            position: 'absolute',
-            bottom: '16%',
-            left: '8%',
-            width: '180px',
-            height: '180px',
-            borderRadius: '50%',
-            background: 'radial-gradient(circle, rgba(37,99,235,0.06) 0%, transparent 70%)',
-            animation: 'loginFloat2 11s ease-in-out infinite',
-          }}
-        />
+      <div className="pointer-events-none fixed inset-0" aria-hidden="true">
+        <div className="absolute top-[12%] right-[10%] size-55 animate-login-float-1 rounded-full bg-radial from-primary/8 to-transparent to-70% motion-reduce:animate-none" />
+        <div className="absolute bottom-[16%] left-[8%] size-45 animate-login-float-2 rounded-full bg-radial from-primary/6 to-transparent to-70% motion-reduce:animate-none" />
       </div>
 
-      {/* Login Card */}
-      <div
-        className="page-fade-in"
-        style={{
-          width: '420px',
-          maxWidth: '100%',
-          background: 'rgba(255, 255, 255, 0.98)',
-          borderRadius: '16px',
-          padding: isMobile ? '24px 20px' : '32px 34px',
-          border: '1px solid rgba(226, 232, 240, 0.9)',
-          boxShadow: '0 20px 50px rgba(15, 23, 42, 0.22), 0 4px 12px rgba(15, 23, 42, 0.08)',
-          position: 'relative',
-          zIndex: 10,
-          backdropFilter: 'blur(16px)',
-        }}
-      >
+      {/* 登录卡片 */}
+      <div className="relative z-raised w-105 max-w-full animate-in rounded-xl border border-border/90 bg-card/98 px-5 py-6 shadow-xl backdrop-blur-lg fade-in-0 slide-in-from-bottom-[6px] md:p-8">
         {/* Brand Identity */}
-        <div style={{ textAlign: 'center', marginBottom: '26px' }}>
+        <div className="mb-6 text-center">
           <div
-            style={{
-              width: '50px',
-              height: '50px',
-              borderRadius: '12px',
-              background: 'var(--color-surface)',
-              border: '1px solid var(--color-border)',
-              boxShadow: 'var(--shadow-sm)',
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              marginBottom: '12px',
-              padding: '6px',
-            }}
+            className="mb-3 inline-flex size-12.5 items-center justify-center rounded-lg border bg-card p-1.5 shadow-sm"
           >
             <img
+              className="w-full h-full object-contain"
               src={logoImg}
               alt="BidMaster Pro"
-              style={{ width: '100%', height: '100%', objectFit: 'contain' }}
             />
           </div>
           <h1
-            style={{
-              fontSize: '22px',
-              fontWeight: 700,
-              letterSpacing: '-0.02em',
-              color: 'var(--color-text)',
-              margin: 0,
-            }}
+            className="m-0 text-3xl font-bold tracking-tight text-foreground"
           >
             BidMaster Pro
           </h1>
-          <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginTop: '4px', marginBottom: 0 }}>
+          <p className="mt-1 mb-0 text-sm text-muted-foreground">
             全流程智能招投标平台
           </p>
         </div>
 
         {error && (
-          <div className="bm-callout bm-callout-danger" style={{ marginBottom: '16px' }}>
-            <AlertCircle size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>{error}</span>
-          </div>
+          <Alert variant="danger" className="mb-4">
+            <AlertCircle />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
         )}
 
         {notice && !error && (
-          <div className="bm-callout bm-callout-success" style={{ marginBottom: '16px' }}>
-            <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>{notice}</span>
-          </div>
+          <Alert variant="success" className="mb-4">
+            <CheckCircle2 />
+            <AlertDescription>{notice}</AlertDescription>
+          </Alert>
         )}
 
         {/* Electron 远程服务器连接栏：展示当前地址并支持内联修改/切回本地单机，防止输错地址困死登录页 */}
         {isElectron && (
           <div
-            style={{
-              marginBottom: '16px',
-              padding: '10px 12px',
-              borderRadius: '10px',
-              background: 'var(--color-surface-subtle)',
-              border: '1px solid var(--color-border)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '8px',
-            }}
+            className="mb-4 flex flex-col gap-2 rounded-lg border bg-muted/50 px-3 py-2.5"
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
-                <Server size={13} color="var(--color-primary)" style={{ flexShrink: 0 }} />
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <Server className="size-3.5 shrink-0 text-primary" />
                 <span
-                  style={{
-                    fontSize: '12px',
-                    color: 'var(--color-text-secondary)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
+                  className="truncate text-xs text-muted-foreground"
                   title={formatServerAddressForDisplay(currentApiBase)}
                 >
                   服务器：{formatServerAddressForDisplay(currentApiBase)}
                 </span>
               </div>
-              <button
+              <Button
+                variant="ghost"
+                size="sm"
                 type="button"
                 onClick={() => {
                   setEditingServer((prev) => !prev);
@@ -600,17 +544,17 @@ export default function LoginPage() {
                   setServerDraftUrl(formatServerAddressForDisplay(currentApiBase));
                 }}
                 disabled={serverSaving || switchingLocal}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-                style={{ height: '24px', padding: '0 6px', fontSize: '12px', color: 'var(--color-primary)', flexShrink: 0 }}
+                className="shrink-0 h-6 px-1.5 py-0 text-xs text-primary hover:not-disabled:text-primary"
               >
-                <Pencil size={11} />
+                <Pencil />
                 <span>{editingServer ? '收起' : '修改地址'}</span>
-              </button>
+              </Button>
             </div>
 
             {editingServer && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '6px', borderTop: '1px solid var(--color-border)' }}>
-                <input
+              <div className="flex flex-col gap-2 border-t border-t-border pt-1.5">
+                <Input
+                  size="sm"
                   type="text"
                   value={serverDraftUrl}
                   onChange={(e) => {
@@ -618,6 +562,7 @@ export default function LoginPage() {
                     if (serverError) setServerError('');
                   }}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
                     if (e.key === 'Enter' && !serverSaving) {
                       e.preventDefault();
                       void handleUpdateRemoteServer();
@@ -628,35 +573,36 @@ export default function LoginPage() {
                   }}
                   placeholder="例如：http://192.168.1.100:8000"
                   aria-label="远程服务器地址"
-                  className="bm-input bm-input-sm"
-                  style={{ background: 'var(--color-surface)' }}
+                  className="bg-card"
                 />
                 {serverError && (
-                  <div style={{ fontSize: '11.5px', color: 'var(--color-danger)', lineHeight: 1.45 }}>
+                  <div className="text-2xs leading-normal text-destructive">
                     {serverError}
                   </div>
                 )}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px' }}>
-                  <button
+                <div className="flex items-center justify-end gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     type="button"
                     onClick={() => {
                       setEditingServer(false);
                       setServerError('');
                     }}
                     disabled={serverSaving}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
                   >
                     取消
-                  </button>
-                  <button
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
                     type="button"
                     onClick={() => void handleUpdateRemoteServer()}
                     disabled={serverSaving || !serverDraftUrl.trim()}
-                    className="bm-btn bm-btn-primary bm-btn-sm"
                   >
-                    {serverSaving && <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />}
+                    {serverSaving && <Spinner className="size-3" aria-hidden="true" />}
                     <span>{serverSaving ? '连接中...' : '保存并连接'}</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
             )}
@@ -664,55 +610,43 @@ export default function LoginPage() {
         )}
 
         {feishuExchanging && (
-          <div className="bm-callout bm-callout-info" style={{ marginBottom: '16px', alignItems: 'center' }}>
-            <Loader2 size={15} style={{ flexShrink: 0, animation: 'spin 1s linear infinite' }} />
-            <span>飞书授权成功，正在验证并进入工作台...</span>
-          </div>
+          <Alert variant="info" className="mb-4">
+            <Spinner aria-hidden="true" />
+            <AlertDescription>飞书授权成功，正在验证并进入工作台...</AlertDescription>
+          </Alert>
         )}
 
         {/* 认证方式探测完成前不渲染登录表单，避免只开飞书时密码表单先出现再消失 */}
         {!providersLoaded && (
           <div
+            className="flex justify-center px-0 py-10"
             role="status"
             aria-label="正在获取登录方式"
-            style={{ display: 'flex', justifyContent: 'center', padding: '36px 0' }}
           >
-            <Loader2 size={20} color="var(--color-primary)" style={{ animation: 'spin 1s linear infinite' }} />
+            <Spinner className="size-5 text-primary" aria-hidden="true" />
           </div>
         )}
 
         {/* 飞书 OAuth 2.0 登录入口 */}
         {providersLoaded && feishuEnabled && (
-          <div style={{ marginBottom: passwordEnabled ? '18px' : '6px' }}>
+          <div className={cn(passwordEnabled ? 'mb-5' : 'mb-1.5')}>
             {desktopPollSession ? (
               <div
-                style={{
-                  border: '1px solid var(--color-primary-border)',
-                  background: 'var(--color-primary-light)',
-                  borderRadius: '12px',
-                  padding: '16px',
-                  textAlign: 'center',
-                }}
+                className="rounded-lg border border-primary-border bg-primary-soft p-4 text-center"
               >
                 <div
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    fontSize: '13.5px',
-                    fontWeight: 600,
-                    color: 'var(--color-primary)',
-                    marginBottom: '6px',
-                  }}
+                  className="mb-1.5 inline-flex items-center gap-2 text-sm font-semibold text-primary"
                 >
-                  <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+                  <Spinner className="size-4" aria-hidden="true" />
                   <span>正在等待浏览器完成飞书授权...</span>
                 </div>
-                <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', margin: '0 0 12px', lineHeight: 1.5 }}>
+                <p className="mx-0 mt-0 mb-3 text-xs leading-normal text-muted-foreground">
                   请在已打开的系统浏览器中完成飞书扫码或授权确认，完成后本窗口将自动登录。
                 </p>
-                <div style={{ display: 'flex', justifyContent: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <button
+                <div className="flex flex-wrap justify-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     type="button"
                     onClick={() => {
                       if (window.electronAPI?.openExternal) {
@@ -721,80 +655,57 @@ export default function LoginPage() {
                         window.open(desktopPollSession.authorizeUrl, '_blank', 'noopener,noreferrer');
                       }
                     }}
-                    className="bm-btn bm-btn-secondary bm-btn-sm"
                   >
-                    <ExternalLink size={13} />
+                    <ExternalLink />
                     <span>重新打开授权页</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     type="button"
                     onClick={handleCancelDesktopPoll}
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
                   >
                     取消
-                  </button>
+                  </Button>
                 </div>
               </div>
             ) : (
-              <button
+              <Button
+                variant={passwordEnabled ? 'secondary' : 'primary'}
+                size="lg"
                 type="button"
                 onClick={() => void handleFeishuLogin()}
                 disabled={feishuLoading || loading || switchingLocal}
-                className={passwordEnabled ? 'bm-btn bm-btn-secondary bm-btn-lg' : 'bm-btn bm-btn-primary bm-btn-lg'}
-                style={{
-                  width: '100%',
-                  justifyContent: 'center',
-                  gap: '8px',
-                  ...(passwordEnabled
-                    ? {
-                        borderColor: '#cbd5e1',
-                        background: '#ffffff',
-                        color: '#0f172a',
-                        fontWeight: 600,
-                      }
-                    : {
-                        background: '#3370ff',
-                        borderColor: '#3370ff',
-                        color: '#ffffff',
-                        fontWeight: 600,
-                      }),
-                }}
-              >
-                {feishuLoading ? (
-                  <Loader2 size={16} style={{ animation: 'spin 1s linear infinite' }} />
-                ) : (
-                  <FeishuLogoIcon size={17} />
+                className={cn(
+                  'w-full gap-2 font-semibold',
+                  passwordEnabled ? 'text-foreground' : FEISHU_PRIMARY_BUTTON_CLASS,
                 )}
+              >
+                {feishuLoading ? <Spinner aria-hidden="true" /> : <FeishuLogoIcon className="size-4.25" />}
                 <span>{feishuLoading ? '正在连接飞书登录...' : '使用飞书登录'}</span>
-              </button>
+              </Button>
             )}
           </div>
         )}
 
         {providersLoaded && feishuEnabled && passwordEnabled && (
           <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '12px',
-              margin: '16px 0',
-              color: 'var(--color-text-muted)',
-              fontSize: '12px',
-            }}
+            className="mx-0 my-4 flex items-center gap-3 text-xs text-muted-foreground"
           >
-            <span style={{ flex: 1, height: '1px', background: 'var(--color-border)' }} />
+            <span className="h-0.25 flex-1 bg-border" />
             <span>或使用账号密码登录</span>
-            <span style={{ flex: 1, height: '1px', background: 'var(--color-border)' }} />
+            <span className="h-0.25 flex-1 bg-border" />
           </div>
         )}
 
         {providersLoaded && passwordEnabled && (
           <form onSubmit={handleLogin}>
-            <div style={{ marginBottom: '16px' }}>
-              <label className="bm-label" htmlFor="login-email">
+            <div className="mb-4">
+              <label className="mb-1.5 block text-sm font-medium text-body" htmlFor="login-email">
                 邮箱
               </label>
-              <input
+              <Input
+                size="lg"
                 id="login-email"
                 type="email"
                 autoComplete="username"
@@ -802,16 +713,16 @@ export default function LoginPage() {
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="请输入账号邮箱"
                 required
-                className="bm-input bm-input-lg"
               />
             </div>
 
-            <div style={{ marginBottom: '20px' }}>
-              <label className="bm-label" htmlFor="login-password">
+            <div className="mb-5">
+              <label className="mb-1.5 block text-sm font-medium text-body" htmlFor="login-password">
                 密码
               </label>
-              <div style={{ position: 'relative' }}>
-                <input
+              {/* 与上方 lg 尺寸的邮箱输入框同高、同字号 */}
+              <InputGroup className="h-9.5">
+                <InputGroupInput
                   id="login-password"
                   type={showPassword ? 'text' : 'password'}
                   autoComplete="current-password"
@@ -819,72 +730,55 @@ export default function LoginPage() {
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="请输入登录密码"
                   required
-                  className="bm-input bm-input-lg"
-                  style={{ paddingRight: '38px' }}
+                  className="px-3.25 md:text-base"
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                  title={showPassword ? '隐藏密码' : '显示密码'}
-                  className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                  style={{
-                    position: 'absolute',
-                    right: '5px',
-                    top: '50%',
-                    transform: 'translateY(-50%)',
-                    width: '28px',
-                    height: '28px',
-                  }}
-                >
-                  {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-                </button>
-              </div>
+                <InputGroupAddon align="inline-end">
+                  <Tooltip content={showPassword ? '隐藏密码' : '显示密码'}>
+                    <InputGroupButton
+                      size="icon-xs"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                    >
+                      {showPassword ? <EyeOff /> : <Eye />}
+                    </InputGroupButton>
+                  </Tooltip>
+                </InputGroupAddon>
+              </InputGroup>
             </div>
 
-            <button
+            <Button
+              variant="primary"
+              size="lg"
               type="submit"
               disabled={loading || feishuLoading || switchingLocal}
-              className="bm-btn bm-btn-primary bm-btn-lg"
-              style={{ width: '100%' }}
+              className="w-full"
             >
-              {loading && <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />}
+              {loading && <Spinner className="size-4" aria-hidden="true" />}
               <span>{loading ? '登录中...' : '登 录'}</span>
-            </button>
+            </Button>
           </form>
         )}
 
         {isElectron && (
-          <div style={{ marginTop: '14px', textAlign: 'center' }}>
-            <button
+          <div className="mt-3.5 text-center">
+            <Button
+              variant="ghost"
+              size="sm"
               type="button"
               onClick={() => void handleReturnToLocalMode()}
               disabled={switchingLocal || loading}
-              className="bm-btn bm-btn-ghost bm-btn-sm"
-              style={{ color: 'var(--color-text-secondary)', fontSize: '12.5px' }}
+              className="text-xs text-muted-foreground hover:not-disabled:text-muted-foreground"
             >
               {switchingLocal ? (
-                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
+                <Spinner className="size-3.5" aria-hidden="true" />
               ) : (
-                <Laptop size={13} />
+                <Laptop />
               )}
               <span>{switchingLocal ? '正在切回本地单机模式...' : '返回本地单机模式'}</span>
-            </button>
+            </Button>
           </div>
         )}
       </div>
-
-      {/* Subtle ambient background float keyframes */}
-      <style>{`
-        @keyframes loginFloat1 {
-          0%, 100% { transform: translateY(0px) scale(1); }
-          50% { transform: translateY(-16px) scale(1.04); }
-        }
-        @keyframes loginFloat2 {
-          0%, 100% { transform: translateY(0px) scale(1); }
-          50% { transform: translateY(14px) scale(1.06); }
-        }
-      `}</style>
     </div>
   );
 }

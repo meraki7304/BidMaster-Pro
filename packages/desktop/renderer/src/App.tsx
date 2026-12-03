@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
-import { AlertTriangle, Loader2, RefreshCw, Server } from 'lucide-react';
+import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { AlertTriangle, RefreshCw, Server } from 'lucide-react';
 import AppLayout from './components/layout/AppLayout';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import DashboardPage from './pages/DashboardPage';
@@ -16,6 +16,7 @@ import AdminConsolePage from './pages/AdminConsolePage';
 import LoginPage from './pages/LoginPage';
 import { DEFAULT_LOCAL_USER, useAppStore } from './stores/appStore';
 import { getProjectWorkflowState, type WorkflowStepNumber } from './utils/workflow';
+import { getLoginRedirectFrom, resolvePostLoginPath } from './utils/loginRedirect';
 import {
   authApi,
   checkHealth,
@@ -29,6 +30,14 @@ import {
   type BackendStatus,
   type HealthCheckResponse,
 } from './services/api';
+import { ConfirmDialogHost } from '@/components/common/ConfirmDialog';
+import PageContainer from '@/components/common/PageContainer';
+import { Alert, AlertAction, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty';
+import { Toaster } from '@/components/ui/sonner';
+import { Spinner } from '@/components/ui/spinner';
 
 type ExtendedElectronAPI = NonNullable<Window['electronAPI']> & {
   onBackendStatusChange?: (callback: (status: BackendStatus) => void) => (() => void) | void;
@@ -52,6 +61,12 @@ function useBackendAuthSync() {
   const [apiBase, setCurrentApiBase] = useState<string>(() => getApiBase());
   const [localBackendError, setLocalBackendError] = useState<string | null>(null);
   const [restartingBackend, setRestartingBackend] = useState(false);
+  // 网页端是否已经确定后端的鉴权模式（是否需要登录）。浏览器里 authRequired 初始按“需要登录”处理，
+  // 要等 /api/health 返回才知道真实模式；确定之前不做登录跳转，否则刷新或打开深层链接会丢失原路由。
+  // 桌面端沿用原有的启动流程，不等待。
+  const [authModeResolved, setAuthModeResolved] = useState(
+    () => isElectronApp() || !useAppStore.getState().authRequired,
+  );
   const configSyncedRef = useRef(false);
   const mountedRef = useRef(true);
   const restartPollTimerRef = useRef<number | null>(null);
@@ -96,6 +111,7 @@ function useBackendAuthSync() {
     const store = useAppStore.getState();
     store.setAuthRequired(required);
     store.setDbType(resolvedDbType);
+    setAuthModeResolved(true);
 
     if (!required) {
       if (!store.user) {
@@ -323,11 +339,15 @@ function useBackendAuthSync() {
             timeoutId = window.setTimeout(() => {
               void tryCheckHealth(retriesLeft - 1);
             }, 1500);
-          } else if (isExplicitRemoteDesktop) {
+            return;
+          }
+          if (isExplicitRemoteDesktop) {
             useAppStore.getState().setAuthRequired(true);
           } else if (isElectronApp() && isLocalTarget) {
             setLocalBackendError('当前无法连接到本地内置服务，请点击「一键重启本地服务」恢复。');
           }
+          // 探测已放弃：沿用当前的鉴权模式判断，不再等待
+          setAuthModeResolved(true);
         }
       };
 
@@ -448,20 +468,33 @@ function useBackendAuthSync() {
   }, [applyHealthResult, clearRestartPollTimer, restartingBackend]);
 
   return {
+    authModeResolved,
     localBackendError,
     restartingBackend,
     handleRestartLocalBackend,
   };
 }
 
+/** 网页端鉴权模式确定前的占位：只在既没有登录态、又还不知道是否需要登录时短暂出现 */
+function AuthPendingScreen() {
+  return (
+    <div className="bm-app-shell flex items-center justify-center gap-2.5 bg-background text-sm text-muted-foreground" role="status">
+      <Spinner aria-hidden="true" className="size-4 text-primary" />
+      <span>正在连接服务...</span>
+    </div>
+  );
+}
+
 function PublicOnlyRoute({ children }: { children: React.ReactNode }) {
+  const location = useLocation();
   const token = useAppStore((s) => s.token);
   const hydrated = useAppStore((s) => s._hydrated);
   const authRequired = useAppStore((s) => s.authRequired);
 
   const hasToken = hydrated ? Boolean(token) : Boolean(getValidStoredToken());
   if (!authRequired || hasToken) {
-    return <Navigate to="/dashboard" replace />;
+    // 已登录或免登录时离开登录页：有被拦截前的原路由就回到原路由，否则去工作台
+    return <Navigate to={resolvePostLoginPath(getLoginRedirectFrom(location.state))} replace />;
   }
 
   return <>{children}</>;
@@ -486,51 +519,43 @@ function WorkflowStepGuard({
   if (!projectsLoaded && currentProjectId) {
     if (projectsError && !projectsLoading) {
       return (
-        <div className="bm-page">
-          <div className="bm-card bm-empty" style={{ padding: '48px 20px' }}>
-            <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-              项目列表加载失败，暂无法校验流程进度
-            </div>
-            <p
-              style={{
-                fontSize: '13px',
-                color: 'var(--color-danger)',
-                margin: '0 0 18px',
-                maxWidth: '480px',
-                lineHeight: 1.6,
-              }}
-            >
-              {projectsError}
-            </p>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                onClick={() => void refreshProjects().catch(() => undefined)}
-                className="bm-btn bm-btn-primary"
-              >
-                重试加载
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate('/dashboard')}
-                className="bm-btn bm-btn-secondary"
-              >
-                返回工作台
-              </button>
-            </div>
-          </div>
-        </div>
+        <PageContainer>
+          <Card className="py-0 md:py-0">
+            <Empty size="lg">
+              <EmptyHeader className="max-w-120">
+                <EmptyTitle>项目列表加载失败，暂无法校验流程进度</EmptyTitle>
+                <EmptyDescription className="text-destructive">{projectsError}</EmptyDescription>
+              </EmptyHeader>
+              <EmptyContent>
+                <Button
+                  variant="primary"
+                  type="button"
+                  onClick={() => void refreshProjects().catch(() => undefined)}
+                >
+                  重试加载
+                </Button>
+                <Button
+                  variant="secondary"
+                  type="button"
+                  onClick={() => navigate('/dashboard')}
+                >
+                  返回工作台
+                </Button>
+              </EmptyContent>
+            </Empty>
+          </Card>
+        </PageContainer>
       );
     }
 
     return (
-      <div className="bm-page">
-        <div className="bm-card bm-empty" style={{ padding: '48px 20px' }}>
-          <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', margin: 0 }}>
-            正在校验项目流程进度...
-          </p>
-        </div>
-      </div>
+      <PageContainer>
+        <Card className="py-0 md:py-0">
+          <Empty size="lg">
+            <p className="text-sm text-muted-foreground">正在校验项目流程进度...</p>
+          </Empty>
+        </Card>
+      </PageContainer>
     );
   }
 
@@ -547,117 +572,95 @@ function WorkflowStepGuard({
 
 export default function App() {
   const navigate = useNavigate();
-  const { localBackendError, restartingBackend, handleRestartLocalBackend } = useBackendAuthSync();
+  const { authModeResolved, localBackendError, restartingBackend, handleRestartLocalBackend } =
+    useBackendAuthSync();
+  const token = useAppStore((s) => s.token);
+  const hydrated = useAppStore((s) => s._hydrated);
+  const authRequired = useAppStore((s) => s.authRequired);
+  const hasValidAuth = !authRequired || (hydrated ? Boolean(token) : Boolean(getValidStoredToken()));
+  // 没有登录态且还不知道是否需要登录时先不渲染路由，等鉴权模式确定后再决定留在原路由还是去登录页
+  const waitingAuthMode = !authModeResolved && !hasValidAuth;
 
   return (
-    <TooltipProvider delayDuration={150} skipDelayDuration={250}>
+    <TooltipProvider>
       {localBackendError && isElectronApp() && (
-        <div
+        // 盖在所有页面之上的常驻错误条（非模态，需要随时可点“重启”），故固定定位
+        <Alert
+          variant="danger"
           role="alert"
-          style={{
-            position: 'fixed',
-            top: '56px',
-            left: '50%',
-            transform: 'translateX(-50%)',
-            zIndex: 1200,
-            width: 'min(760px, calc(100vw - 32px))',
-            background: '#fef2f2',
-            border: '1px solid #fca5a5',
-            borderLeft: '4px solid #dc2626',
-            borderRadius: '10px',
-            padding: '12px 16px',
-            boxShadow: '0 12px 32px rgba(15, 23, 42, 0.16)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '14px',
-            flexWrap: 'wrap',
-          }}
+          className="fixed top-14 left-1/2 z-floating w-[min(760px,calc(100vw-2rem))] -translate-x-1/2 shadow-lg"
         >
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flex: '1 1 320px', minWidth: 0 }}>
-            <AlertTriangle size={18} color="#dc2626" style={{ flexShrink: 0, marginTop: '2px' }} />
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: '13.5px', fontWeight: 700, color: '#991b1b', lineHeight: 1.4 }}>
-                本地内置服务异常，暂时无法加载或保存数据
-              </div>
-              <div
-                style={{
-                  fontSize: '12px',
-                  color: '#b91c1c',
-                  marginTop: '2px',
-                  lineHeight: 1.5,
-                  wordBreak: 'break-word',
-                }}
-              >
-                {localBackendError}
-              </div>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0, flexWrap: 'wrap' }}>
-            <button
+          <AlertTriangle />
+          <AlertTitle>本地内置服务异常，暂时无法加载或保存数据</AlertTitle>
+          <AlertDescription className="text-xs">{localBackendError}</AlertDescription>
+          <AlertAction>
+            <Button
+              variant="danger"
+              size="sm"
               type="button"
               onClick={() => void handleRestartLocalBackend()}
               disabled={restartingBackend}
-              className="bm-btn bm-btn-danger bm-btn-sm"
             >
-              {restartingBackend ? (
-                <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <RefreshCw size={13} />
-              )}
+              {restartingBackend ? <Spinner aria-hidden="true" /> : <RefreshCw />}
               <span>{restartingBackend ? '正在重启...' : '一键重启本地服务'}</span>
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               type="button"
               onClick={() => navigate('/settings?tab=connection')}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
             >
-              <Server size={13} />
+              <Server />
               <span>服务连接</span>
-            </button>
-          </div>
-        </div>
+            </Button>
+          </AlertAction>
+        </Alert>
       )}
 
-      <Routes>
-        <Route path="/login" element={<PublicOnlyRoute><LoginPage /></PublicOnlyRoute>} />
-        <Route element={<AppLayout />}>
-          <Route path="/" element={<Navigate to="/dashboard" replace />} />
-          <Route path="/dashboard" element={<DashboardPage />} />
-          <Route
-            path="/interpret"
-            element={
-              <WorkflowStepGuard requiredStep={1}>
-                <InterpretPage />
-              </WorkflowStepGuard>
-            }
-          />
-          <Route
-            path="/generate"
-            element={
-              <WorkflowStepGuard requiredStep={2}>
-                <GeneratePage />
-              </WorkflowStepGuard>
-            }
-          />
-          <Route
-            path="/export"
-            element={
-              <WorkflowStepGuard requiredStep={3}>
-                <ExportPage />
-              </WorkflowStepGuard>
-            }
-          />
-          <Route path="/check" element={<CheckPage />} />
-          <Route path="/format" element={<FormatPage />} />
-          <Route path="/knowledge" element={<KnowledgePage />} />
-          <Route path="/news" element={<NewsPage />} />
-          <Route path="/admin" element={<AdminConsolePage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-        </Route>
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
-      </Routes>
+      {waitingAuthMode ? (
+        <AuthPendingScreen />
+      ) : (
+        <Routes>
+          <Route path="/login" element={<PublicOnlyRoute><LoginPage /></PublicOnlyRoute>} />
+          <Route element={<AppLayout />}>
+            <Route path="/" element={<Navigate to="/dashboard" replace />} />
+            <Route path="/dashboard" element={<DashboardPage />} />
+            <Route
+              path="/interpret"
+              element={
+                <WorkflowStepGuard requiredStep={1}>
+                  <InterpretPage />
+                </WorkflowStepGuard>
+              }
+            />
+            <Route
+              path="/generate"
+              element={
+                <WorkflowStepGuard requiredStep={2}>
+                  <GeneratePage />
+                </WorkflowStepGuard>
+              }
+            />
+            <Route
+              path="/export"
+              element={
+                <WorkflowStepGuard requiredStep={3}>
+                  <ExportPage />
+                </WorkflowStepGuard>
+              }
+            />
+            <Route path="/check" element={<CheckPage />} />
+            <Route path="/format" element={<FormatPage />} />
+            <Route path="/knowledge" element={<KnowledgePage />} />
+            <Route path="/news" element={<NewsPage />} />
+            <Route path="/admin" element={<AdminConsolePage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+          </Route>
+          <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        </Routes>
+      )}
+      <Toaster />
+      <ConfirmDialogHost />
     </TooltipProvider>
   );
 }

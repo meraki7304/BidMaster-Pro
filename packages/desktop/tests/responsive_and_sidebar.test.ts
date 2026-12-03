@@ -158,36 +158,104 @@ describe('全局壳层、安全区与管理中心移动端契约静态检查', (
   const rendererDir = path.resolve(process.cwd(), 'renderer');
   const read = (relPath: string) => fs.readFileSync(path.join(rendererDir, relPath), 'utf8');
 
-  it('index.html 启用 viewport-fit=cover 且 globals.css 具备完整响应式基础设施', () => {
+  it('index.html 启用 viewport-fit=cover 且响应式基础设施完整（外壳高度、响应式网格、页签横滚、手机抽屉、输入框 16px）', () => {
     const html = read('index.html');
     assert.ok(html.includes('viewport-fit=cover'));
 
+    // 应用外壳的 100vh → 100dvh 回退链仍由 globals.css 的全局类提供
     const css = read('src/styles/globals.css');
-    for (const token of [
-      '.bm-app-shell',
-      '100dvh',
-      '.bm-responsive-2col',
-      '.bm-responsive-3col',
-      '.bm-sidebar-split',
-      '.bm-scroll-tabs',
-      '.bm-sidebar-mobile-drawer',
-      'font-size: 16px;',
-    ]) {
+    for (const token of ['.bm-app-shell', '100dvh']) {
       assert.ok(css.includes(token), `globals.css 应包含 ${token}`);
     }
+
+    // 其余能力原由 globals.css 的旧类提供，现由页面的响应式工具类和基础组件承接。
+    // hasClasses：源码里是否有某个字符串字面量（单 / 双 / 反引号）同时含有给定的全部类名。
+    const classLists = (source: string) =>
+      [...source.matchAll(/'([^'\n]*)'|"([^"\n]*)"|`([^`]*)`/g)].map(
+        (m) => new Set((m[1] ?? m[2] ?? m[3] ?? '').split(/\s+/)),
+      );
+    const hasClasses = (source: string, classes: string[]) =>
+      classLists(source).some((list) => classes.every((c) => list.has(c)));
+
+    // 原 .bm-responsive-2col：手机单列，md 起两列
+    assert.ok(
+      hasClasses(read('src/pages/CheckPage.tsx'), ['grid', 'grid-cols-1', 'md:grid-cols-2']),
+      'CheckPage 应使用手机单列、md 起两列的响应式网格',
+    );
+    // 原 .bm-responsive-3col：单列 → 两列 → lg 起三列
+    assert.ok(
+      hasClasses(read('src/pages/FormatPage.tsx'), ['grid', 'grid-cols-1', 'sm:grid-cols-2', 'lg:grid-cols-3']),
+      'FormatPage 应使用单列 / 两列 / 三列逐级展开的响应式网格',
+    );
+    // 原 .bm-sidebar-split：md 起左侧 280px 定宽、右侧自适应，手机单列
+    assert.ok(
+      hasClasses(read('src/pages/SettingsPage.tsx'), [
+        'grid',
+        'grid-cols-1',
+        'items-start',
+        'md:grid-cols-[280px_minmax(0,1fr)]',
+      ]),
+      'SettingsPage 应使用 md 起左右分栏、手机单列的网格',
+    );
+
+    // 原 .bm-scroll-tabs：页签放不下时横向滚动、隐藏滚动条、各项不收缩不换行
+    const tabs = read('src/components/ui/tabs.tsx');
+    const scrollingLists = classLists(tabs).filter((list) =>
+      ['max-w-full', 'overflow-x-auto', 'overflow-y-hidden', 'no-scrollbar'].every((c) => list.has(c)),
+    );
+    assert.ok(scrollingLists.length >= 2, '分段与下划线两种 TabsList 都应横向滚动并隐藏滚动条');
+    assert.ok(hasClasses(tabs, ['shrink-0', 'whitespace-nowrap']), 'TabsTrigger 应不收缩、不换行');
+    const toggleGroup = read('src/components/ui/toggle-group.tsx');
+    assert.ok(
+      toggleGroup.includes('segmentedListClass') && toggleGroup.includes('segmentedItemClass'),
+      '分段 ToggleGroup 应复用 TabsList 的横向滚动列表',
+    );
+    assert.match(css, /@utility no-scrollbar\s*\{[^}]*scrollbar-width:\s*none;/);
+
+    // 原 .bm-sidebar-mobile-drawer：左侧抽屉贴满视口高度、宽度不超过视口、避开安全区
+    const sheetLeft = read('src/components/ui/sheet.tsx').match(/\bleft:\s*'([^']*)'/);
+    assert.ok(sheetLeft, 'sheet.tsx 应定义 left 方向的抽屉样式');
+    const sheetLeftClasses = new Set(sheetLeft[1].split(/\s+/));
+    for (const c of ['inset-y-0', 'left-0', 'w-[min(20rem,85vw)]', 'pt-[env(safe-area-inset-top,0px)]']) {
+      assert.ok(sheetLeftClasses.has(c), `左侧抽屉应包含 ${c}`);
+    }
+    assert.ok(
+      hasClasses(read('src/components/layout/Sidebar.tsx'), [
+        'w-67',
+        'max-w-[84vw]',
+        'pb-[env(safe-area-inset-bottom,0px)]',
+      ]),
+      '手机导航抽屉应为 268px 宽、不超过 84vw，并留出底部安全区',
+    );
+
+    // 原手机端输入框 font-size: 16px（防 iOS 聚焦缩放）：输入类控件手机端 text-lg（16px），md 起才缩小；
+    // 下拉触发器与输入框同一字号（同一表单里不一大一小）
+    for (const file of ['input.tsx', 'textarea.tsx', 'command.tsx', 'select.tsx']) {
+      assert.ok(
+        hasClasses(read(`src/components/ui/${file}`), ['text-lg', 'md:text-sm']),
+        `${file} 手机端输入字号应为 16px`,
+      );
+    }
+    const inputGroup = read('src/components/ui/input-group.tsx');
+    assert.match(inputGroup, /function InputGroupInput[\s\S]*?<Input\b/);
+    assert.match(inputGroup, /function InputGroupTextarea[\s\S]*?<Textarea\b/);
+    assert.ok(
+      hasClasses(inputGroup, ['md:group-data-[size=sm]/input-group:text-xs']),
+      'InputGroup 的 sm 小字号应只在 md 起生效',
+    );
   });
 
-  it('Sidebar / Header / AppLayout / FloatingAssistant / AdminDrawer 具备侧栏伸缩与手机适配实现', () => {
+  it('Sidebar / Header / AppLayout / FloatingAssistant / 管理中心抽屉 具备侧栏伸缩与手机适配实现', () => {
     const sidebar = read('src/components/layout/Sidebar.tsx');
     assert.ok(sidebar.includes('PanelLeftClose'));
     assert.ok(sidebar.includes('PanelLeftOpen'));
-    assert.ok(sidebar.includes('bm-sidebar-mobile-drawer'));
+    assert.match(sidebar, /<SheetContent\s[^>]*side="left"/);
     assert.ok(sidebar.includes('toggleSidebar'));
 
     const header = read('src/components/layout/Header.tsx');
     assert.ok(header.includes('toggleMobileSidebar'));
     assert.ok(header.includes('打开导航菜单'));
-    assert.ok(header.includes('min(396px, calc(100vw - 24px))'));
+    assert.ok(header.includes('w-[min(396px,calc(100vw-1.5rem))]'));
 
     const layout = read('src/components/layout/AppLayout.tsx');
     assert.ok(layout.includes('bm-app-shell'));
@@ -197,9 +265,11 @@ describe('全局壳层、安全区与管理中心移动端契约静态检查', (
     assert.ok(assistant.includes('useResponsive'));
     assert.ok(assistant.includes('effectiveDocked'));
 
-    const drawer = read('src/components/admin/AdminDrawer.tsx');
-    assert.ok(drawer.includes('100dvh'));
-    assert.ok(drawer.includes("width: isMobile ? '100vw' : width"));
+    // 管理中心详情抽屉由右侧 Sheet 承接：贴满视口高度（fixed + inset-y-0）且手机端占满全宽，桌面端按档位且不超过 94vw
+    // （桌面宽度写成不带前缀的类，调用方的普通 w-* 可以覆盖）
+    const sheet = read('src/components/ui/sheet.tsx');
+    assert.ok(sheet.includes("'inset-y-0 right-0 max-md:w-full"));
+    assert.ok(sheet.includes("{ side: 'right', size: 'default', className: 'w-[min(640px,94vw)]' }"));
 
     const overview = read('src/components/admin/OverviewTab.tsx');
     assert.ok(overview.includes('isNarrowOverview'));

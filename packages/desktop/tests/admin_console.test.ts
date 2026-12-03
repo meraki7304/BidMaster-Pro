@@ -213,6 +213,17 @@ describe('v2 招投标管理格式化工具与精简架构契约检查', () => {
     assert.strictEqual(getProjectStatusMeta('analyzing').label, '分析中');
     assert.strictEqual(getProjectStatusMeta('checking').label, '审查中');
     assert.strictEqual(getProjectStatusMeta('formatting').label, '排版中');
+    // 解析成功后后端已推进到 interpreting、AI 解读尚未完成时显示“待解读”；没有 workflow 信息时保持原文案
+    assert.strictEqual(
+      getProjectStatusMeta('interpreting', { has_parsed_doc: true, interpret_completed: false }).label,
+      '待解读',
+    );
+    // 解读已完成但状态仍停在 interpreting 时显示“已解读”，与主界面 getProjectDisplayStatus 一致
+    assert.strictEqual(
+      getProjectStatusMeta('interpreting', { has_parsed_doc: true, interpret_completed: true }).label,
+      '已解读',
+    );
+    assert.strictEqual(getProjectStatusMeta('interpreting').label, '解读中');
     assert.strictEqual(
       countInProgressProjects({
         created: 1,

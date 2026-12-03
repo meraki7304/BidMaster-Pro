@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 
 export const MOBILE_BREAKPOINT = 768;
 export const DESKTOP_BREAKPOINT = 1024;
@@ -31,56 +31,39 @@ function readViewportWidth(): number {
   return window.innerWidth || document.documentElement?.clientWidth || 1280;
 }
 
-export function useResponsive(): ResponsiveState {
-  const [state, setState] = useState<ResponsiveState>(() => getResponsiveState(readViewportWidth()));
+function subscribeResize(onChange: () => void) {
+  window.addEventListener('resize', onChange, { passive: true });
+  return () => window.removeEventListener('resize', onChange);
+}
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
+export type BreakpointState = Omit<ResponsiveState, 'width'>;
 
-    const handleResize = () => {
-      const nextWidth = readViewportWidth();
-      setState((prev) => (prev.width === nextWidth ? prev : getResponsiveState(nextWidth)));
-    };
+// 三个断点区间各一个固定对象：区间不变时返回同一个对象
+const BREAKPOINT_STATES: Record<'mobile' | 'tablet' | 'desktop', BreakpointState> = {
+  mobile: { isMobile: true, isTablet: false, isCompact: true, isDesktop: false },
+  tablet: { isMobile: false, isTablet: true, isCompact: true, isDesktop: false },
+  desktop: { isMobile: false, isTablet: false, isCompact: false, isDesktop: true },
+};
 
-    handleResize();
-    window.addEventListener('resize', handleResize, { passive: true });
-    window.addEventListener('orientationchange', handleResize, { passive: true });
+function readBreakpoint(): keyof typeof BREAKPOINT_STATES {
+  const state = getResponsiveState(readViewportWidth());
+  return state.isMobile ? 'mobile' : state.isTablet ? 'tablet' : 'desktop';
+}
 
-    const mobileMq = typeof window.matchMedia === 'function'
-      ? window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT - 1}px)`)
-      : null;
-    const compactMq = typeof window.matchMedia === 'function'
-      ? window.matchMedia(`(max-width: ${DESKTOP_BREAKPOINT - 1}px)`)
-      : null;
+/**
+ * 当前视口所在的断点区间（手机 < 768 ≤ 平板 < 1024 ≤ 桌面）。只为渲染结构不同的分支服务（纯样式差异用响应式类）。
+ * 只在跨过断点时触发重渲染：拖动窗口边缘时，区间不变的像素变化不会让使用方重渲染。
+ */
+export function useResponsive(): BreakpointState {
+  const breakpoint = useSyncExternalStore(subscribeResize, readBreakpoint, () => 'desktop' as const);
+  return BREAKPOINT_STATES[breakpoint];
+}
 
-    const addMqListener = (mq: MediaQueryList | null) => {
-      if (!mq) return;
-      if (typeof mq.addEventListener === 'function') {
-        mq.addEventListener('change', handleResize);
-      } else if (typeof mq.addListener === 'function') {
-        mq.addListener(handleResize);
-      }
-    };
-
-    const removeMqListener = (mq: MediaQueryList | null) => {
-      if (!mq) return;
-      if (typeof mq.removeEventListener === 'function') {
-        mq.removeEventListener('change', handleResize);
-      } else if (typeof mq.removeListener === 'function') {
-        mq.removeListener(handleResize);
-      }
-    };
-
-    addMqListener(mobileMq);
-    addMqListener(compactMq);
-
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      window.removeEventListener('orientationchange', handleResize);
-      removeMqListener(mobileMq);
-      removeMqListener(compactMq);
-    };
-  }, []);
-
-  return state;
+/** 视口宽度是否小于 px：只在跨过这个宽度时触发重渲染（断点以外的个别布局阈值用） */
+export function useViewportBelow(px: number): boolean {
+  return useSyncExternalStore(
+    subscribeResize,
+    () => readViewportWidth() < px,
+    () => false,
+  );
 }

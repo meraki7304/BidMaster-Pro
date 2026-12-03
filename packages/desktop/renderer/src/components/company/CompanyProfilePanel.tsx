@@ -12,7 +12,6 @@ import {
   Check,
   Eye,
   EyeOff,
-  Loader2,
   Users,
   Landmark,
   UserCheck,
@@ -37,6 +36,24 @@ import {
 } from '../../services/companyApi';
 import { useAppStore } from '../../stores/appStore';
 import { useResponsive } from '../../hooks/useResponsive';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Spinner } from '@/components/ui/spinner';
+import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Alert, AlertAction, AlertDescription } from '@/components/ui/alert';
+import { Card, CardContent, CardHeader } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Field, FieldLabel } from '@/components/ui/field';
+import { Label } from '@/components/ui/label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { TabsCount } from '@/components/ui/tabs';
+import SectionHeader from '@/components/common/SectionHeader';
+import Tooltip from '@/components/common/Tooltip';
+import { cn } from '@/lib/utils';
 
 interface CompanyProfilePanelProps {
   profiles: CompanyProfile[];
@@ -602,1201 +619,1089 @@ export default function CompanyProfilePanel({
   const authIdMasked = isMaskedSensitiveValue(form.authorized_rep_id_no);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div className="flex flex-col gap-4">
       {/* 顶部吸顶主体切换与快捷保存栏 */}
-      <section
-        className="bm-card bm-card-pad-sm"
-        style={{
-          position: isMobile ? 'static' : 'sticky',
-          top: isMobile ? undefined : '8px',
-          zIndex: 20,
-          boxShadow: isDirty ? '0 4px 16px rgba(37, 99, 235, 0.1)' : undefined,
-        }}
+      <Card
+        asChild
+        size="sm"
+        className={cn('static z-sticky md:sticky md:top-2', isDirty && 'shadow-md shadow-primary/10')}
       >
-        <div className="bm-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', flex: isMobile ? '1 1 100%' : '1 1 320px', minWidth: 0 }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-              <Building2 size={16} color="var(--color-primary)" />
-              <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-                企业档案
-              </span>
-            </div>
+        <section>
+          <CardContent className="flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+              <div className="flex min-w-0 flex-wrap flex-[1_1_100%] items-center gap-2.5 md:flex-[1_1_320px]">
+                <div className="inline-flex items-center gap-2">
+                  <Building2 className="size-4 text-primary" />
+                  <span className="text-base font-semibold text-foreground">
+                    企业档案
+                  </span>
+                </div>
 
-            {profiles.length > 0 && !creatingNew && (
-              <select
-                aria-label="选择企业档案"
-                value={selectedProfileId}
-                onChange={(e) => handleRequestSelectProfile(e.target.value)}
-                className="bm-select bm-select-sm"
-                style={{
-                  width: isMobile ? '100%' : 'auto',
-                  minWidth: isMobile ? 0 : '220px',
-                  maxWidth: isMobile ? '100%' : '360px',
-                  fontWeight: 600,
-                }}
-              >
-                {profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                    {p.is_default ? '（默认）' : ''}
-                  </option>
-                ))}
-              </select>
-            )}
-
-            {creatingNew && (
-              <span className="bm-badge bm-badge-primary">正在新建企业档案</span>
-            )}
-
-            {canWrite && isDirty && !isEmptyState && (
-              <span className="bm-badge bm-badge-warning">有未保存修改</span>
-            )}
-
-            {activeProfile && !creatingNew && activeProfile.is_default && (
-              <span className="bm-badge bm-badge-success">
-                <Star size={11} />
-                默认
-              </span>
-            )}
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            {canWrite && !isEmptyState && (
-              <button
-                type="button"
-                onClick={() => void handleSave()}
-                disabled={saving || !form.name.trim()}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                {saving ? (
-                  <Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} />
-                ) : (
-                  <Save size={13} />
+                {profiles.length > 0 && !creatingNew && (
+                  <Select value={selectedProfileId} onValueChange={handleRequestSelectProfile}>
+                    <SelectTrigger
+                      size="sm"
+                      aria-label="选择企业档案"
+                      className="w-full min-w-0 max-w-full font-semibold md:w-auto md:min-w-55 md:max-w-90"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {profiles.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.name}
+                          {p.is_default ? '（默认）' : ''}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 )}
-                <span>{saving ? '保存中...' : creatingNew || !selectedProfileId ? '创建并保存' : '保存档案'}</span>
-              </button>
-            )}
-            {onSwitchToAssets && (
-              <button
-                type="button"
-                onClick={onSwitchToAssets}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                <FileImage size={13} />
-                <span>{canWrite ? '管理证照原件' : '查看证照原件'}</span>
-              </button>
-            )}
-            {onOpenAdvisor && (
-              <button
-                type="button"
-                onClick={onOpenAdvisor}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-              >
-                <HelpCircle size={13} />
-                <span>不确定放哪儿？</span>
-              </button>
-            )}
-            {canWrite && activeProfile && !creatingNew && !activeProfile.is_default && (
-              <button
-                type="button"
-                onClick={() => void handleSetDefault()}
-                disabled={settingDefault}
-                className="bm-btn bm-btn-soft bm-btn-sm"
-              >
-                {settingDefault ? (
-                  <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />
-                ) : (
-                  <Star size={12} />
+
+                {creatingNew && (
+                  <Badge variant="primary">正在新建企业档案</Badge>
                 )}
-                <span>设为默认</span>
-              </button>
-            )}
-            {canWrite && !creatingNew && (
-              <button
-                type="button"
-                onClick={handleStartCreate}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                <Plus size={13} />
-                <span>新建企业档案</span>
-              </button>
-            )}
-            {creatingNew && profiles.length > 0 && (
-              <button
-                type="button"
-                onClick={handleCancelCreate}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                <X size={13} />
-                <span>取消新建</span>
-              </button>
-            )}
-          </div>
-        </div>
 
-        {pendingSwitchAction && (
-          <div
-            className="bm-callout bm-callout-warning"
-            style={{
-              marginTop: '10px',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '8px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 240px', minWidth: 0 }}>
-              <ShieldAlert size={15} style={{ flexShrink: 0 }} />
-              <span>当前企业档案有未保存的修改，切换将放弃这些改动。是否继续？</span>
+                {canWrite && isDirty && !isEmptyState && (
+                  <Badge variant="warning">有未保存修改</Badge>
+                )}
+
+                {activeProfile && !creatingNew && activeProfile.is_default && (
+                  <Badge variant="success">
+                    <Star />
+                    默认
+                  </Badge>
+                )}
+              </div>
+
+              {/* 手机端按钮两列等宽排布，个数为奇数时最后一个占满整行，不会有单独掉到下一行的按钮 */}
+              <div className="flex flex-wrap items-center gap-2 max-md:grid max-md:w-full max-md:grid-cols-2 max-md:[&>*]:w-full max-md:[&>*:last-child:nth-child(odd)]:col-span-2">
+                {canWrite && !isEmptyState && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    type="button"
+                    onClick={() => void handleSave()}
+                    disabled={saving || !form.name.trim()}
+                  >
+                    {saving ? (
+                      <Spinner className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <Save />
+                    )}
+                    <span>{saving ? '保存中...' : creatingNew || !selectedProfileId ? '创建并保存' : '保存档案'}</span>
+                  </Button>
+                )}
+                {onSwitchToAssets && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={onSwitchToAssets}
+                  >
+                    <FileImage />
+                    <span>{canWrite ? '管理证照原件' : '查看证照原件'}</span>
+                  </Button>
+                )}
+                {onOpenAdvisor && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    onClick={onOpenAdvisor}
+                  >
+                    <HelpCircle />
+                    <span>不确定放哪儿？</span>
+                  </Button>
+                )}
+                {canWrite && activeProfile && !creatingNew && !activeProfile.is_default && (
+                  <Button
+                    variant="soft"
+                    size="sm"
+                    type="button"
+                    onClick={() => void handleSetDefault()}
+                    disabled={settingDefault}
+                  >
+                    {settingDefault ? (
+                      <Spinner className="size-3" aria-hidden="true" />
+                    ) : (
+                      <Star />
+                    )}
+                    <span>设为默认</span>
+                  </Button>
+                )}
+                {canWrite && !creatingNew && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={handleStartCreate}
+                  >
+                    <Plus />
+                    <span>新建企业档案</span>
+                  </Button>
+                )}
+                {creatingNew && profiles.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={handleCancelCreate}
+                  >
+                    <X />
+                    <span>取消新建</span>
+                  </Button>
+                )}
+              </div>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                onClick={handleConfirmDiscardAndSwitch}
-                className="bm-btn bm-btn-danger bm-btn-sm"
-              >
-                放弃修改并切换
-              </button>
-              <button
-                type="button"
-                onClick={() => setPendingSwitchAction(null)}
-                className="bm-btn bm-btn-secondary bm-btn-sm"
-              >
-                留下继续编辑
-              </button>
-            </div>
-          </div>
-        )}
 
-        {/* 保存/删除等操作反馈放在吸顶栏内，底部保存按钮触发时也能看到 */}
-        {errorMsg && (
-          <div className="bm-callout bm-callout-danger" style={{ marginTop: '10px' }}>
-            <ShieldAlert size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>{errorMsg}</span>
-          </div>
-        )}
+            {pendingSwitchAction && (
+              <Alert variant="warning" className="mt-2.5">
+                <ShieldAlert />
+                <AlertDescription>当前企业档案有未保存的修改，切换将放弃这些改动。是否继续？</AlertDescription>
+                <AlertAction className="gap-1.5">
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    type="button"
+                    onClick={handleConfirmDiscardAndSwitch}
+                  >
+                    放弃修改并切换
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={() => setPendingSwitchAction(null)}
+                  >
+                    留下继续编辑
+                  </Button>
+                </AlertAction>
+              </Alert>
+            )}
 
-        {successMsg && (
-          <div className="bm-callout bm-callout-success" style={{ marginTop: '10px' }}>
-            <ShieldCheck size={15} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>{successMsg}</span>
-          </div>
-        )}
+            {/* 保存/删除等操作反馈放在吸顶栏内，底部保存按钮触发时也能看到 */}
+            {errorMsg && (
+              <Alert variant="danger" className="mt-2.5">
+                <ShieldAlert />
+                <AlertDescription>{errorMsg}</AlertDescription>
+              </Alert>
+            )}
 
-        {!canWrite && (
-          <div className="bm-section-meta" style={{ marginTop: '8px' }}>
-            只读，如需修改请联系管理员
-          </div>
-        )}
-      </section>
+            {successMsg && (
+              <Alert variant="success" className="mt-2.5">
+                <ShieldCheck />
+                <AlertDescription>{successMsg}</AlertDescription>
+              </Alert>
+            )}
+
+            {!canWrite && (
+              <div className="text-xs text-muted-foreground mt-2">
+                只读，如需修改请联系管理员
+              </div>
+            )}
+          </CardContent>
+        </section>
+      </Card>
 
       {isEmptyState ? (
-        <section className="bm-card bm-empty" style={{ padding: '56px 24px' }}>
-          <Building2 size={42} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
-          <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--color-text)', marginBottom: '6px' }}>
-            尚未建立企业基础档案
-          </div>
-          <div
-            style={{
-              fontSize: '13px',
-              color: 'var(--color-text-secondary)',
-              maxWidth: '520px',
-              lineHeight: 1.65,
-              marginBottom: '18px',
-            }}
-          >
-            录入后，导出标书时自动填充封面与商务表格；银行账号、证件号和股东信息不会发送给外部 AI。
-          </div>
-          {canWrite && (
-            <button type="button" onClick={handleStartCreate} className="bm-btn bm-btn-primary">
-              <Plus size={15} />
-              <span>立即创建第一份企业档案</span>
-            </button>
-          )}
-        </section>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', opacity: detailLoading ? 0.72 : 1 }}>
-          {/* 1. 基础工商与联系信息 */}
-          <section className="bm-card bm-card-pad">
-            <div className="bm-card-header">
-              <h3 className="bm-section-title">
-                <Building2 size={15} color="var(--color-primary)" />
-                <span>企业基础工商信息</span>
-              </h3>
-            </div>
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 230px), 1fr))',
-                gap: '14px',
-              }}
-            >
-              <div style={{ gridColumn: isMobile ? '1 / -1' : 'span 2' }}>
-                <label className="bm-label">
-                  企业全称 <span style={{ color: 'var(--color-danger)' }}>*</span>
-                </label>
-                <input
-                  type="text"
-                  value={form.name}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('name', e.target.value)}
-                  placeholder="如：中科智联信息技术有限公司"
-                  className="bm-input"
-                />
-              </div>
-
-              <div>
-                <label className="bm-label">企业简称</label>
-                <input
-                  type="text"
-                  value={form.short_name}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('short_name', e.target.value)}
-                  placeholder="如：中科智联"
-                  className="bm-input"
-                />
-              </div>
-
-              <div>
-                <label className="bm-label">统一社会信用代码</label>
-                <input
-                  type="text"
-                  value={form.credit_code}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('credit_code', e.target.value)}
-                  placeholder="18 位统一社会信用代码"
-                  className="bm-input"
-                  style={{ fontFamily: 'var(--font-mono)' }}
-                />
-              </div>
-
-              <div>
-                <label className="bm-label">企业类型</label>
-                <input
-                  type="text"
-                  value={form.company_type}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('company_type', e.target.value)}
-                  placeholder="如：有限责任公司（自然人投资或控股）"
-                  className="bm-input"
-                />
-              </div>
-
-              <div>
-                <label className="bm-label">注册资本</label>
-                <input
-                  type="text"
-                  value={form.registered_capital}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('registered_capital', e.target.value)}
-                  placeholder="如：5000万元人民币"
-                  className="bm-input"
-                />
-              </div>
-
-              <div>
-                <label className="bm-label">成立日期</label>
-                <input
-                  type="text"
-                  value={form.established_date}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('established_date', e.target.value)}
-                  placeholder="YYYY-MM-DD，如 2016-05-18"
-                  className="bm-input"
-                />
-              </div>
-
-              <div>
-                <label className="bm-label">邮政编码</label>
-                <input
-                  type="text"
-                  value={form.postal_code}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('postal_code', e.target.value)}
-                  placeholder="如：100080"
-                  className="bm-input"
-                />
-              </div>
-
-              <div>
-                <label className="bm-label">公司联系电话</label>
-                <input
-                  type="text"
-                  value={form.phone}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('phone', e.target.value)}
-                  placeholder="如：010-88886666"
-                  className="bm-input"
-                />
-              </div>
-
-              <div>
-                <label className="bm-label">联系邮箱</label>
-                <input
-                  type="email"
-                  value={form.email}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('email', e.target.value)}
-                  placeholder="如：bid@company.com"
-                  className="bm-input"
-                />
-              </div>
-
-              <div>
-                <label className="bm-label">企业官网</label>
-                <input
-                  type="text"
-                  value={form.website}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('website', e.target.value)}
-                  placeholder="如：https://www.company.com"
-                  className="bm-input"
-                />
-              </div>
-
-              <div style={{ gridColumn: '1 / -1' }}>
-                <label className="bm-label">注册地址 / 办公地址</label>
-                <input
-                  type="text"
-                  value={form.registered_address}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('registered_address', e.target.value)}
-                  placeholder="按营业执照填写完整注册地址"
-                  className="bm-input"
-                />
-              </div>
-
-              <div style={{ gridColumn: '1 / -1' }}>
-                <label className="bm-label">经营范围</label>
-                <textarea
-                  value={form.business_scope}
-                  disabled={!canWrite}
-                  onChange={(e) => updateField('business_scope', e.target.value)}
-                  placeholder="按营业执照摘要填写经营范围"
-                  className="bm-textarea"
-                  rows={3}
-                />
-              </div>
-            </div>
+        <Card asChild>
+          <section>
+            <Empty>
+              <EmptyHeader className="max-w-130">
+                <EmptyMedia>
+                  <Building2 className="size-10.5 text-muted-foreground/50" />
+                </EmptyMedia>
+                <EmptyTitle>尚未建立企业基础档案</EmptyTitle>
+                <EmptyDescription>
+                  录入后，导出标书时自动填充封面与商务表格；银行账号、证件号和股东信息不会发送给外部 AI。
+                </EmptyDescription>
+              </EmptyHeader>
+              {canWrite && (
+                <EmptyContent>
+                  <Button variant="primary" type="button" onClick={handleStartCreate}>
+                    <Plus />
+                    <span>立即创建第一份企业档案</span>
+                  </Button>
+                </EmptyContent>
+              )}
+            </Empty>
           </section>
+        </Card>
+      ) : (
+        <div className={cn('flex flex-col gap-4', detailLoading ? 'opacity-72' : 'opacity-100')}>
+          {/* 1. 基础工商与联系信息 */}
+          <Card asChild>
+            <section>
+              <CardHeader>
+                <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+                  <Building2 className="size-4 text-primary" />
+                  <span>企业基础工商信息</span>
+                </h3>
+              </CardHeader>
+
+              <CardContent
+                className="grid grid-cols-1 gap-3.5 md:grid-cols-[repeat(auto-fit,minmax(min(100%,230px),1fr))]"
+              >
+                <Field className="col-span-full md:col-span-2">
+                  <FieldLabel htmlFor="company-profile-name">
+                    企业全称 <span className="text-destructive">*</span>
+                  </FieldLabel>
+                  <Input
+                    id="company-profile-name"
+                    type="text"
+                    value={form.name}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('name', e.target.value)}
+                    placeholder="如：中科智联信息技术有限公司"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="company-profile-short-name">企业简称</FieldLabel>
+                  <Input
+                    id="company-profile-short-name"
+                    type="text"
+                    value={form.short_name}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('short_name', e.target.value)}
+                    placeholder="如：中科智联"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="company-profile-credit-code">统一社会信用代码</FieldLabel>
+                  <Input
+                    id="company-profile-credit-code"
+                    type="text"
+                    value={form.credit_code}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('credit_code', e.target.value)}
+                    placeholder="18 位统一社会信用代码"
+                    className="font-mono"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="company-profile-company-type">企业类型</FieldLabel>
+                  <Input
+                    id="company-profile-company-type"
+                    type="text"
+                    value={form.company_type}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('company_type', e.target.value)}
+                    placeholder="如：有限责任公司（自然人投资或控股）"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="company-profile-registered-capital">注册资本</FieldLabel>
+                  <Input
+                    id="company-profile-registered-capital"
+                    type="text"
+                    value={form.registered_capital}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('registered_capital', e.target.value)}
+                    placeholder="如：5000万元人民币"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="company-profile-established-date">成立日期</FieldLabel>
+                  <Input
+                    id="company-profile-established-date"
+                    type="text"
+                    value={form.established_date}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('established_date', e.target.value)}
+                    placeholder="YYYY-MM-DD，如 2016-05-18"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="company-profile-postal-code">邮政编码</FieldLabel>
+                  <Input
+                    id="company-profile-postal-code"
+                    type="text"
+                    value={form.postal_code}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('postal_code', e.target.value)}
+                    placeholder="如：100080"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="company-profile-phone">公司联系电话</FieldLabel>
+                  <Input
+                    id="company-profile-phone"
+                    type="text"
+                    value={form.phone}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('phone', e.target.value)}
+                    placeholder="如：010-88886666"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="company-profile-email">联系邮箱</FieldLabel>
+                  <Input
+                    id="company-profile-email"
+                    type="email"
+                    value={form.email}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('email', e.target.value)}
+                    placeholder="如：bid@company.com"
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="company-profile-website">企业官网</FieldLabel>
+                  <Input
+                    id="company-profile-website"
+                    type="text"
+                    value={form.website}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('website', e.target.value)}
+                    placeholder="如：https://www.company.com"
+                  />
+                </Field>
+
+                <Field className="col-span-full">
+                  <FieldLabel htmlFor="company-profile-registered-address">注册地址 / 办公地址</FieldLabel>
+                  <Input
+                    id="company-profile-registered-address"
+                    type="text"
+                    value={form.registered_address}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('registered_address', e.target.value)}
+                    placeholder="按营业执照填写完整注册地址"
+                  />
+                </Field>
+
+                <Field className="col-span-full">
+                  <FieldLabel htmlFor="company-profile-business-scope">经营范围</FieldLabel>
+                  <Textarea
+                    id="company-profile-business-scope"
+                    value={form.business_scope}
+                    disabled={!canWrite}
+                    onChange={(e) => updateField('business_scope', e.target.value)}
+                    placeholder="按营业执照摘要填写经营范围"
+                    rows={3}
+                  />
+                </Field>
+              </CardContent>
+            </section>
+          </Card>
 
           {/* 2. 开户银行与法人/授权代表 */}
           <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
-              gap: '16px',
-            }}
+            className="grid grid-cols-1 gap-4 md:grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))]"
           >
-            <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-              <div className="bm-card-header">
-                <h3 className="bm-section-title">
-                  <Landmark size={15} color="var(--color-primary)" />
-                  <span>开户银行与基本户信息</span>
-                </h3>
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div>
-                  <label className="bm-label">开户银行全称</label>
-                  <input
-                    type="text"
-                    value={form.bank_name}
-                    disabled={!canWrite}
-                    onChange={(e) => updateField('bank_name', e.target.value)}
-                    placeholder="如：中国工商银行北京中关村支行"
-                    className="bm-input"
-                  />
-                </div>
-                <div>
-                  <label className="bm-label">基本户银行账号</label>
-                  <input
-                    type="text"
-                    value={form.bank_account}
-                    disabled={!canWrite}
-                    onChange={(e) => updateField('bank_account', e.target.value)}
-                    placeholder="如：1100 1016 5000 5300 1234"
-                    className="bm-input"
-                    style={{ fontFamily: 'var(--font-mono)' }}
-                  />
-                </div>
-              </div>
-            </section>
+            <Card asChild className="min-w-0">
+              <section>
+                <CardHeader>
+                  <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+                    <Landmark className="size-4 text-primary" />
+                    <span>开户银行与基本户信息</span>
+                  </h3>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-3">
+                  <Field>
+                    <FieldLabel htmlFor="company-profile-bank-name">开户银行全称</FieldLabel>
+                    <Input
+                      id="company-profile-bank-name"
+                      type="text"
+                      value={form.bank_name}
+                      disabled={!canWrite}
+                      onChange={(e) => updateField('bank_name', e.target.value)}
+                      placeholder="如：中国工商银行北京中关村支行"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="company-profile-bank-account">基本户银行账号</FieldLabel>
+                    <Input
+                      id="company-profile-bank-account"
+                      type="text"
+                      value={form.bank_account}
+                      disabled={!canWrite}
+                      onChange={(e) => updateField('bank_account', e.target.value)}
+                      placeholder="如：1100 1016 5000 5300 1234"
+                      className="font-mono"
+                    />
+                  </Field>
+                </CardContent>
+              </section>
+            </Card>
 
-            <section className="bm-card bm-card-pad" style={{ minWidth: 0 }}>
-              <div className="bm-card-header">
-                <h3 className="bm-section-title">
-                  <UserCheck size={15} color="var(--color-primary)" />
-                  <span>法定代表人与授权代表</span>
-                </h3>
-                <span className="bm-section-meta">用于自动填充标书封面与授权委托书</span>
-              </div>
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))',
-                  gap: '10px',
-                }}
-              >
-                <div>
-                  <label className="bm-label">法定代表人姓名</label>
-                  <input
-                    type="text"
-                    value={form.legal_rep_name}
-                    disabled={!canWrite}
-                    onChange={(e) => updateField('legal_rep_name', e.target.value)}
-                    placeholder="如：张三"
-                    className="bm-input"
-                  />
-                </div>
-                <div>
-                  <label className="bm-label">法人职务</label>
-                  <input
-                    type="text"
-                    value={form.legal_rep_title}
-                    disabled={!canWrite}
-                    onChange={(e) => updateField('legal_rep_title', e.target.value)}
-                    placeholder="法定代表人"
-                    className="bm-input"
-                  />
-                </div>
-                <div>
-                  <label className="bm-label">法人联系电话</label>
-                  <input
-                    type="text"
-                    value={form.legal_rep_phone}
-                    disabled={!canWrite}
-                    onChange={(e) => updateField('legal_rep_phone', e.target.value)}
-                    placeholder="选填"
-                    className="bm-input"
-                  />
-                </div>
+            <Card asChild className="min-w-0">
+              <section>
+                <CardHeader className="flex flex-wrap items-center justify-between gap-3">
+                  <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+                    <UserCheck className="size-4 text-primary" />
+                    <span>法定代表人与授权代表</span>
+                  </h3>
+                  <span className="text-xs text-muted-foreground">用于自动填充标书封面与授权委托书</span>
+                </CardHeader>
+                <CardContent
+                  className="grid grid-cols-1 gap-2.5 md:grid-cols-[repeat(auto-fit,minmax(min(100%,140px),1fr))]"
+                >
+                  <Field>
+                    <FieldLabel htmlFor="company-profile-legal-rep-name">法定代表人姓名</FieldLabel>
+                    <Input
+                      id="company-profile-legal-rep-name"
+                      type="text"
+                      value={form.legal_rep_name}
+                      disabled={!canWrite}
+                      onChange={(e) => updateField('legal_rep_name', e.target.value)}
+                      placeholder="如：张三"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="company-profile-legal-rep-title">法人职务</FieldLabel>
+                    <Input
+                      id="company-profile-legal-rep-title"
+                      type="text"
+                      value={form.legal_rep_title}
+                      disabled={!canWrite}
+                      onChange={(e) => updateField('legal_rep_title', e.target.value)}
+                      placeholder="法定代表人"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="company-profile-legal-rep-phone">法人联系电话</FieldLabel>
+                    <Input
+                      id="company-profile-legal-rep-phone"
+                      type="text"
+                      value={form.legal_rep_phone}
+                      disabled={!canWrite}
+                      onChange={(e) => updateField('legal_rep_phone', e.target.value)}
+                      placeholder="选填"
+                    />
+                  </Field>
 
-                <div>
-                  <label className="bm-label">授权代表姓名</label>
-                  <input
-                    type="text"
-                    value={form.authorized_rep_name}
-                    disabled={!canWrite}
-                    onChange={(e) => updateField('authorized_rep_name', e.target.value)}
-                    placeholder="如：李四"
-                    className="bm-input"
-                  />
-                </div>
-                <div>
-                  <label className="bm-label">授权代表职务</label>
-                  <input
-                    type="text"
-                    value={form.authorized_rep_title}
-                    disabled={!canWrite}
-                    onChange={(e) => updateField('authorized_rep_title', e.target.value)}
-                    placeholder="如：投标经理 / 销售总监"
-                    className="bm-input"
-                  />
-                </div>
-                <div>
-                  <label className="bm-label">授权代表电话</label>
-                  <input
-                    type="text"
-                    value={form.authorized_rep_phone}
-                    disabled={!canWrite}
-                    onChange={(e) => updateField('authorized_rep_phone', e.target.value)}
-                    placeholder="选填"
-                    className="bm-input"
-                  />
-                </div>
-              </div>
-            </section>
+                  <Field>
+                    <FieldLabel htmlFor="company-profile-authorized-rep-name">授权代表姓名</FieldLabel>
+                    <Input
+                      id="company-profile-authorized-rep-name"
+                      type="text"
+                      value={form.authorized_rep_name}
+                      disabled={!canWrite}
+                      onChange={(e) => updateField('authorized_rep_name', e.target.value)}
+                      placeholder="如：李四"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="company-profile-authorized-rep-title">授权代表职务</FieldLabel>
+                    <Input
+                      id="company-profile-authorized-rep-title"
+                      type="text"
+                      value={form.authorized_rep_title}
+                      disabled={!canWrite}
+                      onChange={(e) => updateField('authorized_rep_title', e.target.value)}
+                      placeholder="如：投标经理 / 销售总监"
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="company-profile-authorized-rep-phone">授权代表电话</FieldLabel>
+                    <Input
+                      id="company-profile-authorized-rep-phone"
+                      type="text"
+                      value={form.authorized_rep_phone}
+                      disabled={!canWrite}
+                      onChange={(e) => updateField('authorized_rep_phone', e.target.value)}
+                      placeholder="选填"
+                    />
+                  </Field>
+                </CardContent>
+              </section>
+            </Card>
           </div>
 
           {/* 3. 本地敏感身份信息专区 */}
-          <section
-            ref={sensitiveSectionRef}
-            className="bm-card bm-card-pad"
-            style={{
-              borderColor: highlightSensitive
-                ? 'var(--color-warning)'
-                : 'var(--color-warning-border)',
-              boxShadow: highlightSensitive
-                ? '0 0 0 4px rgba(217, 119, 6, 0.16)'
-                : 'var(--shadow-xs)',
-              transition: 'border-color 240ms ease, box-shadow 240ms ease',
-            }}
+          <Card
+            asChild
+            className={cn(
+              'transition-[border-color,box-shadow] duration-240 ease-in-out',
+              highlightSensitive ? 'border-warning ring-4 ring-warning/16' : 'border-warning-border',
+            )}
           >
-            <div className="bm-card-header">
-              <h3 className="bm-section-title">
-                <Lock size={15} color="var(--color-warning-hover)" />
-                <span>隐私身份信息专区（证件号与股东结构）</span>
-              </h3>
-            </div>
+            <section ref={sensitiveSectionRef}>
+              <CardHeader>
+                <SectionHeader icon={<Lock />} iconTone="warning" title="隐私身份信息专区（证件号与股东结构）" />
+              </CardHeader>
 
-            {/* 本页唯一的隐私说明：数据与普通档案字段同库保存，并无独立加密，故只陈述外发与回填规则 */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'flex-start',
-                gap: '6px',
-                marginBottom: '14px',
-                fontSize: '12.5px',
-                lineHeight: 1.55,
-                color: 'var(--color-text-secondary)',
-              }}
-            >
-              <ShieldCheck size={14} color="var(--color-warning-hover)" style={{ flexShrink: 0, marginTop: '2px' }} />
-              <span>银行账号、证件号和股东信息不会发送给外部 AI，导出时自动回填（暗标导出不填）。</span>
-            </div>
-
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: isMobile ? '1fr' : 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
-                gap: '14px',
-                marginBottom: '18px',
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <label className="bm-label">法定代表人身份证号</label>
-                <div style={{ display: 'flex', gap: '6px' }}>
-                  <input
-                    type={showLegalId || legalIdMasked ? 'text' : 'password'}
-                    value={form.legal_rep_id_no}
-                    disabled={!canWrite || !canSensitive}
-                    onChange={(e) => updateField('legal_rep_id_no', e.target.value)}
-                    placeholder={canSensitive ? '18 位居民身份证号' : '无权限查看'}
-                    className="bm-input"
-                    style={{ fontFamily: 'var(--font-mono)' }}
-                  />
-                  {canSensitive && !legalIdMasked && (
-                    <button
-                      type="button"
-                      onClick={() => setShowLegalId((v) => !v)}
-                      title={showLegalId ? '隐藏证件号' : '显示证件号'}
-                      aria-label={showLegalId ? '隐藏法定代表人证件号' : '显示法定代表人证件号'}
-                      className="bm-btn bm-btn-secondary bm-btn-icon"
-                    >
-                      {showLegalId ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div style={{ minWidth: 0 }}>
-                <label className="bm-label">授权代表身份证号</label>
-                <div style={{ display: 'flex', gap: '6px' }}>
-                  <input
-                    type={showAuthId || authIdMasked ? 'text' : 'password'}
-                    value={form.authorized_rep_id_no}
-                    disabled={!canWrite || !canSensitive}
-                    onChange={(e) => updateField('authorized_rep_id_no', e.target.value)}
-                    placeholder={canSensitive ? '18 位居民身份证号' : '无权限查看'}
-                    className="bm-input"
-                    style={{ fontFamily: 'var(--font-mono)' }}
-                  />
-                  {canSensitive && !authIdMasked && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAuthId((v) => !v)}
-                      title={showAuthId ? '隐藏证件号' : '显示证件号'}
-                      aria-label={showAuthId ? '隐藏授权代表证件号' : '显示授权代表证件号'}
-                      className="bm-btn bm-btn-secondary bm-btn-icon"
-                    >
-                      {showAuthId ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* 股东及出资结构表 */}
-            <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '14px' }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '10px',
-                  flexWrap: 'wrap',
-                  marginBottom: '10px',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <Users size={15} color="var(--color-warning-hover)" />
-                  <span style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                    股东名单及出资结构
-                  </span>
-                  <span className="bm-tab-count">{form.shareholders.length}</span>
-                </div>
-
-                {canWrite && canSensitive && (
-                  <button
-                    type="button"
-                    onClick={handleAddShareholder}
-                    className="bm-btn bm-btn-soft bm-btn-sm"
-                  >
-                    <Plus size={13} />
-                    <span>新增股东</span>
-                  </button>
-                )}
-              </div>
-
-              {form.shareholders.length === 0 ? (
+              <CardContent>
+                {/* 本页唯一的隐私说明：数据与普通档案字段同库保存，并无独立加密，故只陈述外发与回填规则 */}
                 <div
-                  style={{
-                    padding: '18px 14px',
-                    borderRadius: 'var(--radius-md)',
-                    border: '1px dashed var(--color-border-strong)',
-                    background: 'var(--color-surface-subtle)',
-                    fontSize: '12.5px',
-                    color: 'var(--color-text-secondary)',
-                    textAlign: 'center',
-                  }}
+                  className="mb-3.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground"
                 >
-                  暂无股东信息。填写后，导出标书时将在股东结构章节自动生成规范的 Word 表格。
+                  <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-warning-strong" />
+                  <span>银行账号、证件号和股东信息不会发送给外部 AI，导出时自动回填（暗标导出不填）。</span>
                 </div>
-              ) : isMobile ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  {form.shareholders.map((sh, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        padding: '12px',
-                        borderRadius: 'var(--radius-md)',
-                        border: '1px solid var(--color-border)',
-                        background: 'var(--color-surface-subtle)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '8px',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                        <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--color-text)' }}>
-                          股东 #{idx + 1}
-                        </span>
-                        {canWrite && canSensitive && (
-                          <button
+
+                <div
+                  className="mb-5 grid grid-cols-1 gap-3.5 md:grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))]"
+                >
+                  <Field className="min-w-0">
+                    <FieldLabel htmlFor="company-profile-legal-rep-id-no">法定代表人身份证号</FieldLabel>
+                    <div className="flex gap-1.5">
+                      <Input
+                        id="company-profile-legal-rep-id-no"
+                        type={showLegalId || legalIdMasked ? 'text' : 'password'}
+                        value={form.legal_rep_id_no}
+                        disabled={!canWrite || !canSensitive}
+                        onChange={(e) => updateField('legal_rep_id_no', e.target.value)}
+                        placeholder={canSensitive ? '18 位居民身份证号' : '无权限查看'}
+                        className="font-mono"
+                      />
+                      {canSensitive && !legalIdMasked && (
+                        <Tooltip content={showLegalId ? '隐藏证件号' : '显示证件号'}>
+                          <Button
+                            variant="secondary"
+                            size="icon"
                             type="button"
-                            onClick={() => handleRemoveShareholder(idx)}
-                            title="移除该股东"
-                            aria-label="移除该股东"
-                            className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
+                            onClick={() => setShowLegalId((v) => !v)}
+                            aria-label={showLegalId ? '隐藏法定代表人证件号' : '显示法定代表人证件号'}
                           >
-                            <Trash2 size={13} color="var(--color-danger)" />
-                          </button>
-                        )}
-                      </div>
-                      <div>
-                        <label className="bm-label">股东名称 / 姓名</label>
-                        <input
-                          type="text"
-                          value={sh.name}
-                          disabled={!canWrite || !canSensitive}
-                          onChange={(e) => handleUpdateShareholder(idx, 'name', e.target.value)}
-                          placeholder="姓名或机构全称"
-                          className="bm-input bm-input-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="bm-label">股东类型</label>
-                        <select
-                          value={sh.shareholder_type || '自然人'}
-                          disabled={!canWrite || !canSensitive}
-                          onChange={(e) =>
-                            handleUpdateShareholder(idx, 'shareholder_type', e.target.value)
-                          }
-                          className="bm-select bm-select-sm"
-                        >
-                          {SHAREHOLDER_TYPES.map((t) => (
-                            <option key={t} value={t}>
-                              {t}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="bm-label">证件号码 / 信用代码</label>
-                        <input
-                          type="text"
-                          value={sh.id_no}
-                          disabled={!canWrite || !canSensitive}
-                          onChange={(e) => handleUpdateShareholder(idx, 'id_no', e.target.value)}
-                          placeholder="身份证号或统一信用代码"
-                          className="bm-input bm-input-sm"
-                          style={{ fontFamily: 'var(--font-mono)' }}
-                        />
-                      </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '8px' }}>
-                        <div>
-                          <label className="bm-label">持股比例</label>
-                          <input
-                            type="text"
-                            value={sh.ratio}
-                            disabled={!canWrite || !canSensitive}
-                            onChange={(e) => handleUpdateShareholder(idx, 'ratio', e.target.value)}
-                            placeholder="如 60%"
-                            className="bm-input bm-input-sm"
-                          />
-                        </div>
-                        <div>
-                          <label className="bm-label">认缴出资额</label>
-                          <input
-                            type="text"
-                            value={sh.capital}
-                            disabled={!canWrite || !canSensitive}
-                            onChange={(e) => handleUpdateShareholder(idx, 'capital', e.target.value)}
-                            placeholder="如 3000万元"
-                            className="bm-input bm-input-sm"
-                          />
-                        </div>
-                      </div>
+                            {showLegalId ? <EyeOff /> : <Eye />}
+                          </Button>
+                        </Tooltip>
+                      )}
                     </div>
-                  ))}
+                  </Field>
+
+                  <Field className="min-w-0">
+                    <FieldLabel htmlFor="company-profile-authorized-rep-id-no">授权代表身份证号</FieldLabel>
+                    <div className="flex gap-1.5">
+                      <Input
+                        id="company-profile-authorized-rep-id-no"
+                        type={showAuthId || authIdMasked ? 'text' : 'password'}
+                        value={form.authorized_rep_id_no}
+                        disabled={!canWrite || !canSensitive}
+                        onChange={(e) => updateField('authorized_rep_id_no', e.target.value)}
+                        placeholder={canSensitive ? '18 位居民身份证号' : '无权限查看'}
+                        className="font-mono"
+                      />
+                      {canSensitive && !authIdMasked && (
+                        <Tooltip content={showAuthId ? '隐藏证件号' : '显示证件号'}>
+                          <Button
+                            variant="secondary"
+                            size="icon"
+                            type="button"
+                            onClick={() => setShowAuthId((v) => !v)}
+                            aria-label={showAuthId ? '隐藏授权代表证件号' : '显示授权代表证件号'}
+                          >
+                            {showAuthId ? <EyeOff /> : <Eye />}
+                          </Button>
+                        </Tooltip>
+                      )}
+                    </div>
+                  </Field>
                 </div>
-              ) : (
-                <div className="bm-table-wrap" style={{ overflowX: 'auto', maxWidth: '100%', WebkitOverflowScrolling: 'touch' }}>
-                  <table className="bm-table">
-                    <thead>
-                      <tr>
-                        <th style={{ width: '48px' }}>序号</th>
-                        <th>股东名称 / 姓名</th>
-                        <th style={{ width: '136px' }}>股东类型</th>
-                        <th>证件号码 / 信用代码</th>
-                        <th style={{ width: '110px' }}>持股比例</th>
-                        <th style={{ width: '130px' }}>认缴出资额</th>
-                        {canWrite && canSensitive && <th style={{ width: '56px' }}>操作</th>}
-                      </tr>
-                    </thead>
-                    <tbody>
+
+                {/* 股东及出资结构表 */}
+                <div className="border-t border-t-border pt-3.5">
+                  <div
+                    className="mb-2.5 flex flex-wrap items-center justify-between gap-2.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Users className="size-4 text-warning-strong" />
+                      <span className="text-sm font-semibold text-foreground">
+                        股东名单及出资结构
+                      </span>
+                      <TabsCount>{form.shareholders.length}</TabsCount>
+                    </div>
+
+                    {canWrite && canSensitive && (
+                      <Button
+                        variant="soft"
+                        size="sm"
+                        type="button"
+                        onClick={handleAddShareholder}
+                      >
+                        <Plus />
+                        <span>新增股东</span>
+                      </Button>
+                    )}
+                  </div>
+
+                  {form.shareholders.length === 0 ? (
+                    <div
+                      className="rounded-md border border-dashed border-input bg-muted/50 px-3.5 py-5 text-center text-xs text-muted-foreground"
+                    >
+                      暂无股东信息。填写后，导出标书时将在股东结构章节自动生成规范的 Word 表格。
+                    </div>
+                  ) : isMobile ? (
+                    <div className="flex flex-col gap-2.5">
                       {form.shareholders.map((sh, idx) => (
-                        <tr key={idx}>
-                          <td style={{ color: 'var(--color-text-muted)', fontVariantNumeric: 'tabular-nums' }}>
-                            {idx + 1}
-                          </td>
-                          <td>
-                            <input
+                        <div
+                          className="flex flex-col gap-2 rounded-md border bg-muted/50 p-3"
+                          key={idx}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-foreground">
+                              股东 #{idx + 1}
+                            </span>
+                            {canWrite && canSensitive && (
+                              <Tooltip content="移除该股东">
+                                <Button
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  type="button"
+                                  onClick={() => handleRemoveShareholder(idx)}
+                                  aria-label="移除该股东"
+                                >
+                                  <Trash2 className="text-destructive" />
+                                </Button>
+                              </Tooltip>
+                            )}
+                          </div>
+                          <Field>
+                            <FieldLabel htmlFor={`company-profile-shareholder-${idx}-name`}>股东名称 / 姓名</FieldLabel>
+                            <Input
+                              id={`company-profile-shareholder-${idx}-name`}
+                              size="sm"
                               type="text"
                               value={sh.name}
                               disabled={!canWrite || !canSensitive}
                               onChange={(e) => handleUpdateShareholder(idx, 'name', e.target.value)}
                               placeholder="姓名或机构全称"
-                              className="bm-input bm-input-sm"
                             />
-                          </td>
-                          <td>
-                            <select
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor={`company-profile-shareholder-${idx}-type`}>股东类型</FieldLabel>
+                            <Select
                               value={sh.shareholder_type || '自然人'}
                               disabled={!canWrite || !canSensitive}
-                              onChange={(e) =>
-                                handleUpdateShareholder(idx, 'shareholder_type', e.target.value)
-                              }
-                              className="bm-select bm-select-sm"
+                              onValueChange={(value) => handleUpdateShareholder(idx, 'shareholder_type', value)}
                             >
-                              {SHAREHOLDER_TYPES.map((t) => (
-                                <option key={t} value={t}>
-                                  {t}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td>
-                            <input
+                              <SelectTrigger id={`company-profile-shareholder-${idx}-type`} size="sm">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {SHAREHOLDER_TYPES.map((t) => (
+                                  <SelectItem key={t} value={t}>
+                                    {t}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor={`company-profile-shareholder-${idx}-id-no`}>证件号码 / 信用代码</FieldLabel>
+                            <Input
+                              id={`company-profile-shareholder-${idx}-id-no`}
+                              size="sm"
                               type="text"
                               value={sh.id_no}
                               disabled={!canWrite || !canSensitive}
                               onChange={(e) => handleUpdateShareholder(idx, 'id_no', e.target.value)}
                               placeholder="身份证号或统一信用代码"
-                              className="bm-input bm-input-sm"
-                              style={{ fontFamily: 'var(--font-mono)' }}
+                              className="font-mono"
                             />
-                          </td>
-                          <td>
-                            <input
-                              type="text"
-                              value={sh.ratio}
-                              disabled={!canWrite || !canSensitive}
-                              onChange={(e) => handleUpdateShareholder(idx, 'ratio', e.target.value)}
-                              placeholder="如 60%"
-                              className="bm-input bm-input-sm"
-                            />
-                          </td>
-                          <td>
-                            <input
-                              type="text"
-                              value={sh.capital}
-                              disabled={!canWrite || !canSensitive}
-                              onChange={(e) => handleUpdateShareholder(idx, 'capital', e.target.value)}
-                              placeholder="如 3000万元"
-                              className="bm-input bm-input-sm"
-                            />
-                          </td>
-                          {canWrite && canSensitive && (
-                            <td>
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveShareholder(idx)}
-                                title="移除该股东"
-                                aria-label="移除该股东"
-                                className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                              >
-                                <Trash2 size={13} color="var(--color-danger)" />
-                              </button>
-                            </td>
-                          )}
-                        </tr>
+                          </Field>
+                          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-2">
+                            <Field>
+                              <FieldLabel htmlFor={`company-profile-shareholder-${idx}-ratio`}>持股比例</FieldLabel>
+                              <Input
+                                id={`company-profile-shareholder-${idx}-ratio`}
+                                size="sm"
+                                type="text"
+                                value={sh.ratio}
+                                disabled={!canWrite || !canSensitive}
+                                onChange={(e) => handleUpdateShareholder(idx, 'ratio', e.target.value)}
+                                placeholder="如 60%"
+                              />
+                            </Field>
+                            <Field>
+                              <FieldLabel htmlFor={`company-profile-shareholder-${idx}-capital`}>认缴出资额</FieldLabel>
+                              <Input
+                                id={`company-profile-shareholder-${idx}-capital`}
+                                size="sm"
+                                type="text"
+                                value={sh.capital}
+                                disabled={!canWrite || !canSensitive}
+                                onChange={(e) => handleUpdateShareholder(idx, 'capital', e.target.value)}
+                                placeholder="如 3000万元"
+                              />
+                            </Field>
+                          </div>
+                        </div>
                       ))}
-                    </tbody>
-                  </table>
+                    </div>
+                  ) : (
+                    <Table containerClassName="max-w-full overflow-x-auto">
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="w-12">序号</TableHead>
+                          <TableHead>股东名称 / 姓名</TableHead>
+                          <TableHead className="w-34">股东类型</TableHead>
+                          <TableHead>证件号码 / 信用代码</TableHead>
+                          <TableHead className="w-27.5">持股比例</TableHead>
+                          <TableHead className="w-32.5">认缴出资额</TableHead>
+                          {canWrite && canSensitive && <TableHead className="w-14">操作</TableHead>}
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {form.shareholders.map((sh, idx) => (
+                          <TableRow key={idx}>
+                            <TableCell className="text-muted-foreground tabular-nums">
+                              {idx + 1}
+                            </TableCell>
+                            <TableCell>
+                              <Input
+                                size="sm"
+                                type="text"
+                                aria-label={`股东 #${idx + 1} 股东名称 / 姓名`}
+                                value={sh.name}
+                                disabled={!canWrite || !canSensitive}
+                                onChange={(e) => handleUpdateShareholder(idx, 'name', e.target.value)}
+                                placeholder="姓名或机构全称"
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <Select
+                                value={sh.shareholder_type || '自然人'}
+                                disabled={!canWrite || !canSensitive}
+                                onValueChange={(value) => handleUpdateShareholder(idx, 'shareholder_type', value)}
+                              >
+                                <SelectTrigger size="sm" aria-label={`股东 #${idx + 1} 股东类型`}>
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {SHAREHOLDER_TYPES.map((t) => (
+                                    <SelectItem key={t} value={t}>
+                                      {t}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </TableCell>
+                            <TableCell>
+                              <Input
+                                size="sm"
+                                type="text"
+                                aria-label={`股东 #${idx + 1} 证件号码 / 信用代码`}
+                                value={sh.id_no}
+                                disabled={!canWrite || !canSensitive}
+                                onChange={(e) => handleUpdateShareholder(idx, 'id_no', e.target.value)}
+                                placeholder="身份证号或统一信用代码"
+                                className="font-mono"
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <Input
+                                size="sm"
+                                type="text"
+                                aria-label={`股东 #${idx + 1} 持股比例`}
+                                value={sh.ratio}
+                                disabled={!canWrite || !canSensitive}
+                                onChange={(e) => handleUpdateShareholder(idx, 'ratio', e.target.value)}
+                                placeholder="如 60%"
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <Input
+                                size="sm"
+                                type="text"
+                                aria-label={`股东 #${idx + 1} 认缴出资额`}
+                                value={sh.capital}
+                                disabled={!canWrite || !canSensitive}
+                                onChange={(e) => handleUpdateShareholder(idx, 'capital', e.target.value)}
+                                placeholder="如 3000万元"
+                              />
+                            </TableCell>
+                            {canWrite && canSensitive && (
+                              <TableCell>
+                                <Tooltip content="移除该股东">
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-sm"
+                                    type="button"
+                                    onClick={() => handleRemoveShareholder(idx)}
+                                    aria-label="移除该股东"
+                                  >
+                                    <Trash2 className="text-destructive" />
+                                  </Button>
+                                </Tooltip>
+                              </TableCell>
+                            )}
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  )}
                 </div>
-              )}
-            </div>
-          </section>
+              </CardContent>
+            </section>
+          </Card>
 
           {/* 4. 扩展自定义字段（可折叠） */}
-          <section className="bm-card bm-card-pad-sm">
-            <div
-              className="bm-card-header"
-              style={{ marginBottom: showExtraFields ? '12px' : 0 }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text)' }}>
-                  扩展自定义字段（可选）
-                </span>
-                <span className="bm-tab-count">{form.extraFields.length}</span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                {canWrite && (
-                  <button
-                    type="button"
-                    onClick={handleAddExtraField}
-                    className="bm-btn bm-btn-soft bm-btn-sm"
-                  >
-                    <Plus size={12} />
-                    <span>添加字段</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowExtraFields((v) => !v)}
-                  aria-expanded={showExtraFields}
-                  className="bm-btn bm-btn-ghost bm-btn-sm"
-                >
-                  {showExtraFields ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                  <span>{showExtraFields ? '收起' : '展开'}</span>
-                </button>
-              </div>
-            </div>
-
-            {showExtraFields && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {form.extraFields.length === 0 ? (
-                  <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
-                    可补充如「安全生产许可证号」「资质等级」「传真」等扩展信息。
+          <Collapsible asChild open={showExtraFields} onOpenChange={setShowExtraFields}>
+            <Card asChild size="sm">
+              <section>
+                <CardHeader className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-base font-semibold text-foreground">
+                      扩展自定义字段（可选）
+                    </span>
+                    <TabsCount>{form.extraFields.length}</TabsCount>
                   </div>
-                ) : (
-                  form.extraFields.map((row, idx) => (
-                    isMobile ? (
-                      <div
-                        key={idx}
-                        style={{
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '8px',
-                          padding: '10px',
-                          borderRadius: 'var(--radius-md)',
-                          border: '1px solid var(--color-border)',
-                          background: 'var(--color-surface-subtle)',
-                        }}
+                  <div className="flex items-center gap-2">
+                    {canWrite && (
+                      <Button
+                        variant="soft"
+                        size="sm"
+                        type="button"
+                        onClick={handleAddExtraField}
                       >
-                        <input
-                          type="text"
-                          value={row.key}
-                          disabled={!canWrite}
-                          onChange={(e) => handleUpdateExtraField(idx, 'key', e.target.value)}
-                          placeholder="字段名，如：资质等级"
-                          className="bm-input bm-input-sm"
-                        />
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <input
+                        <Plus />
+                        <span>添加字段</span>
+                      </Button>
+                    )}
+                    <CollapsibleTrigger asChild>
+                      <Button variant="ghost" size="sm" type="button">
+                        {showExtraFields ? <ChevronUp /> : <ChevronDown />}
+                        <span>{showExtraFields ? '收起' : '展开'}</span>
+                      </Button>
+                    </CollapsibleTrigger>
+                  </div>
+                </CardHeader>
+
+                <CollapsibleContent asChild>
+                  <CardContent className="flex flex-col gap-2">
+                    {form.extraFields.length === 0 ? (
+                      <div className="text-xs text-muted-foreground">
+                        可补充如「安全生产许可证号」「资质等级」「传真」等扩展信息。
+                      </div>
+                    ) : (
+                      form.extraFields.map((row, idx) => (
+                        // 手机端：字段名独占一行，字段值与删除按钮在下一行，整组带浅底描边；桌面端三列同一行
+                        <div
+                          className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 max-md:rounded-md max-md:border max-md:bg-muted/50 max-md:p-2.5 md:grid-cols-[minmax(140px,220px)_minmax(0,1fr)_auto]"
+                          key={idx}
+                        >
+                          <Input
+                            size="sm"
                             type="text"
+                            aria-label={`扩展字段 #${idx + 1} 字段名`}
+                            value={row.key}
+                            disabled={!canWrite}
+                            onChange={(e) => handleUpdateExtraField(idx, 'key', e.target.value)}
+                            placeholder="字段名，如：资质等级"
+                            className="max-md:col-span-2"
+                          />
+                          <Input
+                            size="sm"
+                            type="text"
+                            aria-label={`扩展字段 #${idx + 1} 字段值`}
                             value={row.value}
                             disabled={!canWrite}
                             onChange={(e) => handleUpdateExtraField(idx, 'value', e.target.value)}
                             placeholder="字段值"
-                            className="bm-input bm-input-sm"
-                            style={{ flex: 1, minWidth: 0 }}
                           />
                           {canWrite && (
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveExtraField(idx)}
-                              title="删除字段"
-                              aria-label="删除字段"
-                              className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                              style={{ flexShrink: 0 }}
-                            >
-                              <Trash2 size={13} color="var(--color-danger)" />
-                            </button>
+                            <Tooltip content="删除字段">
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                type="button"
+                                onClick={() => handleRemoveExtraField(idx)}
+                                aria-label="删除字段"
+                              >
+                                <Trash2 className="text-destructive" />
+                              </Button>
+                            </Tooltip>
                           )}
                         </div>
-                      </div>
-                    ) : (
-                    <div
-                      key={idx}
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'minmax(140px, 220px) minmax(0, 1fr) auto',
-                        gap: '8px',
-                        alignItems: 'center',
-                      }}
-                    >
-                      <input
-                        type="text"
-                        value={row.key}
-                        disabled={!canWrite}
-                        onChange={(e) => handleUpdateExtraField(idx, 'key', e.target.value)}
-                        placeholder="字段名，如：资质等级"
-                        className="bm-input bm-input-sm"
-                      />
-                      <input
-                        type="text"
-                        value={row.value}
-                        disabled={!canWrite}
-                        onChange={(e) => handleUpdateExtraField(idx, 'value', e.target.value)}
-                        placeholder="字段值"
-                        className="bm-input bm-input-sm"
-                      />
-                      {canWrite && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveExtraField(idx)}
-                          title="删除字段"
-                          aria-label="删除字段"
-                          className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                        >
-                          <Trash2 size={13} color="var(--color-danger)" />
-                        </button>
-                      )}
-                    </div>
-                    )
-                  ))
-                )}
-              </div>
-            )}
-          </section>
+                      ))
+                    )}
+                  </CardContent>
+                </CollapsibleContent>
+              </section>
+            </Card>
+          </Collapsible>
 
           {/* 5. 高级：手动复制引用标签（默认折叠） */}
-          <section className={showPlaceholders ? 'bm-card bm-card-pad' : 'bm-card bm-card-pad-sm'}>
-            <div
-              className="bm-card-header"
-              style={{ marginBottom: showPlaceholders ? '12px' : 0, alignItems: 'center' }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0 }}>
-                <h3 className="bm-section-title" style={{ fontSize: '14px' }}>
-                  <Sparkles size={14} color="var(--color-primary)" />
-                  <span>高级：手动复制引用标签</span>
-                </h3>
-                <span className="bm-section-meta">
-                  AI 写标书和导出时会自动套用，一般无需手动复制
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowPlaceholders((v) => !v)}
-                aria-expanded={showPlaceholders}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-              >
-                {showPlaceholders ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                <span>{showPlaceholders ? '收起' : '展开标签'}</span>
-              </button>
-            </div>
-
-            {showPlaceholders && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-                  如需在「第 2 步 投标生成」正文编辑器中手动插入某项企业信息，点击下方标签复制并粘贴到目标位置即可（绿点表示当前档案已填值）。
-                </div>
-                {copyErrorMsg && (
-                  <div className="bm-callout bm-callout-warning" style={{ padding: '8px 10px', fontSize: '12px' }}>
-                    <span>{copyErrorMsg}</span>
+          <Collapsible asChild open={showPlaceholders} onOpenChange={setShowPlaceholders}>
+            <Card asChild size={showPlaceholders ? 'default' : 'sm'}>
+              <section>
+                <CardHeader className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex min-w-0 flex-wrap flex-[1_1_240px] items-center gap-2">
+                    <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+                      <Sparkles className="size-3.5 text-primary" />
+                      <span>高级：手动复制引用标签</span>
+                    </h3>
+                    <span className="text-xs text-muted-foreground">
+                      AI 写标书和导出时会自动套用，一般无需手动复制
+                    </span>
                   </div>
-                )}
-                {placeholderGroups.map((group) => {
-                  const items = effectivePlaceholders.filter((p) => p.group === group.id);
-                  if (items.length === 0) return null;
-                  return (
-                    <div key={group.id}>
-                      <div
-                        style={{
-                          fontSize: '12px',
-                          fontWeight: 600,
-                          color:
-                            group.id === 'sensitive'
-                              ? 'var(--color-warning-hover)'
-                              : 'var(--color-text-secondary)',
-                          marginBottom: '6px',
-                        }}
-                      >
-                        {group.label}
-                      </div>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '7px' }}>
-                        {items.map((spec) => {
-                          const filled = isPlaceholderFilled(spec, form);
-                          const isCopied = copiedToken === spec.token;
-                          return (
-                            <button
-                              key={spec.token}
-                              type="button"
-                              onClick={() => void handleCopyToken(spec.token)}
-                              title={`${spec.label} — 点击复制 ${spec.token}`}
-                              className="bm-quick-chip"
-                              style={{
-                                padding: '5px 10px',
-                                fontSize: '12px',
-                                gap: '6px',
-                                maxWidth: '100%',
-                                flexWrap: 'wrap',
-                                borderColor: isCopied
-                                  ? 'var(--color-success-border)'
-                                  : spec.sensitive
-                                    ? 'var(--color-warning-border)'
-                                    : undefined,
-                                background: isCopied
-                                  ? 'var(--color-success-light)'
-                                  : spec.sensitive
-                                    ? 'var(--color-warning-light)'
-                                    : undefined,
-                              }}
-                            >
-                              <span
-                                style={{
-                                  width: '7px',
-                                  height: '7px',
-                                  borderRadius: '50%',
-                                  background: filled ? 'var(--color-success)' : 'var(--color-border-strong)',
-                                  flexShrink: 0,
-                                }}
-                              />
-                              <span style={{ color: 'var(--color-text)' }}>{spec.label}</span>
-                              <code
-                                style={{
-                                  fontFamily: 'var(--font-mono)',
-                                  fontSize: '11px',
-                                  color: spec.sensitive
-                                    ? 'var(--color-warning-hover)'
-                                    : 'var(--color-primary)',
-                                }}
-                              >
-                                {spec.token}
-                              </code>
-                              {isCopied ? (
-                                <Check size={12} color="var(--color-success)" />
-                              ) : (
-                                <Copy size={12} color="var(--color-text-muted)" />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
+                  <CollapsibleTrigger asChild>
+                    <Button variant="ghost" size="sm" type="button">
+                      {showPlaceholders ? <ChevronUp /> : <ChevronDown />}
+                      <span>{showPlaceholders ? '收起' : '展开标签'}</span>
+                    </Button>
+                  </CollapsibleTrigger>
+                </CardHeader>
+
+                <CollapsibleContent asChild>
+                  <CardContent className="flex flex-col gap-3">
+                    <div className="text-xs leading-normal text-muted-foreground">
+                      如需在「第 2 步 投标生成」正文编辑器中手动插入某项企业信息，点击下方标签复制并粘贴到目标位置即可（绿点表示当前档案已填值）。
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+                    {copyErrorMsg && (
+                      <Alert variant="warning" size="sm">
+                        <AlertDescription>{copyErrorMsg}</AlertDescription>
+                      </Alert>
+                    )}
+                    {placeholderGroups.map((group) => {
+                      const items = effectivePlaceholders.filter((p) => p.group === group.id);
+                      if (items.length === 0) return null;
+                      return (
+                        <div key={group.id}>
+                          <div
+                            className={cn('mb-1.5 text-xs font-semibold', group.id === 'sensitive' ? 'text-warning-strong' : 'text-muted-foreground')}
+                          >
+                            {group.label}
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {items.map((spec) => {
+                              const filled = isPlaceholderFilled(spec, form);
+                              const isCopied = copiedToken === spec.token;
+                              return (
+                                <Tooltip
+                                  key={spec.token}
+                                  content={`${spec.label} — 点击复制 ${spec.token}`}
+                                  wrapperClassName="max-w-full"
+                                >
+                                  <Button
+                                    variant="chip"
+                                    size="sm"
+                                    type="button"
+                                    onClick={() => void handleCopyToken(spec.token)}
+                                    className={cn(
+                                      'h-auto min-h-7.5 max-w-full flex-wrap gap-1.5 py-1.5 text-left text-xs whitespace-normal',
+                                      isCopied
+                                        ? 'border-success-border bg-success-soft hover:not-disabled:border-success-border hover:not-disabled:bg-success-soft'
+                                        : spec.sensitive &&
+                                            'border-warning-border bg-warning-soft hover:not-disabled:border-warning-border hover:not-disabled:bg-warning-soft',
+                                    )}
+                                  >
+                                    <span
+                                      className={cn('size-1.75 shrink-0 rounded-full', filled ? 'bg-success' : 'bg-input')}
+                                    />
+                                    <span className="text-foreground">{spec.label}</span>
+                                    <code
+                                      className={cn('font-mono text-2xs', spec.sensitive ? 'text-warning-strong' : 'text-primary')}
+                                    >
+                                      {spec.token}
+                                    </code>
+                                    {isCopied ? (
+                                      <Check className="size-3 text-success" />
+                                    ) : (
+                                      <Copy className="size-3 text-muted-foreground/70" />
+                                    )}
+                                  </Button>
+                                </Tooltip>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </CardContent>
+                </CollapsibleContent>
+              </section>
+            </Card>
+          </Collapsible>
 
           {/* 6. 底部保存与删除操作栏 */}
           {canWrite && (
-            <section
-              className="bm-card bm-card-pad-sm"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '12px',
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                <label
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '7px',
-                    fontSize: '13px',
-                    color: 'var(--color-text-body)',
-                    cursor: 'pointer',
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={form.is_default}
-                    onChange={(e) => updateField('is_default', e.target.checked)}
-                  />
-                  <span>设为默认投标企业主体（新建项目导出时自动选用）</span>
-                </label>
+            <Card asChild size="sm">
+              <section>
+                <CardContent className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <div className="inline-flex items-center gap-2">
+                      <Checkbox
+                        id="company-profile-is-default"
+                        checked={form.is_default}
+                        onCheckedChange={(value) => updateField('is_default', value === true)}
+                      />
+                      <Label htmlFor="company-profile-is-default" className="cursor-pointer font-normal">
+                        设为默认投标企业主体（新建项目导出时自动选用）
+                      </Label>
+                    </div>
 
-                {!creatingNew && selectedProfileId && (
-                  confirmDelete ? (
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '12px', color: 'var(--color-danger)', fontWeight: 500 }}>
-                        将同步删除该企业全部证照原件，确认删除？
-                      </span>
-                      <button
+                    {!creatingNew && selectedProfileId && (
+                      confirmDelete ? (
+                        <div className="inline-flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-medium text-destructive">
+                            将同步删除该企业全部证照原件，确认删除？
+                          </span>
+                          {/* 两个按钮作为一组整体换行，不会把“取消”单独挤到下一行 */}
+                          <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              type="button"
+                              onClick={() => void handleDeleteProfile()}
+                              disabled={deleting}
+                            >
+                              {deleting ? '删除中...' : '确认删除'}
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              type="button"
+                              onClick={() => setConfirmDelete(false)}
+                              disabled={deleting}
+                            >
+                              取消
+                            </Button>
+                          </div>
+                        </div>
+                      ) : (
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          type="button"
+                          onClick={() => setConfirmDelete(true)}
+                        >
+                          <Trash2 />
+                          <span>删除此档案</span>
+                        </Button>
+                      )
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 max-md:w-full">
+                    {creatingNew && profiles.length > 0 && (
+                      <Button
+                        variant="secondary"
                         type="button"
-                        onClick={() => void handleDeleteProfile()}
-                        disabled={deleting}
-                        className="bm-btn bm-btn-danger bm-btn-sm"
-                      >
-                        {deleting ? '删除中...' : '确认删除'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDelete(false)}
-                        disabled={deleting}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
+                        onClick={handleCancelCreate}
+                        disabled={saving}
                       >
                         取消
-                      </button>
-                    </div>
-                  ) : (
-                    <button
+                      </Button>
+                    )}
+                    <Button
+                      variant="primary"
                       type="button"
-                      onClick={() => setConfirmDelete(true)}
-                      className="bm-btn bm-btn-danger bm-btn-sm"
+                      onClick={() => void handleSave()}
+                      disabled={saving || !form.name.trim()}
+                      className="max-md:flex-1 max-md:justify-center"
                     >
-                      <Trash2 size={13} />
-                      <span>删除此档案</span>
-                    </button>
-                  )
-                )}
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', width: isMobile ? '100%' : undefined }}>
-                {creatingNew && profiles.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleCancelCreate}
-                    disabled={saving}
-                    className="bm-btn bm-btn-secondary"
-                  >
-                    取消
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void handleSave()}
-                  disabled={saving || !form.name.trim()}
-                  className="bm-btn bm-btn-primary"
-                  style={isMobile ? { flex: 1, justifyContent: 'center' } : undefined}
-                >
-                  {saving ? (
-                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                  ) : (
-                    <Save size={14} />
-                  )}
-                  <span>{saving ? '保存中...' : creatingNew || !selectedProfileId ? '创建并保存档案' : '保存档案修改'}</span>
-                </button>
-              </div>
-            </section>
+                      {saving ? (
+                        <Spinner className="size-3.5" aria-hidden="true" />
+                      ) : (
+                        <Save />
+                      )}
+                      <span>{saving ? '保存中...' : creatingNew || !selectedProfileId ? '创建并保存档案' : '保存档案修改'}</span>
+                    </Button>
+                  </div>
+                </CardContent>
+              </section>
+            </Card>
           )}
         </div>
       )}

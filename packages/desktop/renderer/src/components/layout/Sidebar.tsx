@@ -13,7 +13,6 @@ import {
   Settings,
   Check,
   Lock,
-  Loader2,
   PanelLeftClose,
   PanelLeftOpen,
   X,
@@ -25,6 +24,11 @@ import { useTaskStore } from '../../stores/taskStore';
 import { useResponsive } from '../../hooks/useResponsive';
 import { canAccessAdminConsole, hasAnyPermission } from '../../utils/permissions';
 import { getProjectWorkflowState } from '../../utils/workflow';
+import Tooltip from '@/components/common/Tooltip';
+import { Button } from '@/components/ui/button';
+import { Sheet, SheetClose, SheetContent, SheetTitle } from '@/components/ui/sheet';
+import { Spinner } from '@/components/ui/spinner';
+import { cn, focusRing } from '@/lib/utils';
 
 const TASK_TYPE_TO_NAV_PATH: Record<string, string> = {
   tender_parse: '/interpret',
@@ -99,15 +103,16 @@ function pickPrimaryTask(tasks: BackgroundTaskResponse[]): BackgroundTaskRespons
   });
 }
 
-const pipelineSteps = [
+type StepTone = 'primary' | 'success' | 'teal';
+
+const pipelineSteps: { path: string; icon: typeof FileSearch; label: string; step: number; desc: string; tone: StepTone }[] = [
   {
     path: '/interpret',
     icon: FileSearch,
     label: '招标解读',
     step: 1,
     desc: '上传招标文件，提取实质要求与评分点',
-    color: '#2563eb',
-    tint: '#eff6ff',
+    tone: 'primary',
   },
   {
     path: '/generate',
@@ -115,8 +120,7 @@ const pipelineSteps = [
     label: '投标生成',
     step: 2,
     desc: '编排目录、撰写与精修正文',
-    color: '#059669',
-    tint: '#ecfdf5',
+    tone: 'success',
   },
   {
     path: '/export',
@@ -124,10 +128,73 @@ const pipelineSteps = [
     label: '标书导出',
     step: 3,
     desc: '章节进度汇总，套用模板导出Word/PDF',
-    color: '#0f766e',
-    tint: '#f0fdfa',
+    tone: 'teal',
   },
 ];
+
+/** 流程步骤按环节取色 */
+const STEP_TONE_CLASS: Record<
+  StepTone,
+  {
+    /** 当前所在步骤的整行：浅底 + 环节色文字 */
+    activeRow: string;
+    /** 序号圆：当前步骤（实色） */
+    badgeActive: string;
+    /** 序号圆：已完成或有后台任务（浅底 + 环节色描边） */
+    badgeReached: string;
+    /** “已完成”文字 */
+    text: string;
+    /** 已完成步骤下方的连接线 */
+    line: string;
+  }
+> = {
+  primary: {
+    activeRow: 'bg-primary-soft text-primary',
+    badgeActive: 'border-primary bg-primary text-primary-foreground',
+    badgeReached: 'border-primary bg-primary-soft text-primary',
+    text: 'text-primary',
+    line: 'bg-primary',
+  },
+  success: {
+    activeRow: 'bg-success-soft text-success-strong',
+    badgeActive: 'border-success bg-success text-primary-foreground',
+    badgeReached: 'border-success bg-success-soft text-success-strong',
+    text: 'text-success-strong',
+    line: 'bg-success',
+  },
+  teal: {
+    activeRow: 'bg-teal-soft text-teal',
+    badgeActive: 'border-teal bg-teal text-primary-foreground',
+    badgeReached: 'border-teal bg-teal-soft text-teal',
+    text: 'text-teal',
+    line: 'bg-teal',
+  },
+};
+
+/** 后台任务进度胶囊：环节色文字 + 约 20% 的环节色描边；所在行已是浅底时胶囊改用白底 */
+const PILL_TONE_CLASS: Record<StepTone, string> = {
+  primary: 'border-primary/20 bg-primary-soft text-primary',
+  success: 'border-success/20 bg-success-soft text-success-strong',
+  teal: 'border-teal/20 bg-teal-soft text-teal',
+};
+
+/** 收起状态下图标角上的任务圆点：实色 + 约 15% 的外圈光晕 */
+const DOT_TONE_CLASS: Record<StepTone, string> = {
+  primary: 'bg-primary ring-primary/15',
+  success: 'bg-success ring-success/15',
+  teal: 'bg-teal ring-teal/15',
+};
+
+const NAV_ITEM_BASE = cn(
+  'mx-2.5 my-0.5 flex items-center gap-2.5 rounded-md px-3 py-2 text-sm no-underline transition-colors outline-none',
+  focusRing,
+);
+const NAV_ITEM_COLLAPSED = 'min-h-10 justify-center px-2 py-2.5';
+const STEP_ITEM_BASE = cn(
+  'mx-2.5 my-0.5 flex items-center gap-2.5 rounded-md px-2.5 py-2 no-underline transition-colors outline-none',
+  focusRing,
+);
+const STEP_ITEM_COLLAPSED = 'min-h-10 justify-center px-2 py-2';
 
 const standaloneTools = [
   { path: '/check', icon: ShieldCheck, label: '标书合规审查', desc: '外部标书对比 / 站内项目体检' },
@@ -151,33 +218,16 @@ export default function Sidebar() {
 
   const isCollapsed = isMobile ? false : sidebarCollapsed;
 
-  // Close mobile drawer when route changes
+  // 路由变化时收起手机导航抽屉
   useEffect(() => {
     setMobileSidebarOpen(false);
   }, [currentPath, setMobileSidebarOpen]);
 
-  // Close mobile drawer if viewport expands to desktop
+  // 视口从手机变宽到桌面时收起抽屉
   useEffect(() => {
     if (!isMobile && mobileSidebarOpen) {
       setMobileSidebarOpen(false);
     }
-  }, [isMobile, mobileSidebarOpen, setMobileSidebarOpen]);
-
-  // Support Esc to close mobile drawer and lock body scroll while open
-  useEffect(() => {
-    if (!isMobile || !mobileSidebarOpen) return undefined;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setMobileSidebarOpen(false);
-      }
-    };
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      document.removeEventListener('keydown', handleKeyDown);
-    };
   }, [isMobile, mobileSidebarOpen, setMobileSidebarOpen]);
 
   const currentProject = projects.find((p) => p.id === currentProjectId) || null;
@@ -260,63 +310,32 @@ export default function Sidebar() {
     return `${msg}${suffix}${multi}`;
   };
 
-  const renderProgressPill = (
-    task: BackgroundTaskResponse,
-    accentColor: string = 'var(--color-primary)',
-    tintBg: string = 'var(--color-primary-light)',
-  ) => {
+  const renderProgressPill = (task: BackgroundTaskResponse, tone: StepTone = 'primary', onTintedRow = false) => {
     const pct = formatTaskPercent(task.progress);
     const label = pct > 0 ? `${pct}%` : '执行中';
     return (
       <span
-        title={
-          (task.progress_message || '').trim() ||
-          (task.task_type && TASK_TYPE_FALLBACK_LABEL[task.task_type]) ||
-          `后台任务${label}`
-        }
-        style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '3px',
-          fontSize: '11px',
-          lineHeight: 1,
-          padding: '3px 6px',
-          borderRadius: '999px',
-          background: tintBg,
-          color: accentColor,
-          border: `1px solid ${accentColor}38`,
-          fontWeight: 600,
-          flexShrink: 0,
-          whiteSpace: 'nowrap',
-        }}
+        className={cn(
+          'inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-1 text-2xs leading-none font-semibold whitespace-nowrap',
+          PILL_TONE_CLASS[tone],
+          onTintedRow && 'bg-card',
+        )}
       >
-        <Loader2 size={11} className="animate-spin" style={{ flexShrink: 0 }} />
+        <Spinner aria-hidden="true" className="size-3 shrink-0" />
         <span>{label}</span>
       </span>
     );
   };
 
-  const renderCollapsedDot = (accentColor: string = 'var(--color-primary)') => (
+  const renderCollapsedDot = (tone: StepTone = 'primary') => (
     <span
-      className="animate-pulse"
+      className={cn(
+        'absolute -top-0.75 -right-0.75 size-2 animate-pulse rounded-full border-[1.5px] border-card ring-2',
+        DOT_TONE_CLASS[tone],
+      )}
       aria-hidden="true"
-      style={{
-        position: 'absolute',
-        top: '-3px',
-        right: '-3px',
-        width: '8px',
-        height: '8px',
-        borderRadius: '50%',
-        background: accentColor,
-        border: '1.5px solid var(--color-surface)',
-        boxShadow: `0 0 0 2px ${accentColor}26`,
-      }}
     />
   );
-
-  if (isMobile && !mobileSidebarOpen) {
-    return null;
-  }
 
   const handleNavClick = () => {
     if (isMobile) {
@@ -324,455 +343,303 @@ export default function Sidebar() {
     }
   };
 
+  // 导航项的说明放在悬停提示里：桌面侧栏提示在右侧，手机抽屉里在下方
+  const navTipPlacement = isMobile ? 'bottom' : 'right';
+
+  const renderNavItem = (item: { path: string; icon: typeof LayoutDashboard; label: string; desc: string }) => {
+    const navTaskInfo = activeTaskByPath[item.path];
+    const navTask = navTaskInfo?.task ?? null;
+    const itemTitle = navTask
+      ? getTaskTooltip(navTask, item.label, navTaskInfo?.count ?? 1)
+      : isCollapsed
+        ? `${item.label} · ${item.desc}`
+        : item.desc;
+    return (
+      <Tooltip key={item.path} content={itemTitle} placement={navTipPlacement} display="block">
+        <NavLink
+          to={item.path}
+          onClick={handleNavClick}
+          className={({ isActive }) =>
+            cn(
+              NAV_ITEM_BASE,
+              isActive
+                ? 'bg-primary-soft font-semibold text-primary'
+                : 'font-medium text-body hover:bg-muted hover:text-foreground',
+              isCollapsed && NAV_ITEM_COLLAPSED,
+            )
+          }
+        >
+          <span className="relative inline-flex shrink-0">
+            <item.icon className="size-4" />
+            {isCollapsed && navTask && renderCollapsedDot()}
+          </span>
+          {!isCollapsed && (
+            <>
+              <span className="min-w-0 flex-1 truncate">{item.label}</span>
+              {navTask && renderProgressPill(navTask)}
+            </>
+          )}
+        </NavLink>
+      </Tooltip>
+    );
+  };
+
   const sidebarContent = (
     <>
       {/* macOS 交通灯避让拖拽区 */}
-      {isMacDesktop && (
-        <div
-          className="bm-titlebar-drag"
-          style={{ height: '28px', minHeight: '28px', flexShrink: 0 }}
-        />
-      )}
+      {isMacDesktop && <div className="bm-titlebar-drag h-7 min-h-7 shrink-0" />}
 
-      {/* Brand Header */}
+      {/* 品牌区 */}
       <div
-        className={!isMobile && isElectron ? 'bm-titlebar-drag' : undefined}
-        style={{
-          height: 'var(--header-height)',
-          padding: isCollapsed ? '0 10px' : '0 12px 0 16px',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: isCollapsed ? 'center' : 'space-between',
-          gap: '8px',
-          borderBottom: '1px solid var(--color-surface-muted)',
-          flexShrink: 0,
-        }}
+        className={cn(
+          !isMobile && isElectron ? 'bm-titlebar-drag' : undefined,
+          'flex h-(--header-height) shrink-0 items-center gap-2 border-b border-b-muted',
+          isCollapsed ? 'justify-center px-2.5' : 'justify-between pr-3 pl-4',
+        )}
       >
-        <div
-          onClick={() => {
-            navigate('/dashboard');
-            handleNavClick();
-          }}
-          role="button"
-          tabIndex={0}
-          title={isCollapsed ? 'BidMaster Pro（点击回到工作台）' : undefined}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
+        <Tooltip
+          content="BidMaster Pro（点击回到工作台）"
+          placement="right"
+          disabled={!isCollapsed}
+          wrapperClassName={cn('min-w-0', isCollapsed ? 'flex-none' : 'flex-1')}
+        >
+          <div
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5"
+            onClick={() => {
               navigate('/dashboard');
               handleNavClick();
-            }
-          }}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '10px',
-            cursor: 'pointer',
-            minWidth: 0,
-            flex: isCollapsed ? '0 0 auto' : 1,
-          }}
-        >
-          <img
-            src={logoImg}
-            alt="BidMaster Pro"
-            style={{
-              width: '32px',
-              height: '32px',
-              borderRadius: '8px',
-              objectFit: 'contain',
-              flexShrink: 0,
             }}
-          />
-          {!isCollapsed && (
-            <div style={{ minWidth: 0 }}>
-              <h1
-                style={{
-                  fontSize: '15px',
-                  fontWeight: 700,
-                  color: 'var(--color-text)',
-                  lineHeight: 1.2,
-                  letterSpacing: '-0.01em',
-                  margin: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                BidMaster Pro
-              </h1>
-            </div>
-          )}
-        </div>
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                navigate('/dashboard');
+                handleNavClick();
+              }
+            }}
+          >
+            <img className="size-8 shrink-0 rounded-md object-contain" src={logoImg} alt="BidMaster Pro" />
+            {!isCollapsed && (
+              <div className="min-w-0">
+                <h1 className="m-0 truncate text-base leading-tight font-bold tracking-tight text-foreground">
+                  BidMaster Pro
+                </h1>
+              </div>
+            )}
+          </div>
+        </Tooltip>
 
         {isMobile ? (
-          <button
-            type="button"
-            onClick={() => setMobileSidebarOpen(false)}
-            aria-label="关闭导航菜单"
-            title="关闭导航菜单"
-            className="bm-sidebar-toggle-btn"
-            style={{ width: '32px', height: '32px' }}
-          >
-            <X size={17} />
-          </button>
+          <SheetClose asChild>
+            <Button variant="ghost" size="icon-sm" type="button" aria-label="关闭导航菜单">
+              <X className="size-5" />
+            </Button>
+          </SheetClose>
         ) : !isCollapsed ? (
-          <button
-            type="button"
-            onClick={toggleSidebar}
-            aria-label="收起导航栏"
-            title="收起导航栏"
-            className="bm-sidebar-toggle-btn bm-titlebar-no-drag"
-          >
-            <PanelLeftClose size={16} />
-          </button>
+          <Tooltip content="收起导航栏" placement="bottom">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              type="button"
+              onClick={toggleSidebar}
+              aria-label="收起导航栏"
+              className="bm-titlebar-no-drag hover:not-disabled:border-border"
+            >
+              <PanelLeftClose className="size-4" />
+            </Button>
+          </Tooltip>
         ) : null}
       </div>
 
-      {/* Collapsed top quick expand control */}
+      {/* 收起状态：顶部的展开按钮 */}
       {!isMobile && isCollapsed && (
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'center',
-            padding: '8px 10px 4px',
-            borderBottom: '1px solid var(--color-surface-muted)',
-            flexShrink: 0,
-          }}
-        >
-          <button
-            type="button"
-            onClick={toggleSidebar}
-            aria-label="展开导航栏"
-            title="展开导航栏"
-            className="bm-sidebar-toggle-btn"
-            style={{
-              width: '40px',
-              height: '32px',
-              borderColor: 'var(--color-border)',
-              background: 'var(--color-surface-subtle)',
-            }}
-          >
-            <PanelLeftOpen size={16} />
-          </button>
+        <div className="flex shrink-0 justify-center border-b border-b-muted px-2.5 pt-2 pb-1">
+          <Tooltip content="展开导航栏" placement="right">
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              onClick={toggleSidebar}
+              aria-label="展开导航栏"
+              className="h-8 w-10 border-border bg-muted/50 px-0 hover:not-disabled:border-border"
+            >
+              <PanelLeftOpen className="size-4" />
+            </Button>
+          </Tooltip>
         </div>
       )}
 
-      {/* Scrollable Navigation Region */}
-      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
-      {/* Primary Workspace Link */}
-      <div style={{ paddingTop: '8px', paddingBottom: '2px' }}>
-        <NavLink
-          to="/dashboard"
-          title="工作台"
-          onClick={handleNavClick}
-          className={({ isActive }) => `bm-nav-item${isActive ? ' is-active' : ''}`}
-          style={isCollapsed ? { justifyContent: 'center', padding: '10px 8px', minHeight: '40px' } : undefined}
-        >
-          <LayoutDashboard size={16} style={{ flexShrink: 0 }} />
-          {!isCollapsed && <span>工作台</span>}
-        </NavLink>
-      </div>
+      {/* 可滚动的导航区 */}
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+        {/* 工作台 */}
+        <div className="pt-2 pb-0.5">
+          <Tooltip content="工作台" placement={navTipPlacement} display="block" disabled={!isCollapsed}>
+            <NavLink
+              to="/dashboard"
+              onClick={handleNavClick}
+              className={({ isActive }) =>
+                cn(
+                  NAV_ITEM_BASE,
+                  isActive
+                    ? 'bg-primary-soft font-semibold text-primary'
+                    : 'font-medium text-body hover:bg-muted hover:text-foreground',
+                  isCollapsed && NAV_ITEM_COLLAPSED,
+                )
+              }
+            >
+              <LayoutDashboard className="size-4 shrink-0" />
+              {!isCollapsed && <span>工作台</span>}
+            </NavLink>
+          </Tooltip>
+        </div>
 
-      {/* Bidding Pipeline Section */}
-      {!isCollapsed && (
-        <div style={{ padding: '8px 18px 4px' }}>
-          <div
-            style={{
-              fontSize: '11px',
-              fontWeight: 600,
-              color: 'var(--color-text-muted)',
-              letterSpacing: '0.05em',
-            }}
-          >
-            投标工作流
+        {/* 投标工作流 */}
+        {!isCollapsed && (
+          <div className="px-5 pt-2 pb-1">
+            <div className="text-2xs font-semibold tracking-wider text-muted-foreground">投标工作流</div>
           </div>
-        </div>
-      )}
+        )}
 
-      <div style={{ position: 'relative', paddingBottom: '4px' }}>
-        {pipelineSteps.map((step, idx) => {
-          const stepAccess = workflowState.steps[idx];
-          const isLast = idx === pipelineSteps.length - 1;
-          const isActive = currentPath === step.path;
-          const isCompleted = stepAccess.completed;
-          const navTaskInfo = activeTaskByPath[step.path];
-          const navTask = navTaskInfo?.task ?? null;
-          const isLocked = !stepAccess.unlocked && !isActive && !navTask;
+        <div className="relative pb-1">
+          {pipelineSteps.map((step, idx) => {
+            const stepAccess = workflowState.steps[idx];
+            const isLast = idx === pipelineSteps.length - 1;
+            const isActive = currentPath === step.path;
+            const isCompleted = stepAccess.completed;
+            const navTaskInfo = activeTaskByPath[step.path];
+            const navTask = navTaskInfo?.task ?? null;
+            const isLocked = !stepAccess.unlocked && !isActive && !navTask;
+            const toneClass = STEP_TONE_CLASS[step.tone];
 
-          const itemTitle = navTask
-            ? getTaskTooltip(navTask, step.label, navTaskInfo?.count ?? 1)
-            : isLocked
-              ? `${step.label} · ${stepAccess.disabledReason}`
-              : isCollapsed
-                ? `第 ${step.step} 步 ${step.label} · ${step.desc}`
-                : step.desc;
+            const itemTitle = navTask
+              ? getTaskTooltip(navTask, step.label, navTaskInfo?.count ?? 1)
+              : isLocked
+                ? `${step.label} · ${stepAccess.disabledReason}`
+                : isCollapsed
+                  ? `第 ${step.step} 步 ${step.label} · ${step.desc}`
+                  : step.desc;
 
-          const itemInner = (
-            <>
-              <div
-                style={{
-                  width: '26px',
-                  height: '26px',
-                  borderRadius: '50%',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexShrink: 0,
-                  position: 'relative',
-                  zIndex: 1,
-                  background: isActive
-                    ? step.color
-                    : isCompleted || navTask
-                      ? step.tint
-                      : 'var(--color-surface-subtle)',
-                  border: isActive || isCompleted || navTask
-                    ? `1.5px solid ${step.color}`
-                    : '1.5px solid var(--color-border-strong)',
-                  color: isActive ? '#ffffff' : isCompleted || navTask ? step.color : 'var(--color-text-secondary)',
-                  fontSize: '12px',
-                  fontWeight: 600,
-                  transition: 'all var(--transition-fast)',
-                }}
-              >
-                {!isActive && isCompleted && !navTask ? <Check size={13} strokeWidth={2.6} /> : <span>{step.step}</span>}
-                {isCollapsed && navTask && renderCollapsedDot(step.color)}
-              </div>
-
-              {!isCollapsed && (
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '6px',
-                    }}
-                  >
-                    <span
-                      style={{
-                        fontSize: '13px',
-                        fontWeight: isActive || navTask ? 600 : 500,
-                        color: isLocked
-                          ? 'var(--color-text-muted)'
-                          : isActive
-                            ? 'var(--color-text)'
-                            : 'var(--color-text-body)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {step.label}
-                    </span>
-                    {navTask ? (
-                      renderProgressPill(navTask, step.color, isActive ? '#ffffff' : step.tint)
-                    ) : isLocked ? (
-                      <span
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '3px',
-                          fontSize: '11px',
-                          color: 'var(--color-text-muted)',
-                          flexShrink: 0,
-                        }}
-                      >
-                        <Lock size={11} />
-                      </span>
-                    ) : isCompleted ? (
-                      <span
-                        style={{
-                          fontSize: '11px',
-                          color: step.color,
-                          fontWeight: 500,
-                          flexShrink: 0,
-                        }}
-                      >
-                        已完成
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-              )}
-            </>
-          );
-
-          return (
-            <div key={step.path} style={{ position: 'relative' }}>
-              {!isLast && !isCollapsed && (
+            const itemInner = (
+              <>
                 <div
-                  aria-hidden="true"
-                  style={{
-                    position: 'absolute',
-                    left: '32px',
-                    top: '32px',
-                    width: '2px',
-                    height: '18px',
-                    background: isCompleted ? step.color : 'var(--color-border)',
-                    opacity: isCompleted ? 0.5 : 1,
-                    borderRadius: '1px',
-                    pointerEvents: 'none',
-                  }}
-                />
-              )}
-
-              {isLocked ? (
-                <button
-                  type="button"
-                  disabled
-                  aria-disabled="true"
-                  title={itemTitle}
-                  className="bm-step-nav-item is-locked"
-                  style={isCollapsed ? { justifyContent: 'center', padding: '7px 8px', minHeight: '40px' } : undefined}
+                  className={cn(
+                    'relative z-raised flex size-6.5 shrink-0 items-center justify-center rounded-full border-[1.5px] text-xs font-semibold transition-colors',
+                    isActive
+                      ? toneClass.badgeActive
+                      : isCompleted || navTask
+                        ? toneClass.badgeReached
+                        : 'border-input bg-muted/50 text-muted-foreground',
+                  )}
                 >
-                  {itemInner}
-                </button>
-              ) : (
-                <NavLink
-                  to={step.path}
-                  title={itemTitle}
-                  onClick={handleNavClick}
-                  className="bm-step-nav-item"
-                  style={{
-                    background: isActive ? step.tint : undefined,
-                    color: isActive ? step.color : isCompleted ? 'var(--color-text)' : 'var(--color-text-body)',
-                    ...(isCollapsed ? { justifyContent: 'center', padding: '7px 8px', minHeight: '40px' } : {}),
-                  }}
-                >
-                  {itemInner}
-                </NavLink>
-              )}
-            </div>
-          );
-        })}
-      </div>
+                  {!isActive && isCompleted && !navTask ? (
+                    <Check className="size-3.5" strokeWidth={2.6} />
+                  ) : (
+                    <span>{step.step}</span>
+                  )}
+                  {isCollapsed && navTask && renderCollapsedDot(step.tone)}
+                </div>
 
-      {/* Standalone Tools */}
-      <div
-        style={{
-          padding: isCollapsed ? '6px 10px 3px' : '8px 18px 4px',
-          marginTop: '4px',
-          borderTop: '1px solid var(--color-surface-muted)',
-        }}
-      >
-        {!isCollapsed && (
-          <div
-            style={{
-              fontSize: '11px',
-              fontWeight: 600,
-              color: 'var(--color-text-muted)',
-              letterSpacing: '0.05em',
-            }}
-          >
-            独立工具箱
-          </div>
-        )}
-      </div>
+                {!isCollapsed && (
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span
+                        className={cn(
+                          'truncate text-sm',
+                          isActive || navTask ? 'font-semibold' : 'font-medium',
+                          isLocked ? 'text-muted-foreground' : isActive ? 'text-foreground' : 'text-body',
+                        )}
+                      >
+                        {step.label}
+                      </span>
+                      {navTask ? (
+                        renderProgressPill(navTask, step.tone, isActive)
+                      ) : isLocked ? (
+                        <span className="inline-flex shrink-0 items-center gap-1 text-2xs text-muted-foreground">
+                          <Lock className="size-3" />
+                        </span>
+                      ) : isCompleted ? (
+                        <span className={cn('shrink-0 text-2xs font-medium', toneClass.text)}>已完成</span>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
+              </>
+            );
 
-      <div>
-        {standaloneTools.map((item) => {
-          const navTaskInfo = activeTaskByPath[item.path];
-          const navTask = navTaskInfo?.task ?? null;
-          const itemTitle = navTask
-            ? getTaskTooltip(navTask, item.label, navTaskInfo?.count ?? 1)
-            : isCollapsed
-              ? `${item.label} · ${item.desc}`
-              : item.desc;
-          return (
-            <NavLink
-              key={item.path}
-              to={item.path}
-              title={itemTitle}
-              onClick={handleNavClick}
-              className={({ isActive }) => `bm-nav-item${isActive ? ' is-active' : ''}`}
-              style={isCollapsed ? { justifyContent: 'center', padding: '10px 8px', minHeight: '40px' } : undefined}
-            >
-              <span style={{ position: 'relative', display: 'inline-flex', flexShrink: 0 }}>
-                <item.icon size={16} />
-                {isCollapsed && navTask && renderCollapsedDot()}
-              </span>
-              {!isCollapsed && (
-                <>
-                  <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {item.label}
-                  </span>
-                  {navTask && renderProgressPill(navTask)}
-                </>
-              )}
-            </NavLink>
-          );
-        })}
-      </div>
+            return (
+              <div className="relative" key={step.path}>
+                {!isLast && !isCollapsed && (
+                  <div
+                    className={cn(
+                      'pointer-events-none absolute top-8 left-8 h-4.5 w-0.5 rounded-xs',
+                      isCompleted ? cn(toneClass.line, 'opacity-50') : 'bg-border',
+                    )}
+                    aria-hidden="true"
+                  />
+                )}
 
-      {/* Information & Administration */}
-      <div
-        style={{
-          padding: isCollapsed ? '6px 10px 3px' : '8px 18px 4px',
-          marginTop: '6px',
-          borderTop: '1px solid var(--color-surface-muted)',
-        }}
-      >
-        {!isCollapsed && (
-          <div
-            style={{
-              fontSize: '11px',
-              fontWeight: 600,
-              color: 'var(--color-text-muted)',
-              letterSpacing: '0.05em',
-            }}
-          >
-            资讯与管理
-          </div>
-        )}
-      </div>
+                <Tooltip content={itemTitle} placement={navTipPlacement} display="block">
+                  {isLocked ? (
+                    <Button
+                      variant="ghost"
+                      type="button"
+                      disabled
+                      aria-disabled="true"
+                      className={cn(
+                        STEP_ITEM_BASE,
+                        'h-auto w-[calc(100%-1.25rem)] justify-start text-left font-normal text-body',
+                        isCollapsed && 'min-h-10 justify-center p-2',
+                      )}
+                    >
+                      {itemInner}
+                    </Button>
+                  ) : (
+                    <NavLink
+                      to={step.path}
+                      onClick={handleNavClick}
+                      className={cn(
+                        STEP_ITEM_BASE,
+                        isActive
+                          ? toneClass.activeRow
+                          : cn('hover:bg-muted', isCompleted ? 'text-foreground' : 'text-body'),
+                        isCollapsed && STEP_ITEM_COLLAPSED,
+                      )}
+                    >
+                      {itemInner}
+                    </NavLink>
+                  )}
+                </Tooltip>
+              </div>
+            );
+          })}
+        </div>
 
-      <div style={{ paddingBottom: '6px' }}>
-        {otherNavItems.map((item) => {
-          const navTaskInfo = activeTaskByPath[item.path];
-          const navTask = navTaskInfo?.task ?? null;
-          const itemTitle = navTask
-            ? getTaskTooltip(navTask, item.label, navTaskInfo?.count ?? 1)
-            : isCollapsed
-              ? `${item.label} · ${item.desc}`
-              : item.desc;
-          return (
-            <NavLink
-              key={item.path}
-              to={item.path}
-              title={itemTitle}
-              onClick={handleNavClick}
-              className={({ isActive }) => `bm-nav-item${isActive ? ' is-active' : ''}`}
-              style={isCollapsed ? { justifyContent: 'center', padding: '10px 8px', minHeight: '40px' } : undefined}
-            >
-              <span style={{ position: 'relative', display: 'inline-flex', flexShrink: 0 }}>
-                <item.icon size={16} />
-                {isCollapsed && navTask && renderCollapsedDot()}
-              </span>
-              {!isCollapsed && (
-                <>
-                  <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {item.label}
-                  </span>
-                  {navTask && renderProgressPill(navTask)}
-                </>
-              )}
-            </NavLink>
-          );
-        })}
-      </div>
+        {/* 独立工具箱 */}
+        <div
+          className={cn('mt-1 border-t border-t-muted', isCollapsed ? 'px-2.5 pt-1.5 pb-1' : 'px-5 pt-2 pb-1')}
+        >
+          {!isCollapsed && (
+            <div className="text-2xs font-semibold tracking-wider text-muted-foreground">独立工具箱</div>
+          )}
+        </div>
+
+        <div>{standaloneTools.map((item) => renderNavItem(item))}</div>
+
+        {/* 资讯与管理 */}
+        <div
+          className={cn('mt-1.5 border-t border-t-muted', isCollapsed ? 'px-2.5 pt-1.5 pb-1' : 'px-5 pt-2 pb-1')}
+        >
+          {!isCollapsed && (
+            <div className="text-2xs font-semibold tracking-wider text-muted-foreground">资讯与管理</div>
+          )}
+        </div>
+
+        <div className="pb-1.5">{otherNavItems.map((item) => renderNavItem(item))}</div>
       </div>
 
       {/* 底部版本号（收起导航栏的按钮在顶部） */}
       {(isMobile || !isCollapsed) && (
-        <div
-          style={{
-            padding: '8px 16px',
-            borderTop: '1px solid var(--color-surface-muted)',
-            fontSize: '11px',
-            color: 'var(--color-text-muted)',
-            textAlign: 'center',
-            flexShrink: 0,
-          }}
-        >
+        <div className="shrink-0 border-t border-t-muted px-4 py-2 text-center text-2xs text-muted-foreground">
           BidMaster Pro v0.1.0
         </div>
       )}
@@ -781,44 +648,26 @@ export default function Sidebar() {
 
   if (isMobile) {
     return (
-      <>
-        <div
-          className="bm-sidebar-mobile-backdrop"
-          onClick={() => setMobileSidebarOpen(false)}
-          aria-hidden="true"
-        />
-        <aside
-          className="bm-sidebar-mobile-drawer"
-          role="dialog"
-          aria-modal="true"
-          aria-label="主导航菜单"
-          style={{
-            overflow: 'hidden',
-            color: 'var(--color-text)',
-            userSelect: 'none',
-          }}
+      <Sheet open={mobileSidebarOpen} onOpenChange={setMobileSidebarOpen}>
+        <SheetContent
+          side="left"
+          showCloseButton={false}
+          className="w-67 max-w-[84vw] pb-[env(safe-area-inset-bottom,0px)] text-foreground select-none"
         >
+          <SheetTitle className="sr-only">主导航菜单</SheetTitle>
           {sidebarContent}
-        </aside>
-      </>
+        </SheetContent>
+      </Sheet>
     );
   }
 
   return (
     <aside
+      className={cn(
+        'flex flex-col overflow-hidden border-r bg-card text-foreground transition-[width,min-width] select-none',
+        isCollapsed ? 'w-17 min-w-17' : 'w-(--sidebar-width) min-w-(--sidebar-width)',
+      )}
       data-collapsed={isCollapsed ? 'true' : 'false'}
-      style={{
-        width: isCollapsed ? '68px' : 'var(--sidebar-width)',
-        minWidth: isCollapsed ? '68px' : 'var(--sidebar-width)',
-        background: 'var(--color-surface)',
-        display: 'flex',
-        flexDirection: 'column',
-        overflow: 'hidden',
-        color: 'var(--color-text)',
-        borderRight: '1px solid var(--color-border)',
-        userSelect: 'none',
-        transition: 'width var(--transition-fast), min-width var(--transition-fast)',
-      }}
     >
       {sidebarContent}
     </aside>

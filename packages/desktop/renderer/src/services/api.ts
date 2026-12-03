@@ -710,6 +710,47 @@ const VALIDATION_FIELD_LABELS: Record<string, string> = {
   url: '链接地址',
 };
 
+const TRACEBACK_MARK = /Traceback \(most recent call last\):/;
+const TRACE_FRAME_LINE = /^\s*File "[^"]*", line \d+/;
+// 服务器上的绝对文件路径（/Users/…/x.py、C:\…\x.py）；只认空白、引号、括号之后开头的，不动网址
+const SERVER_PATH = /(?<=^|[\s"'(（])(?:[A-Za-z]:\\|\/)(?:[^\s"'\\/:]+[\\/])+[^\s"'\\/:]+\.\w+/g;
+const ERROR_SUMMARY_MAX = 300;
+
+/**
+ * 后端错误文本的可读摘要：文本里带 Python 堆栈（Traceback 段落、File "…", line N 行）时，去掉堆栈与服务器上的
+ * 文件路径，只留下人能读懂的说明，完整原文打到控制台便于排查。不带堆栈的普通错误说明原样返回。
+ * 堆栈前面没有说明时，取堆栈最后一行的异常消息（去掉异常类型名）。
+ */
+export function summarizeErrorText(raw: string): string {
+  const text = raw.trim();
+  if (!text) return '';
+  if (!TRACEBACK_MARK.test(text) && !text.split('\n').some((line) => TRACE_FRAME_LINE.test(line))) return text;
+  let summary = text;
+  const tracebackAt = summary.search(TRACEBACK_MARK);
+  if (tracebackAt >= 0) {
+    const lead = summary.slice(0, tracebackAt).trim();
+    const traceLines = summary
+      .slice(tracebackAt)
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const lastLine = traceLines[traceLines.length - 1] || '';
+    summary = lead || lastLine.replace(/^[\w.]+(?:Error|Exception|Warning)\s*:\s*/, '');
+  }
+  summary = summary
+    .split('\n')
+    .filter((line) => !TRACE_FRAME_LINE.test(line))
+    .join('\n')
+    .replace(SERVER_PATH, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (summary.length > ERROR_SUMMARY_MAX) summary = `${summary.slice(0, ERROR_SUMMARY_MAX).trimEnd()}…`;
+  if (!summary) summary = '服务处理失败，请稍后重试';
+  if (summary !== text) console.info('[错误原文]', text);
+  return summary;
+}
+
 function translateRawErrorText(raw: string): string {
   const text = raw.trim();
   if (!text) return '';
@@ -735,7 +776,7 @@ function translateRawErrorText(raw: string): string {
   if (/^request failed with status code \d+$/i.test(text)) {
     return '';
   }
-  return text;
+  return summarizeErrorText(text);
 }
 
 function translateValidationItemMsg(rawMsg: string): string {

@@ -189,7 +189,7 @@ describe('KnowledgePage 3 页签路由与全局 AI 助手唤起触发解析', ()
       path.resolve(process.cwd(), 'renderer/src/pages/KnowledgePage.tsx'),
       'utf-8',
     );
-    const tabMatches = knowledgeSrc.match(/role="tab"/g) || [];
+    const tabMatches = knowledgeSrc.match(/<TabsTrigger\b/g) || [];
     assert.strictEqual(tabMatches.length, 3);
     assert.strictEqual(knowledgeSrc.includes('PlacementAdvisorPanel'), false);
     assert.strictEqual(knowledgeSrc.includes('FloatingPlacementAdvisor'), false);
@@ -529,7 +529,7 @@ describe('证照库预览 URL、有效期计算、槽位校验与权限边界', 
       daysRemaining: 183,
     });
 
-    assert.strictEqual(formatExpiryMeta('expired', '2026-11-20', -10).badgeClass, 'bm-badge-danger');
+    assert.strictEqual(formatExpiryMeta('expired', '2026-11-20', -10).tone, 'danger');
     assert.strictEqual(formatExpiryMeta('expiring_soon', '2026-12-15', 15).label, '剩余 15 天');
     assert.strictEqual(formatExpiryMeta('permanent', '').label, '长期有效');
     // 留空表示未填写有效期，不等同于长期有效
@@ -538,7 +538,7 @@ describe('证照库预览 URL、有效期计算、槽位校验与权限边界', 
       daysRemaining: null,
     });
     assert.strictEqual(formatExpiryMeta(undefined, '').label, '未填有效期');
-    assert.strictEqual(formatExpiryMeta('unset', '').badgeClass, 'bm-badge-warning');
+    assert.strictEqual(formatExpiryMeta('unset', '').tone, 'warning');
   });
 
   it('validateCustomSlotKey 与 buildCertTag 符合后端命名契约', () => {

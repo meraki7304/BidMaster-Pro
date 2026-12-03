@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import { Outlet, Navigate, useNavigate } from 'react-router-dom';
-import { AlertTriangle, Settings, X } from 'lucide-react';
+import { Outlet, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { AlertTriangle, Settings } from 'lucide-react';
 import Sidebar from './Sidebar';
 import Header from './Header';
 import FloatingAssistant from '../company/FloatingAssistant';
 import { useAppStore } from '../../stores/appStore';
 import { useTaskStore } from '../../stores/taskStore';
-import { useResponsive } from '../../hooks/useResponsive';
 import { hasPermission } from '../../utils/permissions';
 import { getValidStoredToken, subscribeAgentDisabled, type AgentDisabledNotice } from '../../services/api';
+import type { LoginRedirectState } from '../../utils/loginRedirect';
+import { Alert, AlertAction, AlertClose, AlertDescription } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 
 export default function AppLayout() {
   const navigate = useNavigate();
-  const { isMobile } = useResponsive();
+  const location = useLocation();
   const token = useAppStore((s) => s.token);
   const user = useAppStore((s) => s.user);
   const hydrated = useAppStore((s) => s._hydrated);
@@ -23,6 +25,8 @@ export default function AppLayout() {
   const syncTasks = useTaskStore((s) => s.syncTasks);
   const [disabledNotice, setDisabledNotice] = useState<AgentDisabledNotice | null>(null);
   const prevActiveProjectTasksRef = useRef<Map<string, string>>(new Map());
+  // 用户从菜单主动退出：跳登录页时不记录当前地址，重新登录后回工作台
+  const userLoggedOutRef = useRef(false);
 
   const hasValidAuth = !authRequired || (hydrated ? Boolean(token) : Boolean(getValidStoredToken()));
   const hasActiveTasks = activeTasks.length > 0;
@@ -105,88 +109,56 @@ export default function AppLayout() {
   }, [hasValidAuth, activeTasks]);
 
   if (authRequired && !hasValidAuth) {
-    return <Navigate to="/login" replace />;
+    // 未登录或登录态失效：带上原本要去的地址（含查询参数），登录成功后回到这里
+    const redirectState: LoginRedirectState | undefined = userLoggedOutRef.current
+      ? undefined
+      : { from: `${location.pathname}${location.search}${location.hash}` };
+    return <Navigate to="/login" replace state={redirectState} />;
   }
 
   return (
-    <div
-      className="bm-app-shell"
-      style={{ display: 'flex', overflow: 'hidden', background: 'var(--color-bg)' }}
-    >
+    <div className="bm-app-shell flex overflow-hidden bg-background">
       <Sidebar />
-      <div
-        style={{
-          flex: 1,
-          minWidth: 0,
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden',
-          background: 'var(--color-bg)',
-        }}
-      >
-        <Header />
-        <main
-          style={{
-            flex: 1,
-            overflow: 'auto',
-            WebkitOverflowScrolling: 'touch',
-            padding: isMobile
-              ? '14px 12px calc(56px + env(safe-area-inset-bottom, 0px))'
-              : '20px 28px 64px',
-            background: 'var(--color-bg)',
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
+        <Header
+          onLogout={() => {
+            userLoggedOutRef.current = true;
           }}
-        >
-          <div style={{ maxWidth: 'var(--content-max-width, 1480px)', margin: '0 auto', width: '100%' }}>
+        />
+        <main className="flex-1 overflow-auto bg-background px-3 pt-3.5 pb-[calc(3.5rem+env(safe-area-inset-bottom,0px))] md:px-8 md:pt-5 md:pb-16">
+          <div className="mx-auto w-full max-w-(--content-max-width)">
             {disabledNotice && (
-              <div
-                className="bm-callout bm-callout-warning"
-                style={{
-                  marginBottom: '16px',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: '12px',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 320px' }}>
-                  <AlertTriangle size={16} style={{ flexShrink: 0 }} />
-                  <span>
-                    {disabledNotice.detail}
-                    {/* 后端提示已包含去哪里启用时不再重复补充 */}
-                    {disabledNotice.detail.includes('平台设置')
-                      ? ''
-                      : `${disabledNotice.detail.endsWith('。') ? '' : '。'}${
-                          canManageAgents
-                            ? '请前往「平台设置 → 智能体」重新启用后再试。'
-                            : '请联系管理员在「平台设置 → 智能体」中重新启用后再试。'
-                        }`}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                  {canManageAgents && (
-                    <button
+              <Alert variant="warning" className="mb-4">
+                <AlertTriangle />
+                <AlertDescription>
+                  {disabledNotice.detail}
+                  {/* 后端提示已包含去哪里启用时不再重复补充 */}
+                  {disabledNotice.detail.includes('平台设置')
+                    ? ''
+                    : `${disabledNotice.detail.endsWith('。') ? '' : '。'}${
+                        canManageAgents
+                          ? '请前往「平台设置 → 智能体」重新启用后再试。'
+                          : '请联系管理员在「平台设置 → 智能体」中重新启用后再试。'
+                      }`}
+                </AlertDescription>
+                {canManageAgents && (
+                  <AlertAction>
+                    <Button
+                      variant="primary"
+                      size="sm"
                       type="button"
                       onClick={() => {
                         setDisabledNotice(null);
                         navigate('/settings?tab=agents');
                       }}
-                      className="bm-btn bm-btn-primary bm-btn-sm"
                     >
-                      <Settings size={13} />
+                      <Settings />
                       <span>前往设置</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setDisabledNotice(null)}
-                    className="bm-btn bm-btn-ghost bm-btn-sm bm-btn-icon"
-                    title="关闭提示"
-                    aria-label="关闭提示"
-                  >
-                    <X size={14} />
-                  </button>
-                </div>
-              </div>
+                    </Button>
+                  </AlertAction>
+                )}
+                <AlertClose onClick={() => setDisabledNotice(null)} tooltip="关闭提示" />
+              </Alert>
             )}
             <Outlet />
           </div>

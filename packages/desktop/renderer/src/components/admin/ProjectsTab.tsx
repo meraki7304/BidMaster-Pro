@@ -14,7 +14,6 @@ import {
   Eye,
   FileText,
   FolderKanban,
-  Loader2,
   RefreshCw,
   RotateCcw,
   Search,
@@ -36,8 +35,6 @@ import { useAppStore } from '../../stores/appStore';
 import { useResponsive } from '../../hooks/useResponsive';
 import { ADMIN_PERMISSIONS, hasPermission } from '../../utils/permissions';
 import { getProjectWorkflowState } from '../../utils/workflow';
-import AdminDrawer from './AdminDrawer';
-import AdminModal from './AdminModal';
 import AdminFeedbackCallout, { type AdminFeedback } from './AdminFeedbackCallout';
 import { HorizontalShareBars } from './AdminCharts';
 import {
@@ -54,6 +51,44 @@ import {
   getRiskLevelMeta,
   getSceneLabel,
 } from './adminFormatters';
+import KpiCard from '@/components/common/KpiCard';
+import PaginationBar from '@/components/common/PaginationBar';
+import Tooltip from '@/components/common/Tooltip';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge, BadgeDot } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Empty } from '@/components/ui/empty';
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import { Item, ItemActions, ItemButton, ItemGroup } from '@/components/ui/item';
+import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
+import {
+  SELECT_EMPTY_VALUE,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  fromSelectValue,
+  toSelectValue,
+} from '@/components/ui/select';
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetHeaderActions,
+  SheetNotice,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import { Spinner } from '@/components/ui/spinner';
+import { Table, TableBody, TableCell, TableEmpty, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { TabsCount } from '@/components/ui/tabs';
+import { cn } from '@/lib/utils';
 
 interface ProjectsTabProps {
   initialProjectId?: string;
@@ -90,6 +125,7 @@ const SORT_OPTIONS: Array<{ value: 'updated_at' | 'created_at' | 'words' | 'toke
   { value: 'tokens', label: 'Token 消耗' },
   { value: 'name', label: '项目名称' },
 ];
+
 
 export default function ProjectsTab({
   initialProjectId,
@@ -377,181 +413,279 @@ export default function ProjectsTab({
   const detailCheck = detailData?.latest_check ?? detailData?.check ?? null;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div className="flex flex-col gap-4">
       {feedback && <AdminFeedbackCallout feedback={feedback} onClose={() => setFeedback(null)} />}
 
       {/* Main Clean Single-Table Card */}
-      <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-        {/* Compact Summary Header */}
-        <div className="bm-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', flex: '1 1 240px', minWidth: 0, fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>
-            <span>
-              共 <strong style={{ color: 'var(--color-text)' }}>{formatExactNumber(total)}</strong> 个项目
-            </span>
-            <span>·</span>
-            <span>
-              进行中 <strong style={{ color: 'var(--color-text)' }}>{formatExactNumber(summary.projects_in_progress ?? countInProgressProjects(summary.by_status))}</strong>
-            </span>
-            <span>·</span>
-            <span>
-              累计 <strong style={{ color: 'var(--color-text)' }}>{formatWords(summary.words_total)}</strong>
-            </span>
-            <span>·</span>
-            <span>
-              消耗 <strong style={{ color: 'var(--color-text)' }}>{formatCompactNumber(summary.tokens_total)}</strong> Token
-              {summary.cost_total != null && (
-                <strong style={{ color: '#0f766e', marginLeft: '6px' }}>{formatCost(summary.cost_total)}</strong>
-              )}
-            </span>
+      <Card asChild>
+        <section className="gap-3.5 px-4 md:px-5">
+          {/* Compact Summary Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+            <div className="flex min-w-0 flex-[1_1_240px] flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-muted-foreground">
+              <span>
+                共 <strong className="text-foreground">{formatExactNumber(total)}</strong> 个项目
+              </span>
+              <span className="max-md:hidden">·</span>
+              <span>
+                进行中 <strong className="text-foreground">{formatExactNumber(summary.projects_in_progress ?? countInProgressProjects(summary.by_status))}</strong>
+              </span>
+              <span className="max-md:hidden">·</span>
+              <span>
+                累计 <strong className="text-foreground">{formatWords(summary.words_total)}</strong>
+              </span>
+              <span className="max-md:hidden">·</span>
+              <span>
+                消耗 <strong className="text-foreground">{formatCompactNumber(summary.tokens_total)}</strong> Token
+                {summary.cost_total != null && (
+                  <strong className="ml-1.5 text-teal">{formatCost(summary.cost_total)}</strong>
+                )}
+              </span>
+            </div>
+
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              onClick={() => void loadProjects()}
+              disabled={loading}
+            >
+              <RefreshCw className={cn(loading && 'animate-spin')} />
+              <span>刷新</span>
+            </Button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void loadProjects()}
-            disabled={loading}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-          >
-            <RefreshCw size={13} style={loading ? { animation: 'spin 1s linear infinite' } : undefined} />
-            <span>刷新</span>
-          </button>
-        </div>
+          {/* 筛选条：手机端搜索框与升降序按钮占一行，四个下拉两两成行；桌面端单行排列、放不下时换行 */}
+          <div className="grid grid-cols-2 gap-2 md:flex md:flex-wrap md:items-center">
+            <div className="col-span-2 flex gap-2 md:contents">
+              <InputGroup size="sm" className="min-w-0 flex-1 md:w-55 md:flex-none">
+                <InputGroupAddon>
+                  <Search />
+                </InputGroupAddon>
+                <InputGroupInput
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索项目名称..."
+                />
+              </InputGroup>
 
-        {/* Filter Bar */}
-        <div className="bm-filter-bar">
-          <div className="bm-search-box" style={{ width: '220px' }}>
-            <span className="bm-search-icon">
-              <Search size={14} />
-            </span>
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索项目名称..."
-              className="bm-input bm-input-sm"
-            />
+              <Tooltip
+                content={sortOrder === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'}
+                wrapperClassName="shrink-0 md:order-last"
+              >
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
+                >
+                  <ArrowDownUp />
+                  <span>{sortOrder === 'desc' ? '降序' : '升序'}</span>
+                </Button>
+              </Tooltip>
+            </div>
+
+            <Select
+              value={toSelectValue(ownerId)}
+              onValueChange={(v) => {
+                setOwnerId(fromSelectValue(v));
+                setPage(1);
+              }}
+            >
+              <SelectTrigger size="sm" className="md:w-37.5" aria-label="按负责人筛选">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={SELECT_EMPTY_VALUE}>全部负责人</SelectItem>
+                {ownerOptions.map((o) => (
+                  <SelectItem key={o.id} value={o.id}>
+                    {o.name}
+                    {!o.is_active ? '（已停用）' : ''}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select
+              value={toSelectValue(statusFilter)}
+              onValueChange={(v) => {
+                setStatusFilter(fromSelectValue(v));
+                setPage(1);
+              }}
+            >
+              <SelectTrigger size="sm" className="md:w-31" aria-label="按阶段状态筛选">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {STATUS_FILTER_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={toSelectValue(opt.value)}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select
+              value={toSelectValue(riskFilter)}
+              onValueChange={(v) => {
+                setRiskFilter(fromSelectValue(v));
+                setPage(1);
+              }}
+            >
+              <SelectTrigger size="sm" className="md:w-33" aria-label="按合规风险等级筛选">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {RISK_FILTER_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={toSelectValue(opt.value)}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select
+              value={sortBy}
+              onValueChange={(v) => {
+                setSortBy(v as typeof sortBy);
+                setPage(1);
+              }}
+            >
+              <SelectTrigger size="sm" className="md:w-30.5" aria-label="排序维度">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {SORT_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    按{opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
-          <select
-            value={ownerId}
-            onChange={(e) => {
-              setOwnerId(e.target.value);
-              setPage(1);
-            }}
-            className="bm-select bm-select-sm"
-            style={{ width: '150px' }}
-            aria-label="按负责人筛选"
-          >
-            <option value="">全部负责人</option>
-            {ownerOptions.map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.name}
-                {!o.is_active ? '（已停用）' : ''}
-              </option>
-            ))}
-          </select>
+          {error && (
+            <Alert variant="danger">
+              <AlertCircle />
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
 
-          <select
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value);
-              setPage(1);
-            }}
-            className="bm-select bm-select-sm"
-            style={{ width: '124px' }}
-            aria-label="按阶段状态筛选"
-          >
-            {STATUS_FILTER_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={riskFilter}
-            onChange={(e) => {
-              setRiskFilter(e.target.value);
-              setPage(1);
-            }}
-            className="bm-select bm-select-sm"
-            style={{ width: '132px' }}
-            aria-label="按合规风险等级筛选"
-          >
-            {RISK_FILTER_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={sortBy}
-            onChange={(e) => {
-              setSortBy(e.target.value as typeof sortBy);
-              setPage(1);
-            }}
-            className="bm-select bm-select-sm"
-            style={{ width: '122px' }}
-            aria-label="排序维度"
-          >
-            {SORT_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                按{opt.label}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
-            className="bm-btn bm-btn-secondary bm-btn-sm"
-            title={sortOrder === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'}
-          >
-            <ArrowDownUp size={13} />
-            <span>{sortOrder === 'desc' ? '降序' : '升序'}</span>
-          </button>
-        </div>
-
-        {error && (
-          <div className="bm-callout bm-callout-danger">
-            <AlertCircle size={15} />
-            <span>{error}</span>
-          </div>
-        )}
-
-        {/* Projects Single Table */}
-        <div className="bm-table-wrap">
-          <table className="bm-table">
-            <thead>
-              <tr>
-                <th style={{ minWidth: '210px' }}>项目名称与阶段</th>
-                <th style={{ minWidth: '200px' }}>招标摘要</th>
-                <th style={{ minWidth: '115px' }}>负责人</th>
-                <th style={{ textAlign: 'right' }}>编写进度</th>
-                <th style={{ minWidth: '130px' }}>合规风险</th>
-                <th style={{ textAlign: 'right' }}>Token / 参考费用</th>
-                <th>最近更新</th>
-                <th style={{ textAlign: 'right', minWidth: '138px' }}>操作</th>
-              </tr>
-            </thead>
-            <tbody>
+          {/* 手机端每个项目一张卡片（整卡点开详情，操作带文字）；桌面端表格 */}
+          {isMobile ? (
+            loading && items.length === 0 ? (
+              <Empty className="gap-2 py-10">
+                <Spinner aria-hidden="true" className="size-5 text-primary" />
+                <div className="text-xs text-muted-foreground">正在加载全部项目...</div>
+              </Empty>
+            ) : items.length === 0 ? (
+              <Empty className="gap-2 py-10 text-sm text-muted-foreground">
+                <FolderKanban className="size-7 text-muted-foreground/50" />
+                <div>当前筛选条件下暂无标书项目</div>
+              </Empty>
+            ) : (
+              <ItemGroup>
+                {items.map((p) => {
+                  const st = getProjectStatusMeta(p.status, p.workflow);
+                  const riskMeta = getRiskLevelMeta(p.check?.risk_level);
+                  const countdown = formatDeadlineCountdown(p.tender?.days_left);
+                  return (
+                    <Item key={p.id} variant="outline" size="sm" className="gap-y-2">
+                      <div className="flex min-w-0 basis-full flex-col gap-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <ItemButton onClick={() => void openProjectDrawer(p.id)} className="font-semibold text-foreground">
+                            {p.name}
+                          </ItemButton>
+                          <Badge variant={st.tone} className="h-4.75 text-2xs">
+                            <BadgeDot color={st.dot} className="size-1.25" />
+                            {st.label}
+                          </Badge>
+                        </div>
+                        {p.tender?.project_code && (
+                          <span className="font-mono text-2xs text-muted-foreground">{p.tender.project_code}</span>
+                        )}
+                        {p.tender?.procurement_unit && (
+                          <span className="truncate text-xs text-body" title={p.tender.procurement_unit}>
+                            {p.tender.procurement_unit}
+                          </span>
+                        )}
+                      </div>
+                      <dl className="grid basis-full grid-cols-3 gap-2 text-xs">
+                        <div className="min-w-0">
+                          <dt className="text-2xs text-muted-foreground">负责人</dt>
+                          <dd className="truncate font-medium text-foreground">{p.owner ? p.owner.name : '未指定'}</dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-2xs text-muted-foreground">编写进度</dt>
+                          <dd className="font-semibold text-foreground tabular-nums">
+                            {p.chapters_generated} / {p.chapters_total} 章
+                          </dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="text-2xs text-muted-foreground">合规风险</dt>
+                          <dd>
+                            <Badge variant={p.check ? riskMeta.tone : 'neutral'} className="h-4.75 text-2xs">
+                              {p.check ? riskMeta.label : '未审查'}
+                            </Badge>
+                          </dd>
+                        </div>
+                      </dl>
+                      <ItemActions className="basis-full justify-between border-t border-muted pt-2">
+                        <span className="text-xs text-muted-foreground">
+                          {countdown ? (
+                            <Badge variant={countdown.tone} className="h-4.5 px-1.5 py-0 text-2xs">
+                              {countdown.label}
+                            </Badge>
+                          ) : (
+                            <span title={formatDateTime(p.updated_at || p.last_usage_at)}>
+                              更新于 {formatRelativeTime(p.updated_at || p.last_usage_at)}
+                            </span>
+                          )}
+                        </span>
+                        <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
+                          <Button variant="soft" size="sm" type="button" onClick={() => handleEnterProjectReview(p)}>
+                            <span>进入审阅</span>
+                            <ArrowRight />
+                          </Button>
+                          <Button variant="secondary" size="sm" type="button" onClick={() => void openProjectDrawer(p.id)}>
+                            <Eye />
+                            <span>详情</span>
+                          </Button>
+                        </div>
+                      </ItemActions>
+                    </Item>
+                  );
+                })}
+              </ItemGroup>
+            )
+          ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="min-w-52.5">项目名称与阶段</TableHead>
+                <TableHead className="min-w-50">招标摘要</TableHead>
+                <TableHead className="min-w-28.75">负责人</TableHead>
+                <TableHead className="text-right">编写进度</TableHead>
+                <TableHead className="min-w-32.5">合规风险</TableHead>
+                <TableHead className="text-right">Token / 参考费用</TableHead>
+                <TableHead>最近更新</TableHead>
+                <TableHead stickyEnd className="text-right md:min-w-34.5">操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {loading && items.length === 0 ? (
-                <tr>
-                  <td colSpan={8} style={{ textAlign: 'center', padding: '48px 16px' }}>
-                    <Loader2 size={20} color="var(--color-primary)" className="animate-spin" style={{ margin: '0 auto 8px' }} />
-                    <div style={{ fontSize: '12.5px', color: 'var(--color-text-secondary)' }}>正在加载全部项目...</div>
-                  </td>
-                </tr>
+                <TableEmpty colSpan={8} className="px-4 py-12 text-center">
+                  <Spinner aria-hidden="true" className="mx-auto mt-0 mb-2 size-5 text-primary" />
+                  <div className="text-xs text-muted-foreground">正在加载全部项目...</div>
+                </TableEmpty>
               ) : items.length === 0 ? (
-                <tr>
-                  <td colSpan={8} style={{ textAlign: 'center', padding: '48px 16px', color: 'var(--color-text-secondary)' }}>
-                    <FolderKanban size={28} color="var(--color-border-strong)" style={{ margin: '0 auto 8px' }} />
-                    <div>当前筛选条件下暂无标书项目</div>
-                  </td>
-                </tr>
+                <TableEmpty colSpan={8} className="px-4 py-12 text-center text-muted-foreground">
+                  <FolderKanban className="mx-auto mt-0 mb-2 size-7 text-muted-foreground/50" />
+                  <div>当前筛选条件下暂无标书项目</div>
+                </TableEmpty>
               ) : (
                 items.map((p) => {
-                  const st = getProjectStatusMeta(p.status);
+                  const st = getProjectStatusMeta(p.status, p.workflow);
                   const riskMeta = getRiskLevelMeta(p.check?.risk_level);
                   const countdown = formatDeadlineCountdown(p.tender?.days_left);
                   const hasTenderInfo = Boolean(
@@ -559,235 +693,506 @@ export default function ProjectsTab({
                   );
 
                   return (
-                    <tr
+                    <TableRow
+                        className="cursor-pointer"
                       key={p.id}
                       onClick={() => void openProjectDrawer(p.id)}
-                      style={{ cursor: 'pointer' }}
                     >
-                      <td>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                            <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>{p.name}</span>
-                            <span className={`bm-badge bm-badge-${st.tone}`} style={{ height: '19px', fontSize: '11px' }}>
-                              <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: st.dot }} />
+                      <TableCell>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-foreground">{p.name}</span>
+                            <Badge variant={st.tone} className="h-4.75 text-2xs">
+                              <BadgeDot color={st.dot} className="size-1.25" />
                               {st.label}
-                            </span>
+                            </Badge>
                           </div>
                           {p.tender?.project_code && (
-                            <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)', fontFamily: 'var(--font-mono)' }}>
+                            <span className="font-mono text-2xs text-muted-foreground">
                               {p.tender.project_code}
                             </span>
                           )}
                         </div>
-                      </td>
+                      </TableCell>
 
-                      <td>
+                      <TableCell>
                         {hasTenderInfo ? (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '12px' }}>
+                          <div className="flex flex-col gap-1 text-xs">
                             {p.tender?.procurement_unit && (
                               <div
-                                style={{
-                                  color: 'var(--color-text-body)',
-                                  maxWidth: '220px',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                }}
+                                  className="max-w-55 truncate text-body"
                                 title={p.tender.procurement_unit}
                               >
                                 {p.tender.procurement_unit}
                               </div>
                             )}
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', color: 'var(--color-text-secondary)' }}>
+                            <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
                               {p.tender?.budget_display && (
-                                <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>
+                                <span className="font-medium text-foreground">
                                   {p.tender.budget_display}
                                 </span>
                               )}
                               {countdown && (
-                                <span className={`bm-badge bm-badge-${countdown.tone}`} style={{ height: '18px', fontSize: '10.5px', padding: '0 6px' }}>
+                                <Badge variant={countdown.tone} className="h-4.5 px-1.5 py-0 text-2xs">
                                   {countdown.label}
-                                </span>
+                                </Badge>
                               )}
                               {!countdown && p.tender?.bid_deadline_date && (
-                                <span style={{ fontSize: '11.5px', color: 'var(--color-text-muted)' }}>
+                                <span className="text-2xs text-muted-foreground">
                                   截标 {p.tender.bid_deadline_date}
                                 </span>
                               )}
                             </div>
                           </div>
                         ) : (
-                          <span style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>未提取招标摘要</span>
+                          <span className="text-xs text-muted-foreground">未提取招标摘要</span>
                         )}
-                      </td>
+                      </TableCell>
 
-                      <td className="whitespace-nowrap" style={{ whiteSpace: 'nowrap' }}>
+                      <TableCell className="whitespace-nowrap">
                         {p.owner ? (
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                            <span style={{ fontWeight: 500, color: 'var(--color-text)' }}>{p.owner.name}</span>
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="font-medium text-foreground">{p.owner.name}</span>
                             {!p.owner.is_active && (
-                              <span className="bm-badge bm-badge-danger" style={{ height: '18px', fontSize: '10.5px', padding: '0 5px' }}>
-                                <UserX size={10} /> 停用
-                              </span>
+                              <Badge variant="danger" className="h-4.5 px-1.5 py-0 text-2xs">
+                                <UserX /> 停用
+                              </Badge>
                             )}
                           </div>
                         ) : (
-                          <span style={{ color: 'var(--color-text-muted)', fontSize: '12px' }}>未指定</span>
+                          <span className="text-xs text-muted-foreground">未指定</span>
                         )}
-                      </td>
+                      </TableCell>
 
-                      <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                        <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <TableCell className="whitespace-nowrap text-right tabular-nums">
+                        <div className="font-semibold text-foreground">
                           {p.chapters_generated} / {p.chapters_total} 章
                         </div>
-                        <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)' }}>
+                        <div className="text-2xs text-muted-foreground">
                           {formatWords(p.words_total)}
                         </div>
-                      </td>
+                      </TableCell>
 
-                      <td>
+                      <TableCell>
                         {p.check ? (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
-                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                              <span className={`bm-badge bm-badge-${riskMeta.tone}`} style={{ height: '19px', fontSize: '11px' }}>
+                          <div className="flex flex-col items-start gap-1">
+                            <div className="inline-flex items-center gap-1.5">
+                              <Badge variant={riskMeta.tone} className="h-4.75 text-2xs">
                                 {riskMeta.label}
-                              </span>
+                              </Badge>
                               {typeof p.check.composite_score === 'number' && (
-                                <span style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                                <span className="text-2xs text-muted-foreground tabular-nums">
                                   {Math.round(p.check.composite_score)} 分
                                 </span>
                               )}
                             </div>
                             {(p.check.veto || (p.check.veto_count ?? 0) > 0) && (
-                              <span style={{ fontSize: '11px', color: 'var(--color-danger)', fontWeight: 500 }}>
+                              <span className="text-2xs font-medium text-destructive">
                                 含 {Math.max(1, p.check.veto_count ?? 0)} 项否决风险
                               </span>
                             )}
                           </div>
                         ) : (
-                          <span className="bm-badge bm-badge-neutral" style={{ height: '19px', fontSize: '11px' }}>
+                          <Badge variant="neutral" className="h-4.75 text-2xs">
                             未审查
-                          </span>
+                          </Badge>
                         )}
-                      </td>
+                      </TableCell>
 
-                      <td className="whitespace-nowrap" style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-                        <div style={{ fontWeight: 600, color: 'var(--color-text)' }}>
+                      <TableCell className="whitespace-nowrap text-right tabular-nums">
+                        <div className="font-semibold text-foreground">
                           {formatCompactNumber(p.tokens_total)}
                         </div>
-                        <div style={{ fontSize: '11.5px', color: p.cost != null ? '#0f766e' : 'var(--color-text-muted)' }}>
+                        <div className={cn('text-2xs', p.cost != null ? 'text-teal' : 'text-muted-foreground')}>
                           {formatCost(p.cost, '—')}
                         </div>
-                      </td>
+                      </TableCell>
 
-                      <td className="whitespace-nowrap" style={{ fontSize: '12px', color: 'var(--color-text-secondary)', whiteSpace: 'nowrap' }}>
+                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                         <span title={formatDateTime(p.updated_at || p.last_usage_at)}>
                           {formatRelativeTime(p.updated_at || p.last_usage_at)}
                         </span>
-                      </td>
+                      </TableCell>
 
-                      <td
-                        style={{ textAlign: 'right', whiteSpace: 'nowrap' }}
+                      <TableCell
+                        stickyEnd
+                        className="text-right whitespace-nowrap"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                          <button
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                              variant="soft"
+                              size="sm"
                             type="button"
                             onClick={() => handleEnterProjectReview(p)}
-                            className="bm-btn bm-btn-soft bm-btn-sm"
-                            style={{ height: '26px', padding: '0 9px' }}
+                            className="h-6.5 px-2.5 py-0"
                           >
                             <span>进入审阅</span>
-                            <ArrowRight size={11} />
-                          </button>
-                          <button
+                            <ArrowRight />
+                          </Button>
+                          <Button
+                              variant="secondary"
+                              size="sm"
                             type="button"
                             onClick={() => void openProjectDrawer(p.id)}
-                            className="bm-btn bm-btn-secondary bm-btn-sm"
-                            style={{ height: '26px', padding: '0 9px' }}
+                            className="h-6.5 px-2.5 py-0"
                           >
-                            <Eye size={12} />
+                            <Eye />
                             <span>详情</span>
-                          </button>
+                          </Button>
                         </div>
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   );
                 })
               )}
-            </tbody>
-          </table>
-        </div>
+            </TableBody>
+          </Table>
+          )}
 
-        {/* Pagination */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            fontSize: '12px',
-            color: 'var(--color-text-secondary)',
-          }}
-        >
-          <span>
-            第 {page} / {totalPages} 页
-          </span>
-          <div style={{ display: 'flex', gap: '6px' }}>
-            <button
-              type="button"
-              disabled={page <= 1 || loading}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              上一页
-            </button>
-            <button
-              type="button"
-              disabled={page >= totalPages || loading}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              className="bm-btn bm-btn-secondary bm-btn-sm"
-            >
-              下一页
-            </button>
-          </div>
-        </div>
-      </section>
+          <PaginationBar page={page} totalPages={totalPages} onPageChange={setPage} disabled={loading} />
+        </section>
+      </Card>
 
       {/* ==================== RIGHT SLIDE-OVER: PROJECT INSIGHT DRAWER ==================== */}
-      <AdminDrawer
+      <Sheet
         open={Boolean(detailProjectId)}
-        title={detailData?.name || '项目透视详情'}
-        subtitle={
-          detailData
-            ? `负责人：${detailData.owner?.name || '未指定'} · 阶段：${getProjectStatusMeta(detailData.status).label} · 更新于 ${formatRelativeTime(detailData.updated_at)}`
-            : '正在加载项目透视详情...'
-        }
-        width="720px"
-        onClose={closeDrawer}
-        notice={
-          drawerFeedback ? (
-            <AdminFeedbackCallout feedback={drawerFeedback} onClose={() => setDrawerFeedback(null)} />
-          ) : undefined
-        }
-        headerExtra={
-          detailData ? (
-            <button
-              type="button"
-              onClick={() => handleEnterProjectReview(detailData)}
-              className="bm-btn bm-btn-soft bm-btn-sm"
-            >
-              <span>进入审阅</span>
-              <ArrowRight size={12} />
-            </button>
-          ) : undefined
-        }
-        footer={
-          detailData ? (
-            <>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        onOpenChange={(next) => {
+          if (!next) closeDrawer();
+        }}
+      >
+        <SheetContent side="right" className="w-[min(720px,94vw)]">
+          <SheetHeader>
+            <SheetTitle>{detailData?.name || '项目透视详情'}</SheetTitle>
+            <SheetDescription>
+              {detailData
+                ? `负责人：${detailData.owner?.name || '未指定'} · 阶段：${getProjectStatusMeta(detailData.status, detailData.workflow).label} · 更新于 ${formatRelativeTime(detailData.updated_at)}`
+                : '正在加载项目透视详情...'}
+            </SheetDescription>
+            {detailData && (
+              <SheetHeaderActions>
+                <Button
+                  variant="soft"
+                  size="sm"
+                  type="button"
+                  onClick={() => handleEnterProjectReview(detailData)}
+                >
+                  <span>进入审阅</span>
+                  <ArrowRight />
+                </Button>
+              </SheetHeaderActions>
+            )}
+          </SheetHeader>
+
+          <SheetBody>
+            {detailLoading ? (
+              <Empty className="px-4 py-16">
+                <Spinner className="size-6 text-primary" />
+              </Empty>
+            ) : detailError ? (
+              <Alert variant="danger">
+                <AlertDescription>{detailError}</AlertDescription>
+              </Alert>
+            ) : detailData ? (
+              <div className="flex flex-col gap-5">
+                {/* 顶部指标：合规风险只在下方「最新合规风险评估」里展示一次 */}
+                <div
+                  className="grid grid-cols-1 gap-3 md:grid-cols-2"
+                >
+                  <KpiCard
+                    tone="primary"
+                    label="标书编写进度"
+                    size="sm"
+                    value={formatWords(detailData.words_total)}
+                    meta={`已生成 ${detailData.chapters_generated ?? 0} / ${detailData.chapters_total ?? 0} 章`}
+                  />
+                  <KpiCard
+                    tone="warning"
+                    label="累计 Token 与参考费用"
+                    size="sm"
+                    value={formatCompactNumber(detailData.tokens_total)}
+                    meta={`${detailData.cost != null ? `参考费用 ${formatCost(detailData.cost)}` : '未配置单价'} · ${formatExactNumber(detailData.llm_calls)} 次调用`}
+                  />
+                </div>
+
+                {/* 1. Tender Key Info Card */}
+                <section
+                  className="flex flex-col gap-2.5 rounded-lg border bg-muted/50 px-4 py-3.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="m-0 inline-flex items-center gap-2 leading-snug font-semibold text-foreground text-sm">
+                      <Building2 className="size-3.5 text-primary" />
+                      <span>招标关键信息</span>
+                    </h4>
+                    {(() => {
+                      const cd = formatDeadlineCountdown(detailData.tender?.days_left);
+                      return cd ? <Badge variant={cd.tone}>{cd.label}</Badge> : null;
+                    })()}
+                  </div>
+
+                  {detailData.tender &&
+                  (detailData.tender.procurement_unit ||
+                    detailData.tender.project_code ||
+                    detailData.tender.budget_display ||
+                    detailData.tender.bid_deadline ||
+                    detailData.tender.project_overview) ? (
+                    <>
+                      <div
+                        className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs md:grid-cols-2"
+                      >
+                        <div>
+                          <span className="text-muted-foreground">采购单位：</span>
+                          <span className="font-medium text-foreground">
+                            {detailData.tender.procurement_unit || '—'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-muted-foreground">项目编号：</span>
+                          <span className="font-mono text-foreground">
+                            {detailData.tender.project_code || '—'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-muted-foreground">预算 / 限价：</span>
+                          <span className="font-medium text-foreground">
+                            {detailData.tender.budget_display ||
+                              (detailData.tender.max_price_yuan != null
+                                ? `¥${formatExactNumber(detailData.tender.max_price_yuan)}`
+                                : '—')}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-muted-foreground">采购方式：</span>
+                          <span className="text-foreground">
+                            {detailData.tender.procurement_method || '—'}
+                          </span>
+                        </div>
+                        <div className="col-span-full">
+                          <span className="text-muted-foreground">截标时间：</span>
+                          <span className="font-medium text-foreground">
+                            <CalendarClock className="mr-1 inline size-3 -translate-y-px" />
+                            {detailData.tender.bid_deadline || detailData.tender.bid_deadline_date || '—'}
+                          </span>
+                        </div>
+                      </div>
+                      {detailData.tender.project_overview && (
+                        <div
+                          className="border-t border-t-border pt-2 text-xs leading-relaxed text-body"
+                        >
+                          {detailData.tender.project_overview}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="text-xs text-muted-foreground">
+                      该项目尚未完成招标解读或未提取到结构化招标摘要。
+                    </div>
+                  )}
+                </section>
+
+                {/* 2. Chapters Progress & Inline Read-Only Preview */}
+                <section className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="m-0 inline-flex items-center gap-2 leading-snug font-semibold text-foreground text-sm">
+                      <BookOpen className="size-3.5 text-success" />
+                      <span>章节进度与正文只读预览</span>
+                      <TabsCount>{(detailData.chapters || []).length}</TabsCount>
+                    </h4>
+                  </div>
+
+                  {(detailData.chapters || []).length === 0 ? (
+                    <div
+                      className="rounded-md border border-dashed p-4 text-center text-xs text-muted-foreground"
+                    >
+                      该项目尚未生成标书目录
+                    </div>
+                  ) : (
+                    <div
+                      className="overflow-hidden rounded-lg border"
+                    >
+                      {(detailData.chapters || []).map((ch, idx) => {
+                        const chMeta = getChapterStatusMeta(ch.status);
+                        const isExpanded = expandedChapterId === ch.id;
+                        const canPreview = ch.word_count > 0 || ch.status === 'done' || ch.status === 'completed' || ch.status === 'partial';
+                        const isLoadingCh = chapterLoadingId === ch.id;
+                        const cached = chapterCache[ch.id];
+                        const chErr = chapterErrorMap[ch.id];
+
+                        return (
+                          <div
+                            className={cn(idx < (detailData.chapters || []).length - 1 ? 'border-b border-b-border' : 'border-b-0')}
+                            key={ch.id}
+                          >
+                            <Button
+                              variant="ghost"
+                              className={cn(
+                                'h-auto min-h-10 w-full justify-between gap-2.5 rounded-none px-3 py-2.5 text-left font-normal whitespace-normal focus-visible:-outline-offset-2 disabled:cursor-default disabled:opacity-100',
+                                isExpanded
+                                  ? 'bg-primary-soft hover:not-disabled:bg-primary-soft'
+                                  : 'bg-card hover:not-disabled:bg-muted/50',
+                              )}
+                              type="button"
+                              disabled={!canPreview}
+                              aria-expanded={canPreview ? isExpanded : undefined}
+                              onClick={() => void handleToggleChapterPreview(detailData.id, ch.id)}
+                            >
+                              <span className="flex min-w-0 flex-1 items-center gap-2">
+                                <span className="inline-flex shrink-0 text-muted-foreground">
+                                  {canPreview ? (
+                                    isExpanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />
+                                  ) : (
+                                    <FileText className="size-3.5" />
+                                  )}
+                                </span>
+                                <span
+                                  className="truncate text-sm font-medium text-foreground"
+                                  title={ch.title}
+                                >
+                                  {ch.title}
+                                </span>
+                              </span>
+                              <span className="inline-flex shrink-0 items-center gap-2">
+                                <span className="text-xs text-muted-foreground tabular-nums">
+                                  {formatWords(ch.word_count)}
+                                </span>
+                                <Badge variant={chMeta.tone} className="h-4.75 text-2xs">
+                                  {chMeta.label}
+                                </Badge>
+                              </span>
+                            </Button>
+
+                            {isExpanded && (
+                              <div
+                                className="border-t border-t-border bg-muted/50 px-3.5 py-3"
+                              >
+                                {isLoadingCh ? (
+                                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                                    <Spinner aria-hidden="true" className="size-3.5" />
+                                    <span>正在读取章节正文...</span>
+                                  </div>
+                                ) : chErr ? (
+                                  <div className="text-xs text-destructive">{chErr}</div>
+                                ) : cached?.content ? (
+                                  <div
+                                    className="max-h-70 overflow-y-auto rounded-sm border bg-card px-3 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words text-body"
+                                  >
+                                    {cached.content}
+                                  </div>
+                                ) : (
+                                  <div className="text-xs text-muted-foreground">该章节暂无正文内容</div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                {/* 3. Latest Compliance Risk Summary */}
+                <section
+                  className="flex flex-col gap-2 rounded-lg border bg-muted/50 px-4 py-3.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="m-0 inline-flex items-center gap-2 leading-snug font-semibold text-foreground text-sm">
+                      {detailCheck?.risk_level === 'high' || detailCheck?.veto ? (
+                        <ShieldAlert className="size-3.5 text-destructive" />
+                      ) : (
+                        <ShieldCheck className="size-3.5 text-success" />
+                      )}
+                      <span>最新合规风险评估</span>
+                    </h4>
+                    {detailCheck?.checked_at && (
+                      <span className="text-xs text-muted-foreground">{formatDateTime(detailCheck.checked_at, true)}</span>
+                    )}
+                  </div>
+
+                  {detailCheck ? (
+                    <>
+                      <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                        <Badge variant={getRiskLevelMeta(detailCheck.risk_level).tone}>
+                          {getRiskLevelMeta(detailCheck.risk_level).label}
+                        </Badge>
+                        {typeof detailCheck.composite_score === 'number' && (
+                          <span>
+                            综合风险分：<strong>{Math.round(detailCheck.composite_score)}</strong> / 100
+                          </span>
+                        )}
+                        {typeof detailCheck.coverage === 'number' && (
+                          <span className="text-muted-foreground">
+                            条款覆盖率：{Math.round(detailCheck.coverage * (detailCheck.coverage <= 1 ? 100 : 1))}%
+                          </span>
+                        )}
+                        {detailCheck.coverage && typeof detailCheck.coverage === 'object' && (
+                          <span className="text-muted-foreground">
+                            已评估维度：{detailCheck.coverage.assessed ?? 0} / {detailCheck.coverage.total ?? 0}
+                            {(detailCheck.coverage.missing_dimensions || []).length > 0
+                              ? `（未覆盖：${detailCheck.coverage.missing_dimensions!.slice(0, 3).join('、')}）`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+                      {(detailCheck.veto_reasons || []).length > 0 && (
+                        <div
+                          className="mt-1 rounded-md border border-destructive-border bg-destructive-soft px-3 py-2.5 text-destructive-strong"
+                        >
+                          <div className="mb-1 text-xs font-semibold">
+                            一票否决 / 重大废标风险项：
+                          </div>
+                          <ul className="m-0 list-disc pl-5 text-xs leading-relaxed">
+                            {(detailCheck.veto_reasons || []).map((reason, i) => (
+                              <li key={i}>{reason}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="text-xs text-muted-foreground">
+                      尚未执行合规风险评估。进入项目审阅后可在「合规审查」模块生成评估报告。
+                    </div>
+                  )}
+                </section>
+
+                {/* 4. Usage By Scene Breakdown */}
+                <section className="flex flex-col gap-2">
+                  <h4 className="m-0 inline-flex items-center gap-2 leading-snug font-semibold text-foreground text-sm">
+                    按业务环节 Token 与参考费用拆解
+                  </h4>
+                  <HorizontalShareBars
+                    emptyText="该项目暂无分环节用量记录"
+                    items={(detailData.usage_by_scene || []).map((s) => {
+                      const tok = s.total_tokens ?? s.tokens ?? 0;
+                      return {
+                        key: s.scene,
+                        label: getSceneLabel(s.scene, s.label),
+                        sublabel: `${formatExactNumber(s.calls)} 次`,
+                        value: tok,
+                        displayValue: `${formatCompactNumber(tok)} Token`,
+                        secondaryValue: s.cost != null ? formatCost(s.cost) : undefined,
+                      };
+                    })}
+                  />
+                </section>
+              </div>
+            ) : null}
+          </SheetBody>
+
+          {drawerFeedback && (
+            <SheetNotice>
+              <AdminFeedbackCallout feedback={drawerFeedback} onClose={() => setDrawerFeedback(null)} />
+            </SheetNotice>
+          )}
+
+          {detailData && (
+            <SheetFooter>
+              <div className="flex flex-wrap items-center gap-2">
                 {canManage && (
                   <>
-                    <button
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       type="button"
                       onClick={() => {
                         setTransferNewOwnerId('');
@@ -795,544 +1200,176 @@ export default function ProjectsTab({
                         setTransferError('');
                         setTransferModalOpen(true);
                       }}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
                     >
-                      <ArrowRightLeft size={13} />
+                      <ArrowRightLeft />
                       <span>变更负责人</span>
-                    </button>
-                    <button
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       type="button"
                       disabled={archivingBusy}
                       onClick={() => void handleToggleArchive()}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
                     >
-                      {detailData.status === 'archived' ? <RotateCcw size={13} /> : <Archive size={13} />}
+                      {detailData.status === 'archived' ? <RotateCcw /> : <Archive />}
                       <span>{detailData.status === 'archived' ? '恢复项目' : '归档'}</span>
-                    </button>
-                    <button
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
                       type="button"
                       onClick={() => {
                         setDeleteConfirmInput('');
                         setDeleteError('');
                         setDeleteModalOpen(true);
                       }}
-                      className="bm-btn bm-btn-danger bm-btn-sm"
                     >
-                      <Trash2 size={13} />
+                      <Trash2 />
                       <span>删除项目</span>
-                    </button>
+                    </Button>
                   </>
                 )}
               </div>
-              <button type="button" onClick={closeDrawer} className="bm-btn bm-btn-secondary bm-btn-sm">
+              <Button variant="secondary" size="sm" type="button" onClick={closeDrawer} className="ml-auto">
                 关闭
-              </button>
-            </>
-          ) : undefined
-        }
-      >
-        {detailLoading ? (
-          <div className="bm-empty" style={{ padding: '64px 16px' }}>
-            <Loader2 size={22} color="var(--color-primary)" className="animate-spin" />
-          </div>
-        ) : detailError ? (
-          <div className="bm-callout bm-callout-danger">{detailError}</div>
-        ) : detailData ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-            {/* 顶部指标：合规风险只在下方「最新合规风险评估」里展示一次 */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))',
-                gap: '12px',
-              }}
-            >
-              <div className="bm-kpi-card bm-kpi-accent-primary">
-                <div className="bm-kpi-label">标书编写进度</div>
-                <div className="bm-kpi-value" style={{ fontSize: '18px' }}>
-                  {formatWords(detailData.words_total)}
-                </div>
-                <div className="bm-kpi-meta">
-                  已生成 {detailData.chapters_generated ?? 0} / {detailData.chapters_total ?? 0} 章
-                </div>
-              </div>
-              <div className="bm-kpi-card bm-kpi-accent-warning">
-                <div className="bm-kpi-label">累计 Token 与参考费用</div>
-                <div className="bm-kpi-value" style={{ fontSize: '18px' }}>
-                  {formatCompactNumber(detailData.tokens_total)}
-                </div>
-                <div className="bm-kpi-meta">
-                  {detailData.cost != null ? `参考费用 ${formatCost(detailData.cost)}` : '未配置单价'} ·{' '}
-                  {formatExactNumber(detailData.llm_calls)} 次调用
-                </div>
-              </div>
-            </div>
-
-            {/* 1. Tender Key Info Card */}
-            <section
-              style={{
-                padding: '14px 16px',
-                borderRadius: '10px',
-                border: '1px solid var(--color-border)',
-                background: 'var(--color-surface-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '10px',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
-                  <Building2 size={14} color="var(--color-primary)" />
-                  <span>招标关键信息</span>
-                </h4>
-                {(() => {
-                  const cd = formatDeadlineCountdown(detailData.tender?.days_left);
-                  return cd ? <span className={`bm-badge bm-badge-${cd.tone}`}>{cd.label}</span> : null;
-                })()}
-              </div>
-
-              {detailData.tender &&
-              (detailData.tender.procurement_unit ||
-                detailData.tender.project_code ||
-                detailData.tender.budget_display ||
-                detailData.tender.bid_deadline ||
-                detailData.tender.project_overview) ? (
-                <>
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))',
-                      gap: '8px 16px',
-                      fontSize: '12.5px',
-                    }}
-                  >
-                    <div>
-                      <span style={{ color: 'var(--color-text-muted)' }}>采购单位：</span>
-                      <span style={{ color: 'var(--color-text)', fontWeight: 500 }}>
-                        {detailData.tender.procurement_unit || '—'}
-                      </span>
-                    </div>
-                    <div>
-                      <span style={{ color: 'var(--color-text-muted)' }}>项目编号：</span>
-                      <span style={{ color: 'var(--color-text)', fontFamily: 'var(--font-mono)' }}>
-                        {detailData.tender.project_code || '—'}
-                      </span>
-                    </div>
-                    <div>
-                      <span style={{ color: 'var(--color-text-muted)' }}>预算 / 限价：</span>
-                      <span style={{ color: 'var(--color-text)', fontWeight: 500 }}>
-                        {detailData.tender.budget_display ||
-                          (detailData.tender.max_price_yuan != null
-                            ? `¥${formatExactNumber(detailData.tender.max_price_yuan)}`
-                            : '—')}
-                      </span>
-                    </div>
-                    <div>
-                      <span style={{ color: 'var(--color-text-muted)' }}>采购方式：</span>
-                      <span style={{ color: 'var(--color-text)' }}>
-                        {detailData.tender.procurement_method || '—'}
-                      </span>
-                    </div>
-                    <div style={{ gridColumn: '1 / -1' }}>
-                      <span style={{ color: 'var(--color-text-muted)' }}>截标时间：</span>
-                      <span style={{ color: 'var(--color-text)', fontWeight: 500 }}>
-                        <CalendarClock size={12} style={{ display: 'inline', verticalAlign: '-2px', marginRight: '4px' }} />
-                        {detailData.tender.bid_deadline || detailData.tender.bid_deadline_date || '—'}
-                      </span>
-                    </div>
-                  </div>
-                  {detailData.tender.project_overview && (
-                    <div
-                      style={{
-                        fontSize: '12.5px',
-                        lineHeight: 1.6,
-                        color: 'var(--color-text-body)',
-                        paddingTop: '8px',
-                        borderTop: '1px solid var(--color-border)',
-                      }}
-                    >
-                      {detailData.tender.project_overview}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div style={{ fontSize: '12.5px', color: 'var(--color-text-muted)' }}>
-                  该项目尚未完成招标解读或未提取到结构化招标摘要。
-                </div>
-              )}
-            </section>
-
-            {/* 2. Chapters Progress & Inline Read-Only Preview */}
-            <section style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
-                  <BookOpen size={14} color="#059669" />
-                  <span>章节进度与正文只读预览</span>
-                  <span className="bm-tab-count">{(detailData.chapters || []).length}</span>
-                </h4>
-              </div>
-
-              {(detailData.chapters || []).length === 0 ? (
-                <div
-                  style={{
-                    padding: '16px',
-                    borderRadius: '8px',
-                    border: '1px dashed var(--color-border)',
-                    fontSize: '12.5px',
-                    color: 'var(--color-text-muted)',
-                    textAlign: 'center',
-                  }}
-                >
-                  该项目尚未生成标书目录
-                </div>
-              ) : (
-                <div
-                  style={{
-                    border: '1px solid var(--color-border)',
-                    borderRadius: '10px',
-                    overflow: 'hidden',
-                  }}
-                >
-                  {(detailData.chapters || []).map((ch, idx) => {
-                    const chMeta = getChapterStatusMeta(ch.status);
-                    const isExpanded = expandedChapterId === ch.id;
-                    const canPreview = ch.word_count > 0 || ch.status === 'done' || ch.status === 'completed' || ch.status === 'partial';
-                    const isLoadingCh = chapterLoadingId === ch.id;
-                    const cached = chapterCache[ch.id];
-                    const chErr = chapterErrorMap[ch.id];
-
-                    return (
-                      <div
-                        key={ch.id}
-                        style={{
-                          borderBottom:
-                            idx < (detailData.chapters || []).length - 1 ? '1px solid var(--color-border)' : 'none',
-                        }}
-                      >
-                        <button
-                          type="button"
-                          disabled={!canPreview}
-                          aria-expanded={canPreview ? isExpanded : undefined}
-                          onClick={() => void handleToggleChapterPreview(detailData.id, ch.id)}
-                          style={{
-                            width: '100%',
-                            border: 'none',
-                            font: 'inherit',
-                            textAlign: 'left',
-                            padding: '9px 12px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: '10px',
-                            cursor: canPreview ? 'pointer' : 'default',
-                            background: isExpanded ? 'var(--color-primary-light)' : 'var(--color-surface)',
-                          }}
-                        >
-                          <span style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0, flex: 1 }}>
-                            <span style={{ color: 'var(--color-text-muted)', flexShrink: 0, display: 'inline-flex' }}>
-                              {canPreview ? (
-                                isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />
-                              ) : (
-                                <FileText size={13} />
-                              )}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: '13px',
-                                fontWeight: 500,
-                                color: 'var(--color-text)',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                              title={ch.title}
-                            >
-                              {ch.title}
-                            </span>
-                          </span>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-                              {formatWords(ch.word_count)}
-                            </span>
-                            <span className={`bm-badge bm-badge-${chMeta.tone}`} style={{ height: '19px', fontSize: '11px' }}>
-                              {chMeta.label}
-                            </span>
-                          </span>
-                        </button>
-
-                        {isExpanded && (
-                          <div
-                            style={{
-                              padding: '12px 14px',
-                              background: 'var(--color-surface-subtle)',
-                              borderTop: '1px solid var(--color-border)',
-                            }}
-                          >
-                            {isLoadingCh ? (
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-                                <Loader2 size={13} className="animate-spin" />
-                                <span>正在读取章节正文...</span>
-                              </div>
-                            ) : chErr ? (
-                              <div style={{ fontSize: '12px', color: 'var(--color-danger)' }}>{chErr}</div>
-                            ) : cached?.content ? (
-                              <div
-                                style={{
-                                  maxHeight: '280px',
-                                  overflowY: 'auto',
-                                  padding: '10px 12px',
-                                  borderRadius: '7px',
-                                  border: '1px solid var(--color-border)',
-                                  background: 'var(--color-surface)',
-                                  fontSize: '12.5px',
-                                  lineHeight: 1.7,
-                                  color: 'var(--color-text-body)',
-                                  whiteSpace: 'pre-wrap',
-                                  wordBreak: 'break-word',
-                                }}
-                              >
-                                {cached.content}
-                              </div>
-                            ) : (
-                              <div style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>该章节暂无正文内容</div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-
-            {/* 3. Latest Compliance Risk Summary */}
-            <section
-              style={{
-                padding: '14px 16px',
-                borderRadius: '10px',
-                border: '1px solid var(--color-border)',
-                background: 'var(--color-surface-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
-                  {detailCheck?.risk_level === 'high' || detailCheck?.veto ? (
-                    <ShieldAlert size={14} color="var(--color-danger)" />
-                  ) : (
-                    <ShieldCheck size={14} color="#059669" />
-                  )}
-                  <span>最新合规风险评估</span>
-                </h4>
-                {detailCheck?.checked_at && (
-                  <span className="bm-section-meta">{formatDateTime(detailCheck.checked_at, true)}</span>
-                )}
-              </div>
-
-              {detailCheck ? (
-                <>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', fontSize: '12.5px' }}>
-                    <span className={`bm-badge bm-badge-${getRiskLevelMeta(detailCheck.risk_level).tone}`}>
-                      {getRiskLevelMeta(detailCheck.risk_level).label}
-                    </span>
-                    {typeof detailCheck.composite_score === 'number' && (
-                      <span>
-                        综合风险分：<strong>{Math.round(detailCheck.composite_score)}</strong> / 100
-                      </span>
-                    )}
-                    {typeof detailCheck.coverage === 'number' && (
-                      <span style={{ color: 'var(--color-text-secondary)' }}>
-                        条款覆盖率：{Math.round(detailCheck.coverage * (detailCheck.coverage <= 1 ? 100 : 1))}%
-                      </span>
-                    )}
-                    {detailCheck.coverage && typeof detailCheck.coverage === 'object' && (
-                      <span style={{ color: 'var(--color-text-secondary)' }}>
-                        已评估维度：{detailCheck.coverage.assessed ?? 0} / {detailCheck.coverage.total ?? 0}
-                        {(detailCheck.coverage.missing_dimensions || []).length > 0
-                          ? `（未覆盖：${detailCheck.coverage.missing_dimensions!.slice(0, 3).join('、')}）`
-                          : ''}
-                      </span>
-                    )}
-                  </div>
-                  {(detailCheck.veto_reasons || []).length > 0 && (
-                    <div
-                      style={{
-                        marginTop: '4px',
-                        padding: '9px 12px',
-                        borderRadius: '8px',
-                        background: 'var(--color-danger-light)',
-                        border: '1px solid var(--color-danger-border)',
-                      }}
-                    >
-                      <div style={{ fontSize: '12px', fontWeight: 600, color: '#991b1b', marginBottom: '4px' }}>
-                        一票否决 / 重大废标风险项：
-                      </div>
-                      <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12px', color: '#991b1b', lineHeight: 1.6 }}>
-                        {(detailCheck.veto_reasons || []).map((reason, i) => (
-                          <li key={i}>{reason}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div style={{ fontSize: '12.5px', color: 'var(--color-text-muted)' }}>
-                  尚未执行合规风险评估。进入项目审阅后可在「合规审查」模块生成评估报告。
-                </div>
-              )}
-            </section>
-
-            {/* 4. Usage By Scene Breakdown */}
-            <section style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <h4 className="bm-section-title" style={{ fontSize: '13.5px' }}>
-                按业务环节 Token 与参考费用拆解
-              </h4>
-              <HorizontalShareBars
-                emptyText="该项目暂无分环节用量记录"
-                items={(detailData.usage_by_scene || []).map((s) => {
-                  const tok = s.total_tokens ?? s.tokens ?? 0;
-                  return {
-                    key: s.scene,
-                    label: getSceneLabel(s.scene, s.label),
-                    sublabel: `${formatExactNumber(s.calls)} 次`,
-                    value: tok,
-                    displayValue: `${formatCompactNumber(tok)} Token`,
-                    secondaryValue: s.cost != null ? formatCost(s.cost) : undefined,
-                  };
-                })}
-              />
-            </section>
-          </div>
-        ) : null}
-      </AdminDrawer>
+              </Button>
+            </SheetFooter>
+          )}
+        </SheetContent>
+      </Sheet>
 
       {/* Change Owner Modal */}
-      <AdminModal
+      <Dialog
         open={transferModalOpen}
-        title="变更项目负责人"
-        subtitle={detailData ? `项目：${detailData.name}` : undefined}
-        width="460px"
-        onClose={() => setTransferModalOpen(false)}
-        footer={
-          <>
-            <button type="button" onClick={() => setTransferModalOpen(false)} className="bm-btn bm-btn-secondary">
+        onOpenChange={(next) => {
+          if (!next) setTransferModalOpen(false);
+        }}
+      >
+        <DialogContent size="sm" dismissible={!transferBusy}>
+          <DialogHeader>
+            <DialogTitle>变更项目负责人</DialogTitle>
+            <DialogDescription>{detailData ? `项目：${detailData.name}` : null}</DialogDescription>
+          </DialogHeader>
+          <DialogBody>
+            <div className="flex flex-col gap-3.5">
+              <Alert variant="info" size="sm">
+                <AlertDescription className="leading-relaxed">
+                  当前负责人：<strong>{detailData?.owner?.name || '未指定'}</strong>
+                  {detailData?.owner?.email ? `（${detailData.owner.email}）` : ''}。变更后新负责人将接管该项目的读写权限。
+                </AlertDescription>
+              </Alert>
+
+              <FieldGroup className="gap-3.5">
+                <Field>
+                  <FieldLabel htmlFor="admin-transfer-owner">选择新负责人（仅启用账号）</FieldLabel>
+                  <Select value={transferNewOwnerId} onValueChange={setTransferNewOwnerId}>
+                    <SelectTrigger id="admin-transfer-owner">
+                      <SelectValue placeholder="请选择接收成员..." />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {activeOwnerOptions
+                        .filter((o) => o.id !== detailData?.owner?.id)
+                        .map((o) => (
+                          <SelectItem key={o.id} value={o.id}>
+                            {o.name} ({o.email})
+                          </SelectItem>
+                        ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="admin-transfer-reason">变更说明（选填，记入操作日志）</FieldLabel>
+                  <Input
+                    id="admin-transfer-reason"
+                    type="text"
+                    value={transferReason}
+                    onChange={(e) => setTransferReason(e.target.value)}
+                    placeholder="如：项目协作分工调整"
+                  />
+                </Field>
+              </FieldGroup>
+
+              {transferError && (
+                <Alert variant="danger">
+                  <AlertCircle />
+                  <AlertDescription>{transferError}</AlertDescription>
+                </Alert>
+              )}
+            </div>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="secondary" type="button" disabled={transferBusy} onClick={() => setTransferModalOpen(false)}>
               取消
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="primary"
               type="button"
               disabled={!transferNewOwnerId || transferBusy}
               onClick={() => void handleConfirmTransfer()}
-              className="bm-btn bm-btn-primary"
             >
               {transferBusy ? '变更中...' : '确认变更'}
-            </button>
-          </>
-        }
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div className="bm-callout bm-callout-info" style={{ fontSize: '12.5px' }}>
-            <div className="flex-1 leading-relaxed">
-              当前负责人：<strong>{detailData?.owner?.name || '未指定'}</strong>
-              {detailData?.owner?.email ? `（${detailData.owner.email}）` : ''}。变更后新负责人将接管该项目的读写权限。
-            </div>
-          </div>
-
-          <div>
-            <label className="bm-label">选择新负责人（仅启用账号）</label>
-            <select
-              value={transferNewOwnerId}
-              onChange={(e) => setTransferNewOwnerId(e.target.value)}
-              className="bm-select"
-            >
-              <option value="">请选择接收成员...</option>
-              {activeOwnerOptions
-                .filter((o) => o.id !== detailData?.owner?.id)
-                .map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.name} ({o.email})
-                  </option>
-                ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="bm-label">变更说明（选填，记入操作日志）</label>
-            <input
-              type="text"
-              value={transferReason}
-              onChange={(e) => setTransferReason(e.target.value)}
-              placeholder="如：项目协作分工调整"
-              className="bm-input"
-            />
-          </div>
-
-          {transferError && (
-            <div className="bm-callout bm-callout-danger">
-              <AlertCircle size={15} style={{ flexShrink: 0 }} />
-              <span>{transferError}</span>
-            </div>
-          )}
-        </div>
-      </AdminModal>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Safe Delete Confirmation Modal */}
-      <AdminModal
+      <Dialog
         open={deleteModalOpen}
-        title="删除标书项目（不可恢复）"
-        subtitle="将同时取消运行中任务并清除关联章节、分析结果与文档文件"
-        width="480px"
-        onClose={() => setDeleteModalOpen(false)}
-        footer={
-          <>
-            <button type="button" onClick={() => setDeleteModalOpen(false)} className="bm-btn bm-btn-secondary">
+        onOpenChange={(next) => {
+          if (!next) setDeleteModalOpen(false);
+        }}
+      >
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>删除标书项目（不可恢复）</DialogTitle>
+            <DialogDescription>将同时取消运行中任务并清除关联章节、分析结果与文档文件</DialogDescription>
+          </DialogHeader>
+          <DialogBody>
+            <div className="flex flex-col gap-3">
+              <Alert variant="danger" size="sm">
+                <AlertDescription className="leading-relaxed">
+                  即将永久删除项目 <strong>「{detailData?.name}」</strong>（负责人 {detailData?.owner?.name || '未知'}，共 {detailData?.chapters_total ?? 0} 章 / {formatWords(detailData?.words_total)}），删除记录会写入操作日志。
+                </AlertDescription>
+              </Alert>
+              <Field>
+                <FieldLabel htmlFor="admin-delete-confirm" className="block">
+                  请输入完整项目名称 <code className="text-destructive">{detailData?.name}</code> 以确认：
+                </FieldLabel>
+                <Input
+                  id="admin-delete-confirm"
+                  type="text"
+                  value={deleteConfirmInput}
+                  onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                  placeholder={detailData?.name || ''}
+                  autoFocus
+                />
+              </Field>
+
+              {deleteError && (
+                <Alert variant="danger">
+                  <AlertCircle />
+                  <AlertDescription>{deleteError}</AlertDescription>
+                </Alert>
+              )}
+            </div>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="secondary" type="button" onClick={() => setDeleteModalOpen(false)}>
               取消
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="destructive"
               type="button"
               disabled={!detailData || deleteConfirmInput.trim() !== detailData.name || deleteBusy}
               onClick={() => void handleConfirmDelete()}
-              className="bm-btn"
-              style={{
-                background: 'var(--color-danger)',
-                color: '#ffffff',
-                borderColor: 'var(--color-danger)',
-              }}
             >
               {deleteBusy ? '删除中...' : '确认删除'}
-            </button>
-          </>
-        }
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          <div className="bm-callout bm-callout-danger" style={{ fontSize: '12.5px' }}>
-            <div className="flex-1 leading-relaxed">
-              即将永久删除项目 <strong>「{detailData?.name}」</strong>（负责人 {detailData?.owner?.name || '未知'}，共 {detailData?.chapters_total ?? 0} 章 / {formatWords(detailData?.words_total)}），删除记录会写入操作日志。
-            </div>
-          </div>
-          <div>
-            <label className="bm-label">
-              请输入完整项目名称 <code style={{ color: 'var(--color-danger)' }}>{detailData?.name}</code> 以确认：
-            </label>
-            <input
-              type="text"
-              value={deleteConfirmInput}
-              onChange={(e) => setDeleteConfirmInput(e.target.value)}
-              placeholder={detailData?.name || ''}
-              className="bm-input"
-              autoFocus
-            />
-          </div>
-
-          {deleteError && (
-            <div className="bm-callout bm-callout-danger">
-              <AlertCircle size={15} style={{ flexShrink: 0 }} />
-              <span>{deleteError}</span>
-            </div>
-          )}
-        </div>
-      </AdminModal>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

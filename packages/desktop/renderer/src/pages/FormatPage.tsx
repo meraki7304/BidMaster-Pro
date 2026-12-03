@@ -11,9 +11,9 @@ import {
   Wand2,
   Palette,
   ArrowRight,
+  ChevronRight,
   GitCompareArrows,
   Lock,
-  Loader2,
   X,
 } from 'lucide-react';
 import { formatApi, tasksApi, getApiErrorMessage, type BackgroundTaskResponse } from '../services/api';
@@ -23,12 +23,31 @@ import { hasPermission } from '../utils/permissions';
 import { getProjectWorkflowState } from '../utils/workflow';
 import PageHelpGuide from '../components/common/PageHelpGuide';
 import Tooltip from '../components/common/Tooltip';
-import { useResponsive } from '../hooks/useResponsive';
 import {
   DEFAULT_TEMPLATE_NAME,
   FALLBACK_TEMPLATES,
   type StyleTemplateItem,
 } from '../components/settings/StyleTemplateSettingsPanel';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Spinner } from '@/components/ui/spinner';
+import { Input } from '@/components/ui/input';
+import { Alert, AlertAction, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Card } from '@/components/ui/card';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Field, FieldLabel } from '@/components/ui/field';
+import { Progress } from '@/components/ui/progress';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import KpiCard from '@/components/common/KpiCard';
+import PageContainer from '@/components/common/PageContainer';
+import PageHeader from '@/components/common/PageHeader';
+import SectionHeader from '@/components/common/SectionHeader';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import type { Tone } from '@/lib/tone';
+import { cn } from '@/lib/utils';
 
 type FormatMode = 'format' | 'pdf' | 'check' | 'diff' | 'beautify';
 type FormatSubMode = 'format' | 'pdf' | 'beautify';
@@ -125,7 +144,6 @@ function parseInitialTab(rawTab: string | null | undefined): PageTab {
 }
 
 export default function FormatPage() {
-  const { isMobile, isCompact } = useResponsive();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const currentProjectId = useAppStore((s) => s.currentProjectId);
@@ -876,9 +894,9 @@ export default function FormatPage() {
   };
 
   const formatSubOptions: Array<{ key: FormatSubMode; label: string; icon: React.ReactNode; desc: string }> = [
-    { key: 'format', label: '一键排版 (.docx)', icon: <Wand2 size={14} />, desc: '按选定样式模板自动重排 Word' },
-    { key: 'pdf', label: '排版转 PDF', icon: <FileText size={14} />, desc: '应用模板并输出带目录书签的 PDF' },
-    { key: 'beautify', label: '深度精细美化', icon: <Palette size={14} />, desc: '清理重复编号、精修多级小标题与段落缩进' },
+    { key: 'format', label: '一键排版 (.docx)', icon: <Wand2 className="size-3.5" />, desc: '按选定样式模板自动重排 Word' },
+    { key: 'pdf', label: '排版转 PDF', icon: <FileText className="size-3.5" />, desc: '应用模板并输出带目录书签的 PDF' },
+    { key: 'beautify', label: '深度精细美化', icon: <Palette className="size-3.5" />, desc: '清理重复编号、精修多级小标题与段落缩进' },
   ];
 
   const getExecuteLabel = (): string => {
@@ -913,122 +931,108 @@ export default function FormatPage() {
     const sizeIssues = (data.size_issues as number) || 0;
     const marginIssues = (data.margin_issues as number) || 0;
 
-    const rateAccent = complianceRate >= 90
-      ? 'bm-kpi-accent-success'
+    const rateTone: Tone = complianceRate >= 90
+      ? 'success'
       : complianceRate >= 60
-        ? 'bm-kpi-accent-warning'
-        : 'bm-kpi-accent-danger';
-    const rateColor = complianceRate >= 90
-      ? 'var(--color-success)'
-      : complianceRate >= 60
-        ? 'var(--color-warning)'
-        : 'var(--color-danger)';
+        ? 'warning'
+        : 'danger';
 
-    const getIssueTypeMeta = (type: string): { label: string; cls: string } => {
-      if (type === 'font_mismatch') return { label: '字体', cls: 'bm-badge-danger' };
-      if (type === 'size_mismatch') return { label: '字号', cls: 'bm-badge-warning' };
-      if (type === 'indent_missing') return { label: '缩进', cls: 'bm-badge-primary' };
-      if (type === 'bold_mismatch') return { label: '加粗', cls: 'bm-badge-neutral' };
-      return { label: '边距', cls: 'bm-badge-primary' };
+    const getIssueTypeMeta = (type: string): { label: string; tone: Tone } => {
+      if (type === 'font_mismatch') return { label: '字体', tone: 'danger' };
+      if (type === 'size_mismatch') return { label: '字号', tone: 'warning' };
+      if (type === 'indent_missing') return { label: '缩进', tone: 'primary' };
+      if (type === 'bold_mismatch') return { label: '加粗', tone: 'neutral' };
+      return { label: '边距', tone: 'primary' };
     };
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-        <div className="bm-kpi-grid">
-          <div className={`bm-kpi-card ${rateAccent}`}>
-            <span className="bm-kpi-label">合规率</span>
-            <div className="bm-kpi-value" style={{ color: rateColor }}>{complianceRate}%</div>
-          </div>
-          <div className={`bm-kpi-card ${fontIssues > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-neutral'}`}>
-            <span className="bm-kpi-label">字体问题</span>
-            <div className="bm-kpi-value" style={{ color: fontIssues > 0 ? 'var(--color-danger)' : 'var(--color-text)' }}>
-              {fontIssues}
-            </div>
-            <span className="bm-kpi-meta">{fontIssues > 0 ? '需统一字体族' : '全部符合'}</span>
-          </div>
-          <div className={`bm-kpi-card ${sizeIssues > 0 ? 'bm-kpi-accent-warning' : 'bm-kpi-accent-neutral'}`}>
-            <span className="bm-kpi-label">字号问题</span>
-            <div className="bm-kpi-value" style={{ color: sizeIssues > 0 ? 'var(--color-warning)' : 'var(--color-text)' }}>
-              {sizeIssues}
-            </div>
-            <span className="bm-kpi-meta">{sizeIssues > 0 ? '字号存在偏差' : '全部符合'}</span>
-          </div>
-          <div className={`bm-kpi-card ${marginIssues > 0 ? 'bm-kpi-accent-primary' : 'bm-kpi-accent-neutral'}`}>
-            <span className="bm-kpi-label">边距问题</span>
-            <div className="bm-kpi-value" style={{ color: marginIssues > 0 ? 'var(--color-primary)' : 'var(--color-text)' }}>
-              {marginIssues}
-            </div>
-            <span className="bm-kpi-meta">{marginIssues > 0 ? '版心需校准' : '全部符合'}</span>
-          </div>
+      <div className="flex flex-col gap-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <KpiCard label="合规率" value={`${complianceRate}%`} tone={rateTone} valueTone={rateTone} />
+          <KpiCard
+            label="字体问题"
+            value={fontIssues}
+            meta={fontIssues > 0 ? '需统一字体族' : '全部符合'}
+            tone={fontIssues > 0 ? 'danger' : 'neutral'}
+            valueTone={fontIssues > 0 ? 'danger' : undefined}
+          />
+          <KpiCard
+            label="字号问题"
+            value={sizeIssues}
+            meta={sizeIssues > 0 ? '字号存在偏差' : '全部符合'}
+            tone={sizeIssues > 0 ? 'warning' : 'neutral'}
+            valueTone={sizeIssues > 0 ? 'warning' : undefined}
+          />
+          <KpiCard
+            label="边距问题"
+            value={marginIssues}
+            meta={marginIssues > 0 ? '版心需校准' : '全部符合'}
+            tone={marginIssues > 0 ? 'primary' : 'neutral'}
+            valueTone={marginIssues > 0 ? 'primary' : undefined}
+          />
         </div>
 
         {issues.length > 0 ? (
-          <div>
-            <div className="bm-card-header" style={{ marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h4 className="bm-section-title" style={{ fontSize: '14px' }}>问题详情</h4>
-                <span className="bm-section-meta">
+          <div className="flex flex-col gap-2.5">
+            <SectionHeader
+              as="h4"
+              title="问题详情"
+              titleExtra={
+                <span className="text-xs text-muted-foreground">
                   共 {issues.length} 处{issues.length > 50 ? '（展示前 50 处）' : ''}
                 </span>
-              </div>
-              <button
-                type="button"
-                disabled={loading || !file}
-                onClick={handleOneClickFormatFix}
-                title={file ? `使用「${template}」模板自动修复上述格式偏差` : '请先重新选择文件'}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                <Wand2 size={13} />
-                <span>一键按「{template}」自动排版</span>
-              </button>
-            </div>
-            <div
-              className="bm-table-wrap"
-              style={{
-                maxHeight: '360px',
-                overflowY: 'auto',
-                overflowX: 'auto',
-                maxWidth: '100%',
-                WebkitOverflowScrolling: 'touch',
-              }}
-            >
-              <table className="bm-table">
-                <thead>
-                  <tr>
-                    <th style={{ width: '82px' }}>类型</th>
-                    <th style={{ width: '130px' }}>期望值</th>
-                    <th style={{ width: '130px' }}>实际值</th>
-                    <th>文本位置与预览</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {issues.slice(0, 50).map((issue, idx) => {
-                    const meta = getIssueTypeMeta(issue.type);
-                    return (
-                      <tr key={idx}>
-                        <td>
-                          <span className={`bm-badge ${meta.cls}`}>{meta.label}</span>
-                        </td>
-                        <td style={{ color: 'var(--color-text)', fontWeight: 500 }}>{issue.expected}</td>
-                        <td style={{ color: 'var(--color-danger)', fontWeight: 500 }}>{issue.actual}</td>
-                        <td
-                          title={issue.text_preview || issue.detail || undefined}
-                          style={{ color: 'var(--color-text-secondary)', maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                        >
-                          {issue.text_preview || issue.detail || '-'}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+              }
+              actions={
+                <Tooltip content={file ? `使用「${template}」模板自动修复上述格式偏差` : '请先重新选择文件'}>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    type="button"
+                    disabled={loading || !file}
+                    onClick={handleOneClickFormatFix}
+                  >
+                    <Wand2 />
+                    <span>一键按「{template}」自动排版</span>
+                  </Button>
+                </Tooltip>
+              }
+            />
+            <Table stackOnMobile containerClassName="max-h-90 max-w-full overflow-y-auto overflow-x-auto">
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-20.5">类型</TableHead>
+                  <TableHead className="w-32.5">期望值</TableHead>
+                  <TableHead className="w-32.5">实际值</TableHead>
+                  <TableHead>文本位置与预览</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {issues.slice(0, 50).map((issue, idx) => {
+                  const meta = getIssueTypeMeta(issue.type);
+                  return (
+                    <TableRow key={idx}>
+                      <TableCell>
+                        <Badge variant={meta.tone}>{meta.label}</Badge>
+                      </TableCell>
+                      <TableCell className="font-medium text-foreground">{issue.expected}</TableCell>
+                      <TableCell className="font-medium text-destructive">{issue.actual}</TableCell>
+                      <TableCell
+                          className="max-w-60 truncate text-muted-foreground"
+                        title={issue.text_preview || issue.detail || undefined}
+                      >
+                        {issue.text_preview || issue.detail || '-'}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
           </div>
         ) : (
-          <div className="bm-callout bm-callout-success">
-            <CheckCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>未检出格式不合规问题，当前文档符合所选样式模板规范。</span>
-          </div>
+          <Alert variant="success">
+            <CheckCircle />
+            <AlertDescription>未检出格式不合规问题，当前文档符合所选样式模板规范。</AlertDescription>
+          </Alert>
         )}
       </div>
     );
@@ -1042,94 +1046,82 @@ export default function FormatPage() {
     const autoFixable = (data.auto_fixable as number) || 0;
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0, maxWidth: '100%' }}>
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
-            gap: '12px',
-          }}
-        >
-          <div className={`bm-kpi-card ${diffCount > 0 ? 'bm-kpi-accent-danger' : 'bm-kpi-accent-success'}`}>
-            <span className="bm-kpi-label">检出格式差异</span>
-            <div className="bm-kpi-value" style={{ color: diffCount > 0 ? 'var(--color-danger)' : 'var(--color-success)' }}>
-              {diffCount}{' '}
-              <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>处</span>
-            </div>
-          </div>
-          <div className={`bm-kpi-card ${autoFixable > 0 ? 'bm-kpi-accent-success' : 'bm-kpi-accent-neutral'}`}>
-            <span className="bm-kpi-label">支持一键自动修正</span>
-            <div className="bm-kpi-value" style={{ color: autoFixable > 0 ? 'var(--color-success)' : 'var(--color-text)' }}>
-              {autoFixable}{' '}
-              <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)' }}>处</span>
-            </div>
-          </div>
+      <div className="flex min-w-0 max-w-full flex-col gap-4">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <KpiCard
+            label="检出格式差异"
+            value={diffCount}
+            unit="处"
+            tone={diffCount > 0 ? 'danger' : 'success'}
+            valueTone={diffCount > 0 ? 'danger' : 'success'}
+          />
+          <KpiCard
+            label="支持一键自动修正"
+            value={autoFixable}
+            unit="处"
+            tone={autoFixable > 0 ? 'success' : 'neutral'}
+            valueTone={autoFixable > 0 ? 'success' : undefined}
+          />
         </div>
 
         {diffs.length > 0 ? (
-          <div>
-            <div className="bm-card-header" style={{ marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <h4 className="bm-section-title" style={{ fontSize: '14px' }}>差异明细对照</h4>
-                <span className="bm-section-meta">
+          <div className="flex flex-col gap-2.5">
+            <SectionHeader
+              as="h4"
+              title="差异明细对照"
+              titleExtra={
+                <span className="text-xs text-muted-foreground">
                   共 {diffs.length} 处{diffs.length > 100 ? '（展示前 100 处）' : ''}
                 </span>
-              </div>
-              <button
-                type="button"
-                disabled={loading || !file}
-                onClick={handleOneClickFormatFix}
-                title={file ? `使用「${template}」模板自动对齐上述格式差异` : '请先重新选择文件'}
-                className="bm-btn bm-btn-primary bm-btn-sm"
-              >
-                <Wand2 size={13} />
-                <span>一键按「{template}」自动排版</span>
-              </button>
-            </div>
-            <div
-              className="bm-table-wrap"
-              style={{
-                maxHeight: '400px',
-                overflowY: 'auto',
-                overflowX: 'auto',
-                maxWidth: '100%',
-                WebkitOverflowScrolling: 'touch',
-              }}
-            >
-              <table className="bm-table">
-                <thead>
-                  <tr>
-                    <th>定位位置</th>
-                    <th style={{ width: '110px' }}>样式属性</th>
-                    <th style={{ width: '140px' }}>模板期望</th>
-                    <th style={{ width: '140px' }}>文档实际</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {diffs.slice(0, 100).map((diff, idx) => (
-                    <tr key={idx}>
-                      <td
-                        title={diff.location || undefined}
-                        style={{ color: 'var(--color-text-body)', maxWidth: '220px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                      >
-                        {diff.location}
-                      </td>
-                      <td>
-                        <span className="bm-badge bm-badge-neutral">{diff.property}</span>
-                      </td>
-                      <td style={{ color: 'var(--color-success)', fontWeight: 500 }}>{diff.expected}</td>
-                      <td style={{ color: 'var(--color-danger)', fontWeight: 500 }}>{diff.actual}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+              }
+              actions={
+                <Tooltip content={file ? `使用「${template}」模板自动对齐上述格式差异` : '请先重新选择文件'}>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    type="button"
+                    disabled={loading || !file}
+                    onClick={handleOneClickFormatFix}
+                  >
+                    <Wand2 />
+                    <span>一键按「{template}」自动排版</span>
+                  </Button>
+                </Tooltip>
+              }
+            />
+            <Table stackOnMobile containerClassName="max-h-100 max-w-full overflow-y-auto overflow-x-auto">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>定位位置</TableHead>
+                  <TableHead className="w-27.5">样式属性</TableHead>
+                  <TableHead className="w-35">模板期望</TableHead>
+                  <TableHead className="w-35">文档实际</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {diffs.slice(0, 100).map((diff, idx) => (
+                  <TableRow key={idx}>
+                    <TableCell
+                        className="max-w-55 truncate text-body"
+                      title={diff.location || undefined}
+                    >
+                      {diff.location}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant="neutral">{diff.property}</Badge>
+                    </TableCell>
+                    <TableCell className="font-medium text-success-strong">{diff.expected}</TableCell>
+                    <TableCell className="font-medium text-destructive">{diff.actual}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
           </div>
         ) : (
-          <div className="bm-callout bm-callout-success">
-            <CheckCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>文档与目标模板完全一致，未发现需要调整的格式差异。</span>
-          </div>
+          <Alert variant="success">
+            <CheckCircle />
+            <AlertDescription>文档与目标模板完全一致，未发现需要调整的格式差异。</AlertDescription>
+          </Alert>
         )}
       </div>
     );
@@ -1141,54 +1133,45 @@ export default function FormatPage() {
     const stats = (data.stats as Record<string, unknown>) || {};
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-        <div className="bm-callout bm-callout-success" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, flex: '1 1 240px', minWidth: 0 }}>
-            <CheckCircle size={17} />
-            <span>一键排版已完成，已应用模板「{String(data.active_template || data.template || appliedTemplate || template)}」规范</span>
-          </div>
+      <div className="flex flex-col gap-4">
+        <Alert variant="success">
+          <CheckCircle />
+          <AlertTitle>
+            一键排版已完成，已应用模板「{String(data.active_template || data.template || appliedTemplate || template)}」规范
+          </AlertTitle>
           {data.output_path ? (
-            <button
-              type="button"
-              disabled={downloadingKey === 'format'}
-              onClick={() =>
-                void handleSafeDownload(
-                  'format',
-                  data.output_path as string,
-                  (data.file_name as string) || 'formatted.docx',
-                  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                  setError,
-                )
-              }
-              className="bm-btn bm-btn-primary bm-btn-sm"
-            >
-              {downloadingKey === 'format' ? (
-                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <Download size={14} />
-              )}
-              <span>{downloadingKey === 'format' ? '下载中...' : '下载排版后文件'}</span>
-            </button>
+            <AlertAction>
+              <Button
+                variant="primary"
+                size="sm"
+                type="button"
+                disabled={downloadingKey === 'format'}
+                onClick={() =>
+                  void handleSafeDownload(
+                    'format',
+                    data.output_path as string,
+                    (data.file_name as string) || 'formatted.docx',
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    setError,
+                  )
+                }
+              >
+                {downloadingKey === 'format' ? (
+                  <Spinner className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <Download />
+                )}
+                <span>{downloadingKey === 'format' ? '下载中...' : '下载排版后文件'}</span>
+              </Button>
+            </AlertAction>
           ) : null}
-        </div>
+        </Alert>
 
-        <div className="bm-kpi-grid">
-          <div className="bm-kpi-card bm-kpi-accent-primary">
-            <span className="bm-kpi-label">处理段落</span>
-            <div className="bm-kpi-value">{(stats.paragraphs as number) || 0}</div>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-success">
-            <span className="bm-kpi-label">标题格式化</span>
-            <div className="bm-kpi-value">{(stats.headings as number) || 0}</div>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-neutral">
-            <span className="bm-kpi-label">正文格式化</span>
-            <div className="bm-kpi-value">{(stats.body as number) || 0}</div>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-neutral">
-            <span className="bm-kpi-label">表格格式化</span>
-            <div className="bm-kpi-value">{(stats.tables as number) || 0}</div>
-          </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <KpiCard label="处理段落" value={(stats.paragraphs as number) || 0} tone="primary" />
+          <KpiCard label="标题格式化" value={(stats.headings as number) || 0} tone="success" />
+          <KpiCard label="正文格式化" value={(stats.body as number) || 0} tone="neutral" />
+          <KpiCard label="表格格式化" value={(stats.tables as number) || 0} tone="neutral" />
         </div>
       </div>
     );
@@ -1199,52 +1182,41 @@ export default function FormatPage() {
     const data = pdfResult as Record<string, unknown>;
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-        <div className="bm-callout bm-callout-success" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
-            <CheckCircle size={17} />
-            <span>排版转 PDF 已完成</span>
-          </div>
+      <div className="flex flex-col gap-4">
+        <Alert variant="success">
+          <CheckCircle />
+          <AlertTitle>排版转 PDF 已完成</AlertTitle>
           {data.output_path ? (
-            <button
-              type="button"
-              disabled={downloadingKey === 'pdf'}
-              onClick={() =>
-                void handleSafeDownload(
-                  'pdf',
-                  data.output_path as string,
-                  (data.file_name as string) || 'formatted.pdf',
-                  'application/pdf',
-                  setError,
-                )
-              }
-              className="bm-btn bm-btn-primary bm-btn-sm"
-            >
-              {downloadingKey === 'pdf' ? (
-                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <Download size={14} />
-              )}
-              <span>{downloadingKey === 'pdf' ? '下载中...' : '下载 PDF 文件'}</span>
-            </button>
+            <AlertAction>
+              <Button
+                variant="primary"
+                size="sm"
+                type="button"
+                disabled={downloadingKey === 'pdf'}
+                onClick={() =>
+                  void handleSafeDownload(
+                    'pdf',
+                    data.output_path as string,
+                    (data.file_name as string) || 'formatted.pdf',
+                    'application/pdf',
+                    setError,
+                  )
+                }
+              >
+                {downloadingKey === 'pdf' ? (
+                  <Spinner className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <Download />
+                )}
+                <span>{downloadingKey === 'pdf' ? '下载中...' : '下载 PDF 文件'}</span>
+              </Button>
+            </AlertAction>
           ) : null}
-        </div>
+        </Alert>
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: isMobile ? '1fr' : 'repeat(2, minmax(0, 1fr))',
-            gap: '12px',
-          }}
-        >
-          <div className="bm-kpi-card bm-kpi-accent-primary">
-            <span className="bm-kpi-label">总页数</span>
-            <div className="bm-kpi-value">{Number(data.page_count || 0)}</div>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-success">
-            <span className="bm-kpi-label">目录书签</span>
-            <div className="bm-kpi-value">{Number(data.bookmark_count || 0)}</div>
-          </div>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <KpiCard label="总页数" value={Number(data.page_count || 0)} tone="primary" />
+          <KpiCard label="目录书签" value={Number(data.bookmark_count || 0)} tone="success" />
         </div>
       </div>
     );
@@ -1256,62 +1228,45 @@ export default function FormatPage() {
     const report = (data.report as Record<string, unknown>) || {};
 
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-        <div className="bm-callout bm-callout-success" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
-            <Palette size={17} />
-            <span>深度精细美化已完成</span>
-          </div>
+      <div className="flex flex-col gap-4">
+        <Alert variant="success">
+          <Palette />
+          <AlertTitle>深度精细美化已完成</AlertTitle>
           {data.output_path ? (
-            <button
-              type="button"
-              disabled={downloadingKey === 'beautify'}
-              onClick={() =>
-                void handleSafeDownload(
-                  'beautify',
-                  data.output_path as string,
-                  (data.file_name as string) || 'beautified.docx',
-                  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                  setError,
-                )
-              }
-              className="bm-btn bm-btn-primary bm-btn-sm"
-            >
-              {downloadingKey === 'beautify' ? (
-                <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-              ) : (
-                <Download size={14} />
-              )}
-              <span>{downloadingKey === 'beautify' ? '下载中...' : '下载美化后文件'}</span>
-            </button>
+            <AlertAction>
+              <Button
+                variant="primary"
+                size="sm"
+                type="button"
+                disabled={downloadingKey === 'beautify'}
+                onClick={() =>
+                  void handleSafeDownload(
+                    'beautify',
+                    data.output_path as string,
+                    (data.file_name as string) || 'beautified.docx',
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    setError,
+                  )
+                }
+              >
+                {downloadingKey === 'beautify' ? (
+                  <Spinner className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <Download />
+                )}
+                <span>{downloadingKey === 'beautify' ? '下载中...' : '下载美化后文件'}</span>
+              </Button>
+            </AlertAction>
           ) : null}
-        </div>
+        </Alert>
 
-        <div className="bm-kpi-grid bm-kpi-grid-3">
-          <div className="bm-kpi-card bm-kpi-accent-primary">
-            <span className="bm-kpi-label">四级标题美化</span>
-            <div className="bm-kpi-value">{(report.h4_applied as number) || 0}</div>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-primary">
-            <span className="bm-kpi-label">五级标题美化</span>
-            <div className="bm-kpi-value">{(report.h5_applied as number) || 0}</div>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-neutral">
-            <span className="bm-kpi-label">重复前缀清理</span>
-            <div className="bm-kpi-value">{(report.dup_stripped as number) || 0}</div>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-neutral">
-            <span className="bm-kpi-label">正文缩进应用</span>
-            <div className="bm-kpi-value">{(report.body_indent as number) || 0}</div>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-success">
-            <span className="bm-kpi-label">编号优化</span>
-            <div className="bm-kpi-value">{((report.num_optimizations as unknown[]) || []).length}</div>
-          </div>
-          <div className="bm-kpi-card bm-kpi-accent-success">
-            <span className="bm-kpi-label">样式优化</span>
-            <div className="bm-kpi-value">{((report.style_optimizations as unknown[]) || []).length}</div>
-          </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <KpiCard label="四级标题美化" value={(report.h4_applied as number) || 0} tone="primary" />
+          <KpiCard label="五级标题美化" value={(report.h5_applied as number) || 0} tone="primary" />
+          <KpiCard label="重复前缀清理" value={(report.dup_stripped as number) || 0} tone="neutral" />
+          <KpiCard label="正文缩进应用" value={(report.body_indent as number) || 0} tone="neutral" />
+          <KpiCard label="编号优化" value={((report.num_optimizations as unknown[]) || []).length} tone="success" />
+          <KpiCard label="样式优化" value={((report.style_optimizations as unknown[]) || []).length} tone="success" />
         </div>
       </div>
     );
@@ -1342,34 +1297,34 @@ export default function FormatPage() {
 
     return (
       <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: isLeftCollapsed || isCompact ? 'minmax(0, 1fr)' : 'minmax(300px, 380px) minmax(0, 1fr)',
-          gap: isMobile ? '14px' : '18px',
-          alignItems: 'start',
-        }}
+        className={cn(
+          'grid grid-cols-1 items-start gap-3.5 md:gap-5',
+          !isLeftCollapsed && 'lg:grid-cols-[minmax(300px,380px)_minmax(0,1fr)]',
+        )}
       >
         {/* Left Control Card（生成结果后可一键收起，右侧表格全宽展示） */}
         {!isLeftCollapsed && (
-        <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px', minWidth: 0 }}>
-          <div className="bm-card-header" style={{ marginBottom: 0 }}>
-            <h3 className="bm-section-title">
-              <Upload size={16} color="var(--color-primary)" />
-              <span>文档上传与参数</span>
-            </h3>
-            {hasAnyResult && (
-              <button
-                type="button"
-                onClick={() => setLeftPanelCollapsed(true)}
-                className="bm-btn bm-btn-ghost bm-btn-sm"
-                style={{ height: '24px', padding: '0 6px', fontSize: '11.5px' }}
-              >
-                收起
-              </button>
-            )}
-          </div>
+        <Card asChild className="min-w-0 gap-3.5 px-4 md:px-5"><section>
+          <SectionHeader
+            icon={<Upload />}
+            title="文档上传与参数"
+            actions={
+              hasAnyResult && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  onClick={() => setLeftPanelCollapsed(true)}
+                  className="h-6 px-1.5 py-0 text-2xs"
+                >
+                  收起
+                </Button>
+              )
+            }
+          />
 
           <div
+            className={cn('rounded-lg px-4 py-6 text-center transition-all', isDraggingMain ? 'border-[1.5px] border-dashed border-primary bg-primary-soft' : file ? 'border-[1.5px] border-success-border bg-success-soft/50' : 'border-[1.5px] border-dashed border-input bg-muted/50', loading ? 'opacity-72 cursor-not-allowed' : 'opacity-100 cursor-pointer')}
             role="button"
             tabIndex={loading ? -1 : 0}
             aria-disabled={loading}
@@ -1400,53 +1355,32 @@ export default function FormatPage() {
                 acceptMainDocxFile(e.dataTransfer.files[0]);
               }
             }}
-            style={{
-              border: isDraggingMain
-                ? '1.5px dashed var(--color-primary)'
-                : file
-                  ? '1.5px solid var(--color-success-border)'
-                  : '1.5px dashed var(--color-border-strong)',
-              borderRadius: '10px',
-              padding: '22px 16px',
-              textAlign: 'center',
-              cursor: loading ? 'not-allowed' : 'pointer',
-              opacity: loading ? 0.72 : 1,
-              transition: 'all var(--transition-fast)',
-              background: isDraggingMain
-                ? 'var(--color-primary-light)'
-                : file
-                  ? '#f7fdf9'
-                  : 'var(--color-surface-subtle)',
-            }}
           >
             <Upload
-              size={24}
-              color={isDraggingMain ? 'var(--color-primary)' : file ? 'var(--color-success)' : 'var(--color-text-muted)'}
-              style={{ margin: '0 auto 8px' }}
+              className={cn(
+                'mx-auto mt-0 mb-2 size-6',
+                isDraggingMain ? 'text-primary' : file ? 'text-success' : 'text-muted-foreground/70',
+              )}
             />
-            <div style={{ fontSize: '13.5px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-all' }}>
+            <div className="text-sm font-semibold break-all text-foreground">
               {file ? file.name : '点击或拖入 .docx Word 文件'}
             </div>
             <div
-              style={{
-                fontSize: '12px',
-                color: file ? 'var(--color-success)' : 'var(--color-text-secondary)',
-                marginTop: '4px',
-              }}
+              className={cn('mt-1 text-xs', file ? 'text-success-strong' : 'text-muted-foreground')}
             >
               {file ? `${(file.size / 1024).toFixed(1)} KB（点击或拖入替换）` : '支持拖拽上传，仅限 .docx 格式'}
             </div>
           </div>
-          <input ref={fileInputRef} type="file" accept=".docx" disabled={loading} onChange={handleFileChange} style={{ display: 'none' }} />
+          <input className="hidden" ref={fileInputRef} type="file" accept=".docx" disabled={loading} onChange={handleFileChange} />
 
           {pageTab === 'format' && formatSubMode === 'beautify' ? (
-            <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+            <div className="text-xs text-muted-foreground">
               深度精细美化无需选择样式模板。
             </div>
           ) : (
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '6px' }}>
-                <label className="bm-label" style={{ marginBottom: 0 }}>目标样式模板</label>
+            <Field>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <FieldLabel htmlFor="format-template-select">目标样式模板</FieldLabel>
                 <Tooltip
                   title={canManageTemplates ? '前往平台设置管理样式模板' : '查看样式模板参数'}
                   content={
@@ -1455,7 +1389,9 @@ export default function FormatPage() {
                       : '在「平台设置 → 样式模板」中查看各样式模板的字体、字号与页边距参数'
                   }
                 >
-                  <button
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     type="button"
                     onClick={() =>
                       navigate(
@@ -1464,13 +1400,12 @@ export default function FormatPage() {
                           : '/settings?tab=templates',
                       )
                     }
-                    className="bm-btn bm-btn-ghost bm-btn-sm"
-                    style={{ height: '24px', padding: '0 6px', color: 'var(--color-primary)' }}
+                    className="h-6 px-1.5 py-0 text-primary hover:not-disabled:text-primary"
                   >
-                    <Settings size={12} />
+                    <Settings />
                     <span>{canManageTemplates ? '编辑 / 管理模板' : '查看样式参数'}</span>
-                    <ArrowRight size={11} />
-                  </button>
+                    <ArrowRight />
+                  </Button>
                 </Tooltip>
               </div>
               {(() => {
@@ -1480,55 +1415,57 @@ export default function FormatPage() {
                   ? `${selectedTemplate.name}（${selectedTemplate.description}）`
                   : template;
                 return (
-                  <select
+                  <Select
                     value={template}
-                    title={selectedLabel}
-                    aria-label="目标样式模板"
-                    onChange={(e) => {
-                      setTemplate(e.target.value);
-                      patchWorkspaceSnapshot({ template: e.target.value });
+                    onValueChange={(value) => {
+                      setTemplate(value);
+                      patchWorkspaceSnapshot({ template: value });
                     }}
-                    className="bm-select"
-                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
                   >
-                    {templateOptions.map(t => (
-                      <option key={t.name} value={t.name}>
-                        {t.description ? `${t.name}（${t.description}）` : t.name}
-                      </option>
-                    ))}
-                  </select>
+                    <SelectTrigger id="format-template-select" title={selectedLabel} aria-label="目标样式模板">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {templateOptions.map(t => (
+                        <SelectItem key={t.name} value={t.name}>
+                          {t.description ? `${t.name}（${t.description}）` : t.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 );
               })()}
-            </div>
+            </Field>
           )}
 
           {pageTab === 'format' && (() => {
             const activeSubOpt = formatSubOptions.find((o) => o.key === formatSubMode) || formatSubOptions[0];
             return (
-              <div>
-                <span className="bm-label" style={{ marginBottom: '6px' }}>输出与处理方式</span>
-                <div
-                  className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'}
-                  style={{ width: '100%', maxWidth: '100%' }}
+              <div className="flex flex-col gap-1.5">
+                <span id="format-output-mode-label" className="text-sm font-medium text-body">输出与处理方式</span>
+                <ToggleGroup
+                  type="single"
+                  variant="segmented"
+                  rovingFocus={false}
+                  aria-labelledby="format-output-mode-label"
+                  value={formatSubMode}
+                  // 再次点击已选中项时 Radix 给出空值，仍按当前项处理（与原来一样清空错误提示）
+                  onValueChange={(next) => handleSelectSubMode((next || formatSubMode) as FormatSubMode)}
+                  className="w-full"
                 >
-                  {formatSubOptions.map((opt) => {
-                    const selected = formatSubMode === opt.key;
-                    return (
-                      <button
-                        key={opt.key}
-                        type="button"
-                        onClick={() => handleSelectSubMode(opt.key)}
-                        className={`bm-segmented-item${selected ? ' is-active' : ''}`}
-                        style={{ flex: isMobile ? '1 0 auto' : 1, fontSize: '12px', padding: '0 6px' }}
-                      >
-                        {opt.icon}
-                        <span>{opt.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                  {formatSubOptions.map((opt) => (
+                    <ToggleGroupItem
+                      key={opt.key}
+                      value={opt.key}
+                      className="flex-[1_0_auto] px-1.5 text-xs md:flex-1"
+                    >
+                      {opt.icon}
+                      <span>{opt.label}</span>
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
                 {activeSubOpt && (
-                  <div style={{ fontSize: '11.5px', color: 'var(--color-text-secondary)', marginTop: '6px', lineHeight: 1.45 }}>
+                  <div className="text-2xs leading-normal text-muted-foreground">
                     {activeSubOpt.desc}
                   </div>
                 )}
@@ -1536,43 +1473,44 @@ export default function FormatPage() {
             );
           })()}
 
-          <button
+          <Button
+            variant="primary"
+            size="lg"
             type="button"
             onClick={() => void handleExecute()}
             disabled={loading || !file}
-            className="bm-btn bm-btn-primary bm-btn-lg"
-            style={{ width: '100%' }}
+            className="w-full"
           >
-            {pageTab === 'check' ? <CheckCircle size={15} /> : pageTab === 'diff' ? <Eye size={15} /> : <Wand2 size={15} />}
+            {pageTab === 'check' ? <CheckCircle /> : pageTab === 'diff' ? <Eye /> : <Wand2 />}
             <span>{getExecuteLabel()}</span>
-          </button>
-        </section>
+          </Button>
+        </section></Card>
         )}
 
         {/* Right Results Card */}
-        <section className="bm-card bm-card-pad" style={{ minHeight: isMobile ? '220px' : '360px', minWidth: 0, maxWidth: '100%' }}>
-          <div className="bm-card-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        <Card asChild className="min-h-55 min-w-0 max-w-full px-4 md:min-h-90 md:px-5"><section>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
               {isLeftCollapsed && (
-                <button
+                <Button
+                  variant="secondary"
+                  size="sm"
                   type="button"
                   onClick={() => setLeftPanelCollapsed(false)}
-                  className="bm-btn bm-btn-secondary bm-btn-sm"
                 >
-                  <Upload size={12} />
+                  <Upload />
                   <span>展开上传与参数</span>
-                </button>
+                </Button>
               )}
-              <h3 className="bm-section-title">
-                <FileText size={16} color="var(--color-primary)" />
+              <h3 className="m-0 inline-flex items-center gap-2 text-base leading-snug font-semibold text-foreground">
+                <FileText className="size-4 text-primary" />
                 <span>{workspaceTitle}</span>
               </h3>
             </div>
             {file && isLeftCollapsed && (
               <span
-                className="bm-section-meta"
+                className="text-xs text-muted-foreground max-w-full truncate md:max-w-65"
                 title={file.name}
-                style={{ maxWidth: isMobile ? '100%' : '260px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
               >
                 当前文件：{file.name}
               </span>
@@ -1580,78 +1518,48 @@ export default function FormatPage() {
           </div>
 
           {error && (
-            <div className="bm-callout bm-callout-danger" style={{ marginBottom: '16px' }}>
-              <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-              <span>{error}</span>
-            </div>
+            <Alert variant="danger">
+              <AlertTriangle />
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
           )}
 
           {loading && (() => {
             const pct = Math.min(100, Math.max(5, Math.round((taskProgress?.progress ?? 0.1) * 100)));
             return (
               <div
-                style={{
-                  padding: '16px',
-                  borderRadius: '10px',
-                  border: '1px solid var(--color-primary-border)',
-                  background: '#f8fbff',
-                  marginBottom: '16px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '10px',
-                }}
+                className="flex flex-col gap-2.5 rounded-lg border border-primary-border bg-primary-soft/50 p-4"
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px', color: 'var(--color-primary-hover)', flex: '1 1 240px', minWidth: 0 }}>
-                    <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex min-w-0 flex-[1_1_240px] items-center gap-2 text-sm font-semibold text-primary-strong">
+                    <Spinner className="size-4" aria-hidden="true" />
                     <span>{taskProgress?.message || '正在后台处理文档，请稍候...'}</span>
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  <div className="flex items-center gap-2">
+                    <Badge variant="primary" className="tabular-nums">
                       {pct}%
-                    </span>
+                    </Badge>
                     {typeof taskProgress?.elapsedSeconds === 'number' && taskProgress.elapsedSeconds > 0 && (
-                      <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                      <span className="text-xs text-muted-foreground tabular-nums">
                         已耗时 {taskProgress.elapsedSeconds.toFixed(1)}s
                       </span>
                     )}
                     {taskProgress?.taskId && (
-                      <button
+                      <Button
+                        variant="secondary"
+                        size="sm"
                         type="button"
                         onClick={() => void handleCancelFormatTask(taskProgress.taskId, false)}
-                        className="bm-btn bm-btn-secondary bm-btn-sm"
-                        style={{ height: '24px', padding: '0 8px' }}
+                        className="h-6 px-2 py-0"
                       >
-                        <X size={12} />
+                        <X />
                         <span>取消</span>
-                      </button>
+                      </Button>
                     )}
                   </div>
                 </div>
-                <div
-                  role="progressbar"
-                  aria-valuenow={pct}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  style={{
-                    width: '100%',
-                    height: '7px',
-                    borderRadius: '999px',
-                    background: 'var(--color-surface-muted)',
-                    overflow: 'hidden',
-                  }}
-                >
-                  <div
-                    style={{
-                      width: `${pct}%`,
-                      height: '100%',
-                      borderRadius: '999px',
-                      background: 'var(--color-primary)',
-                      transition: 'width 240ms ease',
-                    }}
-                  />
-                </div>
-                <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                <Progress value={pct} tone="primary" aria-label="文档处理进度" />
+                <div className="text-xs text-muted-foreground">
                   后台处理中，切换页面不中断。
                 </div>
               </div>
@@ -1659,15 +1567,15 @@ export default function FormatPage() {
           })()}
 
           {!hasAnyResult && !error && !loading && (
-            <div className="bm-empty" style={{ padding: '56px 24px' }}>
-              <FileText size={38} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
-              <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-body)', marginBottom: '6px' }}>
-                等待执行操作
-              </div>
-              <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)', maxWidth: '380px', lineHeight: 1.6 }}>
-                {emptyHint}
-              </div>
-            </div>
+            <Empty className="flex-none px-6 py-14">
+              <EmptyHeader>
+                <EmptyMedia className="mb-1.5">
+                  <FileText className="size-9.5 text-muted-foreground/50" />
+                </EmptyMedia>
+                <EmptyTitle className="font-medium text-body">等待执行操作</EmptyTitle>
+                <EmptyDescription className="max-w-95">{emptyHint}</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           )}
 
           {pageTab === 'check' && renderCheckResult()}
@@ -1679,7 +1587,7 @@ export default function FormatPage() {
               {renderBeautifyResult()}
             </>
           )}
-        </section>
+        </section></Card>
       </div>
     );
   };
@@ -1764,24 +1672,15 @@ export default function FormatPage() {
 
   const renderRevisionTab = () => (
     <div
-      style={{
-        display: 'grid',
-        gridTemplateColumns: isCompact ? 'minmax(0, 1fr)' : 'minmax(320px, 430px) minmax(0, 1fr)',
-        gap: isMobile ? '14px' : '18px',
-        alignItems: 'start',
-      }}
+      className="grid grid-cols-1 items-start gap-3.5 md:gap-5 lg:grid-cols-[minmax(320px,430px)_minmax(0,1fr)]"
     >
-      <section className="bm-card bm-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: '14px', minWidth: 0 }}>
-        <div className="bm-card-header" style={{ marginBottom: 0 }}>
-          <h3 className="bm-section-title">
-            <GitCompareArrows size={16} color="var(--color-primary)" />
-            <span>双版本标书修订对比</span>
-          </h3>
-        </div>
+      <Card asChild className="min-w-0 gap-3.5 px-4 md:px-5"><section>
+        <SectionHeader icon={<GitCompareArrows />} title="双版本标书修订对比" />
 
         <div>
-          <label className="bm-label">原版标书（.docx）</label>
+          <label className="mb-1.5 block text-sm font-medium text-body">原版标书（.docx）</label>
           <div
+            className={cn('rounded-lg px-3.5 py-4 text-center', isDraggingOrig ? 'border-[1.5px] border-dashed border-primary bg-primary-soft' : revOrigFile ? 'border-[1.5px] border-success-border bg-success-soft/50' : 'border-[1.5px] border-dashed border-input bg-muted/50', revLoading ? 'opacity-72 cursor-not-allowed' : 'opacity-100 cursor-pointer')}
             role="button"
             tabIndex={revLoading ? -1 : 0}
             aria-disabled={revLoading}
@@ -1812,37 +1711,20 @@ export default function FormatPage() {
                 acceptRevisionFile(e.dataTransfer.files[0], 'orig');
               }
             }}
-            style={{
-              border: isDraggingOrig
-                ? '1.5px dashed var(--color-primary)'
-                : revOrigFile
-                  ? '1.5px solid var(--color-success-border)'
-                  : '1.5px dashed var(--color-border-strong)',
-              borderRadius: '10px',
-              padding: '16px 14px',
-              textAlign: 'center',
-              cursor: revLoading ? 'not-allowed' : 'pointer',
-              opacity: revLoading ? 0.72 : 1,
-              background: isDraggingOrig
-                ? 'var(--color-primary-light)'
-                : revOrigFile
-                  ? '#f7fdf9'
-                  : 'var(--color-surface-subtle)',
-            }}
           >
-            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-all' }}>
+            <div className="text-sm font-semibold break-all text-foreground">
               {revOrigFile ? revOrigFile.name : '点击或拖入原版 .docx'}
             </div>
-            <div style={{ fontSize: '12px', color: revOrigFile ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '3px' }}>
+            <div className={cn('mt-1 text-xs', revOrigFile ? 'text-success-strong' : 'text-muted-foreground')}>
               {revOrigFile ? `${(revOrigFile.size / 1024).toFixed(1)} KB` : '修改前的基准版本'}
             </div>
           </div>
           <input
+            className="hidden"
             ref={revOrigInputRef}
             type="file"
             accept=".docx"
             disabled={revLoading}
-            style={{ display: 'none' }}
             onChange={(e) => {
               try {
                 acceptRevisionFile(e.target.files?.[0], 'orig');
@@ -1854,8 +1736,9 @@ export default function FormatPage() {
         </div>
 
         <div>
-          <label className="bm-label">修改版标书（.docx）</label>
+          <label className="mb-1.5 block text-sm font-medium text-body">修改版标书（.docx）</label>
           <div
+            className={cn('rounded-lg px-3.5 py-4 text-center', isDraggingNew ? 'border-[1.5px] border-dashed border-primary bg-primary-soft' : revNewFile ? 'border-[1.5px] border-success-border bg-success-soft/50' : 'border-[1.5px] border-dashed border-input bg-muted/50', revLoading ? 'opacity-72 cursor-not-allowed' : 'opacity-100 cursor-pointer')}
             role="button"
             tabIndex={revLoading ? -1 : 0}
             aria-disabled={revLoading}
@@ -1886,37 +1769,20 @@ export default function FormatPage() {
                 acceptRevisionFile(e.dataTransfer.files[0], 'new');
               }
             }}
-            style={{
-              border: isDraggingNew
-                ? '1.5px dashed var(--color-primary)'
-                : revNewFile
-                  ? '1.5px solid var(--color-success-border)'
-                  : '1.5px dashed var(--color-border-strong)',
-              borderRadius: '10px',
-              padding: '16px 14px',
-              textAlign: 'center',
-              cursor: revLoading ? 'not-allowed' : 'pointer',
-              opacity: revLoading ? 0.72 : 1,
-              background: isDraggingNew
-                ? 'var(--color-primary-light)'
-                : revNewFile
-                  ? '#f7fdf9'
-                  : 'var(--color-surface-subtle)',
-            }}
           >
-            <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text)', wordBreak: 'break-all' }}>
+            <div className="text-sm font-semibold break-all text-foreground">
               {revNewFile ? revNewFile.name : '点击或拖入修改版 .docx'}
             </div>
-            <div style={{ fontSize: '12px', color: revNewFile ? 'var(--color-success)' : 'var(--color-text-secondary)', marginTop: '3px' }}>
+            <div className={cn('mt-1 text-xs', revNewFile ? 'text-success-strong' : 'text-muted-foreground')}>
               {revNewFile ? `${(revNewFile.size / 1024).toFixed(1)} KB` : '修订后的最新稿件'}
             </div>
           </div>
           <input
+            className="hidden"
             ref={revNewInputRef}
             type="file"
             accept=".docx"
             disabled={revLoading}
-            style={{ display: 'none' }}
             onChange={(e) => {
               try {
                 acceptRevisionFile(e.target.files?.[0], 'new');
@@ -1927,132 +1793,92 @@ export default function FormatPage() {
           />
         </div>
 
-        <details
-          style={{
-            padding: '8px 12px',
-            borderRadius: '8px',
-            background: 'var(--color-surface-subtle)',
-            border: '1px solid var(--color-border)',
-          }}
-        >
-          <summary
-            style={{
-              fontSize: '12px',
-              fontWeight: 500,
-              color: 'var(--color-text-secondary)',
-              cursor: 'pointer',
-              userSelect: 'none',
-            }}
-          >
-            高级选项：自定义 Word 修订作者名（当前：{revAuthor.trim() || DEFAULT_REVISION_AUTHOR}）
-          </summary>
-          <div style={{ marginTop: '8px' }}>
-            <input
+        <Collapsible className="rounded-md border bg-muted/50 p-1">
+          <CollapsibleTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-auto w-full justify-start min-h-7.5 py-1 text-left whitespace-normal px-2 [&[data-state=open]>svg]:rotate-90"
+            >
+              <ChevronRight className="transition-transform" />
+              <span>高级选项：自定义 Word 修订作者名（当前：{revAuthor.trim() || DEFAULT_REVISION_AUTHOR}）</span>
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="px-2 pt-1 pb-1.5">
+            <Input
+              size="sm"
               type="text"
+              aria-label="Word 修订作者名"
               value={revAuthor}
               onChange={(e) => {
                 setRevAuthor(e.target.value);
                 patchWorkspaceSnapshot({ revAuthor: e.target.value });
               }}
               placeholder={DEFAULT_REVISION_AUTHOR}
-              className="bm-input bm-input-sm"
             />
-          </div>
-        </details>
+          </CollapsibleContent>
+        </Collapsible>
 
-        <button
+        <Button
+          variant="primary"
+          size="lg"
           type="button"
           onClick={() => void handleCompareRevisions()}
           disabled={revLoading || !revOrigFile || !revNewFile}
-          className="bm-btn bm-btn-primary bm-btn-lg"
-          style={{ width: '100%' }}
+          className="w-full"
         >
-          <GitCompareArrows size={15} />
+          <GitCompareArrows />
           <span>{revLoading ? '正在生成修订痕迹文档...' : '生成 Word 修订对比文档'}</span>
-        </button>
-      </section>
+        </Button>
+      </section></Card>
 
-      <section className="bm-card bm-card-pad" style={{ minHeight: isMobile ? '220px' : '360px', minWidth: 0, maxWidth: '100%' }}>
-        <div className="bm-card-header">
-          <h3 className="bm-section-title">
-            <FileText size={16} color="var(--color-primary)" />
-            <span>修订对比结果</span>
-          </h3>
-        </div>
+      <Card asChild className="min-h-55 min-w-0 max-w-full px-4 md:min-h-90 md:px-5"><section>
+        <SectionHeader icon={<FileText />} title="修订对比结果" />
 
         {revError && (
-          <div className="bm-callout bm-callout-danger" style={{ marginBottom: '16px' }}>
-            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-            <span>{revError}</span>
-          </div>
+          <Alert variant="danger">
+            <AlertTriangle />
+            <AlertDescription>{revError}</AlertDescription>
+          </Alert>
         )}
 
         {revLoading && (() => {
           const pct = Math.min(100, Math.max(5, Math.round((revTaskProgress?.progress ?? 0.1) * 100)));
           return (
             <div
-              style={{
-                padding: '16px',
-                borderRadius: '10px',
-                border: '1px solid var(--color-primary-border)',
-                background: '#f8fbff',
-                marginBottom: '16px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '10px',
-              }}
+              className="flex flex-col gap-2.5 rounded-lg border border-primary-border bg-primary-soft/50 p-4"
             >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13.5px', color: 'var(--color-primary-hover)', flex: '1 1 240px', minWidth: 0 }}>
-                  <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex min-w-0 flex-[1_1_240px] items-center gap-2 text-sm font-semibold text-primary-strong">
+                  <Spinner className="size-4" aria-hidden="true" />
                   <span>{revTaskProgress?.message || '正在后台生成修订对比文档，请稍候...'}</span>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span className="bm-badge bm-badge-primary" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                <div className="flex items-center gap-2">
+                  <Badge variant="primary" className="tabular-nums">
                     {pct}%
-                  </span>
+                  </Badge>
                   {typeof revTaskProgress?.elapsedSeconds === 'number' && revTaskProgress.elapsedSeconds > 0 && (
-                    <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                    <span className="text-xs text-muted-foreground tabular-nums">
                       已耗时 {revTaskProgress.elapsedSeconds.toFixed(1)}s
                     </span>
                   )}
                   {revTaskProgress?.taskId && (
-                    <button
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       type="button"
                       onClick={() => void handleCancelFormatTask(revTaskProgress.taskId, true)}
-                      className="bm-btn bm-btn-secondary bm-btn-sm"
-                      style={{ height: '24px', padding: '0 8px' }}
+                      className="h-6 px-2 py-0"
                     >
-                      <X size={12} />
+                      <X />
                       <span>取消</span>
-                    </button>
+                    </Button>
                   )}
                 </div>
               </div>
-              <div
-                role="progressbar"
-                aria-valuenow={pct}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                style={{
-                  width: '100%',
-                  height: '7px',
-                  borderRadius: '999px',
-                  background: 'var(--color-surface-muted)',
-                  overflow: 'hidden',
-                }}
-              >
-                <div
-                  style={{
-                    width: `${pct}%`,
-                    height: '100%',
-                    borderRadius: '999px',
-                    background: 'var(--color-primary)',
-                    transition: 'width 240ms ease',
-                  }}
-                />
-              </div>
-              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+              <Progress value={pct} tone="primary" aria-label="修订对比进度" />
+              <div className="text-xs text-muted-foreground">
                 后台对比中，切换页面不中断。
               </div>
             </div>
@@ -2060,79 +1886,66 @@ export default function FormatPage() {
         })()}
 
         {!revResult && !revError && !revLoading && (
-          <div className="bm-empty" style={{ padding: '56px 24px' }}>
-            <GitCompareArrows size={36} color="var(--color-border-strong)" style={{ marginBottom: '12px' }} />
-            <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--color-text-body)', marginBottom: '6px' }}>
-              等待上传双版本标书
-            </div>
-            <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)', maxWidth: '380px', lineHeight: 1.6 }}>
-              上传原版与修改版 .docx，生成带 Word 审阅修订痕迹的对比文档
-            </div>
-          </div>
+          <Empty className="flex-none px-6 py-14">
+            <EmptyHeader>
+              <EmptyMedia className="mb-1.5">
+                <GitCompareArrows className="size-9 text-muted-foreground/50" />
+              </EmptyMedia>
+              <EmptyTitle className="font-medium text-body">等待上传双版本标书</EmptyTitle>
+              <EmptyDescription className="max-w-95">
+                上传原版与修改版 .docx，生成带 Word 审阅修订痕迹的对比文档
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
         )}
 
         {revResult && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            <div className="bm-callout bm-callout-success" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, flex: '1 1 240px', minWidth: 0 }}>
-                <CheckCircle size={17} />
-                <span>修订对比文档已生成，可在 Microsoft Word / WPS「审阅」面板逐条接受或拒绝</span>
-              </div>
+          <div className="flex flex-col gap-4">
+            <Alert variant="success">
+              <CheckCircle />
+              <AlertTitle>修订对比文档已生成，可在 Microsoft Word / WPS「审阅」面板逐条接受或拒绝</AlertTitle>
               {revResult.output_path ? (
-                <button
-                  type="button"
-                  disabled={downloadingKey === 'revision'}
-                  onClick={() =>
-                    void handleSafeDownload(
-                      'revision',
-                      String(revResult.output_path),
-                      String(revResult.file_name || 'revision_compare.docx'),
-                      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                      setRevError,
-                    )
-                  }
-                  className="bm-btn bm-btn-primary bm-btn-sm"
-                >
-                  {downloadingKey === 'revision' ? (
-                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
-                  ) : (
-                    <Download size={14} />
-                  )}
-                  <span>{downloadingKey === 'revision' ? '下载中...' : '下载修订痕迹文档 (.docx)'}</span>
-                </button>
+                <AlertAction>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    type="button"
+                    disabled={downloadingKey === 'revision'}
+                    onClick={() =>
+                      void handleSafeDownload(
+                        'revision',
+                        String(revResult.output_path),
+                        String(revResult.file_name || 'revision_compare.docx'),
+                        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                        setRevError,
+                      )
+                    }
+                  >
+                    {downloadingKey === 'revision' ? (
+                      <Spinner className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <Download />
+                    )}
+                    <span>{downloadingKey === 'revision' ? '下载中...' : '下载修订痕迹文档 (.docx)'}</span>
+                  </Button>
+                </AlertAction>
               ) : null}
-            </div>
+            </Alert>
 
-            <div className="bm-kpi-grid">
-              <div className="bm-kpi-card bm-kpi-accent-success">
-                <span className="bm-kpi-label">新增段落</span>
-                <div className="bm-kpi-value" style={{ color: 'var(--color-success)' }}>
-                  {Number(revResult.added_count || 0)}
-                </div>
-              </div>
-              <div className="bm-kpi-card bm-kpi-accent-danger">
-                <span className="bm-kpi-label">删除段落</span>
-                <div className="bm-kpi-value" style={{ color: 'var(--color-danger)' }}>
-                  {Number(revResult.deleted_count || 0)}
-                </div>
-              </div>
-              <div className="bm-kpi-card bm-kpi-accent-warning">
-                <span className="bm-kpi-label">修改段落</span>
-                <div className="bm-kpi-value" style={{ color: 'var(--color-warning)' }}>
-                  {Number(revResult.modified_count || 0)}
-                </div>
-              </div>
-              <div className="bm-kpi-card bm-kpi-accent-primary">
-                <span className="bm-kpi-label">总变更处</span>
-                <div className="bm-kpi-value">{Number(revResult.total_changes || 0)}</div>
-                <span className="bm-kpi-meta">
-                  原 {Number(revResult.original_paragraphs || 0)} 段 → 新 {Number(revResult.revised_paragraphs || 0)} 段
-                </span>
-              </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <KpiCard label="新增段落" value={Number(revResult.added_count || 0)} tone="success" valueTone="success" />
+              <KpiCard label="删除段落" value={Number(revResult.deleted_count || 0)} tone="danger" valueTone="danger" />
+              <KpiCard label="修改段落" value={Number(revResult.modified_count || 0)} tone="warning" valueTone="warning" />
+              <KpiCard
+                label="总变更处"
+                value={Number(revResult.total_changes || 0)}
+                meta={`原 ${Number(revResult.original_paragraphs || 0)} 段 → 新 ${Number(revResult.revised_paragraphs || 0)} 段`}
+                tone="primary"
+              />
             </div>
           </div>
         )}
-      </section>
+      </section></Card>
     </div>
   );
 
@@ -2141,84 +1954,80 @@ export default function FormatPage() {
       key: 'format',
       label: '一键排版',
       tip: '按模板统一标题、正文、页眉与表格样式',
-      icon: <Wand2 size={14} />,
+      icon: <Wand2 className="size-3.5" />,
     },
     {
       key: 'check',
       label: '格式检查',
       tip: '扫描页边距、字号与行距偏差（不修改原文件）',
-      icon: <CheckCircle size={14} />,
+      icon: <CheckCircle className="size-3.5" />,
     },
     {
       key: 'diff',
       label: '前后对比',
       tip: '预览按模板排版前后的属性差异明细',
-      icon: <Eye size={14} />,
+      icon: <Eye className="size-3.5" />,
     },
     {
       key: 'revision',
       label: '双版本修订对比',
       tip: '对比两份 Word，生成带审阅修订标记的文档',
-      icon: <GitCompareArrows size={14} />,
+      icon: <GitCompareArrows className="size-3.5" />,
     },
   ];
 
   return (
-    <div className="bm-page">
+    <PageContainer>
       {/* 统一独立工具页头 */}
-      <div className="bm-page-header">
-        <div className="bm-page-header-main">
-          <h2 className="bm-page-title">Word 排版</h2>
-          <p className="bm-page-subtitle">处理外部 Word 文件</p>
-        </div>
-        <div className="bm-page-header-actions" style={{ flexWrap: 'wrap' }}>
-          <PageHelpGuide moduleKey="format" />
-          <Tooltip
-            title="去导出站内项目标书"
-            content={
-              exportStepAccess.unlocked
-                ? '导出软件内生成的项目章节标书'
-                : exportStepAccess.disabledReason
-            }
-          >
-            <button
-              type="button"
-              disabled={!exportStepAccess.unlocked}
-              onClick={() => {
-                if (exportStepAccess.unlocked) navigate('/export');
-              }}
-              className="bm-btn bm-btn-secondary"
-              style={{ cursor: exportStepAccess.unlocked ? 'pointer' : 'not-allowed' }}
+      <PageHeader
+        title="Word 排版"
+        description="处理外部 Word 文件"
+        actions={
+          <>
+            <PageHelpGuide moduleKey="format" />
+            <Tooltip
+              title="去导出站内项目标书"
+              content={
+                exportStepAccess.unlocked
+                  ? '导出软件内生成的项目章节标书'
+                  : exportStepAccess.disabledReason
+              }
             >
-              <span>去导出站内项目标书</span>
-              {exportStepAccess.unlocked ? <ArrowRight size={14} /> : <Lock size={13} />}
-            </button>
-          </Tooltip>
-        </div>
-      </div>
-
-      <div className="bm-toolbar">
-        <div className={isMobile ? 'bm-segmented bm-scroll-tabs' : 'bm-segmented'} role="tablist" aria-label="Word 排版功能切换">
-          {topTabs.map(tab => (
-            <Tooltip key={tab.key} title={tab.label} content={tab.tip}>
-              <button
+              <Button
+                variant="secondary"
                 type="button"
-                role="tab"
-                aria-selected={pageTab === tab.key}
-                onClick={() => handleSelectTab(tab.key)}
-                className={`bm-segmented-item${pageTab === tab.key ? ' is-active' : ''}`}
+                disabled={!exportStepAccess.unlocked}
+                onClick={() => {
+                  if (exportStepAccess.unlocked) navigate('/export');
+                }}
+                className={cn(exportStepAccess.unlocked ? 'cursor-pointer' : 'cursor-not-allowed')}
               >
-                {tab.icon}
-                <span>{tab.label}</span>
-              </button>
+                <span>去导出站内项目标书</span>
+                {exportStepAccess.unlocked ? <ArrowRight /> : <Lock />}
+              </Button>
             </Tooltip>
-          ))}
-        </div>
+          </>
+        }
+      />
+
+      <div className="flex flex-wrap items-center justify-between gap-2.5 md:gap-3">
+        <Tabs value={pageTab} onValueChange={(value) => handleSelectTab(value as PageTab)} className="max-w-full">
+          <TabsList aria-label="Word 排版功能切换">
+            {topTabs.map(tab => (
+              <Tooltip key={tab.key} title={tab.label} content={tab.tip} wrapperClassName="shrink-0">
+                <TabsTrigger value={tab.key}>
+                  {tab.icon}
+                  <span>{tab.label}</span>
+                </TabsTrigger>
+              </Tooltip>
+            ))}
+          </TabsList>
+        </Tabs>
       </div>
 
       {pageTab === 'revision'
         ? renderRevisionTab()
         : renderDocumentWorkspace()}
-    </div>
+    </PageContainer>
   );
 }

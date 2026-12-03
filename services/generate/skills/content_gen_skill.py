@@ -3408,6 +3408,270 @@ class ContentGenSkill(Skill):
             "illustration_suggestions": [],
         }
 
+    async def generate_targeted_subsections(
+        self,
+        ctx: SkillContext,
+        *,
+        mode: str,
+        chapter_title: str,
+        outline_node: dict[str, Any],
+        target_units: list[dict[str, Any]],
+        existing_content: str = "",
+        tender_context: str = "",
+        tender_raw_text: str = "",
+        kb_context: str = "",
+        score_items: list[dict] | None = None,
+        star_items: list[dict] | None = None,
+        user_supplement: str = "",
+        revision_instruction: str = "",
+        revision_history: list[str] | None = None,
+        per_section_words: int = 1200,
+        company_context: str = "",
+        is_dark_bid: bool = False,
+        outline_tree: dict | list | None = None,
+        cert_plan: dict[str, Any] | None = None,
+        max_leaf_retries: int = 2,
+        section_progress_callback: Any = None,
+        cancel_event: Any = None,
+        pre_seen_cert_keys: set[tuple[str, str]] | None = None,
+        pre_seen_cert_owners: dict[tuple[str, str], str] | None = None,
+        outline_manifest: str = "",
+        project_info: dict[str, Any] | str | None = None,
+        scoped_context: dict[str, Any] | None = None,
+        target_source: str = "explicit",
+        sub_context_loader: Any = None,
+    ) -> dict[str, Any]:
+        """多小节局部定向生成/重写：仅对目标小节调用 LLM，并无损回填至整章正文（其余小节与前言逐字不变）。"""
+        import asyncio
+        from core.llm_gateway.gateway import is_fatal_llm_error
+        from services.generate.subsection_ops import (
+            collect_subsection_units,
+            parse_chapter_subsections,
+            replace_or_insert_subsection,
+        )
+
+        all_sub_units = collect_subsection_units(outline_node)
+        all_unit_titles = [str(u["title"]) for u in all_sub_units]
+        working_full_md = strip_leaked_selfcheck(str(existing_content or ""))
+        parsed_before = parse_chapter_subsections(working_full_md, outline_node)
+        sub_by_id = {
+            str(s["sub_node_id"]): s for s in (parsed_before.get("subsections") or [])
+        }
+        target_id_set = {str(u["sub_node_id"]) for u in target_units}
+
+        effective_cert_plan = cert_plan
+        if effective_cert_plan is None and not is_dark_bid:
+            effective_cert_plan = plan_cert_ownership(
+                outline_tree if outline_tree is not None else {"chapters": [outline_node]}
+            )
+
+        effective_outline_manifest = (outline_manifest or "").strip()
+        if not effective_outline_manifest:
+            effective_outline_manifest = format_outline_directory_manifest(
+                outline_tree if outline_tree is not None else {"chapters": [outline_node]},
+                current_chapter_title=chapter_title,
+            )
+
+        seen_cert_keys: set[tuple[str, str]] = (
+            set(pre_seen_cert_keys) if pre_seen_cert_keys is not None else set()
+        )
+        seen_cert_owners: dict[tuple[str, str], str] = (
+            dict(pre_seen_cert_owners) if pre_seen_cert_owners is not None else {}
+        )
+        written_summaries: list[str] = []
+        for s in parsed_before.get("subsections") or []:
+            if str(s.get("sub_node_id") or "") in target_id_set:
+                continue
+            if s.get("has_content"):
+                compact = re.sub(r"\s+", " ", str(s.get("content") or "")).strip()[:140]
+                if compact:
+                    written_summaries.append(f"- {s['title']}: {compact}")
+                if not is_dark_bid and "[[证照" in str(s.get("content") or ""):
+                    from services.company_vault import CERT_PLACEHOLDER_RE, parse_cert_tag_match
+
+                    for m in CERT_PLACEHOLDER_RE.finditer(str(s["content"])):
+                        info = parse_cert_tag_match(m)
+                        for k in _cert_dedup_keys(info["slot_key"], info["keyword"]):
+                            seen_cert_keys.add(k)
+                            seen_cert_owners.setdefault(k, str(s["title"]))
+
+        total_targets = len(target_units)
+        rev_text = (revision_instruction or "").strip()
+        explicit_temp = ctx.parameters.get("temperature")
+        retried_sections: list[str] = []
+        missing_sections: list[str] = []
+        updated_sub_ids: list[str] = []
+        all_cert_replacements: list[dict[str, str]] = []
+
+        async def _emit_target_progress(idx_1based: int, sub_title: str, status: str) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
+            if section_progress_callback is not None:
+                try:
+                    await section_progress_callback(idx_1based, total_targets, sub_title, status)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+        for idx, unit in enumerate(target_units):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
+
+            sub_id = str(unit["sub_node_id"])
+            sub_title = str(unit["title"])
+            leaf_type = str(unit["chapter_type"])
+            old_sub_body = str((sub_by_id.get(sub_id) or {}).get("content") or "")
+            unit_existing = old_sub_body if (rev_text and old_sub_body.strip()) else ""
+
+            unit_tender_ctx = tender_context
+            unit_tender_raw = tender_raw_text
+            unit_scoped_ctx = scoped_context
+            unit_scores = score_items
+            unit_stars = star_items
+            unit_kb_ctx = kb_context
+            if sub_context_loader is not None:
+                loaded = await sub_context_loader(unit)
+                if isinstance(loaded, dict):
+                    if loaded.get("tender_context") is not None:
+                        unit_tender_ctx = str(loaded["tender_context"])
+                    if loaded.get("tender_raw_text") is not None:
+                        unit_tender_raw = str(loaded["tender_raw_text"])
+                    if "scoped_context" in loaded:
+                        unit_scoped_ctx = loaded["scoped_context"]
+                    if loaded.get("score_items") is not None:
+                        unit_scores = loaded["score_items"]
+                    if loaded.get("star_items") is not None:
+                        unit_stars = loaded["star_items"]
+                    if loaded.get("kb_context"):
+                        unit_kb_ctx = str(loaded["kb_context"])
+
+            await _emit_target_progress(idx + 1, sub_title, "generating")
+            leaf_body = ""
+            leaf_prepared: dict[str, Any] = {}
+            for attempt in range(max(0, int(max_leaf_retries)) + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("任务已取消")
+                retry_hint = ""
+                if attempt > 0:
+                    if sub_title not in retried_sections:
+                        retried_sections.append(sub_title)
+                    await _emit_target_progress(idx + 1, sub_title, f"retrying_{attempt}")
+                    retry_hint = (
+                        f"【缺漏小节自动补齐重试（第{attempt}次）】前次生成遗漏了「{sub_title}」，"
+                        f"请务必围绕「{sub_title}」完整输出符合招标格式要求的实质正文/表格，不得留空或仅重复标题。"
+                    )
+                leaf_prepared = self.prepare_leaf_context(
+                    mode=mode,
+                    chapter_title=chapter_title,
+                    unit=unit,
+                    all_unit_titles=all_unit_titles,
+                    tender_context=unit_tender_ctx,
+                    tender_raw_text=unit_tender_raw,
+                    kb_context=unit_kb_ctx,
+                    score_items=unit_scores,
+                    star_items=unit_stars,
+                    user_supplement=user_supplement,
+                    written_summaries=written_summaries,
+                    revision_instruction=rev_text,
+                    existing_content=unit_existing,
+                    revision_history=revision_history,
+                    per_section_words=per_section_words,
+                    company_context=company_context,
+                    is_dark_bid=is_dark_bid,
+                    cert_plan=effective_cert_plan,
+                    json_output=hasattr(ctx.llm, "collect_json"),
+                    include_selfcheck=False,
+                    retry_hint=retry_hint,
+                    outline_tree=outline_tree,
+                    outline_manifest=effective_outline_manifest,
+                    project_info=project_info,
+                    scoped_context=unit_scoped_ctx,
+                    is_chapter_leaf_rewrite=False,
+                )
+                temperature, max_tokens = resolve_content_llm_params(
+                    ctx.llm, mode, leaf_prepared["leaf_words"], explicit_temp
+                )
+                try:
+                    raw_body = await self._invoke_leaf_llm(
+                        ctx.llm,
+                        leaf_prepared["messages"],
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
+                    clean_body, _ = extract_selfcheck_block(raw_body)
+                    clean_body = strip_duplicate_section_heading(
+                        clean_body,
+                        sub_title,
+                        unit["formatted_heading"],
+                        chapter_title=chapter_title,
+                    )
+                    clean_body = strip_disallowed_illustrations(clean_body, leaf_type)
+                    clean_body = normalize_generated_placeholders(clean_body, is_dark_bid=is_dark_bid)
+                    if is_valid_leaf_body(clean_body, leaf_type):
+                        leaf_body = clean_body
+                        break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as leaf_exc:
+                    if is_fatal_llm_error(leaf_exc):
+                        raise
+                    logger.warning(
+                        f"[定向多小节生成] 《{chapter_title}》目标小节 {idx + 1}/{total_targets}「{sub_title}」"
+                        f"第 {attempt + 1} 次尝试异常: {leaf_exc}"
+                    )
+
+            if not is_valid_leaf_body(leaf_body, leaf_type):
+                missing_sections.append(sub_title)
+                continue
+
+            if not is_dark_bid:
+                forbidden_certs = leaf_prepared.get("forbidden_certs") or {}
+                leaf_body, reps = deduplicate_cert_placeholders_in_text(
+                    leaf_body,
+                    seen_keys=seen_cert_keys,
+                    forbidden_slot_to_owner=forbidden_certs,
+                    current_section_title=sub_title,
+                    seen_owner_map=seen_cert_owners,
+                )
+                if reps:
+                    all_cert_replacements.extend(reps)
+            leaf_body = strip_disallowed_illustrations(leaf_body, leaf_type).strip()
+
+            splice_res = replace_or_insert_subsection(
+                working_full_md,
+                outline_node,
+                sub_id,
+                leaf_body,
+                chapter_title=chapter_title,
+            )
+            working_full_md = splice_res["content"]
+            updated_sub_ids.append(sub_id)
+            compact = re.sub(r"\s+", " ", leaf_body)[:140]
+            if compact:
+                written_summaries.append(f"- {sub_title}: {compact}")
+            await _emit_target_progress(idx + 1, sub_title, "done")
+
+        return {
+            "content": working_full_md,
+            "word_count": len(working_full_md.strip()),
+            "sectioned": True,
+            "targeted_subsections": [str(u["sub_node_id"]) for u in target_units],
+            "updated_sub_node_ids": updated_sub_ids,
+            "targeted_source": target_source,
+            "section_count": len(updated_sub_ids),
+            "expected_section_count": total_targets,
+            "completeness": {
+                "expected_sections": total_targets,
+                "completed_sections": len(updated_sub_ids),
+                "retried_sections": retried_sections,
+                "missing_sections": missing_sections,
+                "complete": len(missing_sections) == 0,
+            },
+            "cert_dedup_replacements": all_cert_replacements,
+            "illustration_suggestions": [],
+        }
+
     async def execute(self, ctx: SkillContext) -> SkillResult:
         mode = str(ctx.parameters.get("mode", "A")).strip().upper() or "A"
         chapter_title = ctx.parameters.get("chapter_title", "")
@@ -3466,6 +3730,19 @@ class ContentGenSkill(Skill):
         )
         revision_instruction = str(ctx.parameters.get("revision_instruction") or "")
         existing_content = str(ctx.parameters.get("existing_content") or "")
+        raw_target_sub_ids = ctx.parameters.get("target_sub_node_ids")
+        target_sub_node_ids: list[str] | None = None
+        if isinstance(raw_target_sub_ids, (list, tuple)):
+            cleaned_tids = [str(x).strip() for x in raw_target_sub_ids if str(x or "").strip()]
+            if cleaned_tids:
+                target_sub_node_ids = cleaned_tids
+        elif isinstance(raw_target_sub_ids, str) and raw_target_sub_ids.strip():
+            cleaned_tids = [s.strip() for s in raw_target_sub_ids.split(",") if s.strip()]
+            if cleaned_tids:
+                target_sub_node_ids = cleaned_tids
+        pre_seen_cert_keys = ctx.parameters.get("pre_seen_cert_keys")
+        pre_seen_cert_owners = ctx.parameters.get("pre_seen_cert_owners")
+        sub_context_loader = ctx.parameters.get("sub_context_loader")
         raw_revision_history = ctx.parameters.get("revision_history")
         revision_history = (
             list(raw_revision_history)
@@ -3484,11 +3761,12 @@ class ContentGenSkill(Skill):
         cancel_event = ctx.parameters.get("cancel_event")
         max_leaf_retries = int(ctx.parameters.get("max_leaf_retries", 2) or 2)
 
-        # 偏离表章节：若有全量 star_items 且未传修改重写指令，可确定性生成完整点对点偏离表（无 12 条上限）
+        # 偏离表章节：若有全量 star_items 且未传修改重写指令或指定小节，可确定性生成完整点对点偏离表（无 12 条上限）
         if (
             resolved_type == "deviation"
             and star_items
             and not revision_instruction.strip()
+            and not target_sub_node_ids
             and ctx.parameters.get("deterministic_deviation", False)
         ):
             table_md = build_deviation_table_markdown(star_items)
@@ -3522,6 +3800,24 @@ class ContentGenSkill(Skill):
         if mode == "B" and not kb_context:
             return SkillResult(success=False, error=NO_KB_ERROR)
 
+        # 0) 优先检测是否命中多小节局部定向生成/重写（显式 target_sub_node_ids 或自然语言点名特定小节）
+        from services.generate.subsection_ops import (
+            collect_subsection_units,
+            extract_leaf_unit_existing_contents,
+            resolve_target_subsection_units,
+        )
+
+        target_resolution = (
+            resolve_target_subsection_units(
+                outline_node,
+                target_sub_node_ids=target_sub_node_ids,
+                revision_instruction=revision_instruction,
+            )
+            if (isinstance(outline_node, dict) and ctx.parameters.get("allow_sectioned", True))
+            else {"is_targeted": False, "target_units": [], "target_sub_node_ids": [], "source": "none"}
+        )
+        is_targeted_subs = bool(target_resolution.get("is_targeted"))
+
         # 只要存在 >=2 个子目录/叶子节点：首次生成走逐节模式；
         # 按意见重写已有正文时，若能按叶子标题匹配到至少一半以上非空子节，同样保持逐节重写（带各自旧正文），杜绝长章截断缩水！
         units = collect_generation_units(outline_node)
@@ -3534,18 +3830,18 @@ class ContentGenSkill(Skill):
         leaf_existing_map: dict[int, str] = {}
         leaf_existing_preamble = ""
         if (
-            len(units) >= 2
+            not is_targeted_subs
+            and len(units) >= 2
             and is_targeted_rewrite
             and ctx.parameters.get("allow_sectioned", True)
         ):
-            from services.generate.subsection_ops import extract_leaf_unit_existing_contents
-
             leaf_match = extract_leaf_unit_existing_contents(existing_content, outline_node, units)
             if leaf_match["can_leaf_rewrite"]:
                 leaf_existing_map = leaf_match["by_index"]
                 leaf_existing_preamble = leaf_match["preamble"]
 
         used_sectioned = False
+        used_targeted_subs = False
         chapter_allows_illust = resolved_type in ILLUSTRATION_ALLOWED_TYPES
 
         effective_outline_manifest = outline_manifest.strip()
@@ -3560,7 +3856,52 @@ class ContentGenSkill(Skill):
                     manifest_src, current_chapter_title=chapter_title
                 )
 
-        if (
+        if is_targeted_subs and isinstance(outline_node, dict):
+            used_sectioned = True
+            used_targeted_subs = True
+            target_units = list(target_resolution["target_units"])
+            all_sub_units = collect_subsection_units(outline_node)
+            chapter_allows_illust = any(
+                u["chapter_type"] in ILLUSTRATION_ALLOWED_TYPES for u in all_sub_units
+            )
+            per_sec = max(600, word_count_target // max(len(all_sub_units), 1))
+            result = await self.generate_targeted_subsections(
+                ctx,
+                mode=mode,
+                chapter_title=chapter_title,
+                outline_node=outline_node,
+                target_units=target_units,
+                existing_content=existing_content,
+                tender_context=tender_context,
+                tender_raw_text=tender_raw_text,
+                kb_context=kb_context,
+                score_items=score_items,
+                star_items=star_items,
+                user_supplement=user_supplement,
+                revision_instruction=revision_instruction,
+                revision_history=revision_history,
+                per_section_words=per_sec,
+                company_context=company_context,
+                is_dark_bid=is_dark_bid,
+                outline_tree=outline_tree,
+                cert_plan=cert_plan,
+                max_leaf_retries=max_leaf_retries,
+                section_progress_callback=section_progress_cb,
+                cancel_event=cancel_event,
+                pre_seen_cert_keys=pre_seen_cert_keys,
+                pre_seen_cert_owners=pre_seen_cert_owners,
+                outline_manifest=effective_outline_manifest,
+                project_info=project_info,
+                scoped_context=scoped_context,
+                target_source=str(target_resolution.get("source") or "explicit"),
+                sub_context_loader=sub_context_loader,
+            )
+            if int(result.get("section_count") or 0) <= 0:
+                return SkillResult(
+                    success=False,
+                    error="选中的目标小节未能生成有效正文，请重试",
+                )
+        elif (
             len(units) >= 2
             and (not is_targeted_rewrite or bool(leaf_existing_map))
             and ctx.parameters.get("allow_sectioned", True)
@@ -3687,10 +4028,14 @@ class ContentGenSkill(Skill):
             return SkillResult(success=False, error=f"模型返回格式异常: {result!r:.200}")
 
         raw_body = str(result.get("content") or "")
-        clean_body, inline_sc = extract_selfcheck_block(raw_body)
-        if not used_sectioned:
-            clean_body = strip_disallowed_illustrations(clean_body, resolved_type)
-        clean_body = normalize_generated_placeholders(clean_body, is_dark_bid=is_dark_bid)
+        if used_targeted_subs:
+            clean_body = raw_body
+            inline_sc = None
+        else:
+            clean_body, inline_sc = extract_selfcheck_block(raw_body)
+            if not used_sectioned:
+                clean_body = strip_disallowed_illustrations(clean_body, resolved_type)
+            clean_body = normalize_generated_placeholders(clean_body, is_dark_bid=is_dark_bid)
         model_sc = result.get("selfcheck") if isinstance(result.get("selfcheck"), dict) else inline_sc
 
         result = dict(result)

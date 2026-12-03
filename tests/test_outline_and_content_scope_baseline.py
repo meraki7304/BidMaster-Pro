@@ -47,7 +47,10 @@ from services.generate.skills.outline_gen_skill import (
     build_outline_context,
     extract_tender_format_spec,
 )
-from services.generate.subsection_ops import extract_leaf_unit_existing_contents
+from services.generate.subsection_ops import (
+    extract_leaf_unit_existing_contents,
+    resolve_target_subsection_units,
+)
 from services.main import app
 from services.models import Analysis, Chapter, Document, DocumentType, Outline, Project, User
 from services.routers import auth as auth_router
@@ -439,6 +442,121 @@ class TestAnalysisContextAndUnitHelpers(unittest.TestCase):
         self.assertIn("5000 QPS", res["by_index"][1])
         self.assertIn("末尾标识TAIL-4", res["by_index"][3])
 
+    def test_resolve_target_subsection_units_explicit_and_natural_language(self) -> None:
+        outline_node = {
+            "id": "ch_1",
+            "title": "第一章 核心技术方案",
+            "children": [
+                {"id": "s1", "title": "1.1 系统总体架构", "children": []},
+                {"id": "s2", "title": "1.2 高并发处理引擎", "children": []},
+                {"id": "s3", "title": "1.3 数据安全防护", "children": []},
+                {"id": "s4", "title": "1.4 监控运维体系", "children": []},
+            ],
+        }
+
+        # 1) 显式 target_sub_node_ids 多选：按大纲顺序返回且 source == "explicit"
+        r_exp = resolve_target_subsection_units(
+            outline_node,
+            target_sub_node_ids=["s3", "s1", "  "],
+            revision_instruction="",
+        )
+        self.assertTrue(r_exp["is_targeted"])
+        self.assertEqual(r_exp["source"], "explicit")
+        self.assertEqual(r_exp["target_sub_node_ids"], ["s1", "s3"])
+        self.assertEqual([u["title"] for u in r_exp["target_units"]], ["1.1 系统总体架构", "1.3 数据安全防护"])
+
+        # 2) 自然语言多小节编号识别（含“分别”不误判为分值单位）
+        r_nl = resolve_target_subsection_units(
+            outline_node,
+            revision_instruction="重写 1.1 和 1.3，分别补充量化指标",
+        )
+        self.assertTrue(r_nl["is_targeted"])
+        self.assertEqual(r_nl["source"], "natural_language")
+        self.assertEqual(r_nl["target_sub_node_ids"], ["s1", "s3"])
+
+        # 3) 中文/数字序号小节识别（第2小节和第4小节 / 第二小节）
+        r_ord = resolve_target_subsection_units(
+            outline_node,
+            revision_instruction="只改第2小节和第4小节，补充压测数据",
+        )
+        self.assertTrue(r_ord["is_targeted"])
+        self.assertEqual(r_ord["source"], "natural_language")
+        self.assertEqual(r_ord["target_sub_node_ids"], ["s2", "s4"])
+
+        r_cn_ord = resolve_target_subsection_units(
+            outline_node,
+            revision_instruction="把第二小节补充详细一点，其他不动",
+        )
+        self.assertTrue(r_cn_ord["is_targeted"])
+        self.assertEqual(r_cn_ord["target_sub_node_ids"], ["s2"])
+
+        # 4) 核心小节标题识别（无编号纯标题词 >= 3 字）
+        r_title = resolve_target_subsection_units(
+            outline_node,
+            revision_instruction="将高并发处理引擎和数据安全防护补充国密与QPS指标",
+        )
+        self.assertTrue(r_title["is_targeted"])
+        self.assertEqual(r_title["target_sub_node_ids"], ["s2", "s3"])
+
+        # 5) 参数数值、标准号、版本号、文件页码/条款 绝不误判为小节编号
+        for non_target_instr in (
+            "响应时间 <= 1.2 秒，吞吐量不低于 1.3 万 TPS，可用性 99.9%",
+            "预算控制在 1.2 万元，工期 1.1 天，每项加 1.3 分，耗时不超过 1.4 小时",
+            "严格遵循 GB/T 1.1、ISO 1.2、v1.3 标准，参照《招标文件v1.2.pdf》第12页第1.3条补充说明",
+        ):
+            r_param = resolve_target_subsection_units(
+                outline_node,
+                revision_instruction=non_target_instr,
+            )
+            self.assertFalse(r_param["is_targeted"], f"误触发参数数值: {non_target_instr}")
+            self.assertEqual(r_param["target_sub_node_ids"], [])
+            self.assertEqual(r_param["source"], "none")
+
+        # 6) 含全章词（整章/全文/所有小节等）或命中全部小节时返回 is_targeted=False
+        for whole_instr in (
+            "整章重写 1.1 和 1.3，统一补充量化指标",
+            "全文重写并覆盖 1.2 节指标",
+            "更新所有小节的数据口径",
+            "把 1.1、1.2、1.3、1.4 全部重写一遍",
+        ):
+            r_whole = resolve_target_subsection_units(
+                outline_node,
+                revision_instruction=whole_instr,
+            )
+            self.assertFalse(r_whole["is_targeted"], f"全章指令不应走局部定向: {whole_instr}")
+            self.assertEqual(r_whole["source"], "none")
+
+        # 7) 三级嵌套大纲：支持 parent_id 展开与三级编号/标题精准命中
+        nested_node = {
+            "id": "ch_2",
+            "title": "第二章 平台设计",
+            "children": [
+                {
+                    "id": "g_2_1",
+                    "title": "2.1 数据处理",
+                    "children": [
+                        {"id": "n_2_1_1", "title": "2.1.1 采集子系统", "children": []},
+                        {"id": "n_2_1_2", "title": "2.1.2 治理引擎", "children": []},
+                    ],
+                },
+                {"id": "n_2_2", "title": "2.2 验收标准", "children": []},
+            ],
+        }
+        r_nested_nl = resolve_target_subsection_units(
+            nested_node,
+            revision_instruction="把 2.1.1 采集子系统和 2.2 验收标准补充详细一点，其他不动",
+        )
+        self.assertTrue(r_nested_nl["is_targeted"])
+        self.assertEqual(r_nested_nl["target_sub_node_ids"], ["n_2_1_1", "n_2_2"])
+
+        r_parent_exp = resolve_target_subsection_units(
+            nested_node,
+            target_sub_node_ids=["g_2_1"],
+        )
+        self.assertTrue(r_parent_exp["is_targeted"])
+        self.assertEqual(r_parent_exp["source"], "explicit")
+        self.assertEqual(r_parent_exp["target_sub_node_ids"], ["n_2_1_1", "n_2_1_2"])
+
 
 class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
     """任务 2 & 3：端到端测试指定文件页码生成大纲/正文、长章逐节重写、分块扩写、单小节与流水线基线透传。"""
@@ -760,7 +878,7 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
                 json={
                     "mode": "C",
                     "use_existing_content": True,
-                    "revision_instruction": "仅参照《招标文件.pdf》第12页至第13页把 1.2 节并发能力升级到 12000 QPS，其余小节保持原稿不变",
+                    "revision_instruction": "参照《招标文件.pdf》第12页至第13页对整章补充 12000 QPS 并发能力与 RTO ≤ 15 秒容灾量化指标，各小节保持原有架构核心内容不变",
                 },
             )
             self.assertEqual(resp.status_code, 200, resp.text)
@@ -987,7 +1105,7 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
                     "chapter_title": "第二章 平台架构与性能设计",
                     "chapter_outline": outline_node,
                     "existing_content": old_md,
-                    "revision_instruction": "将 2.2 节集群吞吐量提升至 15000 TPS，其余小节保持不变",
+                    "revision_instruction": "对整章补充 15000 TPS 双活集群吞吐量与容灾量化表述，原有各节架构核心内容保持不变",
                 },
             )
         )
@@ -1001,6 +1119,322 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertIn("【SYNC-S1-TAIL】", content)
         self.assertIn("15000 TPS", content)
         self.assertIn("【SYNC-S3-TAIL】", content)
+
+    @staticmethod
+    def _parse_sse_events(raw_sse: str) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        for line in raw_sse.splitlines():
+            s = line.strip()
+            if not s.startswith("data:"):
+                continue
+            payload = s[5:].strip()
+            if not payload:
+                continue
+            events.append(json.loads(payload))
+        return events
+
+    async def test_stream_targeted_multi_subsection_explicit_and_natural_language(self) -> None:
+        pid = await self._create_project_with_multi_docs("多小节定向重写端到端测试")
+        nodes = [
+            {
+                "id": "nid_multi",
+                "title": "第一章 核心技术方案",
+                "level": 1,
+                "chapter_type": "tech",
+                "children": [
+                    {"id": "s1", "title": "1.1 系统总体架构", "level": 2, "children": []},
+                    {"id": "s2", "title": "1.2 高并发处理引擎", "level": 2, "children": []},
+                    {"id": "s3", "title": "1.3 数据安全防护", "level": 2, "children": []},
+                ],
+            }
+        ]
+        await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": nodes})
+        ch_meta = ((await self.client.get(f"/api/generate/{pid}/outline")).json().get("score_mapping") or {}).get("chapters") or {}
+        cid = next(str(k) for k, v in ch_meta.items() if isinstance(v, dict) and v.get("node_id") == "nid_multi")
+
+        untouched_preamble = "本章前言：严禁改动的原始导语（含特异标记 PREAMBLE-VERBATIM-001）。"
+        untouched_s2_block = (
+            "## 1.2 高并发处理引擎\n"
+            "【UNTOUCHED-1.2-START】本小节逐字锁定，含特定标点与数值 5000 QPS / P99=95ms，严禁任何字符变化！【UNTOUCHED-1.2-END】"
+        )
+        initial_md = "\n\n".join([
+            untouched_preamble,
+            "## 1.1 系统总体架构\n1.1原始架构草稿内容（OLD-S1-TEXT）。",
+            untouched_s2_block,
+            "## 1.3 数据安全防护\n1.3原始安全草稿内容（OLD-S3-TEXT）。",
+        ])
+        await self.client.put(f"/api/generate/{pid}/content/{cid}", json={"content": initial_md})
+
+        # ── 场景 A：显式 target_sub_node_ids=["s1", "s3"] 定向重写 1.1 和 1.3 ──
+        calls_a: list[tuple[str, str]] = []
+
+        class _TargetedStreamGatewayA:
+            default_model = "mock-targeted-stream-a"
+
+            async def stream_chat(self, *, messages, max_tokens=2048, temperature=None):
+                sys_m = messages[0]["content"]
+                usr_m = messages[1]["content"]
+                calls_a.append((sys_m, usr_m))
+                if "本次仅撰写「1.1 系统总体架构」" in sys_m:
+                    yield "1.1定向重写新稿：云原生多活微服务架构，并发支撑 12000 QPS，P99 ≤ 80ms（NEW-S1-A）。"
+                elif "本次仅撰写「1.3 数据安全防护」" in sys_m:
+                    yield "1.3定向重写新稿：国密 SM2/SM4 全链路加密与双活容灾 RTO ≤ 15 秒（NEW-S3-A）。"
+                else:
+                    raise AssertionError(f"不应调用未选中小节: {sys_m[:120]}")
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_TargetedStreamGatewayA())):
+            resp_a = await self.client.post(
+                f"/api/generate/{pid}/content/stream/{cid}",
+                json={
+                    "mode": "C",
+                    "target_sub_node_ids": ["s3", "s1"],
+                    "use_existing_content": True,
+                    "current_content": initial_md,
+                    "revision_instruction": "参照《招标文件.pdf》第12页至第13页补充并发与容灾量化指标",
+                },
+            )
+            self.assertEqual(resp_a.status_code, 200, resp_a.text)
+            events_a = self._parse_sse_events(resp_a.text)
+
+        # 断言 LLM 仅被调用 2 次（1.1 与 1.3），绝不调用 1.2
+        self.assertEqual(len(calls_a), 2)
+        self.assertIn("OLD-S1-TEXT", calls_a[0][1])
+        self.assertIn("[第 12 页]", calls_a[0][1])
+        self.assertIn("12000 QPS", calls_a[0][1])
+        self.assertIn("OLD-S3-TEXT", calls_a[1][1])
+        self.assertIn("[第 13 页]", calls_a[1][1])
+
+        # 断言 SSE 进度事件、逐小节实时 replace 完整章节快照与 done 元数据
+        progress_msgs_a = [str(ev.get("progress_message") or "") for ev in events_a if ev.get("progress_message")]
+        self.assertTrue(any("1/2" in m and "1.1 系统总体架构" in m for m in progress_msgs_a), progress_msgs_a)
+        self.assertTrue(any("2/2" in m and "1.3 数据安全防护" in m for m in progress_msgs_a), progress_msgs_a)
+        replace_events_a = [ev for ev in events_a if ev.get("replace") and isinstance(ev.get("content"), str)]
+        self.assertEqual(len(replace_events_a), 2)
+        # 第 1 个小节完成后即实时推送完整章节快照（1.1 已更新，1.2 未变，1.3 仍保持旧稿）
+        self.assertIn("NEW-S1-A", replace_events_a[0]["content"])
+        self.assertIn(untouched_s2_block, replace_events_a[0]["content"])
+        self.assertIn("OLD-S3-TEXT", replace_events_a[0]["content"])
+        # 按前端 streamChapterPost 消费协议（replace 整章替换 / chunk 累加）还原最终展示正文
+        streamed_content_a = ""
+        for ev in events_a:
+            if ev.get("replace") and isinstance(ev.get("content"), str):
+                streamed_content_a = ev["content"]
+            elif isinstance(ev.get("content"), str):
+                streamed_content_a += ev["content"]
+        done_ev_a = next((ev for ev in events_a if ev.get("done")), None)
+        self.assertIsNotNone(done_ev_a)
+        self.assertEqual(done_ev_a["targeted_subsections"], ["s1", "s3"])
+        self.assertEqual(done_ev_a["targeted_source"], "explicit")
+
+        ch_after_a = (await self.client.get(f"/api/generate/{pid}/content/{cid}")).json()["chapter"]
+        saved_a = ch_after_a["content"]
+        # SSE 推送拼接后的编辑器内容与 DB 持久化整章内容完全一致（绝不截断为局部 2 节，也不重复拼接）
+        self.assertEqual(streamed_content_a, saved_a)
+        self.assertIn(untouched_preamble, saved_a)
+        self.assertIn(untouched_s2_block, saved_a)
+        self.assertEqual(saved_a.count("## 1.2 高并发处理引擎"), 1)
+        self.assertIn("NEW-S1-A", saved_a)
+        self.assertIn("NEW-S3-A", saved_a)
+        self.assertNotIn("OLD-S1-TEXT", saved_a)
+        self.assertNotIn("OLD-S3-TEXT", saved_a)
+        self.assertEqual(ch_after_a["status"], "generated")
+        self.assertTrue(
+            any("定向更新 2 个小节前备份" in str(v.get("note") or "") for v in (ch_after_a.get("versions") or [])),
+            ch_after_a.get("versions"),
+        )
+        self.assertTrue(
+            any("第12页至第13页" in str(r.get("instruction") or "") for r in (ch_after_a.get("revision_history") or [])),
+            ch_after_a.get("revision_history"),
+        )
+
+        # ── 场景 B：不传 target_sub_node_ids，纯自然语言点名重写 1.1 和 1.3 ──
+        calls_b: list[tuple[str, str]] = []
+
+        class _TargetedStreamGatewayB:
+            default_model = "mock-targeted-stream-b"
+
+            async def stream_chat(self, *, messages, max_tokens=2048, temperature=None):
+                sys_m = messages[0]["content"]
+                usr_m = messages[1]["content"]
+                calls_b.append((sys_m, usr_m))
+                if "本次仅撰写「1.1 系统总体架构」" in sys_m:
+                    yield "1.1自然语言定向重写版（NEW-S1-NL），强化容器编排与服务网格。"
+                elif "本次仅撰写「1.3 数据安全防护」" in sys_m:
+                    yield "1.3自然语言定向重写版（NEW-S3-NL），严格遵循 GB/T 35273-2020 加密规范。"
+                else:
+                    raise AssertionError(f"自然语言定向模式不应调用未点名小节: {sys_m[:120]}")
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_TargetedStreamGatewayB())):
+            resp_b = await self.client.post(
+                f"/api/generate/{pid}/content/stream/{cid}",
+                json={
+                    "mode": "C",
+                    "use_existing_content": True,
+                    "revision_instruction": "重写 1.1 和 1.3，参照《附件2-接口规范.pdf》第8页补充国密合规要求，其余不动",
+                },
+            )
+            self.assertEqual(resp_b.status_code, 200, resp_b.text)
+            events_b = self._parse_sse_events(resp_b.text)
+
+        self.assertEqual(len(calls_b), 2)
+        self.assertIn("[第 8 页]", calls_b[1][1])
+        self.assertIn("GB/T 35273-2020", calls_b[1][1])
+        done_ev_b = next((ev for ev in events_b if ev.get("done")), None)
+        self.assertIsNotNone(done_ev_b)
+        self.assertEqual(done_ev_b["targeted_subsections"], ["s1", "s3"])
+        self.assertEqual(done_ev_b["targeted_source"], "natural_language")
+
+        saved_b = (await self.client.get(f"/api/generate/{pid}/content/{cid}")).json()["chapter"]["content"]
+        self.assertIn(untouched_preamble, saved_b)
+        self.assertIn(untouched_s2_block, saved_b)
+        self.assertIn("NEW-S1-NL", saved_b)
+        self.assertIn("NEW-S3-NL", saved_b)
+
+    async def test_stream_targeted_fill_missing_subsections_and_status_transitions(self) -> None:
+        pid = await self._create_project_with_multi_docs("多小节补写缺失小节测试")
+        nodes = [
+            {
+                "id": "nid_fill",
+                "title": "第二章 平台架构",
+                "level": 1,
+                "chapter_type": "tech",
+                "children": [
+                    {"id": "s1", "title": "1.1 系统总体架构", "level": 2, "children": []},
+                    {"id": "s2", "title": "1.2 高并发处理引擎", "level": 2, "children": []},
+                    {"id": "s3", "title": "1.3 数据安全防护", "level": 2, "children": []},
+                ],
+            }
+        ]
+        await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": nodes})
+        ch_meta = ((await self.client.get(f"/api/generate/{pid}/outline")).json().get("score_mapping") or {}).get("chapters") or {}
+        cid = next(str(k) for k, v in ch_meta.items() if isinstance(v, dict) and v.get("node_id") == "nid_fill")
+
+        # 1) 空章节先行定向生成 1.1 -> 状态应为 partial
+        first_calls: list[str] = []
+
+        class _FillFirstGateway:
+            default_model = "mock-fill-1"
+
+            async def stream_chat(self, *, messages, max_tokens=2048, temperature=None):
+                first_calls.append(messages[0]["content"])
+                yield "1.1首写固定正文（KEEP-S1-VERBATIM），采用分布式云原生底座。"
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_FillFirstGateway())):
+            r1 = await self.client.post(
+                f"/api/generate/{pid}/content/stream/{cid}",
+                json={"mode": "C", "target_sub_node_ids": ["s1"]},
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            _ = r1.text
+
+        self.assertEqual(len(first_calls), 1)
+        ch1 = (await self.client.get(f"/api/generate/{pid}/content/{cid}")).json()["chapter"]
+        self.assertEqual(ch1["status"], "partial")
+        self.assertIn("KEEP-S1-VERBATIM", ch1["content"])
+
+        # 2) 无修改意见（revision_instruction=""）定向补齐缺失的 1.2 和 1.3 -> 仅调用 2 次 LLM，1.1 逐字不变，状态转为 generated
+        fill_calls: list[str] = []
+
+        class _FillRestGateway:
+            default_model = "mock-fill-rest"
+
+            async def stream_chat(self, *, messages, max_tokens=2048, temperature=None):
+                sys_m = messages[0]["content"]
+                fill_calls.append(sys_m)
+                if "本次仅撰写「1.2 高并发处理引擎」" in sys_m:
+                    yield "1.2补写正文：异步事件驱动引擎支撑万级并发请求处理。"
+                elif "本次仅撰写「1.3 数据安全防护」" in sys_m:
+                    yield "1.3补写正文：等保三级全链路加密与数据脱敏审计体系。"
+                else:
+                    raise AssertionError(f"不应重新生成已有 1.1: {sys_m[:120]}")
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_FillRestGateway())):
+            r2 = await self.client.post(
+                f"/api/generate/{pid}/content/stream/{cid}",
+                json={
+                    "mode": "C",
+                    "target_sub_node_ids": ["s2", "s3"],
+                    "use_existing_content": True,
+                    "current_content": ch1["content"],
+                    "revision_instruction": "",
+                },
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+            _ = r2.text
+
+        self.assertEqual(len(fill_calls), 2)
+        ch2 = (await self.client.get(f"/api/generate/{pid}/content/{cid}")).json()["chapter"]
+        self.assertEqual(ch2["status"], "generated")
+        final_md = ch2["content"]
+        self.assertIn("KEEP-S1-VERBATIM", final_md)
+        self.assertIn("1.2补写正文", final_md)
+        self.assertIn("1.3补写正文", final_md)
+        # 验证大纲顺序严格为 1.1 -> 1.2 -> 1.3
+        self.assertLess(final_md.index("1.1 系统总体架构"), final_md.index("1.2 高并发处理引擎"))
+        self.assertLess(final_md.index("1.2 高并发处理引擎"), final_md.index("1.3 数据安全防护"))
+
+    async def test_sync_generate_chapter_targeted_multi_subsection_preserves_untouched(self) -> None:
+        pid = await self._create_project_with_multi_docs("同步接口多小节定向重写测试")
+        nodes = [
+            {
+                "id": "nid_sync_multi",
+                "title": "第三章 实施与保障方案",
+                "level": 1,
+                "chapter_type": "impl",
+                "children": [
+                    {"id": "s1", "title": "3.1 项目实施计划", "level": 2, "children": []},
+                    {"id": "s2", "title": "3.2 质量控制体系", "level": 2, "children": []},
+                    {"id": "s3", "title": "3.3 验收交付标准", "level": 2, "children": []},
+                ],
+            }
+        ]
+        await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": nodes})
+        ch_meta = ((await self.client.get(f"/api/generate/{pid}/outline")).json().get("score_mapping") or {}).get("chapters") or {}
+        cid = next(str(k) for k, v in ch_meta.items() if isinstance(v, dict) and v.get("node_id") == "nid_sync_multi")
+
+        untouched_s2 = "## 3.2 质量控制体系\n3.2逐字锁定质量保障原稿（SYNC-KEEP-3.2）。"
+        orig_md = "\n\n".join([
+            "第三章前言：逐字锁定导语（SYNC-PREAMBLE）。",
+            "## 3.1 项目实施计划\n3.1旧稿计划。",
+            untouched_s2,
+            "## 3.3 验收交付标准\n3.3旧稿标准。",
+        ])
+        await self.client.put(f"/api/generate/{pid}/content/{cid}", json={"content": orig_md})
+
+        sync_calls: list[str] = []
+
+        def _sync_targeted_handler(messages: list[dict[str, Any]], _call_no: int, _kwargs: dict[str, Any]) -> dict[str, Any]:
+            sys_m = messages[0]["content"]
+            sync_calls.append(sys_m)
+            if "本次仅撰写「3.1 项目实施计划」" in sys_m:
+                return {"content": "3.1同步定向新稿：细化 T+15 至 T+60 里程碑交付节点。"}
+            if "本次仅撰写「3.3 验收交付标准」" in sys_m:
+                return {"content": "3.3同步定向新稿：明确三级验收流程与量化通过指标。"}
+            raise AssertionError(f"同步接口定向模式不应调用 3.2: {sys_m[:120]}")
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_ScriptedLLM(_sync_targeted_handler))):
+            resp = await self.client.post(
+                f"/api/generate/{pid}/content/{cid}?mode=C",
+                json={
+                    "target_sub_node_ids": ["s1", "s3"],
+                    "revision_instruction": "补充量化里程碑与三级验收标准",
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            body = resp.json()
+            self.assertTrue(body["success"], body)
+            self.assertEqual(body["data"]["targeted_subsections"], ["s1", "s3"])
+
+        self.assertEqual(len(sync_calls), 2)
+        ch = (await self.client.get(f"/api/generate/{pid}/content/{cid}")).json()["chapter"]
+        self.assertIn("第三章前言：逐字锁定导语（SYNC-PREAMBLE）。", ch["content"])
+        self.assertIn(untouched_s2, ch["content"])
+        self.assertIn("3.1同步定向新稿", ch["content"])
+        self.assertIn("3.3同步定向新稿", ch["content"])
+        self.assertTrue(
+            any("定向更新 2 个小节前备份" in str(v.get("note") or "") for v in (ch.get("versions") or [])),
+            ch.get("versions"),
+        )
 
 
 if __name__ == "__main__":

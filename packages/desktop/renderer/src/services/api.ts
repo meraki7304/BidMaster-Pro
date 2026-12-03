@@ -1280,6 +1280,7 @@ export const generateApi = {
       use_existing_content?: boolean;
       apply_revision_history?: boolean;
       current_content?: string;
+      target_sub_node_ids?: string[];
       attach_only?: boolean;
       enable_illustration?: boolean;
       illustration_provider?: string;
@@ -1292,6 +1293,7 @@ export const generateApi = {
       onTaskId?: (taskId: string) => void;
       onProgress?: (info: { progress?: number; progress_message?: string }) => void;
       onChunk: (chunk: string) => void;
+      onReplace?: (fullContent: string) => void;
       onDone: (meta: {
         word_count?: number;
         illustration_saved?: boolean;
@@ -1411,6 +1413,7 @@ export const generateApi = {
         try {
           const parsed = JSON.parse(dataStr) as {
             content?: string;
+            replace?: boolean;
             done?: boolean;
             progress?: number;
             progress_message?: string;
@@ -1440,7 +1443,13 @@ export const generateApi = {
             emitError(String(parsed.error));
             return;
           }
-          if (typeof parsed.content === 'string' && parsed.content.length > 0) {
+          if (parsed.replace && typeof parsed.content === 'string') {
+            if (handlers.onReplace) {
+              handlers.onReplace(parsed.content);
+            } else {
+              handlers.onChunk(parsed.content);
+            }
+          } else if (typeof parsed.content === 'string' && parsed.content.length > 0) {
             handlers.onChunk(parsed.content);
           }
           if (parsed.done) {

@@ -39,8 +39,6 @@ import {
   RotateCcw,
   Quote,
   ListTree,
-  Copy,
-  Check,
   FolderTree,
 } from 'lucide-react';
 import api, {
@@ -71,7 +69,6 @@ import api, {
   type RiskAlertItem,
 } from '../services/api';
 import {
-  buildScopeInstruction,
   canUseInterpretQa,
   findPageMarkerLineIndex,
   formatDocumentStatsSummary,
@@ -81,7 +78,6 @@ import {
   normalizeSourceRef,
   resolveDocumentStructure,
   resolveFormatSpec,
-  savePendingOutlineScopeIntent,
 } from '../utils/tenderStructure';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
@@ -1451,7 +1447,6 @@ export default function InterpretPage() {
   const [documentStructure, setDocumentStructure] = useState<DocumentStructureData | null>(null);
   const [formatSpec, setFormatSpec] = useState<FormatSpecData | null>(null);
   const [analysisSections, setAnalysisSections] = useState<InterpretSectionItem[]>([]);
-  const [copiedScopeKey, setCopiedScopeKey] = useState<string | null>(null);
 
   // 工作台交互状态
   const [activeTab, setActiveTab] = useState<ResultTab>('key_points');
@@ -1570,7 +1565,6 @@ export default function InterpretPage() {
     setDocumentStructure(null);
     setFormatSpec(null);
     setAnalysisSections([]);
-    setCopiedScopeKey(null);
     setSearchQuery('');
     setKpCategoryFilter('all');
     setKpEvidenceOnly(false);
@@ -1630,7 +1624,6 @@ export default function InterpretPage() {
     setDocumentStructure(null);
     setFormatSpec(null);
     setAnalysisSections([]);
-    setCopiedScopeKey(null);
     setKpLoading(false);
     setMandatoryLoading(false);
     setMatrixLoading(false);
@@ -3634,25 +3627,6 @@ export default function InterpretPage() {
     [visibleDocuments],
   );
 
-  const handleJumpToOutlineWithScope = (instruction: string) => {
-    if (!selectedProjectId || !instruction.trim()) return;
-    savePendingOutlineScopeIntent(selectedProjectId, instruction);
-    navigate(`/generate?tab=outline&outlineFeedback=${encodeURIComponent(instruction)}`);
-  };
-
-  const handleCopyScopeInstruction = async (scopeKey: string, instruction: string) => {
-    if (!instruction.trim()) return;
-    try {
-      await navigator.clipboard.writeText(instruction);
-      setCopiedScopeKey(scopeKey);
-      setTimeout(() => {
-        setCopiedScopeKey((prev) => (prev === scopeKey ? null : prev));
-      }, 2000);
-    } catch {
-      // 剪贴板不可用时静默忽略
-    }
-  };
-
   const toggleSection = (key: string) => {
     setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
   };
@@ -4120,7 +4094,7 @@ export default function InterpretPage() {
             <Badge variant="neutral">未声明固定投标表单目录</Badge>
           )}
           <span className="ml-auto text-muted-foreground">
-            点击任意章节页码可预览原文，或一键带入大纲生成页按该页码范围提取标题
+            点击任意章节页码可预览原文，在生成页意见中直接说明文件名和页码范围即可引用
           </span>
         </div>
 
@@ -4151,13 +4125,6 @@ export default function InterpretPage() {
                 visibleDocuments.find((d) => d.id === fileItem.doc_id) ||
                 visibleDocuments.find((d) => d.file_name === fileItem.file_name) ||
                 null;
-              const fileScopeInstruction = buildScopeInstruction({
-                fileName: fileItem.file_name,
-                pageStart: fileItem.page_count ? 1 : null,
-                pageEnd: fileItem.page_count || null,
-                intent: 'outline_titles',
-              });
-              const fileCopyKey = `file-${fileItem.doc_id}-${fIdx}`;
 
               return (
                 <Card key={`${fileItem.doc_id}-${fIdx}`} className="gap-0 overflow-hidden py-0 md:py-0">
@@ -4173,8 +4140,8 @@ export default function InterpretPage() {
                         </Badge>
                       ))}
                     </div>
-                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                      {matchedDoc && (
+                    {matchedDoc && (
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         <Button
                           variant="secondary"
                           size="sm"
@@ -4190,35 +4157,14 @@ export default function InterpretPage() {
                           )}
                           <span>预览原文</span>
                         </Button>
-                      )}
-                      {fileScopeInstruction && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          type="button"
-                          onClick={() => void handleCopyScopeInstruction(fileCopyKey, fileScopeInstruction)}
-                          className="h-7 px-2 text-xs"
-                        >
-                          {copiedScopeKey === fileCopyKey ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
-                          <span>{copiedScopeKey === fileCopyKey ? '已复制' : '复制指令'}</span>
-                        </Button>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="divide-y divide-border/60">
                     {fileItem.sections && fileItem.sections.length > 0 ? (
                       fileItem.sections.map((sec, sIdx) => {
                         const pageRange = formatPageRangeLabel(sec.page_start, sec.page_end);
-                        const secFileName = sec.file_name || fileItem.file_name;
-                        const secInstruction = buildScopeInstruction({
-                          fileName: secFileName,
-                          pageStart: sec.page_start,
-                          pageEnd: sec.page_end,
-                          sectionTitle: sec.title,
-                          intent: 'outline_titles',
-                        });
-                        const secCopyKey = `sec-${fileItem.doc_id}-${sIdx}`;
                         const indentPx = Math.max(0, Math.min((sec.level || 1) - 1, 4)) * 18;
                         return (
                           <div
@@ -4247,9 +4193,9 @@ export default function InterpretPage() {
                                 {sec.title}
                               </span>
                             </div>
-                            <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
-                              {pageRange && (
-                                matchedDoc ? (
+                            {pageRange && (
+                              <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+                                {matchedDoc ? (
                                   <Tooltip content={`预览并定位至《${matchedDoc.file_name}》${pageRange}`}>
                                     <BadgeButton
                                       variant="primary"
@@ -4271,47 +4217,15 @@ export default function InterpretPage() {
                                   <Badge variant="primary" className="font-mono text-2xs tabular-nums">
                                     {pageRange}
                                   </Badge>
-                                )
-                              )}
-                              {secInstruction && (
-                                <>
-                                  <Tooltip content={`携带「${secInstruction}」前往投标生成页`}>
-                                    <Button
-                                      variant="soft"
-                                      size="sm"
-                                      type="button"
-                                      onClick={() => handleJumpToOutlineWithScope(secInstruction)}
-                                      className="h-6.5 px-2 text-2xs"
-                                    >
-                                      <Sparkles className="size-3" />
-                                      <span>以此范围去生成大纲</span>
-                                    </Button>
-                                  </Tooltip>
-                                  <Tooltip content={`复制指令：${secInstruction}`}>
-                                    <Button
-                                      variant="ghost"
-                                      size="sm"
-                                      type="button"
-                                      onClick={() => void handleCopyScopeInstruction(secCopyKey, secInstruction)}
-                                      className="h-6.5 px-2 text-2xs"
-                                    >
-                                      {copiedScopeKey === secCopyKey ? (
-                                        <Check className="size-3 text-success" />
-                                      ) : (
-                                        <Copy className="size-3" />
-                                      )}
-                                      <span>{copiedScopeKey === secCopyKey ? '已复制' : '复制指令'}</span>
-                                    </Button>
-                                  </Tooltip>
-                                </>
-                              )}
-                            </div>
+                                )}
+                              </div>
+                            )}
                           </div>
                         );
                       })
                     ) : (
                       <div className="px-4 py-4 text-xs text-muted-foreground">
-                        该文件暂未识别到层级章节标题，可直接预览原文或在生成页手动指定页码范围引用。
+                        该文件暂未识别到层级章节标题，可直接预览原文或在生成页意见中直接说明页码范围引用。
                       </div>
                     )}
                   </div>
@@ -4343,7 +4257,7 @@ export default function InterpretPage() {
           <div className="space-y-4 p-4">
             {!effectiveFormatSpec ? (
               <div className="text-sm text-muted-foreground">
-                招标文件未提取到固定的投标分册或标准附件范本，生成大纲时将结合评分细则与通用标书结构自动编排，也可在上方点击任意目录页码范围定制大纲。
+                招标文件未提取到固定的投标分册或标准附件范本，生成大纲时将结合评分细则与通用标书结构自动编排，也可在生成页意见中直接说明目标文件及页码范围来定制大纲。
               </div>
             ) : (
               <>

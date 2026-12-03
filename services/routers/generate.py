@@ -660,6 +660,23 @@ def _extract_chapter_outline(outline, chapter_title: str, chapter_id: str | None
         return json.dumps(outline.tree.get("chapters", []), ensure_ascii=False)
     return json.dumps(outline.tree, ensure_ascii=False)
 
+
+def _normalize_target_sub_node_ids(raw: Any) -> list[str] | None:
+    """规范化前端传入的 target_sub_node_ids（过滤空串，兼容 list/tuple/逗号分隔字符串）。"""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        items = [s.strip() for s in raw.split(",") if s.strip()]
+        return items or None
+    if isinstance(raw, (list, tuple, set)):
+        items: list[str] = []
+        for x in raw:
+            s = str(x or "").strip()
+            if s:
+                items.append(s)
+        return items or None
+    return None
+
 # project_id -> task_id，防止同项目大纲任务并发双跑（与 interpret._PROJECT_TASKS 同思路）
 _OUTLINE_TASKS: dict[str, str] = {}
 # project_id -> task_id，防止同项目批量章节生成任务并发双跑
@@ -678,12 +695,15 @@ class _ChapterStreamJob:
     chapter_title: str
     mode: str
     emitted_text: str = ""
+    last_progress_event: dict | None = None
     subscribers: list[asyncio.Queue] = field(default_factory=list)
     finished: bool = False
     done_event: dict | None = None
     error_event: dict | None = None
 
     def broadcast(self, event: dict) -> None:
+        if isinstance(event, dict) and ("progress_message" in event or "progress" in event):
+            self.last_progress_event = dict(event)
         for q in list(self.subscribers):
             try:
                 q.put_nowait(event)
@@ -4006,10 +4026,34 @@ async def generate_chapter(
     revision_instruction: str = "",
     use_existing_content: bool = False,
     apply_revision_history: bool = True,
+    target_sub_node_ids: list[str] | None = Query(default=None),
+    body: dict[str, Any] | list[str] | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     project = await load_project_with_access(db, project_id, current_user)
+
+    body_dict = body if isinstance(body, dict) else {}
+    body_target_ids = body if isinstance(body, list) else body_dict.get("target_sub_node_ids")
+    effective_target_sub_ids = _normalize_target_sub_node_ids(
+        body_target_ids if body_target_ids is not None else target_sub_node_ids
+    )
+    if body_dict:
+        if body_dict.get("mode") is not None and mode == "A":
+            mode = str(body_dict["mode"] or "A")
+        if not supplement and body_dict.get("supplement") is not None:
+            supplement = str(body_dict["supplement"])
+        if not revision_instruction and body_dict.get("revision_instruction") is not None:
+            revision_instruction = str(body_dict["revision_instruction"])
+        if not use_existing_content and body_dict.get("use_existing_content") is not None:
+            use_existing_content = bool(body_dict["use_existing_content"])
+        if body_dict.get("apply_revision_history") is not None:
+            apply_revision_history = bool(body_dict["apply_revision_history"])
+    current_content_arg = (
+        str(body_dict["current_content"])
+        if ("current_content" in body_dict and body_dict["current_content"] is not None)
+        else None
+    )
 
     chapter_result = await db.execute(
         select(Chapter).where(Chapter.id == chapter_id, Chapter.project_id == project_id)
@@ -4032,11 +4076,6 @@ async def generate_chapter(
     )
 
     rev_text = (revision_instruction or "").strip()
-    existing_text = (
-        (chapter.content or "")
-        if (rev_text and (use_existing_content or bool(chapter.content)))
-        else ""
-    )
     prior_instructions = (
         [r["instruction"] for r in _get_chapter_revisions(project, chapter.id)]
         if apply_revision_history
@@ -4047,7 +4086,31 @@ async def generate_chapter(
         select(Outline).where(Outline.project_id == project.id)
     )
     outline = outline_result.scalar_one_or_none()
+    chapter_outline_node = _resolve_chapter_outline_node(outline, cid, chapter_title)
     chapter_outline_text = _extract_chapter_outline(outline, chapter_title, chapter_id=cid)
+
+    from services.generate.subsection_ops import (
+        evaluate_chapter_status_from_subsections,
+        resolve_target_subsection_units,
+    )
+
+    target_resolution = resolve_target_subsection_units(
+        chapter_outline_node,
+        target_sub_node_ids=effective_target_sub_ids,
+        revision_instruction=rev_text,
+    )
+    is_targeted_subs = bool(target_resolution.get("is_targeted"))
+
+    base_chapter_md = (
+        current_content_arg
+        if (current_content_arg is not None and current_content_arg.strip())
+        else (chapter.content or "")
+    )
+    existing_text = (
+        base_chapter_md
+        if (is_targeted_subs or (rev_text and (use_existing_content or bool(base_chapter_md))))
+        else ""
+    )
 
     ch_user_instruction = "\n".join(
         p for p in (rev_text, (effective_supplement or "").strip()) if p
@@ -4089,6 +4152,62 @@ async def generate_chapter(
     # 显式结束读事务后再调用 LLM，杜绝跨 LLM 持 SQLite 锁
     await db.rollback()
 
+    eff_mode = (mode or "A").strip().upper() or "A"
+
+    async def _load_sync_sub_context(unit: dict[str, Any]) -> dict[str, Any]:
+        sub_title_val = str(unit.get("title") or "").strip()
+        loaded: dict[str, Any] = {}
+        try:
+            async with get_session_factory()() as read_db:
+                read_proj = (
+                    await read_db.execute(
+                        select(Project)
+                        .where(Project.id == project_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one_or_none()
+                read_outline = (
+                    await read_db.execute(
+                        select(Outline)
+                        .where(Outline.project_id == project_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one_or_none()
+                if read_proj is not None:
+                    sub_bundle = await _build_chapter_tender_context_bundle(
+                        read_db,
+                        read_proj,
+                        chapter_title,
+                        chapter_outline_text,
+                        chapter_id=cid,
+                        outline=read_outline,
+                        budget=10000,
+                        user_instruction=ch_user_instruction,
+                        sub_title=sub_title_val,
+                    )
+                    loaded["tender_context"] = sub_bundle["text"]
+                    loaded["tender_raw_text"] = sub_bundle.get("tender_raw_text", "")
+                    loaded["scoped_context"] = sub_bundle.get("scoped_context")
+                    loaded["score_items"] = sub_bundle["score_items"]
+                    loaded["star_items"] = sub_bundle["star_items"]
+        except Exception as sub_ctx_err:
+            logger.debug(f"[同步多小节生成] 小节上下文加载回退章节级({sub_title_val}): {sub_ctx_err}")
+        if eff_mode in ("A", "B"):
+            try:
+                from services.generate.skills.knowledge_assist_skill import (
+                    format_kb_context,
+                    search_all_knowledge,
+                )
+
+                sub_kb = format_kb_context(
+                    await search_all_knowledge(f"{chapter_title} {sub_title_val}".strip(), top_k=5)
+                )
+                if sub_kb:
+                    loaded["kb_context"] = sub_kb
+            except Exception:
+                pass
+        return loaded
+
     _ACTIVE_CHAPTER_SYNC_GEN.add(cid)
     try:
         # ── 阶段 2：无锁调用 LLM ──
@@ -4098,7 +4217,7 @@ async def generate_chapter(
             db=None,
             llm=gateway,
             parameters={
-                "mode": mode,
+                "mode": eff_mode,
                 "chapter_title": chapter_title,
                 "chapter_outline": chapter_outline_text,
                 "tender_context": ctx_bundle["text"],
@@ -4123,13 +4242,18 @@ async def generate_chapter(
                 "illustration_model": (illustration_model or "").strip(),
                 "illustration_size": illustration_size,
                 "remove_watermark": remove_watermark,
+                "target_sub_node_ids": effective_target_sub_ids,
+                "pre_seen_cert_keys": pre_seen_keys,
+                "pre_seen_cert_owners": pre_seen_owners,
+                "sub_context_loader": _load_sync_sub_context if is_targeted_subs else None,
             },
         )
         skill_result = await skill.safe_execute(ctx)
 
         if skill_result.success and skill_result.data:
             new_content = str(skill_result.data.get("content") or "")
-            if new_content.strip() and not is_dark_bid and pre_seen_keys:
+            targeted_sub_ids = list(skill_result.data.get("targeted_subsections") or [])
+            if new_content.strip() and not targeted_sub_ids and not is_dark_bid and pre_seen_keys:
                 deduped_content, reps = deduplicate_cert_placeholders_in_text(
                     new_content,
                     seen_keys=set(pre_seen_keys),
@@ -4163,19 +4287,33 @@ async def generate_chapter(
                     ).scalar_one_or_none()
                     if fresh_project is not None and fresh_chapter is not None:
                         if new_content.strip():
+                            final_status = (
+                                evaluate_chapter_status_from_subsections(
+                                    new_content,
+                                    chapter_outline_node,
+                                    current_status=fresh_chapter.status or "pending",
+                                )
+                                if targeted_sub_ids
+                                else "generated"
+                            )
+                            backup_note = (
+                                f"定向更新 {len(targeted_sub_ids)} 个小节前备份"
+                                if targeted_sub_ids
+                                else (
+                                    f"重写前备份（建议：{rev_text[:36]}）"
+                                    if rev_text
+                                    else "重新生成前备份"
+                                )
+                            )
                             await _persist_chapter_content(
                                 write_db,
                                 project_id,
                                 fresh_chapter.id,
                                 new_content,
-                                mode=mode,
-                                status="generated",
+                                mode=eff_mode,
+                                status=final_status,
                                 source="ai_rewrite" if rev_text else "ai_generate",
-                                note=(
-                                    f"重写前备份（建议：{rev_text[:36]}）"
-                                    if rev_text
-                                    else "重新生成前备份"
-                                ),
+                                note=backup_note,
                             )
                             if rev_text:
                                 _append_chapter_revision(fresh_project, fresh_chapter.id, rev_text)
@@ -4206,6 +4344,7 @@ def _make_chapter_job_stream_response(job: _ChapterStreamJob) -> StreamingRespon
     queue: asyncio.Queue = asyncio.Queue()
     # 在任何 await 之前同步抓取快照并登记订阅队列，保证不漏不重任何正文片段
     initial_text = job.emitted_text
+    initial_progress = job.last_progress_event
     already_finished = job.finished
     done_ev = job.done_event
     err_ev = job.error_event
@@ -4214,6 +4353,8 @@ def _make_chapter_job_stream_response(job: _ChapterStreamJob) -> StreamingRespon
 
     async def event_generator():
         try:
+            if initial_progress and not already_finished:
+                yield f"data: {json.dumps(initial_progress, ensure_ascii=False)}\n\n"
             if initial_text:
                 yield f"data: {json.dumps({'content': initial_text}, ensure_ascii=False)}\n\n"
             if already_finished:
@@ -4258,6 +4399,7 @@ async def _stream_generate_chapter_impl(
     use_existing_content: bool = False,
     apply_revision_history: bool = True,
     current_content: str | None = None,
+    target_sub_node_ids: list[str] | None = None,
     enable_illustration: bool = False,
     illustration_provider: str = "default",
     illustration_model: str = "",
@@ -4269,6 +4411,8 @@ async def _stream_generate_chapter_impl(
     current_user: User,
 ) -> StreamingResponse:
     """流式生成/按建议重写章节正文的核心实现（后台独立完成 + 可重连流式缓冲）。"""
+    import copy
+
     # GET EventSource 端点也会写库并触发 LLM 生成，必须显式按 write 鉴权
     project = await load_project_with_access(db, project_id, current_user, access="write")
 
@@ -4314,6 +4458,21 @@ async def _stream_generate_chapter_impl(
     else:
         effective_supplement = _get_chapter_supplement(project, chapter.id)
 
+    outline_result = await db.execute(
+        select(Outline).where(Outline.project_id == project.id)
+    )
+    outline = outline_result.scalar_one_or_none()
+    chapter_outline_node = _resolve_chapter_outline_node(outline, str(chapter.id), chapter.title)
+
+    from services.generate.subsection_ops import (
+        collect_subsection_units,
+        evaluate_chapter_status_from_subsections,
+        extract_leaf_unit_existing_contents,
+        parse_chapter_subsections,
+        replace_or_insert_subsection,
+        resolve_target_subsection_units,
+    )
+
     # 重写前自动同步编辑器未保存修改并备份原稿，防止人工编辑丢失
     if current_content is not None:
         old_db_content = chapter.content or ""
@@ -4333,8 +4492,17 @@ async def _stream_generate_chapter_impl(
 
                 chapter.content = current_content
                 chapter.word_count = len(current_content.strip())
-                chapter.status = "generated"
-                advance_project_status(project, ProjectStatus.GENERATING.value)
+                chapter.status = (
+                    evaluate_chapter_status_from_subsections(
+                        current_content,
+                        chapter_outline_node,
+                        current_status=chapter.status or "pending",
+                    )
+                    if chapter_outline_node is not None
+                    else "generated"
+                )
+                if chapter.status != "partial":
+                    advance_project_status(project, ProjectStatus.GENERATING.value)
                 sync_changed = True
             if sync_changed:
                 await db.commit()
@@ -4351,12 +4519,7 @@ async def _stream_generate_chapter_impl(
         else []
     )
 
-    outline_result = await db.execute(
-        select(Outline).where(Outline.project_id == project.id)
-    )
-    outline = outline_result.scalar_one_or_none()
-
-    chapter_outline_text = _extract_chapter_outline(outline, chapter.title)
+    chapter_outline_text = _extract_chapter_outline(outline, chapter.title, chapter_id=str(chapter.id))
 
     stream_user_instruction = "\n".join(
         p for p in (rev_text, (effective_supplement or "").strip()) if p
@@ -4374,7 +4537,7 @@ async def _stream_generate_chapter_impl(
     tender_context = ctx_bundle["text"]
     tender_raw_text = ctx_bundle.get("tender_raw_text", "")
     scoped_context = ctx_bundle.get("scoped_context")
-    outline_node = ctx_bundle.get("outline_node")
+    outline_node = chapter_outline_node or ctx_bundle.get("outline_node")
     outline_manifest = ctx_bundle.get("outline_manifest", "")
     project_info = ctx_bundle.get("project_info")
     score_items = ctx_bundle["score_items"]
@@ -4403,6 +4566,7 @@ async def _stream_generate_chapter_impl(
         SELFCHECK_MARKER_RE,
         TEMPLATE_DRIVEN_TYPES,
         ContentGenSkill,
+        _cert_dedup_keys,
         collect_generation_units,
         deduplicate_cert_placeholders_in_text,
         extract_selfcheck_block,
@@ -4415,31 +4579,56 @@ async def _stream_generate_chapter_impl(
         resolve_content_llm_params,
         strip_disallowed_illustrations,
         strip_duplicate_section_heading,
+        strip_leaked_selfcheck,
         verify_chapter_selfcheck,
     )
 
-    outline_tree = outline.tree if outline and outline.tree else None
+    outline_tree = copy.deepcopy(outline.tree) if (outline and outline.tree) else None
+    chapter_outline_node_copy = copy.deepcopy(outline_node) if isinstance(outline_node, dict) else None
+    normalized_target_sub_ids = _normalize_target_sub_node_ids(target_sub_node_ids)
+    target_resolution = resolve_target_subsection_units(
+        chapter_outline_node_copy,
+        target_sub_node_ids=normalized_target_sub_ids,
+        revision_instruction=rev_text,
+    )
+    is_targeted_subs = bool(target_resolution.get("is_targeted"))
+    target_units: list[dict[str, Any]] = list(target_resolution.get("target_units") or [])
+    target_source = str(target_resolution.get("source") or "none")
+    working_base_md = strip_leaked_selfcheck(
+        current_content
+        if (current_content is not None and current_content.strip())
+        else (chapter.content or "")
+    )
+
     leaf_units = collect_generation_units(outline_node)
     leaf_existing_map: dict[int, str] = {}
     leaf_rewrite_preamble = ""
-    if len(leaf_units) >= 2 and rev_text and existing_text:
-        from services.generate.subsection_ops import extract_leaf_unit_existing_contents
-
+    if not is_targeted_subs and len(leaf_units) >= 2 and rev_text and existing_text:
         leaf_match = extract_leaf_unit_existing_contents(existing_text, outline_node, leaf_units)
         if leaf_match["can_leaf_rewrite"]:
             leaf_existing_map = leaf_match["by_index"]
             leaf_rewrite_preamble = leaf_match["preamble"]
-    use_leaf_stream = len(leaf_units) >= 2 and (not (rev_text and existing_text) or bool(leaf_existing_map))
-    chapter_allows_illust = (
-        any(u["chapter_type"] in ILLUSTRATION_ALLOWED_TYPES for u in leaf_units)
-        if use_leaf_stream
-        else (chapter_type in ILLUSTRATION_ALLOWED_TYPES)
+    use_leaf_stream = (
+        not is_targeted_subs
+        and len(leaf_units) >= 2
+        and (not (rev_text and existing_text) or bool(leaf_existing_map))
     )
+    if is_targeted_subs:
+        all_sub_units_for_illust = collect_subsection_units(chapter_outline_node_copy)
+        chapter_allows_illust = any(
+            u["chapter_type"] in ILLUSTRATION_ALLOWED_TYPES for u in all_sub_units_for_illust
+        )
+    else:
+        chapter_allows_illust = (
+            any(u["chapter_type"] in ILLUSTRATION_ALLOWED_TYPES for u in leaf_units)
+            if use_leaf_stream
+            else (chapter_type in ILLUSTRATION_ALLOWED_TYPES)
+        )
     cert_plan = (
         plan_cert_ownership(
             outline_tree
             if outline_tree is not None
-            else ({"chapters": [outline_node]} if isinstance(outline_node, dict) else None)
+            else ({"chapters": [chapter_outline_node_copy]} if isinstance(chapter_outline_node_copy, dict) else None)
         )
         if not is_dark_bid
         else None
@@ -4459,7 +4648,7 @@ async def _stream_generate_chapter_impl(
             precheck_error = f"未知模式: {mode}（可选 A/B/C/D）"
         elif mode == "B" and not kb_context:
             precheck_error = NO_KB_ERROR
-        elif not use_leaf_stream:
+        elif not use_leaf_stream and not is_targeted_subs:
             single_tpl_snippet = ""
             if chapter_type in TEMPLATE_DRIVEN_TYPES or (
                 isinstance(outline_node, dict) and outline_node.get("format_locked")
@@ -4580,11 +4769,17 @@ async def _stream_generate_chapter_impl(
         from services.database import async_session
 
         collected_content: list[str] = []
+        targeted_working_md = working_base_md
+        targeted_generated_results: list[tuple[str, str]] = []
         holdback = ""
         in_selfcheck = False
         emitted_chars = 0
         delim_len = max(len(SELFCHECK_DELIMITER) + 4, 20)
-        task.progress_message = f"正在生成《{ctitle}》..."
+        task.progress_message = (
+            f"正在定向更新《{ctitle}》选中的 {len(target_units)} 个小节..."
+            if is_targeted_subs
+            else f"正在生成《{ctitle}》..."
+        )
         completeness_report: dict[str, Any] | None = None
 
         def _emit(part: str, *, custom_progress_msg: str | None = None, custom_progress: float | None = None) -> None:
@@ -4594,7 +4789,7 @@ async def _stream_generate_chapter_impl(
             emitted_chars += len(part)
             job.emitted_text += part
             if custom_progress is not None:
-                task.progress = min(0.94, custom_progress)
+                task.progress = min(0.95, custom_progress)
             else:
                 task.progress = min(0.92, round(len(job.emitted_text) / max(target_words, 600), 2))
             if custom_progress_msg is not None:
@@ -4603,9 +4798,287 @@ async def _stream_generate_chapter_impl(
                 task.progress_message = f"正在生成《{ctitle}》（已产出 {len(job.emitted_text)} 字）"
             job.broadcast({"content": part})
 
+        def _emit_replace(
+            full_text: str,
+            *,
+            custom_progress_msg: str | None = None,
+            custom_progress: float | None = None,
+        ) -> None:
+            if not full_text:
+                return
+            job.emitted_text = full_text
+            if custom_progress is not None:
+                task.progress = min(0.95, custom_progress)
+            if custom_progress_msg is not None:
+                task.progress_message = custom_progress_msg
+            ev: dict[str, Any] = {"content": full_text, "replace": True}
+            if custom_progress is not None:
+                ev["progress"] = task.progress
+            if custom_progress_msg is not None:
+                ev["progress_message"] = custom_progress_msg
+            job.broadcast(ev)
+
         try:
             model_sc: dict[str, Any] | None = None
-            if use_leaf_stream:
+            if is_targeted_subs and isinstance(chapter_outline_node_copy, dict):
+                session_factory_read = async_session()
+                all_sub_units = collect_subsection_units(chapter_outline_node_copy)
+                all_unit_titles = [str(u["title"]) for u in all_sub_units]
+                per_sec = max(600, target_words // max(len(all_sub_units), 1))
+                parsed_before = parse_chapter_subsections(targeted_working_md, chapter_outline_node_copy)
+                sub_by_id = {
+                    str(s["sub_node_id"]): s for s in (parsed_before.get("subsections") or [])
+                }
+                target_id_set = {str(u["sub_node_id"]) for u in target_units}
+
+                seen_cert_keys = set(pre_seen_keys)
+                seen_cert_owners = dict(pre_seen_owners)
+                written_summaries: list[str] = []
+                for s in parsed_before.get("subsections") or []:
+                    if str(s.get("sub_node_id") or "") in target_id_set:
+                        continue
+                    if s.get("has_content"):
+                        compact_other = re.sub(r"\s+", " ", str(s.get("content") or "")).strip()[:140]
+                        if compact_other:
+                            written_summaries.append(f"- {s['title']}: {compact_other}")
+                        if not is_dark_bid and "[[证照" in str(s.get("content") or ""):
+                            from services.company_vault import CERT_PLACEHOLDER_RE, parse_cert_tag_match
+
+                            for m_cert in CERT_PLACEHOLDER_RE.finditer(str(s["content"])):
+                                info = parse_cert_tag_match(m_cert)
+                                for k_cert in _cert_dedup_keys(info["slot_key"], info["keyword"]):
+                                    seen_cert_keys.add(k_cert)
+                                    seen_cert_owners.setdefault(k_cert, str(s["title"]))
+
+                total_targets = len(target_units)
+                retried_sections = []
+                missing_sections = []
+                max_leaf_retries = 2
+
+                for idx, unit in enumerate(target_units):
+                    if task.cancel_event.is_set():
+                        raise asyncio.CancelledError("任务已取消")
+                    sub_id = str(unit["sub_node_id"])
+                    sub_title = str(unit["title"])
+                    leaf_type = str(unit["chapter_type"])
+                    m = idx + 1
+                    old_sub_body = str((sub_by_id.get(sub_id) or {}).get("content") or "")
+                    is_rewrite_sub = bool(rev_text and old_sub_body.strip())
+                    action_verb = "重写" if is_rewrite_sub else "生成"
+
+                    base_prog = round((idx / max(total_targets, 1)) * 0.90, 3)
+                    sub_msg = f"正在定向{action_verb}小节 ({m}/{total_targets})：{sub_title}..."
+                    task.progress = base_prog
+                    task.progress_message = sub_msg
+                    task.meta["sub_section_index"] = m
+                    task.meta["sub_section_total"] = total_targets
+                    task.meta["sub_section_title"] = sub_title
+                    job.broadcast({"progress": base_prog, "progress_message": sub_msg})
+
+                    # 短读检索该小节专属招标上下文（结合父章标题 + 小节标题 + 补充素材 + 修改意见，支持指定页码）
+                    sub_tender_ctx = tender_context
+                    sub_tender_raw = tender_raw_text
+                    sub_scoped_ctx = scoped_context
+                    sub_scores = score_items
+                    sub_stars = star_items
+                    try:
+                        async with session_factory_read() as read_db:
+                            read_proj = (
+                                await read_db.execute(
+                                    select(Project)
+                                    .where(Project.id == pid)
+                                    .execution_options(populate_existing=True)
+                                )
+                            ).scalar_one_or_none()
+                            read_outline = (
+                                await read_db.execute(
+                                    select(Outline)
+                                    .where(Outline.project_id == pid)
+                                    .execution_options(populate_existing=True)
+                                )
+                            ).scalar_one_or_none()
+                            if read_proj is not None:
+                                sub_bundle = await _build_chapter_tender_context_bundle(
+                                    read_db,
+                                    read_proj,
+                                    ctitle,
+                                    chapter_outline_text,
+                                    chapter_id=cid,
+                                    outline=read_outline,
+                                    budget=10000,
+                                    user_instruction=stream_user_instruction,
+                                    sub_title=sub_title,
+                                )
+                                sub_tender_ctx = sub_bundle["text"]
+                                sub_tender_raw = sub_bundle.get("tender_raw_text", "")
+                                sub_scoped_ctx = sub_bundle.get("scoped_context")
+                                sub_scores = sub_bundle["score_items"]
+                                sub_stars = sub_bundle["star_items"]
+                    except Exception as sub_ctx_err:
+                        logger.debug(
+                            f"[章节流式定向小节] 小节上下文加载回退章节级({sub_title}): {sub_ctx_err}"
+                        )
+
+                    sub_kb_ctx = kb_context
+                    if mode in ("A", "B"):
+                        try:
+                            from services.generate.skills.knowledge_assist_skill import (
+                                format_kb_context,
+                                search_all_knowledge,
+                            )
+
+                            sub_kb_found = format_kb_context(
+                                await search_all_knowledge(f"{ctitle} {sub_title}".strip(), top_k=5)
+                            )
+                            if sub_kb_found:
+                                sub_kb_ctx = sub_kb_found
+                        except Exception:
+                            pass
+
+                    leaf_body = ""
+                    leaf_prepared: dict[str, Any] = {}
+                    for attempt in range(max_leaf_retries + 1):
+                        if task.cancel_event.is_set():
+                            raise asyncio.CancelledError("任务已取消")
+                        retry_hint = ""
+                        if attempt > 0:
+                            if sub_title not in retried_sections:
+                                retried_sections.append(sub_title)
+                            retry_hint = (
+                                f"【缺漏小节自动补齐重试（第{attempt}次）】前次生成遗漏了「{sub_title}」，"
+                                f"请务必围绕「{sub_title}」完整输出符合招标格式要求的实质正文/表格，不得留空。"
+                            )
+                            retry_msg = (
+                                f"正在重试定向{action_verb}小节 ({m}/{total_targets}，第{attempt}次)：{sub_title}..."
+                            )
+                            task.progress_message = retry_msg
+                            job.broadcast({"progress": base_prog, "progress_message": retry_msg})
+
+                        leaf_prepared = ContentGenSkill.prepare_leaf_context(
+                            mode=mode,
+                            chapter_title=ctitle,
+                            unit=unit,
+                            all_unit_titles=all_unit_titles,
+                            tender_context=sub_tender_ctx,
+                            tender_raw_text=sub_tender_raw,
+                            kb_context=sub_kb_ctx,
+                            score_items=sub_scores,
+                            star_items=sub_stars,
+                            user_supplement=effective_supplement,
+                            written_summaries=written_summaries,
+                            revision_instruction=rev_text,
+                            existing_content=old_sub_body if is_rewrite_sub else "",
+                            revision_history=prior_instructions,
+                            per_section_words=per_sec,
+                            company_context=company_context,
+                            is_dark_bid=is_dark_bid,
+                            cert_plan=cert_plan,
+                            json_output=False,
+                            include_selfcheck=False,
+                            retry_hint=retry_hint,
+                            outline_tree=outline_tree,
+                            outline_manifest=outline_manifest,
+                            project_info=project_info,
+                            scoped_context=sub_scoped_ctx,
+                            is_chapter_leaf_rewrite=False,
+                        )
+                        leaf_temp, leaf_max_tokens = resolve_content_llm_params(
+                            gateway, mode, leaf_prepared["leaf_words"]
+                        )
+                        try:
+                            leaf_chunks: list[str] = []
+                            if hasattr(gateway, "stream_chat"):
+                                leaf_kwargs: dict[str, object] = {
+                                    "messages": leaf_prepared["messages"],
+                                    "max_tokens": leaf_max_tokens,
+                                }
+                                if leaf_temp is not None:
+                                    leaf_kwargs["temperature"] = leaf_temp
+                                async for chunk in gateway.stream_chat(**leaf_kwargs):
+                                    if task.cancel_event.is_set():
+                                        raise asyncio.CancelledError("任务已取消")
+                                    if chunk:
+                                        leaf_chunks.append(str(chunk))
+                                raw_leaf = "".join(leaf_chunks)
+                            else:
+                                raw_leaf = await ContentGenSkill._invoke_leaf_llm(
+                                    gateway,
+                                    leaf_prepared["messages"],
+                                    temperature=leaf_temp,
+                                    max_tokens=leaf_max_tokens,
+                                )
+                            cleaned_leaf, _ = extract_selfcheck_block(raw_leaf)
+                            cleaned_leaf = strip_duplicate_section_heading(
+                                cleaned_leaf,
+                                sub_title,
+                                unit["formatted_heading"],
+                                chapter_title=ctitle,
+                            )
+                            cleaned_leaf = strip_disallowed_illustrations(cleaned_leaf, leaf_type)
+                            cleaned_leaf = normalize_generated_placeholders(
+                                cleaned_leaf, is_dark_bid=is_dark_bid
+                            )
+                            if is_valid_leaf_body(cleaned_leaf, leaf_type):
+                                leaf_body = cleaned_leaf
+                                break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as leaf_err:
+                            if is_fatal_llm_error(leaf_err):
+                                raise
+                            logger.warning(
+                                f"[章节流式定向小节] 《{ctitle}》小节 {m}/{total_targets}「{sub_title}」"
+                                f"第 {attempt + 1} 次尝试异常: {leaf_err}"
+                            )
+
+                    if not is_valid_leaf_body(leaf_body, leaf_type):
+                        missing_sections.append(sub_title)
+                        continue
+
+                    if not is_dark_bid:
+                        leaf_body, _ = deduplicate_cert_placeholders_in_text(
+                            leaf_body,
+                            seen_keys=seen_cert_keys,
+                            forbidden_slot_to_owner=leaf_prepared.get("forbidden_certs") or {},
+                            current_section_title=sub_title,
+                            seen_owner_map=seen_cert_owners,
+                        )
+                    leaf_body = strip_disallowed_illustrations(leaf_body, leaf_type).strip()
+
+                    splice_res = replace_or_insert_subsection(
+                        targeted_working_md,
+                        chapter_outline_node_copy,
+                        sub_id,
+                        leaf_body,
+                        chapter_title=ctitle,
+                    )
+                    targeted_working_md = splice_res["content"]
+                    targeted_generated_results.append((sub_id, leaf_body))
+
+                    done_prog = round((m / max(total_targets, 1)) * 0.90, 3)
+                    done_msg = f"已完成定向{action_verb}小节 ({m}/{total_targets})：{sub_title}"
+                    _emit_replace(
+                        targeted_working_md,
+                        custom_progress_msg=done_msg,
+                        custom_progress=done_prog,
+                    )
+
+                    compact = re.sub(r"\s+", " ", leaf_body)[:140]
+                    if compact:
+                        written_summaries.append(f"- {sub_title}: {compact}")
+
+                if not targeted_generated_results:
+                    raise RuntimeError("选中的目标小节未能生成有效正文，请重试")
+
+                clean_content = targeted_working_md
+                completeness_report = {
+                    "expected_sections": total_targets,
+                    "completed_sections": len(targeted_generated_results),
+                    "retried_sections": retried_sections,
+                    "missing_sections": missing_sections,
+                    "complete": len(missing_sections) == 0,
+                }
+            elif use_leaf_stream:
                 total_units = len(leaf_units)
                 all_unit_titles = [str(u["title"]) for u in leaf_units]
                 per_sec = max(600, target_words // max(total_units, 1))
@@ -4832,6 +5305,47 @@ async def _stream_generate_chapter_impl(
 
             async with _get_chapter_write_lock(cid):
                 async with session_factory() as bg_db:
+                    if is_targeted_subs and isinstance(chapter_outline_node_copy, dict) and targeted_generated_results:
+                        bg_chapter = (
+                            await bg_db.execute(
+                                select(Chapter)
+                                .where(Chapter.id == cid, Chapter.project_id == pid)
+                                .execution_options(populate_existing=True)
+                            )
+                        ).scalar_one_or_none()
+                        if bg_chapter is not None:
+                            latest_db_md = strip_leaked_selfcheck(bg_chapter.content or "")
+                            if latest_db_md != working_base_md:
+                                remerged_md = latest_db_md
+                                for sub_id_done, sub_body_done in targeted_generated_results:
+                                    remerged_md = replace_or_insert_subsection(
+                                        remerged_md,
+                                        chapter_outline_node_copy,
+                                        sub_id_done,
+                                        sub_body_done,
+                                        chapter_title=ctitle,
+                                    )["content"]
+                                clean_content = remerged_md
+                            final_status = evaluate_chapter_status_from_subsections(
+                                clean_content,
+                                chapter_outline_node_copy,
+                                current_status=bg_chapter.status or "pending",
+                            )
+                        else:
+                            final_status = evaluate_chapter_status_from_subsections(
+                                clean_content,
+                                chapter_outline_node_copy,
+                                current_status="pending",
+                            )
+                        backup_note = f"定向更新 {len(target_units)} 个小节前备份"
+                    else:
+                        final_status = "generated"
+                        backup_note = (
+                            f"重写前备份（建议：{rev_text[:36]}）"
+                            if rev_text
+                            else "重新生成前备份"
+                        )
+
                     if clean_content.strip():
                         await _persist_chapter_content(
                             bg_db,
@@ -4839,13 +5353,9 @@ async def _stream_generate_chapter_impl(
                             cid,
                             clean_content,
                             mode=mode,
-                            status="generated",
+                            status=final_status,
                             source="ai_rewrite" if rev_text else "ai_generate",
-                            note=(
-                                f"重写前备份（建议：{rev_text[:36]}）"
-                                if rev_text
-                                else "重新生成前备份"
-                            ),
+                            note=backup_note,
                         )
                         bg_project = (
                             await bg_db.execute(
@@ -4869,6 +5379,14 @@ async def _stream_generate_chapter_impl(
                     if bg_project is not None:
                         revision_count = len(_get_chapter_revisions(bg_project, cid))
                         version_count = len(_get_chapter_versions(bg_project, cid))
+
+            # 定向多小节模式：若并发写回导致落库快照与流式快照有差异，补充发送最终完整 replace 快照
+            if is_targeted_subs and clean_content.strip() and job.emitted_text != clean_content:
+                _emit_replace(
+                    clean_content,
+                    custom_progress_msg=f"已完成定向更新 {len(targeted_generated_results)} 个小节",
+                    custom_progress=0.95,
+                )
 
             # 若开启了自动配图、本章允许配图（tech/impl）且尚无已绑定图片，在无 DB 事务状态下尝试自动生成并原子落盘
             illustration_error: str | None = None
@@ -4955,6 +5473,9 @@ async def _stream_generate_chapter_impl(
                 "lint": lint_report,
                 "selfcheck": selfcheck_report,
             }
+            if is_targeted_subs:
+                done_event["targeted_subsections"] = [str(u["sub_node_id"]) for u in target_units]
+                done_event["targeted_source"] = target_source
             if completeness_report is not None:
                 done_event["completeness"] = completeness_report
             if illustration_error:
@@ -4970,6 +5491,9 @@ async def _stream_generate_chapter_impl(
                 "word_count": word_count,
                 "illustration_saved": illustration_saved,
             }
+            if is_targeted_subs:
+                ret_payload["targeted_subsections"] = [str(u["sub_node_id"]) for u in target_units]
+                ret_payload["targeted_source"] = target_source
             if completeness_report is not None:
                 ret_payload["completeness"] = completeness_report
             if illustration_error:
@@ -4977,7 +5501,12 @@ async def _stream_generate_chapter_impl(
                 ret_payload["warnings"] = [f"《{ctitle}》AI 配图失败：{illustration_error}"]
             return ret_payload
         except asyncio.CancelledError:
-            partial_saved, partial_wc = await _save_partial_bg("".join(collected_content))
+            partial_src = (
+                (targeted_working_md if targeted_generated_results else "")
+                if is_targeted_subs
+                else "".join(collected_content)
+            )
+            partial_saved, partial_wc = await _save_partial_bg(partial_src)
             err_ev: dict[str, object] = {"error": "生成已取消", "cancelled": True}
             if partial_saved:
                 err_ev["partial_saved"] = True
@@ -4985,7 +5514,12 @@ async def _stream_generate_chapter_impl(
             job.finish(error_event=err_ev)
             raise
         except Exception as e:
-            partial_saved, partial_wc = await _save_partial_bg("".join(collected_content))
+            partial_src = (
+                (targeted_working_md if targeted_generated_results else "")
+                if is_targeted_subs
+                else "".join(collected_content)
+            )
+            partial_saved, partial_wc = await _save_partial_bg(partial_src)
             err_ev = (
                 {"error": str(e), "partial_saved": True, "word_count": partial_wc}
                 if partial_saved
@@ -4995,17 +5529,21 @@ async def _stream_generate_chapter_impl(
             raise
 
     tm = TaskManager.instance()
+    task_meta: dict[str, Any] = {
+        "chapter_id": cid,
+        "chapter_title": ctitle,
+        "mode": mode,
+    }
+    if is_targeted_subs:
+        task_meta["targeted_subsections"] = [str(u["sub_node_id"]) for u in target_units]
+        task_meta["targeted_source"] = target_source
     task = await tm.submit(
         "chapter_gen",
         _run_job,
         pass_task=True,
         owner_id=str(current_user.id),
         project_id=pid,
-        meta={
-            "chapter_id": cid,
-            "chapter_title": ctitle,
-            "mode": mode,
-        },
+        meta=task_meta,
     )
     job.task_id = task.task_id
     _CHAPTER_STREAM_JOBS[(pid, cid)] = job
@@ -5028,6 +5566,7 @@ async def stream_generate_chapter(
     revision_instruction: str = "",
     use_existing_content: bool = False,
     apply_revision_history: bool = True,
+    target_sub_node_ids: str = "",
     attach_only: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -5042,6 +5581,7 @@ async def stream_generate_chapter(
         revision_instruction=revision_instruction,
         use_existing_content=use_existing_content,
         apply_revision_history=apply_revision_history,
+        target_sub_node_ids=_normalize_target_sub_node_ids(target_sub_node_ids),
         enable_illustration=enable_illustration,
         illustration_provider=illustration_provider,
         illustration_model=illustration_model,
@@ -5074,6 +5614,7 @@ async def stream_generate_chapter_post(
         if ("current_content" in payload and payload["current_content"] is not None)
         else None
     )
+    target_sub_ids_arg = _normalize_target_sub_node_ids(payload.get("target_sub_node_ids"))
     raw_apply_history = payload.get("apply_revision_history")
     apply_revision_history = True if raw_apply_history is None else bool(raw_apply_history)
     return await _stream_generate_chapter_impl(
@@ -5085,6 +5626,7 @@ async def stream_generate_chapter_post(
         use_existing_content=bool(payload.get("use_existing_content", False)),
         apply_revision_history=apply_revision_history,
         current_content=current_content_arg,
+        target_sub_node_ids=target_sub_ids_arg,
         enable_illustration=bool(payload.get("enable_illustration", False)),
         illustration_provider=str(payload.get("illustration_provider") or "default"),
         illustration_model=str(payload.get("illustration_model") or ""),

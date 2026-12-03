@@ -733,6 +733,122 @@ class TenderLocatorTest(unittest.TestCase):
         self.assertFalse(res_missing_ext["matched"])
         self.assertIn("未找到文件「第四章 采购需求.pdf」", res_missing_ext["unmatched_hint"])
 
+    def test_colloquial_unquoted_alias_page_ranges_and_outline_intent(self) -> None:
+        long_docs_meta = [
+            {"doc_id": "d_req", "file_name": "2026年智慧城市项目-采购需求附件(终稿).pdf", "page_count": 30},
+            {"doc_id": "d_eval", "file_name": "项目评标办法及评分标准_v2.docx", "page_count": 10},
+            {"doc_id": "d_tech", "file_name": "智慧城市二期_技术规范书_202603.pdf", "page_count": 15},
+        ]
+
+        # 1) 无书名号长文件名简称匹配 + “标题就是大纲”句式
+        d1 = parse_user_scope_directives("把采购需求第12页到第25页的标题就是大纲", long_docs_meta)
+        self.assertEqual(len(d1), 1)
+        self.assertEqual(d1[0]["doc_id"], "d_req")
+        self.assertEqual(d1[0]["file_name"], "2026年智慧城市项目-采购需求附件(终稿).pdf")
+        self.assertEqual((d1[0]["page_start"], d1[0]["page_end"]), (12, 25))
+        self.assertTrue(d1[0]["use_headings_as_outline"])
+
+        # 2) 无书名号技术规范书简称 + 5-10页简写
+        d2 = parse_user_scope_directives("参考技术规范书5-10页编写", long_docs_meta)
+        self.assertEqual(len(d2), 1)
+        self.assertEqual(d2[0]["doc_id"], "d_tech")
+        self.assertEqual(d2[0]["file_name"], "智慧城市二期_技术规范书_202603.pdf")
+        self.assertEqual((d2[0]["page_start"], d2[0]["page_end"]), (5, 10))
+        self.assertFalse(d2[0]["use_headings_as_outline"])
+
+        # 3) 无书名号跨词重合简称 + 口语“那份文件”（评分办法 -> 项目评标办法及评分标准_v2.docx）
+        d3 = parse_user_scope_directives("按评分办法那份文件第3页到第6页", long_docs_meta)
+        self.assertEqual(len(d3), 1)
+        self.assertEqual(d3[0]["doc_id"], "d_eval")
+        self.assertEqual(d3[0]["file_name"], "项目评标办法及评分标准_v2.docx")
+        self.assertEqual((d3[0]["page_start"], d3[0]["page_end"]), (3, 6))
+        self.assertFalse(d3[0]["use_headings_as_outline"])
+
+        # 4) 口语化页码范围：从第12页开始到第25页 / 第12页起至第25页 / 12页起至25页 / 12页到25页
+        for phrase in (
+            "把采购需求从第12页开始到第25页的标题就是大纲",
+            "把采购需求第12页起至第25页的标题作为大纲",
+            "按采购需求文件12页起至25页标题当大纲",
+            "用采购需求12页到25页的标题生成",
+        ):
+            parsed = parse_user_scope_directives(phrase, long_docs_meta)
+            self.assertEqual(len(parsed), 1, msg=f"解析失败: {phrase}")
+            self.assertEqual(parsed[0]["doc_id"], "d_req", msg=f"文件绑定失败: {phrase}")
+            self.assertEqual((parsed[0]["page_start"], parsed[0]["page_end"]), (12, 25), msg=f"页码解析失败: {phrase}")
+            self.assertTrue(parsed[0]["use_headings_as_outline"], msg=f"大纲意图识别失败: {phrase}")
+
+        # 5) 用户原话句式（未指明具体文件时也正确解析页码与大纲意图，不误报未找到文件）
+        for phrase in (
+            "指定某个文件的10页到25页的标题就是大纲",
+            "10到25页标题当大纲",
+            "按10-25页的标题生成",
+        ):
+            parsed = parse_user_scope_directives(phrase, long_docs_meta)
+            self.assertEqual(len(parsed), 1, msg=f"解析失败: {phrase}")
+            self.assertTrue(parsed[0]["file_matched"], msg=f"不应误判文件失配: {phrase}")
+            self.assertEqual((parsed[0]["page_start"], parsed[0]["page_end"]), (10, 25), msg=f"页码解析失败: {phrase}")
+            self.assertTrue(parsed[0]["use_headings_as_outline"], msg=f"大纲意图识别失败: {phrase}")
+
+        # 6) 同句多文件口语简称对比
+        d_multi = parse_user_scope_directives(
+            "对比采购需求12页到25页和评分办法那份文件第3页起至第6页",
+            long_docs_meta,
+        )
+        self.assertEqual(len(d_multi), 2)
+        self.assertEqual((d_multi[0]["doc_id"], d_multi[0]["page_start"], d_multi[0]["page_end"]), ("d_req", 12, 25))
+        self.assertEqual((d_multi[1]["doc_id"], d_multi[1]["page_start"], d_multi[1]["page_end"]), ("d_eval", 3, 6))
+
+        # 7) 多个文件共享的泛化前缀（智慧城市）不强行误绑；无页码/章节的普通意见不误触发
+        d_ambig = parse_user_scope_directives("参考智慧城市第3页到第6页", long_docs_meta)
+        self.assertEqual(len(d_ambig), 1)
+        self.assertEqual(d_ambig[0]["doc_id"], "")
+        self.assertEqual(parse_user_scope_directives("请补充采购需求和评分办法的量化承诺细节", long_docs_meta), [])
+
+        # 8) 端到端 extract_scoped_context 验证精准切出目标文档页码与标题
+        req_pages = "\n\n".join(
+            f"[[P:{p}]]\n"
+            + (
+                "第一章 业务需求总览\n1.1 智慧交通子系统"
+                if p == 12
+                else "第二章 安全保障体系\n2.1 数据安全分级"
+                if p == 25
+                else f"采购需求第{p}页正文"
+            )
+            for p in range(1, 28)
+        )
+        eval_pages = "\n\n".join(
+            f"[[P:{p}]]\n" + (f"评分细则第{p}页：技术方案占50分" if 3 <= p <= 6 else f"评标办法第{p}页")
+            for p in range(1, 10)
+        )
+        tech_pages = "\n\n".join(f"[[P:{p}]]\n技术规范书第{p}页硬件接口标准" for p in range(1, 13))
+        long_corpus = format_multi_doc_tender_text([
+            {"doc_id": "d_req", "file_name": "2026年智慧城市项目-采购需求附件(终稿).pdf", "text": req_pages},
+            {"doc_id": "d_eval", "file_name": "项目评标办法及评分标准_v2.docx", "text": eval_pages},
+            {"doc_id": "d_tech", "file_name": "智慧城市二期_技术规范书_202603.pdf", "text": tech_pages},
+        ])
+
+        ctx_req = extract_scoped_context(long_corpus, "把采购需求从第12页开始到第25页的标题就是大纲")
+        self.assertTrue(ctx_req["has_scope"])
+        self.assertTrue(ctx_req["matched"])
+        self.assertTrue(ctx_req["use_headings_as_outline"])
+        self.assertEqual(ctx_req["unmatched_hint"], "")
+        self.assertEqual(ctx_req["summary_label"], "《2026年智慧城市项目-采购需求附件(终稿).pdf》第 12–25 页")
+        self.assertIn("第一章 业务需求总览", ctx_req["scoped_text"])
+        self.assertIn("2.1 数据安全分级", ctx_req["scoped_text"])
+        self.assertNotIn("采购需求第11页正文", ctx_req["scoped_text"])
+        self.assertNotIn("采购需求第26页正文", ctx_req["scoped_text"])
+        titles = [h["title"] for h in ctx_req["extracted_headings"]]
+        self.assertIn("第一章 业务需求总览", titles)
+        self.assertIn("1.1 智慧交通子系统", titles)
+        self.assertIn("第二章 安全保障体系", titles)
+        self.assertIn("2.1 数据安全分级", titles)
+
+        ctx_eval = extract_scoped_context(long_corpus, "按评分办法那份文件第3页到第6页")
+        self.assertTrue(ctx_eval["matched"])
+        self.assertEqual(ctx_eval["summary_label"], "《项目评标办法及评分标准_v2.docx》第 3–6 页")
+        self.assertIn("评分细则第3页：技术方案占50分", ctx_eval["scoped_text"])
+        self.assertNotIn("评标办法第2页", ctx_eval["scoped_text"])
+
 
 class _DummyEmbedder:
     model_name = "test-embed-v1"

@@ -4,8 +4,6 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
-  appendInstructionSnippet,
-  buildScopeInstruction,
   canUseInterpretQa,
   findPageMarkerLineIndex,
   formatDocumentStatsSummary,
@@ -154,44 +152,6 @@ describe('招标文档结构解析、来源定位与页码范围指令纯函数'
     assert.equal(resolveFormatSpec({}), null);
   });
 
-  it('buildScopeInstruction 与 appendInstructionSnippet 生成规范大纲/正文引用指令并自动去重', () => {
-    const outlineCmd = buildScopeInstruction({
-      fileName: '采购需求.pdf',
-      pageStart: 18,
-      pageEnd: 12,
-      intent: 'outline_titles',
-    });
-    assert.equal(outlineCmd, '请按《采购需求.pdf》第 12 页至第 18 页的标题作为大纲');
-
-    const refCmd = buildScopeInstruction({
-      fileName: '采购需求.pdf',
-      pageStart: 12,
-      pageEnd: 18,
-      intent: 'reference',
-    });
-    assert.equal(refCmd, '参考《采购需求.pdf》第 12 页至第 18 页');
-
-    const singlePage = buildScopeInstruction({
-      fileName: '技术规格书.pdf',
-      pageStart: 7,
-      pageEnd: 7,
-      intent: 'reference',
-    });
-    assert.equal(singlePage, '参考《技术规格书.pdf》第 7 页');
-
-    const bySection = buildScopeInstruction({
-      fileName: '招标文件.docx',
-      sectionTitle: '第四章 采购需求',
-      intent: 'outline_titles',
-    });
-    assert.equal(bySection, '请按《招标文件.docx》「第四章 采购需求」的章节标题作为大纲');
-
-    // 去重拼接
-    const joined = appendInstructionSnippet('请突出应急保障方案', refCmd);
-    assert.equal(joined, '请突出应急保障方案\n参考《采购需求.pdf》第 12 页至第 18 页');
-    assert.equal(appendInstructionSnippet(joined, refCmd), joined);
-  });
-
   it('canUseInterpretQa 与 resolveChapterTopGenerateAction 及页码标记查找逻辑严格正确', () => {
     assert.equal(canUseInterpretQa(false, 2), false);
     assert.equal(canUseInterpretQa(true, 0), false);
@@ -219,7 +179,7 @@ describe('招标文档结构解析、来源定位与页码范围指令纯函数'
   });
 });
 
-describe('前端契约与页面改造静态校验（api.ts / InterpretPage / GeneratePage / TenderScopePicker）', () => {
+describe('前端契约与页面改造静态校验（api.ts / InterpretPage / GeneratePage 纯自然语言交互）', () => {
   it('api.ts 完整定义冻结 JSON 契约类型', () => {
     const apiSrc = readRenderer('services/api.ts');
     for (const token of [
@@ -239,6 +199,7 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
       'source?: TenderSourceRef | null;',
       'document_structure?: DocumentStructureData | null;',
       'format_spec?: FormatSpecData | null;',
+      'target_sub_node_ids?: string[];',
     ]) {
       assert.ok(apiSrc.includes(token), `api.ts 缺少契约定义: ${token}`);
     }
@@ -247,14 +208,19 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
   it('InterpretPage 落地目录与格式 Tab、来源角标、默认展开前3核心板块、15维度新字段中文标签与非零表格数修复', () => {
     const src = readRenderer('pages/InterpretPage.tsx');
 
-    // 1) 目录与格式 Tab 与快捷带入大纲/复制指令
+    // 1) 目录与格式 Tab 清爽展示文件目录、页码角标与格式清单（移除冗余按钮）
     assert.ok(src.includes("key: 'structure'"));
     assert.ok(src.includes("label: '目录与格式'"));
     assert.ok(src.includes('renderStructureTab()'));
     assert.ok(src.includes('招标文件章节目录与页码导航'));
     assert.ok(src.includes('投标文件格式与组成清单'));
-    assert.ok(src.includes('以此范围去生成大纲'));
-    assert.ok(src.includes('复制指令'));
+    assert.strictEqual(src.includes('以此范围去生成大纲'), false, '目录与格式 Tab 不再展示冗余的「以此范围去生成大纲」按钮');
+    assert.strictEqual(src.includes('复制指令'), false, '目录与格式 Tab 不再展示冗余的「复制指令」按钮');
+    assert.ok(
+      src.includes('canUseInterpretQa(hasInterpretResult, parsedDocCount)'),
+      '向招标文件提问必须经过 canUseInterpretQa 严格门控',
+    );
+    assert.ok(src.includes('向招标文件提问'));
 
     // 2) 来源角标与预览联动（兼容 content 与 parsed_content）
     assert.ok(src.includes('renderSourceBadge('));
@@ -301,30 +267,80 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
     }
   });
 
-  it('GeneratePage 补齐首次大纲输入与文件页码选择器、重写旧正文保护及小节 supplement 透传', () => {
+  it('GeneratePage 彻底移除 TenderScopePicker，回归纯自然语言意见输入并保留旧稿保护与小节 supplement 透传', () => {
+    const pickerPath = path.join(rendererSrcRoot, 'components/common/TenderScopePicker.tsx');
+    assert.strictEqual(fs.existsSync(pickerPath), false, 'TenderScopePicker.tsx 应已彻底删除');
+
     const genSrc = readRenderer('pages/GeneratePage.tsx');
-    const pickerSrc = readRenderer('components/common/TenderScopePicker.tsx');
 
-    // 1) 首次大纲空态输入框 + 文件页码选择器 + 传入 feedback
-    assert.ok(genSrc.includes('生成要求 / 指定文件页码范围（选填）'));
-    assert.ok(genSrc.includes('interpretApi'));
-    assert.ok(genSrc.includes('.listDocuments(selectedProjectId)'));
-    assert.ok(genSrc.includes('consumePendingOutlineScopeIntent(selectedProjectId)'));
-    assert.ok(genSrc.includes('<TenderScopePicker'));
-    // 大纲空态、大纲改写、补充素材、按意见重写、单小节共 5 处接入 TenderScopePicker
-    const pickerUsages = genSrc.match(/<TenderScopePicker/g) || [];
-    assert.ok(pickerUsages.length >= 5, `GeneratePage 应在 5 处接入 TenderScopePicker，当前为 ${pickerUsages.length}`);
+    // 1) 彻底移除选择器与冗余跨页意图代码，保留简洁纯文本大纲意见输入框并透传 feedback
+    assert.strictEqual(genSrc.includes('TenderScopePicker'), false, 'GeneratePage 不应再包含 TenderScopePicker');
+    assert.strictEqual(
+      genSrc.includes('引用招标文件与页码范围'),
+      false,
+      'GeneratePage 不应再包含「引用招标文件与页码范围」选择条',
+    );
+    assert.strictEqual(
+      genSrc.includes('consumePendingOutlineScopeIntent'),
+      false,
+      'GeneratePage 不应再残留 consumePendingOutlineScopeIntent',
+    );
+    assert.ok(genSrc.includes('生成要求 / 补充意见（选填）'));
+    assert.ok(
+      genSrc.includes('outlineFeedback.trim() ? { feedback: outlineFeedback.trim() } : undefined'),
+      '首次 AI 生成目录必须透传非空 outlineFeedback 作为 feedback',
+    );
 
-    // 2) 章节顶栏主按钮严防静默丢弃旧正文与修改意见
+    // 2) 方案 A1：左侧纯大章边栏（无小节展开箭头/子树）+ 右侧统一大章四段式工作区 + 「按意见重写」多选小节胶囊与 target_sub_node_ids 透传
+    assert.strictEqual(
+      genSrc.includes('单小节独立改写 / 生成'),
+      false,
+      '不应再保留顶栏与二级工具条之间的常驻蓝色小节独立改写横条',
+    );
+    assert.strictEqual(
+      genSrc.includes('groupedSubNodes'),
+      false,
+      '左侧边栏应彻底只展示一级大章节，不再渲染缩进小章节子树',
+    );
+    assert.strictEqual(
+      genSrc.includes('展开 ${ch.title} 小节'),
+      false,
+      '左侧边栏不再展示小节展开/收起小箭头按钮',
+    );
+    assert.ok(
+      genSrc.includes('completedSubCount}/${chSubs.length} 节'),
+      '左侧大章卡片应保留 M/N 节进度文案',
+    );
+    assert.ok(genSrc.includes('selectedTargetSubNodeIds'));
+    assert.ok(genSrc.includes('target_sub_node_ids: options.targetSubNodeIds'));
+    assert.ok(
+      genSrc.includes('作用范围：未勾选时针对整章（也可直接在意见中写“重写 3.2 和 3.5”）；勾选后仅生成/重写选中小节，其余小节逐字保留'),
+      '按意见重写抽屉应展示多选小节作用范围说明',
+    );
+    assert.ok(genSrc.includes('勾选待写小节'));
+    assert.ok(genSrc.includes('清空选中'));
+    assert.ok(genSrc.includes('生成选中小节 (${validTargetSubNodeIds.length})'));
+    assert.ok(genSrc.includes('重写选中小节 (${validTargetSubNodeIds.length})'));
+    assert.ok(genSrc.includes('按意见 / 指定小节撰写'));
     assert.ok(genSrc.includes('resolveChapterTopGenerateAction'));
+    assert.ok(genSrc.includes('currentContent: existingOrDraft'));
     assert.ok(genSrc.includes("type: 'regenerate_chapter_fresh'"));
+    assert.ok(genSrc.includes("type: 'regenerate_subsection_fresh'"));
     assert.ok(
       genSrc.includes('当前章节已有正文，直接从零重新生成将覆盖现有内容（历史版本可在版本记录中找回）。若需在现有正文基础上调整，请使用「按意见重写」。'),
       '无修改意见直接覆盖正文前必须弹出明确的二次确认提示',
     );
     assert.ok(genSrc.includes('按意见重写本章'));
+    assert.ok(genSrc.includes('setSelectedTargetSubNodeIds([resolvedSubNodeId])'));
 
-    // 3) 单小节生成补传 supplement 与修改意见时的 current_subsection_content
+    // 3) 左侧章节列表不自动展开小章节
+    assert.strictEqual(
+      genSrc.includes("prev[chapterId] === undefined ? { ...prev, [chapterId]: true } : prev"),
+      false,
+      '切换或加载章节时不应自动展开左侧小章节列表',
+    );
+
+    // 4) 单小节生成补传 supplement 与修改意见时的 current_subsection_content
     const subGenIdx = genSrc.indexOf('const handleGenerateSubsection = async');
     assert.ok(subGenIdx > 0);
     const subGenBlock = genSrc.slice(subGenIdx, subGenIdx + 2000);
@@ -334,10 +350,7 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
       '填写小节修改意见且已有正文时必须带出 current_subsection_content',
     );
 
-    // 4) TenderScopePicker 关键按钮与无原生 confirm
-    assert.ok(pickerSrc.includes('按该页码范围标题生成大纲'));
-    assert.ok(pickerSrc.includes('插入参考范围'));
-    assert.strictEqual(pickerSrc.includes('window.confirm'), false);
+    // 5) 无原生 confirm
     assert.strictEqual(genSrc.includes('window.confirm'), false);
   });
 });

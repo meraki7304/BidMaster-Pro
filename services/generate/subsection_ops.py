@@ -12,11 +12,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import re
 from typing import Any
 
 from services.generate.skills.content_gen_skill import (
+    _HEADING_PREFIX_STRIP_RE,
     _norm_heading_cmp,
+    _parse_cn_or_int,
     classify_chapter_type,
     format_section_heading,
     strip_duplicate_section_heading,
@@ -768,3 +771,234 @@ def extract_leaf_unit_existing_contents(
         "total_count": total_count,
         "can_leaf_rewrite": can_leaf_rewrite,
     }
+
+
+_WHOLE_CHAPTER_CUE_RE = re.compile(
+    r"(?:整章|全文|全章|所有小节|所有子节|每一小?节|全部小节|全部子节|通篇)"
+)
+_BOOK_DOC_REF_RE = re.compile(
+    r"《[^》]{1,120}(?:\.(?:pdf|docx?|xlsx?|txt)|招标|采购|合同|评标|文件|版|v\d)[^》]*》",
+    re.IGNORECASE,
+)
+_FILENAME_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9_\-\u4e00-\u9fff.]+\.(?:pdf|docx?|xlsx?|txt)",
+    re.IGNORECASE,
+)
+_UNIT_DOTTED_NUM_PREFIX_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?\*{0,2}\s*(\d+(?:\.\d+)+)(?!\d)"
+)
+_MULTI_LEVEL_NUM_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)+)(?![\d.])")
+_NUM_PRECEDING_EXCLUDE_RE = re.compile(
+    r"(?:"
+    r"<=|>=|≤|≥|<|>|=|≈|±|"
+    r"(?<![A-Za-z])(?:GB/T|GB|ISO|IEC|IEEE|YD/T|JR/T|GA/T|SJ/T|HTTP/|TLS|SSL|USB|HDMI|Wi-?Fi|PCIe|version|ver|v)\s*|"
+    r"(?:页|章|版|版本|条|条款|款|￥|¥|\$|RMB|人民币|预算|限价|金额|报价|"
+    r"不超过|不低于|不少于|不高于|小于|大于|低于|高于|等于|约为|达到|控制在|至少|至多|超过)\s*"
+    r")$",
+    re.IGNORECASE,
+)
+_NUM_FOLLOWING_EXCLUDE_RE = re.compile(
+    r"^\s*(?:"
+    r"%|％|‰|"
+    r"万元|亿元|(?:万|亿)(?=$|[\s，,。；;、）)元条人次台套个项])|"
+    r"元(?=$|[\s，,。；;、）)整以])|"
+    r"页(?=$|[\s，,。；;、）)码内起至到\-~—])|"
+    r"日历天|工作日|"
+    r"日(?=$|[\s，,。；;、）)内前起至])|"
+    r"天(?=$|[\s，,。；;、）)内前])|"
+    r"小时|分钟|毫秒|微秒|"
+    r"时(?=$|[\s，,。；;、）)内])|"
+    r"分值|得分|分(?=$|[\s，,。；;、）)以])|"
+    r"秒(?!杀)|"
+    r"个月|年(?=$|[\s，,。；;、）)内前])|月(?=$|[\s，,。；;、）)内前])|周(?=$|[\s，,。；;、）)内前])|"
+    r"倍(?=$|[\s，,。；;、）)以])|"
+    r"版|版本|章|条(?!款响应|款说明|款对照)|款|"
+    r"℃|°C|㎡|m²|m2|"
+    r"(?:ms|us|ns|s|h|hr|min|gb|mb|kb|tb|pb|gbps|mbps|kbps|tbps|mhz|ghz|hz|kw|mw|ma|db|mm|cm|km|kg|ml|tps|qps|iops|fps|rpm|dpi|ppi)(?![A-Za-z0-9_])"
+    r")",
+    re.IGNORECASE,
+)
+_ORDINAL_SUB_LIST_RE = re.compile(
+    r"第\s*(\d+|[一二三四五六七八九十百]+)"
+    r"((?:\s*[、,，和及与]\s*(?:第\s*)?(?:\d+|[一二三四五六七八九十百]+))*)"
+    r"\s*(?:小节|子节|节)(?![章节])"
+)
+_ORDINAL_ITEM_RE = re.compile(r"\d+|[一二三四五六七八九十百]+")
+_ATTACH_MENTION_RE = re.compile(
+    r"(附件|格式|附表)\s*(\d+|[一二三四五六七八九十百]+)"
+)
+
+
+def _extract_unit_dotted_number(title: str) -> str:
+    """提取小节标题行首的多级编号（如 '3.2'、'2.1.1'），兼容编号后有无空格。"""
+    m = _UNIT_DOTTED_NUM_PREFIX_RE.match(str(title or ""))
+    return m.group(1) if m else ""
+
+
+def _extract_unit_core_title(title: str) -> str:
+    """剥离小节标题装饰符号与前导编号，返回核心标题词。"""
+    stripped = _strip_heading_decorations(str(title or ""))
+    if not stripped:
+        return ""
+    core = _HEADING_PREFIX_STRIP_RE.sub("", stripped).strip()
+    return core or stripped
+
+
+def _extract_unit_attach_key(title: str) -> tuple[str, int] | None:
+    """提取附件/格式/附表编号归一化键（如 ('附件', 1)）。"""
+    stripped = _strip_heading_decorations(str(title or ""))
+    m = _ATTACH_MENTION_RE.match(stripped)
+    if not m:
+        return None
+    num = _parse_cn_or_int(m.group(2))
+    if num is None:
+        return None
+    return (m.group(1), num)
+
+
+def _mask_external_doc_refs(instruction: str) -> str:
+    """屏蔽带文件名/外部文档特征的片段，避免文件名版本号或附件号误触发本章节小节匹配。"""
+    masked = _BOOK_DOC_REF_RE.sub(lambda m: " " * len(m.group(0)), instruction)
+    masked = _FILENAME_TOKEN_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    return masked
+
+
+def resolve_target_subsection_units(
+    outline_node: dict[str, Any] | None,
+    *,
+    target_sub_node_ids: Sequence[str] | None = None,
+    revision_instruction: str = "",
+) -> dict[str, Any]:
+    """解析多小节定向生成/重写目标单元集合（支持显式多选与自然语言小节识别）。
+
+    基于 `collect_subsection_units(outline_node)` 返回与 `replace_or_insert_subsection`
+    完全一致的叶子小节清单：
+    - 路径 A（`target_sub_node_ids` 非空）：按大纲顺序精确匹配 `sub_node_id`，
+      并兼容匹配二级分组 `parent_id` 时展开其下全部叶子单元；
+    - 路径 B（`target_sub_node_ids` 为空且 `revision_instruction` 非空）：
+      1) 若包含全章词（整章/全文/全章/所有小节/每一节/全部小节等），返回 `is_targeted=False`；
+      2) 否则识别多级编号（排除参数/标准/版本/页码/条款等数值）、中文/数字小节序号（第2小节/第二小节）、
+         附件编号以及长度 >= 3 的核心小节标题；
+      3) 仅当命中本章严格子集（`1 <= len(matched) < len(units)`）时返回 `is_targeted=True`。
+    """
+    empty_res: dict[str, Any] = {
+        "is_targeted": False,
+        "target_units": [],
+        "target_sub_node_ids": [],
+        "source": "none",
+    }
+    units = collect_subsection_units(outline_node)
+    if not units:
+        return empty_res
+
+    # ── 路径 A：显式多选 target_sub_node_ids ──
+    explicit_ids: list[str] = []
+    if target_sub_node_ids is not None:
+        if isinstance(target_sub_node_ids, str):
+            explicit_ids = [s.strip() for s in target_sub_node_ids.split(",") if s.strip()]
+        else:
+            explicit_ids = [str(x).strip() for x in target_sub_node_ids if str(x or "").strip()]
+
+    if explicit_ids:
+        id_set = set(explicit_ids)
+        matched_units = [
+            u
+            for u in units
+            if str(u.get("sub_node_id") or "").strip() in id_set
+            or (u.get("parent_id") and str(u.get("parent_id") or "").strip() in id_set)
+        ]
+        if matched_units:
+            return {
+                "is_targeted": True,
+                "target_units": matched_units,
+                "target_sub_node_ids": [str(u["sub_node_id"]) for u in matched_units],
+                "source": "explicit",
+            }
+        return empty_res
+
+    # ── 路径 B：自然语言小节识别（需存在 >=2 个小节且命中严格子集） ──
+    rev_text = str(revision_instruction or "").strip()
+    if not rev_text or len(units) < 2:
+        return empty_res
+
+    if _WHOLE_CHAPTER_CUE_RE.search(rev_text):
+        return empty_res
+
+    masked = _mask_external_doc_refs(rev_text)
+    masked_lower = masked.lower()
+    matched_indices: set[int] = set()
+
+    # ① 提取指令中的合法多级小节编号（如 3.2、2.1.1），严格排除参数数值/标准号/版本号/页码/条款
+    extracted_nums: set[str] = set()
+    for m in _MULTI_LEVEL_NUM_RE.finditer(masked):
+        num_str = m.group(1)
+        first_seg = num_str.split(".", 1)[0]
+        if len(first_seg) >= 4:
+            continue
+        prefix = masked[: m.start()]
+        suffix = masked[m.end() :]
+        if _NUM_PRECEDING_EXCLUDE_RE.search(prefix):
+            continue
+        if _NUM_FOLLOWING_EXCLUDE_RE.search(suffix):
+            continue
+        extracted_nums.add(num_str)
+
+    unit_leaf_nums = [_extract_unit_dotted_number(str(u.get("title") or "")) for u in units]
+    unit_parent_nums = [
+        _extract_unit_dotted_number(str(u.get("parent_title") or ""))
+        if u.get("parent_title")
+        else ""
+        for u in units
+    ]
+    leaf_num_set = {n for n in unit_leaf_nums if n}
+
+    if extracted_nums:
+        for idx, leaf_num in enumerate(unit_leaf_nums):
+            if leaf_num and leaf_num in extracted_nums:
+                matched_indices.add(idx)
+        # 若编号命中二级分组父标题（且未作为叶子编号存在），展开其下全部叶子单元
+        for idx, p_num in enumerate(unit_parent_nums):
+            if p_num and p_num in extracted_nums and p_num not in leaf_num_set:
+                matched_indices.add(idx)
+
+    # ①-b 支持中文/数字序号小节指代（如 第2小节 / 第二小节 / 第2、4小节），排除“第X章第Y节”外部章引用
+    for m in _ORDINAL_SUB_LIST_RE.finditer(masked):
+        if re.search(r"章\s*$", masked[: m.start()]):
+            continue
+        raw_tokens = [m.group(1)] + _ORDINAL_ITEM_RE.findall(m.group(2) or "")
+        for tok in raw_tokens:
+            ord_num = _parse_cn_or_int(tok)
+            if ord_num is not None and 1 <= ord_num <= len(units):
+                matched_indices.add(ord_num - 1)
+
+    # ①-c 附件/格式/附表小节编号匹配（仅当大纲小节本身带附件号时启用，且排除外部附件页码引用）
+    unit_attach_keys = [_extract_unit_attach_key(str(u.get("title") or "")) for u in units]
+    if any(k is not None for k in unit_attach_keys):
+        mentioned_attach: set[tuple[str, int]] = set()
+        for m in _ATTACH_MENTION_RE.finditer(masked):
+            after = masked[m.end() :]
+            if re.match(r"^\s*(?:第\s*\d+\s*页|[\-\—_])", after):
+                continue
+            num = _parse_cn_or_int(m.group(2))
+            if num is not None:
+                mentioned_attach.add((m.group(1), num))
+        if mentioned_attach:
+            for idx, akey in enumerate(unit_attach_keys):
+                if akey is not None and akey in mentioned_attach:
+                    matched_indices.add(idx)
+
+    # ② 小节核心标题匹配（剥离前导编号后长度 >= 3，在指令中原样出现即归入命中集合）
+    for idx, u in enumerate(units):
+        core = _extract_unit_core_title(str(u.get("title") or ""))
+        if len(core) >= 3 and core.lower() in masked_lower:
+            matched_indices.add(idx)
+
+    if 1 <= len(matched_indices) < len(units):
+        matched_units = [u for idx, u in enumerate(units) if idx in matched_indices]
+        return {
+            "is_targeted": True,
+            "target_units": matched_units,
+            "target_sub_node_ids": [str(u["sub_node_id"]) for u in matched_units],
+            "source": "natural_language",
+        }
+    return empty_res

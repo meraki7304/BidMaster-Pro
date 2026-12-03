@@ -8,14 +8,6 @@ import type {
   TenderSourceRef,
 } from '../services/api';
 
-export const PENDING_OUTLINE_FEEDBACK_STORAGE_KEY = 'bidmaster_pending_outline_scope_v1';
-
-export interface PendingOutlineScopeIntent {
-  projectId: string;
-  instruction: string;
-  createdAt: number;
-}
-
 function toPositiveInt(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     return Math.floor(value);
@@ -328,93 +320,6 @@ export function resolveFormatSpec(params: {
     required_attachments,
     format_tree,
   };
-}
-
-export function buildScopeInstruction(params: {
-  fileName?: string;
-  pageStart?: number | null;
-  pageEnd?: number | null;
-  sectionTitle?: string;
-  intent: 'outline_titles' | 'reference';
-}): string {
-  const fileName = params.fileName?.trim() || '';
-  const start = toPositiveInt(params.pageStart);
-  const end = toPositiveInt(params.pageEnd);
-  const sectionTitle = params.sectionTitle?.trim() || '';
-
-  let normalizedStart = start;
-  let normalizedEnd = end;
-  if (normalizedStart && normalizedEnd && normalizedStart > normalizedEnd) {
-    [normalizedStart, normalizedEnd] = [normalizedEnd, normalizedStart];
-  }
-
-  let pagePhrase = '';
-  if (normalizedStart && normalizedEnd) {
-    pagePhrase =
-      normalizedStart === normalizedEnd
-        ? `第 ${normalizedStart} 页`
-        : `第 ${normalizedStart} 页至第 ${normalizedEnd} 页`;
-  } else if (normalizedStart) {
-    pagePhrase = `第 ${normalizedStart} 页`;
-  } else if (normalizedEnd) {
-    pagePhrase = `第 ${normalizedEnd} 页`;
-  }
-
-  const filePhrase = fileName ? `《${fileName}》` : '';
-  const targetPhrase = [filePhrase, pagePhrase, !pagePhrase && sectionTitle ? `「${sectionTitle}」` : '']
-    .filter(Boolean)
-    .join('');
-
-  if (!targetPhrase) return '';
-
-  if (params.intent === 'outline_titles') {
-    return pagePhrase
-      ? `请按${targetPhrase}的标题作为大纲`
-      : `请按${targetPhrase}的章节标题作为大纲`;
-  }
-  return `参考${targetPhrase}`;
-}
-
-export function appendInstructionSnippet(existing: string, snippet: string): string {
-  const trimmedSnippet = snippet.trim();
-  if (!trimmedSnippet) return existing;
-  const trimmedExisting = existing.trim();
-  if (!trimmedExisting) return trimmedSnippet;
-  if (trimmedExisting.includes(trimmedSnippet)) return trimmedExisting;
-  return `${trimmedExisting}\n${trimmedSnippet}`;
-}
-
-export function savePendingOutlineScopeIntent(projectId: string, instruction: string): void {
-  if (!projectId || !instruction.trim()) return;
-  try {
-    if (typeof window === 'undefined' || !window.sessionStorage) return;
-    const payload: PendingOutlineScopeIntent = {
-      projectId,
-      instruction: instruction.trim(),
-      createdAt: Date.now(),
-    };
-    window.sessionStorage.setItem(PENDING_OUTLINE_FEEDBACK_STORAGE_KEY, JSON.stringify(payload));
-  } catch {
-    // 忽略受限环境下的 sessionStorage 异常
-  }
-}
-
-export function consumePendingOutlineScopeIntent(projectId: string): string | null {
-  if (!projectId) return null;
-  try {
-    if (typeof window === 'undefined' || !window.sessionStorage) return null;
-    const raw = window.sessionStorage.getItem(PENDING_OUTLINE_FEEDBACK_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PendingOutlineScopeIntent>;
-    if (!parsed || parsed.projectId !== projectId || typeof parsed.instruction !== 'string') {
-      return null;
-    }
-    window.sessionStorage.removeItem(PENDING_OUTLINE_FEEDBACK_STORAGE_KEY);
-    const trimmed = parsed.instruction.trim();
-    return trimmed || null;
-  } catch {
-    return null;
-  }
 }
 
 /** 严格门控：仅在完成 AI 解读且存在已解析文档后，才允许向招标文件提问 */

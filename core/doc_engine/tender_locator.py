@@ -267,12 +267,26 @@ def render_page_annotated_text(text: str, *, include_doc_header: bool = True) ->
 # ============================================================================
 
 _OUTLINE_HEADING_INTENT_PATTERNS = [
-    re.compile(r"(?:标题|小标题|章节标题|条款标题|目录结构|目录).{0,12}(?:就是|作为|当做|当作|当成|用作|设为|做成).{0,8}(?:大纲|目录|框架|结构)"),
-    re.compile(r"(?:提取|抽取|复用|沿用|照搬|采用).{0,16}(?:标题|目录).{0,12}(?:做|作为|当|生成|建|形成|搭建).{0,8}(?:大纲|目录)"),
-    re.compile(r"(?:按|按照|根据|以|用|把|将).{0,90}(?:页|章|节|文件|附件).{0,12}的?(?:标题|章节标题|目录).{0,12}(?:生成|作为|做|当|建|构|组织|编排)"),
-    re.compile(r"(?:按|按照|根据|用|以).{0,90}的?(?:标题|目录)(?:来)?(?:生成|作为大纲|做大纲|当大纲|作为目录|做目录)"),
-    re.compile(r"(?:大纲|目录).{0,12}(?:直接)?(?:采用|沿用|照搬|按|用).{0,90}(?:标题|目录)"),
-    re.compile(r"(?:作为|当作|当做|当成|用作)(?:标书|投标|最终|完整)?(?:大纲|目录)"),
+    re.compile(
+        r"(?:标题|小标题|章节标题|条款标题|目录结构|目录)[^，,。；;\n]{0,8}"
+        r"(?:就是|作为|当做|当作|当成|用作|设为|做成|当|做|作)[^，,。；;\n]{0,6}(?:大纲|目录|框架|结构)"
+    ),
+    re.compile(
+        r"(?:提取|抽取|复用|沿用|照搬|采用|取)[^，,。；;\n]{0,16}(?:标题|目录)[^，,。；;\n]{0,10}"
+        r"(?:做|作为|当|作|生成|建|形成|搭建)[^，,。；;\n]{0,8}(?:大纲|目录)"
+    ),
+    re.compile(
+        r"(?:按|按照|根据|以|用|把|将|指定)[^。；;\n]{0,90}(?:页|章|节|文件|附件)[^，,。；;\n]{0,12}"
+        r"的?(?:标题|章节标题|小标题|目录)[^，,。；;\n]{0,12}(?:来)?(?:生成|作为|做|当|作|建|构|组织|编排|就是)"
+    ),
+    re.compile(
+        r"(?:按|按照|根据|用|以|把|将|指定)[^。；;\n]{0,90}的?(?:标题|章节标题|小标题|目录)"
+        r"(?:来)?(?:生成|作为大纲|做大纲|当大纲|就是大纲|作为目录|做目录|当目录|就是目录)"
+    ),
+    re.compile(
+        r"(?:大纲|目录)[^，,。；;\n]{0,12}(?:直接)?(?:采用|沿用|照搬|按|用)[^。；;\n]{0,90}(?:标题|目录)"
+    ),
+    re.compile(r"(?:作为|当作|当做|当成|用作|当)(?:标书|投标|最终|完整)?(?:大纲|目录)"),
 ]
 
 _QUOTED_NAME_RE = re.compile(r"《([^》]{1,120})》|「([^」]{1,120})」|『([^』]{1,120})』|“([^”]{1,120})”|\"([^\"]{1,120})\"")
@@ -282,13 +296,21 @@ _MAIN_DOC_REF_RE = re.compile(r"(?:主招标文件|主标书|主文件|招标文
 _ORDINAL_FILE_RE = re.compile(rf"第\s*({_NUM_TOKEN_PAT})\s*[个份本册]?\s*(?:招标)?文件")
 _ATTACH_REF_RE = re.compile(rf"附件\s*({_NUM_TOKEN_PAT})")
 
+_PAGE_RANGE_CONNECTOR_PAT = r"(?:(?:开始|起)\s*)?(?:到|至|~|～|-|—|–|－)"
+
 _PAGE_RANGE_PATTERNS = [
-    # 第30页到第45页 / 第30-45页 / 第五页到第十二页
-    re.compile(rf"第\s*({_NUM_TOKEN_PAT})\s*页?\s*(?:到|至|~|～|-|—|–|－)\s*第?\s*({_NUM_TOKEN_PAT})\s*页"),
-    # 30~45页 / 30至45页 / 30-45页
-    re.compile(rf"(?<![A-Za-z0-9\.\-])({_NUM_TOKEN_PAT})\s*(?:到|至|~|～|-|—|–|－)\s*({_NUM_TOKEN_PAT})\s*页"),
-    # P30-P45 / p12~18 / P.10-20
-    re.compile(r"(?<![A-Za-z0-9])[Pp]\.?\s*(\d{1,4})\s*(?:到|至|~|～|-|—|–|－)\s*[Pp]?\.?\s*(\d{1,4})(?![A-Za-z0-9])"),
+    # 从第12页开始到第25页 / 第12页起至第25页 / 第30页到第45页 / 第30-45页 / 第五页到第十二页
+    re.compile(
+        rf"(?:从\s*)?第\s*({_NUM_TOKEN_PAT})\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*({_NUM_TOKEN_PAT})\s*页"
+    ),
+    # 12页起至25页 / 12页到25页 / 12页开始到第25页 / 30~45页 / 30至45页 / 30-45页
+    re.compile(
+        rf"(?:从\s*|(?<![A-Za-z0-9\.\-]))({_NUM_TOKEN_PAT})\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*({_NUM_TOKEN_PAT})\s*页"
+    ),
+    # P30-P45 / p12~18 / P.10-20 / 从P12起至P25
+    re.compile(
+        rf"(?:从\s*|(?<![A-Za-z0-9]))[Pp]\.?\s*(\d{{1,4}})\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*[Pp]?\.?\s*(\d{{1,4}})(?![A-Za-z0-9])"
+    ),
 ]
 
 _SINGLE_PAGE_PATTERNS = [
@@ -298,7 +320,7 @@ _SINGLE_PAGE_PATTERNS = [
 
 _SEC_UNIT_PAT = r"(?:部分|[章篇编册卷节])"
 _SECTION_RANGE_RE = re.compile(
-    rf"第\s*({_NUM_TOKEN_PAT})\s*({_SEC_UNIT_PAT})\s*(?:到|至|~|～|-|—|–|－)\s*第?\s*({_NUM_TOKEN_PAT})\s*({_SEC_UNIT_PAT})"
+    rf"(?:从\s*)?第\s*({_NUM_TOKEN_PAT})\s*({_SEC_UNIT_PAT})\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*({_NUM_TOKEN_PAT})\s*({_SEC_UNIT_PAT})"
 )
 _SINGLE_SECTION_RE = re.compile(rf"第\s*({_NUM_TOKEN_PAT})\s*({_SEC_UNIT_PAT})")
 _SECTION_INLINE_HINT_RE = re.compile(
@@ -312,9 +334,80 @@ _SECTION_TITLE_TRAILING_STOP_RE = re.compile(
     r"[里中内下].*)$"
 )
 _CLAUSE_BREAK_RE = re.compile(r"[。；;\n]")
-_PAGE_OR_SECTION_AHEAD_RE = re.compile(
-    rf"^\s*(?:的|中|里)?\s*(?:第\s*{_NUM_TOKEN_PAT}\s*(?:页|{_SEC_UNIT_PAT})|[Pp]\.?\s*\d|{_NUM_TOKEN_PAT}\s*(?:到|至|~|～|-|—|–|－)\s*{_NUM_TOKEN_PAT}\s*页)"
+_PAGE_AHEAD_RE = re.compile(
+    rf"^\s*(?:的|中|里)?\s*(?:从\s*)?(?:"
+    rf"第\s*{_NUM_TOKEN_PAT}\s*页"
+    rf"|[Pp]\.?\s*\d"
+    rf"|{_NUM_TOKEN_PAT}\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*{_NUM_TOKEN_PAT}\s*页"
+    rf")"
 )
+_PAGE_OR_SECTION_AHEAD_RE = re.compile(
+    rf"^\s*(?:的|中|里)?\s*(?:从\s*)?(?:"
+    rf"第\s*{_NUM_TOKEN_PAT}\s*(?:页|{_SEC_UNIT_PAT})"
+    rf"|[Pp]\.?\s*\d"
+    rf"|{_NUM_TOKEN_PAT}\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*{_NUM_TOKEN_PAT}\s*页"
+    rf")"
+)
+
+_PREFIX_LEADING_MODIFIER_RE = re.compile(
+    r"^(?:"
+    r"请|帮我|帮忙|麻烦你|麻烦|能否|可以|需要|想要|希望|要|"
+    r"另外|同时|然后|接着|并且|而且|以及|还有|再|也|并|和|与|及|跟|同|"
+    r"直接|仅|只|严格|重点|主要|优先|具体|完整|全面|逐条|逐项"
+    r")[\s、]*"
+)
+_PREFIX_LEADING_PREP_RE = re.compile(
+    r"^(?:"
+    r"按照|根据|依据|依照|参照|参考|对照|对比|比较|结合|针对|围绕|基于|通过|"
+    r"采用|沿用|复用|提取|抽取|照搬|指定|选择|选用|查看|查阅|引用|摘取|截取|"
+    r"整理|编写|撰写|生成|改写|重写|修改|补充|核查|检查|分析|解读|套用|对齐|响应|落实|"
+    r"按|把|将|用|以|从|取|拿|看|读"
+    r")[\s、]*"
+)
+_PREFIX_LEADING_DETERMINER_RE = re.compile(
+    r"^(?:"
+    r"(?:项目|我们|刚才|已)?(?:中|里)?(?:已)?上传的|这里的|其中的|其中|上述|这里|里面|"
+    r"这(?:个|份|本|册)?|那(?:个|份|本|册)?|某(?:个|份|本|册)?|该|此|本"
+    r")[\s、]*"
+)
+_PREFIX_TRAILING_LOC_RE = re.compile(r"[\s、]*(?:里面|当中|之中|的|里|中|内|上|下|从|自|由)+$")
+_PREFIX_TRAILING_DEMO_FILE_RE = re.compile(
+    r"[\s、]*(?:那|这|该|此)(?:份|个|本|册|篇|版)?(?:招标|采购|投标)?(?:文件|文档|资料|材料|附件|正文|电子版|扫描件)?$"
+)
+_PREFIX_TRAILING_GENERIC_FILE_RE = re.compile(
+    r"[\s、]*(?:电子版|扫描件|终稿|定稿|文件|文档|资料|材料|正文|\.?pdf|\.?docx?|\.?wps|\.?txt)$",
+    re.IGNORECASE,
+)
+_GENERIC_ALIAS_STOPWORDS = frozenset({
+    "文件",
+    "文档",
+    "资料",
+    "材料",
+    "附件",
+    "正文",
+    "内容",
+    "部分",
+    "章节",
+    "页码",
+    "范围",
+    "这个",
+    "那个",
+    "这份",
+    "那份",
+    "某个",
+    "某份",
+    "这里",
+    "那里",
+    "里面",
+    "其中",
+    "上述",
+    "前面",
+    "后面",
+    "以下",
+    "以上",
+    "电子版",
+    "扫描件",
+})
 
 
 def _detect_outline_heading_intent(instruction: str) -> bool:
@@ -351,6 +444,183 @@ def _normalize_available_docs(available_docs: list[dict[str, Any]] | None) -> li
     return normalized
 
 
+def _matched_ngram_coverage(query: str, target: str) -> tuple[int, int]:
+    """返回 (被 target 中长度>=2连续子串覆盖的字符数, 匹配的 2-gram 数量)。"""
+    n = len(query)
+    if n < 2 or len(target) < 2:
+        return 0, 0
+    covered = [False] * n
+    bigram_hits = 0
+    for i in range(n - 1):
+        if query[i : i + 2] in target:
+            covered[i] = True
+            covered[i + 1] = True
+            bigram_hits += 1
+    return sum(covered), bigram_hits
+
+
+def _score_doc_alias_candidate(q_norm: str, target_norm: str) -> float:
+    """计算自然语言文件指代词与候选文档归一化名称的相似度得分（0~100）。"""
+    if not q_norm or len(q_norm) < 2 or not target_norm or len(target_norm) < 2:
+        return 0.0
+    if q_norm == target_norm:
+        return 100.0
+    if q_norm in target_norm:
+        return 65.0 + min(len(q_norm), 12) * 2.5 + (len(q_norm) / len(target_norm)) * 8.0
+    if target_norm in q_norm:
+        return 60.0 + min(len(target_norm), 12) * 2.5 + (len(target_norm) / len(q_norm)) * 8.0
+
+    covered_chars, bigram_hits = _matched_ngram_coverage(q_norm, target_norm)
+    if covered_chars < 2 or bigram_hits <= 0:
+        return 0.0
+
+    cov_ratio = covered_chars / len(q_norm)
+    target_chars = set(target_norm)
+    char_hits = sum(1 for ch in q_norm if ch in target_chars)
+    char_ratio = char_hits / len(q_norm)
+
+    if cov_ratio < 0.40 and not (bigram_hits >= 2 and char_ratio >= 0.60):
+        return 0.0
+    if bigram_hits == 1 and cov_ratio < 0.50 and char_ratio < 0.70:
+        return 0.0
+
+    return 25.0 + cov_ratio * 30.0 + char_ratio * 10.0 + min(covered_chars, 12) * 1.5
+
+
+def _build_alias_variants(phrase: str) -> list[tuple[str, bool]]:
+    """从清洗后的前置短语构造 `(候选别名, 是否仅允许连续子串匹配)` 列表。"""
+    variants: list[tuple[str, bool]] = []
+    seen: set[tuple[str, bool]] = set()
+
+    def _add(text: str, contiguous_only: bool) -> None:
+        cleaned = text.strip()
+        norm = _normalize_match_key(cleaned)
+        if len(norm) < 2 or norm in _GENERIC_ALIAS_STOPWORDS:
+            return
+        key = (norm, contiguous_only)
+        if key not in seen:
+            seen.add(key)
+            variants.append((cleaned, contiguous_only))
+
+    def _collect(seg: str) -> None:
+        no_demo = _PREFIX_TRAILING_DEMO_FILE_RE.sub("", seg).strip()
+        no_demo = _PREFIX_TRAILING_LOC_RE.sub("", no_demo).strip()
+        if not no_demo:
+            return
+        core = _PREFIX_TRAILING_GENERIC_FILE_RE.sub("", no_demo).strip()
+        core = _PREFIX_TRAILING_LOC_RE.sub("", core).strip()
+        core_norm = _normalize_match_key(core)
+        if core != no_demo and len(core_norm) >= 2 and core_norm not in _GENERIC_ALIAS_STOPWORDS:
+            # 若原短语以泛指词（如“文件/文档”）结尾，仅当整体连续命中时计分，避免“文件”误加分给无关文件
+            _add(no_demo, True)
+            _add(core, False)
+        else:
+            _add(no_demo, False)
+
+        # 兼容“技术需求附件”匹配“附件2_技术需求书.docx”等末尾带“附件”的简称
+        if core.endswith("附件") and len(_normalize_match_key(core[:-2])) >= 2:
+            _add(core[:-2], False)
+
+    _collect(phrase)
+    if "的" in phrase:
+        after_de = phrase.rsplit("的", 1)[-1].strip()
+        if after_de and after_de != phrase:
+            _collect(after_de)
+    return variants
+
+
+def _clean_alias_segment(seg: str, seg_offset: int) -> tuple[str, tuple[int, int]]:
+    """剥离前置礼貌词/动介词/限定词及后置方位连接词，返回 `(短语, 在原文中的精确 span)`。"""
+    start = 0
+    end = len(seg)
+
+    # 剥离首尾空白与轻量标点
+    while start < end and seg[start] in " \t、，,：:（(【[":
+        start += 1
+    while end > start and seg[end - 1] in " \t、，,：:":
+        end -= 1
+
+    # Stage 1: 剥离可叠加的前置礼貌/副词/连词
+    while start < end:
+        m = _PREFIX_LEADING_MODIFIER_RE.match(seg[start:end])
+        if not m:
+            break
+        start += m.end()
+
+    # Stage 2: 剥离单个动介词（最多一次，避免误删“补充技术规范书”中的“补充”）
+    if start < end:
+        m = _PREFIX_LEADING_PREP_RE.match(seg[start:end])
+        if m:
+            start += m.end()
+
+    # Stage 3: 剥离前置限定词（如“上传的/其中/那个/某个”）
+    while start < end:
+        m = _PREFIX_LEADING_DETERMINER_RE.match(seg[start:end])
+        if not m:
+            break
+        start += m.end()
+
+    # 剥离尾部方位/连接助词（的/里/中/从）
+    sub = seg[start:end]
+    m_loc = _PREFIX_TRAILING_LOC_RE.search(sub)
+    if m_loc:
+        end = start + m_loc.start()
+
+    while start < end and seg[start].isspace():
+        start += 1
+    while end > start and seg[end - 1].isspace():
+        end -= 1
+
+    return seg[start:end], (seg_offset + start, seg_offset + end)
+
+
+def _match_doc_by_alias_phrase(
+    phrase: str,
+    docs: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str] | None:
+    """按双向包含与分词重合度匹配自然语言文件简称；仅在得分明显领先其他文档时绑定。"""
+    if not phrase or not docs:
+        return None
+    variants = _build_alias_variants(phrase)
+    if not variants:
+        return None
+
+    scored: list[tuple[float, int, dict[str, Any], str]] = []
+    for idx, d in enumerate(docs):
+        stem_norm = _normalize_match_key(d["stem"])
+        fn_norm = _normalize_match_key(d["file_name"])
+        best_var_score = 0.0
+        best_var_text = variants[0][0]
+        for var_text, contiguous_only in variants:
+            q_norm = _normalize_match_key(var_text)
+            if contiguous_only:
+                s = 0.0
+                if q_norm in stem_norm:
+                    s = _score_doc_alias_candidate(q_norm, stem_norm)
+                elif q_norm in fn_norm:
+                    s = _score_doc_alias_candidate(q_norm, fn_norm)
+            else:
+                s = max(
+                    _score_doc_alias_candidate(q_norm, stem_norm),
+                    _score_doc_alias_candidate(q_norm, fn_norm),
+                )
+            if s > best_var_score:
+                best_var_score = s
+                best_var_text = var_text
+        scored.append((best_var_score, idx, d, best_var_text))
+
+    scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    best_score, _, best_doc, best_label = scored[0]
+    second_score = scored[1][0] if len(scored) > 1 else 0.0
+
+    if best_score < 40.0:
+        return None
+    if len(scored) > 1 and second_score > 0.0:
+        if (best_score - second_score) < 8.0 or best_score < second_score * 1.15:
+            return None
+    return best_doc, best_label
+
+
 def _match_doc_by_name(query_name: str, docs: list[dict[str, Any]]) -> dict[str, Any] | None:
     if not query_name or not docs:
         return None
@@ -381,7 +651,14 @@ def _match_doc_by_name(query_name: str, docs: list[dict[str, Any]]) -> dict[str,
         if score > best_score:
             best_score = score
             best_doc = d
-    return best_doc
+    if best_doc is not None:
+        return best_doc
+    # 4. 无显式扩展名时，尝试按分词重合度匹配简称（如《评分办法》-> 项目评标办法及评分标准_v2.docx）
+    if not _FILE_EXT_HINT_RE.search(query_name):
+        alias_hit = _match_doc_by_alias_phrase(query_name, docs)
+        if alias_hit is not None:
+            return alias_hit[0]
+    return None
 
 
 def _is_main_tender_name(file_name: str) -> bool:
@@ -508,8 +785,8 @@ def _extract_file_mentions(
         num = _parse_cn_or_int(m.group(1))
         if num is None:
             continue
-        tail = instruction[m.end() : m.end() + 24]
-        followed_by_page = bool(re.match(r"^\s*(?:的|中|里)?\s*(?:第\s*" + _NUM_TOKEN_PAT + r"\s*页|[Pp]\.?\s*\d|" + _NUM_TOKEN_PAT + r"\s*(?:到|至|~|～|-|—|–|－)\s*" + _NUM_TOKEN_PAT + r"\s*页)", tail))
+        tail = instruction[m.end() : m.end() + 28]
+        followed_by_page = bool(_PAGE_AHEAD_RE.match(tail))
         matched = _match_doc_by_attachment_num(num, docs)
         if matched is not None:
             # 若仅有单文件且章节目录里有对应附件节点且未跟页码，则交给章节解析
@@ -518,6 +795,53 @@ def _extract_file_mentions(
             _add_mention(m.span(), m.group(0), matched)
         elif followed_by_page or (docs and not _has_matching_attachment_section(num, sections)):
             _add_mention(m.span(), m.group(0), None)
+
+    # 6) 无书名号的自然语言文件简称/关键词指代（紧邻页码范围/章节范围前的前置短语）
+    if docs:
+        page_mentions = _extract_page_mentions(instruction)
+        sec_occupied = list(used_spans) + [pm["span"] for pm in page_mentions]
+        section_mentions = _extract_section_mentions(instruction, sec_occupied, sections)
+        range_spans = sorted(
+            [pm["span"] for pm in page_mentions] + [sm["span"] for sm in section_mentions],
+            key=lambda item: item[0],
+        )
+
+        prev_r_end = 0
+        for r_start, r_end in range_spans:
+            already_bound = any(
+                prev_r_end <= fm["span"][1] <= r_start
+                and not _CLAUSE_BREAK_RE.search(instruction[fm["span"][1] : r_start])
+                for fm in mentions
+            )
+            if not already_bound:
+                left_bound = max(prev_r_end, r_start - 56)
+                for _sp_start, sp_end in used_spans:
+                    if sp_end <= r_start and sp_end > left_bound:
+                        left_bound = sp_end
+                raw_prefix = instruction[left_bound:r_start]
+                major_parts = list(re.finditer(r"[^。；;\n！!？?]+", raw_prefix))
+                if major_parts:
+                    last_major = major_parts[-1]
+                    major_text = last_major.group(0)
+                    major_offset = left_bound + last_major.start()
+                    soft_parts = list(re.finditer(r"[^，,：:]+", major_text))
+                    candidate_slices: list[tuple[str, int]] = []
+                    if soft_parts:
+                        last_soft = soft_parts[-1]
+                        candidate_slices.append((last_soft.group(0), major_offset + last_soft.start()))
+                        if len(soft_parts) >= 2:
+                            prev_soft = soft_parts[-2]
+                            candidate_slices.append((prev_soft.group(0), major_offset + prev_soft.start()))
+                    for seg_text, seg_off in candidate_slices:
+                        cleaned_phrase, alias_span = _clean_alias_segment(seg_text, seg_off)
+                        if not cleaned_phrase:
+                            continue
+                        hit = _match_doc_by_alias_phrase(cleaned_phrase, docs)
+                        if hit is not None:
+                            matched_doc, display_alias = hit
+                            _add_mention(alias_span, display_alias, matched_doc)
+                        break
+            prev_r_end = r_end
 
     mentions.sort(key=lambda item: item["span"][0])
     return mentions

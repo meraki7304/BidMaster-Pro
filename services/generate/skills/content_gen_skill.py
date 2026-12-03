@@ -70,22 +70,45 @@ BANNED_PHRASES: tuple[str, ...] = (
 SELFCHECK_DELIMITER = "<<<SELFCHECK>>>"
 SELFCHECK_MARKER_RE = re.compile(r"<{2,3}\s*SELFCHECK\s*>{2,3}", re.IGNORECASE)
 
-# 企业档案与证照原件确定性占位符写作规范（仅明标模式注入，避免 LLM 编造信用代码/身份证号/股东信息）
+# 需要注入《本项目投标文件目录清单》的章节类型（索引表、偏离表、商务资信表需准确交叉引用真实章节名）
+OUTLINE_MANIFEST_TYPES: frozenset[str] = frozenset({"index", "deviation", "business"})
+PROJECT_FACTS_HEADER = "【本项目招标已知客观信息（可直接引用填入正文与表单）】"
+OUTLINE_MANIFEST_HEADER = "《本项目投标文件目录清单》"
+
+# 企业档案与证照原件确定性占位符写作规范（仅明标模式注入，避免 LLM 编造信用代码/身份证号/股东信息或偷懒写“待填写”）
 PLACEHOLDER_WRITING_RULES = (
-    "【企业档案与证照原件占位符规范（导出时由本地安全精准填充）】\n"
-    "1. 凡涉及投标人基础信息与敏感身份信息，一律使用确定性双大括号占位符，严禁编造或猜测号码：\n"
-    "   - 基础信息：`{{company.name}}`（企业全称）、`{{company.short_name}}`（简称）、`{{company.credit_code}}`（统一社会信用代码）、"
+    "【已知事实直填与企业档案/证照原件占位符规范（导出时由本地安全精准填充）】\n"
+    "1. 凡【本项目招标已知客观信息】、【企业公开档案与证照库】、【知识库参考资料】中已提供的客观事实"
+    "（项目名称、项目编号/招标编号、采购人/招标人、招标代理机构、标段/包号、预算/最高限价、工期/交货期/服务期、投标有效期、交货/实施地点、质保期要求、"
+    "已有证书的真实编号/有效期/发证机关、以及知识库中的真实业绩/人员/技术指标），"
+    "必须直接如实填入正文与表单，严禁偷懒写成 `待填写`、`【待填写】`、`【待补】` 或 `____`！\n"
+    "2. 凡涉及投标人基础信息与本地敏感身份字段，一律使用确定性双大括号占位符（导出 Word 时自动精准替换为真实值），严禁编造号码，也严禁写成中文 `待填写`、`【待填写：...】` 或 `____`：\n"
+    "   - 基础信息：`{{company.name}}`（企业全称/投标人名称）、`{{company.short_name}}`（简称）、`{{company.credit_code}}`（统一社会信用代码）、"
     "`{{company.registered_capital}}`（注册资本）、`{{company.established_date}}`（成立日期）、`{{company.company_type}}`（企业类型）、"
-    "`{{company.address}}`（注册地址）、`{{company.phone}}`（电话）、`{{company.email}}`（邮箱）、`{{company.bank_name}}`（开户银行）、"
-    "`{{company.bank_account}}`（银行账号）；\n"
-    "   - 人员与本地敏感字段：`{{legal_rep.name}}`（法定代表人姓名）、`{{legal_rep.title}}`（职务）、`{{legal_rep.id_no}}`（法人身份证号，本地填充）、"
-    "`{{authorized_rep.name}}`（授权代表姓名）、`{{authorized_rep.title}}`（职务）、`{{authorized_rep.id_no}}`（授权代表身份证号，本地填充）；\n"
+    "`{{company.address}}`（注册地址）、`{{company.phone}}`（联系电话）、`{{company.email}}`（电子邮箱）、`{{company.website}}`（官网）、`{{company.postal_code}}`（邮编）、"
+    "`{{company.bank_name}}`（开户银行）、`{{company.bank_account}}`（银行账号，本地填充）；\n"
+    "   - 人员与本地敏感字段：`{{legal_rep.name}}`（法定代表人姓名）、`{{legal_rep.title}}`（职务）、`{{legal_rep.phone}}`（法人电话）、`{{legal_rep.id_no}}`（法人身份证号，本地填充）、"
+    "`{{authorized_rep.name}}`（授权代表/委托代理人姓名）、`{{authorized_rep.title}}`（职务）、`{{authorized_rep.phone}}`（授权代表电话）、`{{authorized_rep.id_no}}`（授权代表身份证号，本地填充）；\n"
     "   - 股东出资结构表：需要列示股东名单与持股比例时，独占一行写 `{{shareholders.table}}`，导出时自动渲染标准 Word 表格；\n"
-    "2. 凡需附营业执照、身份证正反面、体系认证或行业资质原件扫描件处，独占一行使用 `[[证照:<slot_key>]]`（如 "
+    "3. 仅当某项数据属于所有上下文均未提供的商业决策或缺失私密数据（如最终投标总报价具体金额、具体单价）时，才使用 `【待补：具体字段名】`，严禁对上下文已知事实滥用占位符；\n"
+    "4. 凡需附营业执照、身份证正反面、体系认证或行业资质原件扫描件处，独占一行使用 `[[证照:<slot_key>]]`（如 "
     "`[[证照:business_license]]`、`[[证照:bank_permit]]`、`[[证照:legal_rep_id_front]]`、`[[证照:legal_rep_id_back]]`、"
     "`[[证照:authorized_rep_id_front]]`、`[[证照:authorized_rep_id_back]]`、`[[证照:shareholder_id]]`、"
     "`[[证照:iso_9001]]`、`[[证照:qualification_cert]]`、`[[证照:credit_report]]`、`[[证照:audit_report]]`、`[[证照:tax_social_proof]]`），"
     "导出 Word 时将自动高清居中贴图并生成规范图题注。"
+)
+
+# 公司专属事实反幻觉红线（所有模式 A/B/C/D 及叶子小节最高优先级注入：有据直填、无据严禁编造、精准标【待补】）
+COMPANY_FACT_ANTI_HALLUCINATION_RULES = (
+    "【公司专属事实反幻觉红线（最高优先级）】\n"
+    "1. 凡涉及投标人公司的专属客观事实——包括但不限于：公司成立发展历程、人员规模、办公场地、历史同类项目合同业绩（甲方名称/项目名称/合同金额/实施日期/验收情况）、"
+    "拟派团队具体人员（姓名/身份证号/职称/执业证书编号/社保记录/个人履历）、自有专利与软件著作权登记号、第三方检测/测试报告编号与实测值、"
+    "财务审计报表数值（营收/净利润/资产负债率/纳税额）、以及具体投标报价金额：\n"
+    "   - 凡【企业公开档案与证照库】或【知识库参考资料】中已明确提供的真实事实，必须如实准确填入，严禁漏填或偷懒写成 `待填写`；\n"
+    "   - 凡企业档案与知识库中均未提供的公司专属事实，**严禁编造或杜撰**假公司简介数字、假人员规模、假业绩案例、假甲方、假人名、假证书/软著/检测报告编号或假财务/报价数字！"
+    "必须诚实输出精确语义的 `【待补：具体缺失的公司资料名】`（如 `【待补：近三年同类项目业绩1-项目名称】`、`【待补：拟派项目经理姓名】`、"
+    "`【待补：CMA检测报告编号】`、`【待补：财务审计报表营业收入】`），以便系统集中提取展示给用户人工补充！\n"
+    "2. 通用技术方案方法论、实施方案流程、质量安全风控与服务保障机制等不依赖特定公司私密台账的专业叙述应正常高质量深入撰写，但不得夹带虚构的公司历史数据或假证书编号。"
 )
 
 # 暗标（技术标暗标）盲评防废标硬约束
@@ -94,7 +117,8 @@ DARK_BID_WRITING_RULES = (
     "本项目当前为技术标暗标模式！正文中严禁出现任何可识别投标人身份的信息：\n"
     "1. 严禁出现投标人企业全称、简称、品牌/商标名称、统一社会信用代码、注册地址、官网、电话、邮箱、开户行或任何真实人员姓名与证件号；\n"
     "2. 严禁输出任何 `{{company.*}}`、`{{legal_rep.*}}`、`{{authorized_rep.*}}`、`{{shareholders.table}}` 或 `[[证照:*]]` 占位符；\n"
-    "3. 涉及主体或团队角色时一律统一表述为「投标人」「项目经理」「技术负责人」「实施团队」等中性称谓。"
+    "3. 涉及主体或团队角色时一律统一表述为「投标人」「项目经理」「技术负责人」「实施团队」等中性称谓；\n"
+    "4. 凡【本项目招标已知客观信息】中不涉及投标人身份的客观项目事实（项目名称、项目编号、工期/交货期、实施地点、质保期等）仍应直接如实填入，严禁偷懒写 `待填写`。"
 )
 
 # 专业标书章节类型骨架（涵盖封面/索引/报价/表单/商务/技术/实施/售后/偏离表）
@@ -105,8 +129,9 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
         "per_child_words": 0,
         "prompt": (
             "【章节类型骨架：分册封面类】\n"
-            "仅生成规范简洁的投标分册封面要素（项目名称、项目编号、标段/包号、分册名称、投标人全称 `{{company.name}}` 及盖章占位、"
-            "法定代表人或其授权代表签字占位、投标日期占位）；\n"
+            "仅生成规范简洁的投标分册封面要素：必须直接引用【本项目招标已知客观信息】如实填入项目名称、项目编号、标段/包号、采购人及分册名称"
+            "（严禁对已知项目信息写 `待填写` 或 `____`）；投标人全称写 `{{company.name}}`（加盖公章），"
+            "法定代表人或其授权代表写 `{{legal_rep.name}}` / `{{authorized_rep.name}}`（签字占位），附投标日期占位；\n"
             "严禁扩写长篇散文、企业简介、技术方案、商务响应或任何插图占位符。"
         ),
     },
@@ -116,8 +141,14 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
         "per_child_words": 150,
         "prompt": (
             "【章节类型骨架：目录与索引表类】\n"
-            "仅围绕当前索引/目录主题输出清晰、可直接对标评审的 Markdown 对照表格（如 `| 序号 | 评审/审查项目 | 招标文件要求 | 我方响应情况 | 所在章节 | 页码 |`）；\n"
-            "页码暂填 `【待补：页码】`（导出时自动回填真实页码）；严禁撰写长篇正文、技术架构或企业宣传套话，严禁输出插图占位符。"
+            "1. 仅围绕当前索引/目录主题输出清晰、可直接对标评审的 Markdown 对照表格"
+            "（若招标文件有原表头须严格沿用原表头列名与顺序，否则使用标准列 `| 序号 | 评审/审查项目 | 招标文件要求 | 我方响应情况 | 所在章节 | 页码 |`）；\n"
+            "2. **所在章节/对应附件/证明材料列**：必须对照上下文中的《本项目投标文件目录清单》，直接填入本项目真实存在的对应章节或附件标题"
+            "（如 `附件3 营业执照等基本资格证明`、`一、总体技术方案` 等，严禁写模糊的「第X章」）；\n"
+            "3. **我方响应情况/响应结论列**：必须直接填入明确的响应结论（如 `完全响应`、`已按要求提供`、`满足要求`、`无偏离`）；\n"
+            "4. **页码列**：统一且仅在页码列输出标准锚点 `【待补：页码】`（导出 Word 时自动绑定原生 Word `PAGEREF` 书签真实页码）；\n"
+            "5. **严禁**在索引表的序号、评审/审查项目、招标文件要求、我方响应情况、证明材料名称、所在章节等任何非页码列输出 `待填写`、`【待填写】`、`【待补】`、`—` 或留空；\n"
+            "6. 严禁撰写长篇正文、技术架构或企业宣传套话，严禁输出插图占位符。"
         ),
     },
     "pricing": {
@@ -128,7 +159,9 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
             "【章节类型骨架：报价与价格文件类】\n"
             "严格围绕当前报价/价格主题（如价格一览表、价格构成表、分项报价表、报价说明或其他与价格有关的文件）撰写，优先采用标准 Markdown 表格呈现"
             "（如 `| 序号 | 名称/费用项 | 规格型号/说明 | 单位 | 数量 | 单价(元) | 合价(元) | 备注 |`，若招标文件有原表头须严格沿用原表头列名与顺序）；\n"
-            "涉及具体单价、合价、总报价、税率、折扣等未提供真实数据时一律填「【待补：字段名】」，严禁编造金额；\n"
+            "项目名称、项目编号、标段/包号、采购人、工期/交货期、质保期、投标有效期等【本项目招标已知客观信息】必须直接如实填入；"
+            "投标人信息一律使用 `{{company.name}}`、`{{legal_rep.name}}` 等标准占位符，严禁写成中文 `待填写` 或 `____`；\n"
+            "仅在具体单价、合价、总报价、税率、折扣等所有上下文均未提供的商业决策数据时填「【待补：具体字段名】」，严禁编造金额；\n"
             "严禁在报价/价格文件中塞入需求理解、总体架构、核心技术参数响应表、实施进度或通用企业宣传套话，严禁输出插图占位符。"
         ),
     },
@@ -138,8 +171,11 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
         "per_child_words": 450,
         "prompt": (
             "【章节类型骨架：商务资信类】\n"
-            "必须包含以下结构化表格（依据素材如实填写；凡缺乏真实素材的字段一律写「【待补：具体材料名】」，严禁编造证书编号、合同金额、甲方名称或业绩日期）：\n"
-            "1. 资格条件逐条响应表：列为 `| 条款号 | 资格要求 | 我方响应情况 | 证明材料及页码 |`；\n"
+            "必须包含以下结构化表格（凡【本项目招标已知客观信息】、【企业公开档案与证照库】中的真实证书编号/有效期/发证机构、"
+            "【知识库参考资料】中的真实公司简介/业绩/人员/财务数据必须直接如实填入，投标人基础与身份字段统一写 `{{company.*}}` / `{{legal_rep.*}}`，"
+            "证照/佐证位置对照《本项目投标文件目录清单》直接填入真实章节或附件名称，严禁偷懒写 `待填写`；"
+            "**企业档案与知识库均无的**公司人员规模/发展历程/办公场地/同类业绩/甲方名称/合同金额/证书编号/财务审计数据严禁编造，必须精确写 `【待补：具体缺失的公司资料名】` 如 `【待补：近三年同类项目业绩1-项目名称】`）：\n"
+            "1. 资格条件逐条响应表：列为 `| 条款号 | 资格要求 | 我方响应情况 | 证明材料及所在章节 | 页码 |`（仅页码列填 `【待补：页码】`）；\n"
             "2. 同类项目业绩一览表：列为 `| 序号 | 项目名称 | 甲方名称 | 合同金额(万元) | 实施年份 | 验收状态 |`；\n"
             "3. 企业资质与认证证书清单表：列为 `| 序号 | 证书名称 | 证书编号 | 有效期 | 发证机构 |`。"
         ),
@@ -152,7 +188,8 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
             "【章节类型骨架：技术方案类】\n"
             "按「需求理解与痛点分析 → 总体架构与技术路线 → 分模块逐项设计（逐一回应本章★/▲条款）→ 关键技术与性能优化 → 国家/行业标准符合性」展开；\n"
             "必须附《核心技术参数响应表》，列为 `| 条款号 | 指标要求 | 我方响应指标 | 偏离情况 | 佐证材料 |`；\n"
-            "所有性能数值须给出可验证指标或对应国标/行标（如 GB/T、ISO、YD/T），未知实测值填「【待补：实测参数/报告编号】」。"
+            "通用技术架构与实现方法论可充分专业展开，凡【本项目招标已知客观信息】与【知识库参考资料】中已提供的设备型号、性能参数、自有专利/软著/检测报告必须如实填入；"
+            "知识库未提供的公司自有产品实测值、第三方检测报告编号或专利软著登记号严禁编造，必须精确填 `【待补：实测参数/检测报告编号】` 或 `【待补：自有专利/软著登记号】`。"
         ),
     },
     "impl": {
@@ -161,8 +198,9 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
         "per_child_words": 600,
         "prompt": (
             "【章节类型骨架：实施方案类】\n"
-            "按「项目组织机构 → 阶段进度与里程碑 → 交付与测试验收 → 质量/安全/风险管控」展开，必须包含三张标准表格：\n"
-            "1. 项目团队人员配置表：列为 `| 岗位角色 | 资质/证书 | 主要职责 | 投入阶段/人月 |`；\n"
+            "按「项目组织机构 → 阶段进度与里程碑 → 交付与测试验收 → 质量/安全/风险管控」展开，须直接引用【本项目招标已知客观信息】中的工期/交货期/服务期、交货/实施地点（严禁写 `待填写`）；"
+            "实施流程与管理机制可高质量展开，但涉及拟派团队具体人员姓名、身份证号、职称、执业证书编号、社保与个人业绩时，知识库有的如实填入，知识库没有的严禁编造假人名或假证书号，必须写精确的 `【待补：拟派项目经理姓名】`、`【待补：拟派项目经理执业证书编号】` 等，必须包含三张标准表格：\n"
+            "1. 项目团队人员配置表：列为 `| 岗位角色 | 姓名 | 资质/证书编号 | 主要职责 | 投入阶段/人月 |`；\n"
             "2. 实施进度与里程碑计划表：列为 `| 阶段 | 起止时间(T+天数) | 关键里程碑 | 交付物清单 | 责任人 |`；\n"
             "3. 项目风险识别与应对表：列为 `| 风险类别 | 风险描述 | 发生概率/影响 | 预防与应对措施 | 责任岗位 |`。"
         ),
@@ -173,7 +211,7 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
         "per_child_words": 500,
         "prompt": (
             "【章节类型骨架：售后运维与培训类】\n"
-            "按「质保与维保承诺 → 故障分级与SLA响应体系 → 备品备件与应急预案 → 运维培训计划」展开，必须包含两张标准表格：\n"
+            "按「质保与维保承诺 → 故障分级与SLA响应体系 → 备品备件与应急预案 → 运维培训计划」展开，须直接引用【本项目招标已知客观信息】中的质保期要求、服务期与实施地点（严禁写 `待填写`），必须包含两张标准表格：\n"
             "1. 售后服务SLA等级响应表：列为 `| 故障级别 | 故障定义 | 响应时限 | 到场时限 | 解决时限 | 备机/升级机制 |`；\n"
             "2. 客户培训计划表：列为 `| 培训模块 | 培训对象 | 课时(小时) | 培训内容与方式 | 考核方式 |`。"
         ),
@@ -185,8 +223,10 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
         "prompt": (
             "【章节类型骨架：点对点偏离表类】\n"
             "本章以点对点应答偏离表为主体，必须完整列出招标文件全部 ★/▲ 实质性与重要条款（不设数量上限，严禁省略或合并），"
-            "标准列为 `| 序号 | 条款号 | 招标要求 | 投标响应 | 偏离情况(正/无/负偏离) | 偏离说明及佐证 | 对应页码 |`；"
-            "对每一条 ★ 条款明确给出「无偏离」或「正偏离」响应及对应佐证材料，禁止出现未应答项；严禁输出插图占位符。"
+            "标准列为 `| 序号 | 条款号 | 招标要求 | 投标响应 | 偏离情况(正/无/负偏离) | 偏离说明及佐证 | 对应页码 |`；\n"
+            "对每一条条款直接引用【本项目招标已知客观信息】与【知识库参考资料】明确给出「无偏离」或「正偏离」响应；"
+            "`偏离说明及佐证` 列须对照《本项目投标文件目录清单》直接填写具体证明章节或附件名称，仅 `对应页码` 列统一填 `【待补：页码】`（导出时自动回填真实页码），"
+            "严禁在其他列输出 `待填写`、`【待填写】` 或留空；严禁输出插图占位符。"
         ),
     },
     "form": {
@@ -196,8 +236,13 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
         "prompt": (
             "【章节类型骨架：格式表单与函件类】\n"
             "严格遵循招标文件规定的投标函/授权书/法定代表人身份证明/承诺书/声明/资格证明附件等法定格式与表格结构；\n"
-            "企业基础与身份字段优先使用确定性占位符（如 `{{company.name}}`、`{{company.credit_code}}`、`{{legal_rep.name}}`），"
-            "未提供的数据或金额、日期、签字盖章位标注「【待补：具体项】」，严禁编造信息、严禁改写表格为散文、严禁塞入技术方案或宣传套话，严禁输出插图占位符。"
+            "1. 项目名称、项目编号/招标编号、采购人/招标人名称、招标代理机构、标段/包号、工期/交货期/服务期、投标有效期、交货/实施地点、质保期等"
+            "凡【本项目招标已知客观信息】中已提供的事实，必须直接如实填入，严禁偷懒写成 `待填写`、`【待填写】`、`【待补】` 或 `____`；\n"
+            "2. 投标人基础与身份字段一律使用标准确定性占位符（如 `{{company.name}}`、`{{company.credit_code}}`、`{{company.address}}`、"
+            "`{{company.phone}}`、`{{company.bank_name}}`、`{{company.bank_account}}`、`{{legal_rep.name}}`、`{{legal_rep.title}}`、"
+            "`{{legal_rep.id_no}}`、`{{authorized_rep.name}}`、`{{authorized_rep.title}}`、`{{authorized_rep.id_no}}`），严禁写成中文 `待填写` 或 `____`；\n"
+            "3. 仅当某项数据属于所有上下文均未提供的商业决策或缺失项（如最终投标总报价具体金额）时才标注「【待补：具体字段名】」；"
+            "严禁编造信息、严禁改写表格为散文、严禁塞入技术方案或宣传套话，严禁输出插图占位符。"
         ),
     },
 }
@@ -211,22 +256,27 @@ LEAF_SUBSECTION_SKELETONS: dict[str, str] = {
     "deviation": SECTION_SKELETONS["deviation"]["prompt"],
     "business": (
         "【子小节类型引导：商务资信小节】\n"
-        "仅围绕本小节标题自身主题撰写（例如业绩节只写业绩表与佐证、资质节只写资质清单、财务节只写财务数据），"
-        "严禁把与本小节标题无关的其他商务大表强行塞入本节；缺乏真实数据时写「【待补：具体材料名】」，严禁编造。"
+        "仅围绕本小节标题自身主题撰写（例如业绩节只写业绩表与佐证、资质节只写资质清单、财务节只写财务数据、企业概况只写档案/知识库真实概况），"
+        "凡【本项目招标已知客观信息】、【企业公开档案与证照库】（真实证书编号/有效期/发证机关）与【知识库参考资料】中已提供的事实必须直接如实填入，"
+        "投标人基础与身份字段统一写 `{{company.*}}` / `{{legal_rep.*}}`，交叉引用对照《本项目投标文件目录清单》直填章节名，严禁偷懒写 `待填写`；"
+        "企业档案与知识库均未提供的公司人员规模/发展历程/业绩甲方/合同金额/财务数值/证书编号严禁编造，必须精确写 `【待补：具体缺失的公司资料名】`（如 `【待补：近三年同类项目业绩1-项目名称】`）；"
+        "严禁把与本小节标题无关的其他商务大表强行塞入本节。"
     ),
     "tech": (
         "【子小节类型引导：技术方案小节】\n"
-        "紧扣本小节标题对应的技术主题与关联 ★/▲ 指标做深度技术设计，给出可验证量化指标或国家/行业标准号；"
+        "紧扣本小节标题对应的技术主题与关联 ★/▲ 指标做深度技术设计，直接引用【本项目招标已知客观信息】与【知识库参考资料】中的真实参数并给出可验证量化指标或国家/行业标准号；"
+        "知识库未提供的自有产品实测报告编号、实测值或专利软著登记号严禁编造，须精确标注 `【待补：实测参数/报告编号】` 或 `【待补：专利/软著登记号】`；"
         "仅在本小节直接涉及参数对比或设备清单时输出对应表格，严禁越界重复撰写其他同级小节的内容。"
     ),
     "impl": (
         "【子小节类型引导：实施方案小节】\n"
-        "紧扣本小节标题对应的实施/交付/组织/质量/风控主题撰写，仅在标题与人员配置、进度计划或风险管控直接相关时输出对应标准表格，"
-        "严禁在单个子节中强行堆砌整章全部预设大表。"
+        "紧扣本小节标题对应的实施/交付/组织/质量/风控主题撰写，直接引用【本项目招标已知客观信息】中的工期/交货期/服务期与实施地点（严禁写 `待填写`）；"
+        "涉及拟派团队具体人员姓名、身份证、职称、证书编号与社保时，知识库无记录严禁编造假人名或假证书号，须精确输出 `【待补：拟派项目经理姓名】` 等；"
+        "仅在标题与人员配置、进度计划或风险管控直接相关时输出对应标准表格，严禁在单个子节中强行堆砌整章全部预设大表。"
     ),
     "service": (
         "【子小节类型引导：售后运维与培训小节】\n"
-        "紧扣本小节标题对应的质保、SLA 响应、备品备件、应急或培训主题撰写，给出可验证时限与责任机制，严禁越界撰写其他同级小节内容。"
+        "紧扣本小节标题对应的质保、SLA 响应、备品备件、应急或培训主题撰写，直接引用【本项目招标已知客观信息】中的质保期要求与服务地点（严禁写 `待填写`），给出可验证时限与责任机制，严禁越界撰写其他同级小节内容。"
     ),
 }
 
@@ -1254,6 +1304,739 @@ def strip_disallowed_illustrations(text: str, chapter_type: str) -> str:
     return result.strip()
 
 
+# ─────────────────────────────────────────────
+# 项目目录清单、招标已知客观信息提取与企业占位符确定性归一化
+# ─────────────────────────────────────────────
+
+_EMPTY_FACT_SENTINELS: frozenset[str] = frozenset({
+    "", "null", "none", "n/a", "na", "无", "暂无", "未提及", "未说明", "未明确",
+    "不详", "未知", "待定", "待填写", "待填", "待补", "待补充", "-", "--", "—", "/", "无分包",
+})
+_BLANK_PLACEHOLDER_VALUE_RE = re.compile(
+    r"(?:_{2,}|＿{2,}|【\s*(?:待补|待填|待填写|请填)|\[\s*(?:待补|待填|待填写|请填)|^\s*[Xx×?？]+\s*$)"
+)
+_INLINE_NEXT_LABEL_SPLIT_RE = re.compile(
+    r"\s{2,}|\s+(?=(?:项目编号|招标编号|采购编号|标段|包号|采购人|招标人|招标代理|采购代理|预算|最高限价|交货期|工期|服务期|投标有效期|交货地点|实施地点|质保期)\s*[：:])"
+)
+
+_KNOWN_FACT_LABELS: tuple[tuple[str, str], ...] = (
+    ("project_name", "项目名称"),
+    ("project_code", "项目编号/招标编号"),
+    ("procurement_unit", "采购人/招标人"),
+    ("agency_name", "招标代理机构"),
+    ("lot_no", "标段/包号"),
+    ("budget_amount", "预算/最高限价"),
+    ("delivery_period", "工期/交货期/服务期"),
+    ("bid_validity", "投标有效期"),
+    ("delivery_location", "交货/实施地点"),
+    ("warranty_period", "质保期要求"),
+    ("procurement_method", "采购方式"),
+    ("bid_deadline", "投标截止时间"),
+    ("opening_location", "开标地点"),
+    ("deposit_amount", "投标保证金"),
+)
+
+_FACT_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "project_name": ("project_name", "项目名称", "采购项目名称", "招标项目名称"),
+    "project_code": ("project_code", "项目编号", "招标编号", "采购编号", "招标文件编号", "文件编号", "bid_code"),
+    "procurement_unit": ("procurement_unit", "采购人", "招标人", "采购单位", "采购人名称", "招标人名称", "unit_name", "采购单位名称", "buyer_name"),
+    "agency_name": ("agency_name", "bidding_agency", "procurement_agency", "agency_unit", "招标代理机构", "采购代理机构", "代理机构", "招标代理", "采购代理", "代理机构名称"),
+    "lot_no": ("lot_no", "标段", "标段号", "标段/包号", "包号", "分包号", "标包", "标段名称"),
+    "budget_amount": ("budget_amount", "max_price", "budget_display", "预算金额", "采购预算", "最高限价", "最高投标限价", "招标控制价", "控制价", "预算/最高限价"),
+    "delivery_period": ("delivery_period", "construction_period", "service_period", "performance_period", "工期", "交货期", "交货时间", "服务期", "服务期限", "供货期", "履约期限", "交付周期", "项目周期", "工期/交货期/服务期"),
+    "bid_validity": ("bid_validity", "validity_period", "投标有效期", "响应有效期"),
+    "delivery_location": ("delivery_location", "implementation_location", "project_location", "service_location", "location", "交货地点", "实施地点", "服务地点", "项目地点", "建设地点", "履约地点", "供货地点", "交货/实施地点"),
+    "warranty_period": ("warranty_period", "质保期", "质量保证期", "免费质保期", "维保期", "免费维保期", "保修期", "质保期要求"),
+    "procurement_method": ("procurement_method", "采购方式", "招标方式"),
+    "bid_deadline": ("bid_deadline", "submission_deadline", "投标截止时间", "投标截止日期", "投标截止日", "开标时间"),
+    "opening_location": ("opening_location", "开标地点", "递交地点"),
+    "deposit_amount": ("deposit_amount", "bid_bond", "投标保证金", "保证金金额"),
+}
+
+_TENDER_FACT_PATTERNS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+    (
+        "project_name",
+        (
+            re.compile(r"(?:^|[\n\r])\s*(?:采购|招标)?项目名称\s*[：:]\s*([^\n\r。；;]{2,90})"),
+        ),
+    ),
+    (
+        "project_code",
+        (
+            re.compile(r"(?:项目编号|招标编号|采购编号|招标文件编号)\s*[：:]\s*([A-Za-z0-9][A-Za-z0-9\-_/.()（）]{2,48})"),
+            re.compile(r"(?:项目编号|招标编号|采购编号|招标文件编号)\s*[：:]\s*([^\s，。；;）)》】|]{3,48})"),
+        ),
+    ),
+    (
+        "procurement_unit",
+        (
+            re.compile(r"(?:^|[\n\r])\s*(?:采购人|招标人|采购单位)(?:名称)?\s*[：:]\s*([^\n\r，。；;|]{2,60})"),
+        ),
+    ),
+    (
+        "agency_name",
+        (
+            re.compile(r"(?:^|[\n\r])\s*(?:招标代理机构|采购代理机构|代理机构)(?:名称)?\s*[：:]\s*([^\n\r，。；;|]{2,60})"),
+        ),
+    ),
+    (
+        "lot_no",
+        (
+            re.compile(r"(?:^|[\n\r])\s*(?:标段(?:/包号|编号|号|名称)?|分包号|包号)\s*[：:]\s*([^\n\r，。；;|]{1,40})"),
+        ),
+    ),
+    (
+        "budget_amount",
+        (
+            re.compile(r"(?:最高(?:投标)?限价|招标控制价|采购预算|预算金额)\s*[：:为]\s*([^\n\r。；;|]{2,45})"),
+        ),
+    ),
+    (
+        "delivery_period",
+        (
+            re.compile(r"(?:^|[\n\r])\s*(?:工期|交货期|交货时间|服务期|服务期限|供货期|履约期限|交付周期|完工期)\s*[：:]\s*([^\n\r。；;|]{2,60})"),
+            re.compile(r"(?:交货期|工期|服务期|供货期|履约期限)\s*[：:为]\s*([^\n\r，。；;|]{2,40})"),
+            re.compile(r"(?:交货期|工期|服务期|供货期)\s*((?:合同签订后|自合同签订之日起|不超过)?\d+(?:\.\d+)?\s*(?:个?工作日|日历天|天|个月|月|年))"),
+        ),
+    ),
+    (
+        "bid_validity",
+        (
+            re.compile(r"投标有效期\s*[：:为]?\s*([^\n\r，。；;|]{2,50})"),
+        ),
+    ),
+    (
+        "delivery_location",
+        (
+            re.compile(r"(?:交货地点|实施地点|服务地点|项目地点|建设地点|履约地点|供货地点)\s*[：:]\s*([^\n\r，。；;|]{2,60})"),
+        ),
+    ),
+    (
+        "warranty_period",
+        (
+            re.compile(r"(?:免费)?(?:质保期|质量保证期|维保期|保修期)(?:要求)?\s*[：:为]\s*([^\n\r，。；;|]{2,50})"),
+            re.compile(r"(?:免费)?(?:质保期|质量保证期|维保期|保修期)(?:要求)?\s*((?:不少于|不低于)?\d+(?:\.\d+)?\s*(?:年|个月|月|日历天|天)[^\n\r，。；;|]{0,16})"),
+        ),
+    ),
+)
+
+
+def _clean_fact_value(raw: Any, *, max_len: int = 120) -> str:
+    """清洗客观项目元信息字段值，过滤 null/空白/下划线/待补占位。"""
+    if raw is None or isinstance(raw, (bool, list, dict)):
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    s = _INLINE_NEXT_LABEL_SPLIT_RE.split(s, maxsplit=1)[0].strip()
+    s = s.strip("|｜ \t\r\n")
+    # 剥离未成对的尾部括号（例如 "...建设项目（项目编号：..." 被切后残留的半括号）
+    if s.endswith("）") and "（" not in s:
+        s = s.rstrip("）").strip()
+    if s.endswith(")") and "(" not in s:
+        s = s.rstrip(")").strip()
+    if "（项目编号" in s:
+        s = s.split("（项目编号", 1)[0].strip()
+    if "(项目编号" in s:
+        s = s.split("(项目编号", 1)[0].strip()
+    if not s or s.lower() in _EMPTY_FACT_SENTINELS or s in _EMPTY_FACT_SENTINELS:
+        return ""
+    if _BLANK_PLACEHOLDER_VALUE_RE.search(s):
+        return ""
+    return s[:max_len].strip()
+
+
+def format_outline_directory_manifest(
+    outline_tree: dict | list | None,
+    *,
+    current_chapter_title: str = "",
+    max_chars: int = 3500,
+) -> str:
+    """将项目大纲树格式化为清晰的《本项目投标文件目录清单》，供索引表/偏离表/商务资信准确填入真实章节名。"""
+    top_chapters = _extract_top_chapters_from_outline(outline_tree)
+    if not top_chapters:
+        return ""
+
+    is_multi_volume, _ = resolve_volume_scopes(top_chapters)
+    cur_clean = (current_chapter_title or "").strip()
+
+    lines: list[str] = [
+        f"{OUTLINE_MANIFEST_HEADER}（索引表、偏离表与证明材料交叉引用必须直接填入以下真实存在的章节或附件标题，严禁写「待填写」或模糊的「第X章」）"
+    ]
+    for c_idx, ch in enumerate(top_chapters):
+        ch_title = str(ch.get("title") or f"第{c_idx + 1}章").strip()
+        is_cur = bool(cur_clean and ch_title == cur_clean)
+        cur_tag = "（当前分册）" if (is_cur and is_multi_volume) else ("（当前章节）" if is_cur else "")
+        lines.append(f"{c_idx + 1}. {ch_title}{cur_tag}")
+
+        raw_children = [c for c in (ch.get("children") or []) if isinstance(c, dict)]
+        for p_idx, child in enumerate(raw_children):
+            child_title = str(child.get("title") or f"小节{p_idx + 1}").strip()
+            child_heading = format_section_heading(child_title, p_idx, depth=2)
+            lines.append(f"   - {child_heading}")
+
+            sub_children = [gc for gc in (child.get("children") or []) if isinstance(gc, dict)]
+            for gc_idx, gc in enumerate(sub_children):
+                gc_title = str(gc.get("title") or f"子项{gc_idx + 1}").strip()
+                gc_heading = format_section_heading(gc_title, gc_idx, depth=3)
+                lines.append(f"     - {gc_heading}")
+
+    # 按行安全截断，避免截断在标题中间
+    kept: list[str] = []
+    used = 0
+    for ln in lines:
+        add_len = len(ln) + (1 if kept else 0)
+        if kept and used + add_len > max_chars:
+            break
+        kept.append(ln)
+        used += add_len
+    return "\n".join(kept).strip()
+
+
+def extract_known_project_facts(
+    *,
+    project: Any = None,
+    analysis_ctx: dict[str, Any] | None = None,
+    analysis: Any = None,
+    project_info_dict: dict[str, Any] | None = None,
+    tender_text: str = "",
+) -> dict[str, str]:
+    """汇聚 Project、Analysis（project_info 及全部解读维度）与招标原文中的全部客观已知元信息。"""
+    facts: dict[str, str] = {}
+
+    def _set_if_empty(key: str, raw_val: Any, *, max_len: int = 120) -> None:
+        if facts.get(key):
+            return
+        val = _clean_fact_value(raw_val, max_len=max_len)
+        if val:
+            facts[key] = val
+
+    def _ingest_mapping(d: Any) -> None:
+        if not isinstance(d, dict) or d.get("error"):
+            return
+        for canonical, aliases in _FACT_KEY_ALIASES.items():
+            if facts.get(canonical):
+                continue
+            for alias in aliases:
+                if alias in d:
+                    _set_if_empty(canonical, d.get(alias))
+                    if facts.get(canonical):
+                        break
+
+    # 1) 显式传入的 project_info_dict 优先
+    if isinstance(project_info_dict, dict):
+        _ingest_mapping(project_info_dict)
+
+    # 2) Analysis 上下文（project_info + 全部解读维度 + _key_points）
+    actx = analysis_ctx
+    if actx is None and analysis is not None:
+        from services.check.skills._passage_matcher import extract_analysis_context
+
+        actx = extract_analysis_context(analysis)
+
+    if isinstance(actx, dict):
+        _ingest_mapping(actx.get("project_info"))
+        _set_if_empty("budget_amount", actx.get("budget_display"))
+        _set_if_empty("bid_deadline", actx.get("bid_deadline"))
+
+        clean_dims = actx.get("clean_dims") if isinstance(actx.get("clean_dims"), dict) else {}
+        for dim_name in ("project_info", "contract", "opening", "timeline", "buyer_info", "contacts"):
+            dim_obj = clean_dims.get(dim_name)
+            if isinstance(dim_obj, dict) and not dim_obj.get("error"):
+                if dim_name == "buyer_info":
+                    # buyer_info.address 仅作采购人地址，避免直接覆盖 delivery_location
+                    _set_if_empty("procurement_unit", dim_obj.get("unit_name") or dim_obj.get("采购单位名称") or dim_obj.get("单位名称"))
+                    _set_if_empty("agency_name", dim_obj.get("agency_name") or dim_obj.get("招标代理机构"))
+                elif dim_name == "contacts":
+                    _set_if_empty("agency_name", dim_obj.get("agency_name") or dim_obj.get("agency_unit") or dim_obj.get("代理机构") or dim_obj.get("招标代理机构") or dim_obj.get("采购代理机构"))
+                else:
+                    _ingest_mapping(dim_obj)
+
+        deposit_dim = clean_dims.get("deposit")
+        if isinstance(deposit_dim, dict) and not deposit_dim.get("error"):
+            _set_if_empty("deposit_amount", deposit_dim.get("amount") or deposit_dim.get("金额"))
+
+        tech_dim = clean_dims.get("technical")
+        if isinstance(tech_dim, dict) and not tech_dim.get("error"):
+            for k in ("delivery_period", "工期", "交货期", "服务期"):
+                _set_if_empty("delivery_period", tech_dim.get(k))
+            for k in ("warranty_period", "质保期", "维保期"):
+                _set_if_empty("warranty_period", tech_dim.get(k))
+
+        # 商业合同要点（_key_points.commercial_contract）
+        for cc in actx.get("commercial_contract") or []:
+            if not isinstance(cc, dict):
+                continue
+            topic = str(cc.get("topic") or "").strip()
+            val = _clean_fact_value(cc.get("value") or cc.get("detail") or "")
+            if not topic or not val:
+                continue
+            if any(w in topic for w in ("最高限价", "控制价", "限价", "预算")):
+                _set_if_empty("budget_amount", val)
+            elif any(w in topic for w in ("工期", "交货期", "交货时间", "服务期", "服务期限", "供货期", "实施周期", "履约期", "交付期", "完工")):
+                _set_if_empty("delivery_period", val)
+            elif "投标有效期" in topic or ("有效期" in topic and not any(ex in topic for ex in ("证书", "资质", "合同", "执照"))):
+                _set_if_empty("bid_validity", val)
+            elif any(w in topic for w in ("交货地点", "实施地点", "服务地点", "项目地点", "建设地点", "履约地点", "供货地点")):
+                _set_if_empty("delivery_location", val)
+            elif any(w in topic for w in ("质保", "维保", "保修", "质量保证")):
+                _set_if_empty("warranty_period", val)
+            elif any(w in topic for w in ("代理机构", "招标代理", "采购代理")):
+                _set_if_empty("agency_name", val)
+            elif "保证金" in topic:
+                _set_if_empty("deposit_amount", val)
+
+        # 递交与格式要点（_key_points.submission_format）
+        for sf in actx.get("submission_format") or []:
+            if not isinstance(sf, dict):
+                continue
+            topic = str(sf.get("topic") or "").strip()
+            val = _clean_fact_value(sf.get("deadline_or_location") or sf.get("requirement") or "")
+            if not topic or not val:
+                continue
+            if "投标有效期" in topic:
+                _set_if_empty("bid_validity", val)
+            elif any(w in topic for w in ("代理机构", "招标代理", "采购代理")):
+                _set_if_empty("agency_name", val)
+            elif any(w in topic for w in ("开标地点", "递交地点")):
+                _set_if_empty("opening_location", val)
+            elif any(w in topic for w in ("投标截止", "开标时间")):
+                _set_if_empty("bid_deadline", val)
+
+    # 3) Project ORM / dict 兜底（config 优先，project.name 兜底 project_name）
+    if project is not None:
+        cfg = project.get("config") if isinstance(project, dict) else getattr(project, "config", None)
+        if isinstance(cfg, dict):
+            if isinstance(cfg.get("project_info"), dict):
+                _ingest_mapping(cfg["project_info"])
+            if isinstance(cfg.get("cover"), dict):
+                _ingest_mapping(cfg["cover"])
+            if isinstance(cfg.get("bid_cover"), dict):
+                _ingest_mapping(cfg["bid_cover"])
+            _ingest_mapping(cfg)
+        proj_name = project.get("name") if isinstance(project, dict) else getattr(project, "name", None)
+        _set_if_empty("project_name", proj_name)
+
+    # 4) 招标原文正则兜底（仅补足仍为空的字段）
+    if tender_text:
+        if "[[P:" in tender_text:
+            from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+
+            clean_tender = strip_page_anchors(tender_text)
+        else:
+            clean_tender = tender_text
+        # 优先扫描前 18000 字（涵盖招标公告、投标人须知前附表与项目概况）
+        head_text = clean_tender[:18000]
+        for field_key, patterns in _TENDER_FACT_PATTERNS:
+            if facts.get(field_key):
+                continue
+            for pat in patterns:
+                for m in pat.finditer(head_text):
+                    cand = _clean_fact_value(m.group(1))
+                    if cand:
+                        facts[field_key] = cand
+                        break
+                if facts.get(field_key):
+                    break
+
+    return facts
+
+
+def format_known_project_facts(
+    facts: dict[str, Any] | str | None,
+    *,
+    include_header: bool = True,
+) -> str:
+    """将招标已知客观元信息格式化为标准提示块《本项目招标已知客观信息（可直接引用填入正文与表单）》。"""
+    if not facts:
+        return ""
+    if isinstance(facts, str):
+        cleaned = facts.strip()
+        if not cleaned:
+            return ""
+        if include_header and PROJECT_FACTS_HEADER not in cleaned:
+            return f"{PROJECT_FACTS_HEADER}\n{cleaned}"
+        return cleaned
+    if not isinstance(facts, dict):
+        return ""
+
+    normalized = extract_known_project_facts(project_info_dict=facts)
+    if not normalized:
+        return ""
+
+    lines: list[str] = [PROJECT_FACTS_HEADER] if include_header else []
+    for key, label in _KNOWN_FACT_LABELS:
+        val = normalized.get(key)
+        if val:
+            lines.append(f"- {label}：{val}")
+    if include_header and len(lines) <= 1:
+        return ""
+    return "\n".join(lines)
+
+
+# ─────────────────────────────────────────────
+# 确定性中文企业占位词归一化清洗（防模型偷懒写中文“待填写”）
+# ─────────────────────────────────────────────
+
+_PAGE_PLACEHOLDER_VARIANT_RE = re.compile(
+    r"[【\[]\s*(?:待填写|待填|待补充|待补|请填写|请填入|填写|填入)\s*[：:]\s*(?:对应|所在)?页码\s*[】\]]"
+)
+_BRACKET_PREFIX_PLACEHOLDER_RE = re.compile(
+    r"([【\[])\s*(?:待填写|待填|待补充|待补|请填写|请填入|请补充|此处填写|填写|填入)\s*[：: ]?\s*([^【】\[\]\n]{2,28}?)\s*([】\]])"
+)
+_BRACKET_SUFFIX_PLACEHOLDER_RE = re.compile(
+    r"([【\[])\s*([^【】\[\]\n：:]{2,24}?)\s*[：: ]?\s*(?:待填写|待填|待补充|待补)\s*([】\]])"
+)
+_GENERIC_EMPTY_PH_TOKEN = r"(?:[【\[]\s*(?:待填写|待填|待补充|待补|请填写)\s*[】\]]|待填写|待补充|待补)"
+_INLINE_KV_PLACEHOLDER_RE = re.compile(
+    rf"(^|[\s，,；;])([^\n|｜：:【】\[\]{{}}]{{2,24}}?)\s*([：:])\s*{_GENERIC_EMPTY_PH_TOKEN}(?=$|[\s，,。；;）)])",
+    re.MULTILINE,
+)
+_GENERIC_EMPTY_CELL_RE = re.compile(rf"^\s*{_GENERIC_EMPTY_PH_TOKEN}\s*$")
+_TRAILING_STAMP_NOTE_RE = re.compile(r"[（(](?:盖章|公章|加盖公章|单位盖章|加盖单位公章)[）)]$")
+_LEADING_FIELD_NOISE_RE = re.compile(
+    r"^(?:请填写|请填入|请补充|填写|填入|补充|输入|我方|我公司|本公司|本单位|具体的|具体|真实|实际)+"
+)
+
+_OTHER_PARTY_OR_ROLE_EXCLUSIONS: tuple[str, ...] = (
+    "采购人", "招标人", "甲方", "业主", "发包人", "代理机构", "招标代理", "采购代理",
+    "监理", "评标", "评审", "收款", "保证金", "第三方", "发证", "制造商", "原厂",
+    "分包", "联合体", "客户", "使用单位", "接收单位", "受托单位",
+    "项目经理", "技术负责人", "项目负责人", "实施负责人", "运维负责人", "售后负责人",
+    "售后联系人", "质量负责人", "安全负责人", "团队", "工程师", "专家", "股东", "出资人",
+)
+_NON_COMPANY_SCALAR_EXCLUSIONS: tuple[str, ...] = (
+    "扫描件", "复印件", "原件", "照片", "图片", "附件", "证明", "证书", "报告",
+    "签字", "签名", "签章", "手签", "盖章", "公章", "印章",
+    "金额", "价格", "报价", "单价", "合价", "总价", "税率", "折扣", "页码", "章节",
+    "有效期", "系统账号", "登录账号", "测试账号", "管理员账号", "业绩", "合同",
+    "工期", "交货期", "服务期", "质保期", "投标日期", "开标",
+    "项目名称", "项目编号", "招标编号", "标段", "包号", "实施地点", "交货地点", "或",
+)
+
+_CN_EXACT_PLACEHOLDER_MAP: dict[str, str] = {
+    # 授权代表姓名（高于法定代表人，兼容“法定代表人授权代表”）
+    "授权代表": "{{authorized_rep.name}}",
+    "授权代表姓名": "{{authorized_rep.name}}",
+    "委托代理人": "{{authorized_rep.name}}",
+    "委托代理人姓名": "{{authorized_rep.name}}",
+    "被授权人": "{{authorized_rep.name}}",
+    "被授权人姓名": "{{authorized_rep.name}}",
+    "授权委托人": "{{authorized_rep.name}}",
+    "授权委托人姓名": "{{authorized_rep.name}}",
+    "授权代理人": "{{authorized_rep.name}}",
+    "授权代理人姓名": "{{authorized_rep.name}}",
+    "投标人授权代表": "{{authorized_rep.name}}",
+    "法定代表人授权代表": "{{authorized_rep.name}}",
+    "法定代表人授权代理人": "{{authorized_rep.name}}",
+    "投标代表": "{{authorized_rep.name}}",
+    "投标代表姓名": "{{authorized_rep.name}}",
+    # 法定代表人姓名
+    "法定代表人": "{{legal_rep.name}}",
+    "法定代表人姓名": "{{legal_rep.name}}",
+    "法人代表": "{{legal_rep.name}}",
+    "法人代表姓名": "{{legal_rep.name}}",
+    "法人姓名": "{{legal_rep.name}}",
+    "企业法定代表人": "{{legal_rep.name}}",
+    "公司法定代表人": "{{legal_rep.name}}",
+    "投标人法定代表人": "{{legal_rep.name}}",
+    "单位法定代表人": "{{legal_rep.name}}",
+    # 银行账号
+    "银行账号": "{{company.bank_account}}",
+    "基本户银行账号": "{{company.bank_account}}",
+    "基本户账号": "{{company.bank_account}}",
+    "基本存款账户账号": "{{company.bank_account}}",
+    "基本存款账户银行账号": "{{company.bank_account}}",
+    "开户账号": "{{company.bank_account}}",
+    "开户银行账号": "{{company.bank_account}}",
+    "开户行账号": "{{company.bank_account}}",
+    "企业银行账号": "{{company.bank_account}}",
+    "公司银行账号": "{{company.bank_account}}",
+    "单位银行账号": "{{company.bank_account}}",
+    "投标人银行账号": "{{company.bank_account}}",
+    "对公账号": "{{company.bank_account}}",
+    "对公银行账号": "{{company.bank_account}}",
+    "银行账户": "{{company.bank_account}}",
+    "银行账户号": "{{company.bank_account}}",
+    "银行账户号码": "{{company.bank_account}}",
+    "账号": "{{company.bank_account}}",
+    # 开户银行
+    "开户银行": "{{company.bank_name}}",
+    "开户行": "{{company.bank_name}}",
+    "开户银行名称": "{{company.bank_name}}",
+    "开户行名称": "{{company.bank_name}}",
+    "基本户开户银行": "{{company.bank_name}}",
+    "基本户开户行": "{{company.bank_name}}",
+    "基本存款账户开户行": "{{company.bank_name}}",
+    "基本存款账户开户银行": "{{company.bank_name}}",
+    "企业开户银行": "{{company.bank_name}}",
+    "公司开户银行": "{{company.bank_name}}",
+    "单位开户银行": "{{company.bank_name}}",
+    "投标人开户银行": "{{company.bank_name}}",
+    "投标人开户行": "{{company.bank_name}}",
+    "银行名称": "{{company.bank_name}}",
+    # 信用代码
+    "统一社会信用代码": "{{company.credit_code}}",
+    "社会信用代码": "{{company.credit_code}}",
+    "统一信用代码": "{{company.credit_code}}",
+    "企业信用代码": "{{company.credit_code}}",
+    "信用代码": "{{company.credit_code}}",
+    "营业执照号": "{{company.credit_code}}",
+    "营业执照注册号": "{{company.credit_code}}",
+    "纳税人识别号": "{{company.credit_code}}",
+    # 注册资本/成立日期/企业类型/经营范围
+    "注册资本": "{{company.registered_capital}}",
+    "注册资金": "{{company.registered_capital}}",
+    "企业注册资本": "{{company.registered_capital}}",
+    "公司注册资本": "{{company.registered_capital}}",
+    "企业注册资金": "{{company.registered_capital}}",
+    "公司注册资金": "{{company.registered_capital}}",
+    "成立日期": "{{company.established_date}}",
+    "成立时间": "{{company.established_date}}",
+    "企业成立日期": "{{company.established_date}}",
+    "公司成立日期": "{{company.established_date}}",
+    "注册成立日期": "{{company.established_date}}",
+    "注册日期": "{{company.established_date}}",
+    "企业类型": "{{company.company_type}}",
+    "公司类型": "{{company.company_type}}",
+    "单位类型": "{{company.company_type}}",
+    "企业性质": "{{company.company_type}}",
+    "单位性质": "{{company.company_type}}",
+    "经济性质": "{{company.company_type}}",
+    "经营范围": "{{company.business_scope}}",
+    "企业经营范围": "{{company.business_scope}}",
+    "公司经营范围": "{{company.business_scope}}",
+    "营业范围": "{{company.business_scope}}",
+    # 地址/电话/邮箱/官网/邮编
+    "注册地址": "{{company.address}}",
+    "企业注册地址": "{{company.address}}",
+    "公司注册地址": "{{company.address}}",
+    "企业地址": "{{company.address}}",
+    "公司地址": "{{company.address}}",
+    "单位地址": "{{company.address}}",
+    "投标人地址": "{{company.address}}",
+    "供应商地址": "{{company.address}}",
+    "营业地址": "{{company.address}}",
+    "办公地址": "{{company.address}}",
+    "联系地址": "{{company.address}}",
+    "通讯地址": "{{company.address}}",
+    "详细地址": "{{company.address}}",
+    "地址": "{{company.address}}",
+    "联系电话": "{{company.phone}}",
+    "企业联系电话": "{{company.phone}}",
+    "公司联系电话": "{{company.phone}}",
+    "单位联系电话": "{{company.phone}}",
+    "投标人联系电话": "{{company.phone}}",
+    "供应商联系电话": "{{company.phone}}",
+    "企业电话": "{{company.phone}}",
+    "公司电话": "{{company.phone}}",
+    "单位电话": "{{company.phone}}",
+    "投标人电话": "{{company.phone}}",
+    "电话": "{{company.phone}}",
+    "电话号码": "{{company.phone}}",
+    "固定电话": "{{company.phone}}",
+    "办公电话": "{{company.phone}}",
+    "联系方式": "{{company.phone}}",
+    "手机号码": "{{company.phone}}",
+    "手机": "{{company.phone}}",
+    "电子邮箱": "{{company.email}}",
+    "企业电子邮箱": "{{company.email}}",
+    "公司电子邮箱": "{{company.email}}",
+    "单位电子邮箱": "{{company.email}}",
+    "投标人电子邮箱": "{{company.email}}",
+    "企业邮箱": "{{company.email}}",
+    "公司邮箱": "{{company.email}}",
+    "单位邮箱": "{{company.email}}",
+    "投标人邮箱": "{{company.email}}",
+    "联系邮箱": "{{company.email}}",
+    "邮箱": "{{company.email}}",
+    "邮箱地址": "{{company.email}}",
+    "email": "{{company.email}}",
+    "e-mail": "{{company.email}}",
+    "企业官网": "{{company.website}}",
+    "公司官网": "{{company.website}}",
+    "企业网址": "{{company.website}}",
+    "公司网址": "{{company.website}}",
+    "官方网站": "{{company.website}}",
+    "官网": "{{company.website}}",
+    "网址": "{{company.website}}",
+    "网站": "{{company.website}}",
+    "邮政编码": "{{company.postal_code}}",
+    "邮编": "{{company.postal_code}}",
+    "企业邮编": "{{company.postal_code}}",
+    "单位邮编": "{{company.postal_code}}",
+    "公司邮编": "{{company.postal_code}}",
+    # 企业简称与全称
+    "企业简称": "{{company.short_name}}",
+    "公司简称": "{{company.short_name}}",
+    "单位简称": "{{company.short_name}}",
+    "投标人简称": "{{company.short_name}}",
+    "供应商简称": "{{company.short_name}}",
+    "投标人名称": "{{company.name}}",
+    "投标人全称": "{{company.name}}",
+    "投标单位名称": "{{company.name}}",
+    "投标单位全称": "{{company.name}}",
+    "投标单位": "{{company.name}}",
+    "投标人": "{{company.name}}",
+    "供应商名称": "{{company.name}}",
+    "供应商全称": "{{company.name}}",
+    "企业名称": "{{company.name}}",
+    "企业全称": "{{company.name}}",
+    "公司名称": "{{company.name}}",
+    "公司全称": "{{company.name}}",
+    "单位名称": "{{company.name}}",
+    "单位全称": "{{company.name}}",
+    "响应人名称": "{{company.name}}",
+    "响应人全称": "{{company.name}}",
+    "申请人名称": "{{company.name}}",
+    "竞标人名称": "{{company.name}}",
+    "报价人名称": "{{company.name}}",
+    "承诺人名称": "{{company.name}}",
+    "承诺人": "{{company.name}}",
+    "声明人名称": "{{company.name}}",
+    "声明人": "{{company.name}}",
+    "投标企业名称": "{{company.name}}",
+    "投标公司名称": "{{company.name}}",
+}
+_OVERLY_GENERIC_KV_LABELS: frozenset[str] = frozenset({"地址", "电话", "手机", "账号", "联系方式"})
+
+
+def _map_cn_field_to_placeholder(field_label: str, *, strict_generic: bool = False) -> str | None:
+    """将中文企业/身份字段名安全映射到标准 {{company.*}} / {{legal_rep.*}} / {{authorized_rep.*}} 占位符。"""
+    raw = (field_label or "").strip().strip("：:、，,。.;；-_【】[]《》\"' ")
+    if not raw or len(raw) > 28:
+        return None
+    # 兼容 `投标人名称（盖章）` 这类标注公章的字段名，但保留单独 `盖章`/`公章` 被排除
+    probe = _TRAILING_STAMP_NOTE_RE.sub("", raw).strip().strip("()（） ")
+    if not probe:
+        return None
+    if any(ex in probe for ex in _OTHER_PARTY_OR_ROLE_EXCLUSIONS):
+        return None
+    if any(ex in probe for ex in _NON_COMPANY_SCALAR_EXCLUSIONS):
+        return None
+
+    cleaned = _LEADING_FIELD_NOISE_RE.sub("", probe).strip()
+    norm = re.sub(r"[\s_\-()（）]+", "", cleaned or probe).lower()
+    if not norm:
+        return None
+    if strict_generic and norm in _OVERLY_GENERIC_KV_LABELS:
+        return None
+
+    # 1) 人员身份证号/证件号（最高优先）
+    if any(k in norm for k in ("法定代表人身份证", "法人代表身份证", "法人身份证", "法定代表人证件号", "法人证件号")):
+        return "{{legal_rep.id_no}}"
+    if any(k in norm for k in ("授权代表身份证", "委托代理人身份证", "被授权人身份证", "授权委托人身份证", "代理人身份证", "授权代表证件号", "委托代理人证件号", "被授权人证件号")):
+        return "{{authorized_rep.id_no}}"
+
+    # 2) 人员职务与电话
+    if any(k in norm for k in ("法定代表人职务", "法定代表人职位", "法人代表职务", "法人职务", "法人职位")):
+        return "{{legal_rep.title}}"
+    if any(k in norm for k in ("法定代表人电话", "法定代表人联系电话", "法定代表人手机", "法定代表人联系方式", "法人代表电话", "法人电话", "法人联系电话", "法人手机", "法人联系方式")):
+        return "{{legal_rep.phone}}"
+    if any(k in norm for k in ("授权代表职务", "授权代表职位", "委托代理人职务", "委托代理人职位", "被授权人职务", "被授权人职位", "代理人职务")):
+        return "{{authorized_rep.title}}"
+    if any(k in norm for k in ("授权代表电话", "授权代表联系电话", "授权代表手机", "授权代表联系方式", "委托代理人电话", "委托代理人联系电话", "委托代理人手机", "委托代理人联系方式", "被授权人电话", "被授权人联系电话", "被授权人手机", "代理人电话", "代理人联系电话")):
+        return "{{authorized_rep.phone}}"
+
+    # 3) 精确字典映射
+    return _CN_EXACT_PLACEHOLDER_MAP.get(norm)
+
+
+def normalize_generated_placeholders(text: str, *, is_dark_bid: bool = False) -> str:
+    """确定性后处理：规范化页码占位锚点，并在明标模式下将中文企业占位词归一化为标准 {{company.*}} / {{legal_rep.*}} / {{authorized_rep.*}}。
+
+    - 暗标模式（is_dark_bid=True）：仅规范化页码锚点，绝不注入任何企业或人员占位符；
+    - 明标模式（is_dark_bid=False）：将如 `【待填写：统一社会信用代码】`、`【待补：企业全称】`、`开户银行：待填写` 等
+      确定性归一化为 `{{company.credit_code}}`、`{{company.name}}`、`{{company.bank_name}}`，
+      严禁误改采购人/招标人/代理机构/保证金收款账户/项目经理等非投标人主体字段，也不触碰报价金额等商业待补项。
+    """
+    if not text:
+        return ""
+
+    # 0) 页码占位统一为导出器标准锚点（暗标/明标均安全）
+    result = _PAGE_PLACEHOLDER_VARIANT_RE.sub("【待补：页码】", str(text))
+    if is_dark_bid:
+        return result
+
+    # 1) 显式括号占位词：【待填写：统一社会信用代码】 / [待补：开户银行] / 【法人身份证号：待补】
+    _bidder_explicit_cues = ("投标人", "投标单位", "供应商", "我方", "企业", "公司", "法定代表人", "授权代表", "法人")
+
+    def _preceded_by_other_party(source_text: str, pos: int, label_text: str) -> bool:
+        if any(cue in label_text for cue in _bidder_explicit_cues):
+            return False
+        clause_prefix = re.split(r"[\n，,。；;|｜]", source_text[:pos])[-1]
+        return any(ex in clause_prefix for ex in _OTHER_PARTY_OR_ROLE_EXCLUSIONS)
+
+    def _repl_bracket_prefix(m: re.Match[str]) -> str:
+        # 配对校验避免跨括号误伤
+        if (m.group(1) == "【" and m.group(3) != "】") or (m.group(1) == "[" and m.group(3) != "]"):
+            return m.group(0)
+        if _preceded_by_other_party(m.string, m.start(), m.group(2)):
+            return m.group(0)
+        ph = _map_cn_field_to_placeholder(m.group(2), strict_generic=False)
+        return ph if ph is not None else m.group(0)
+
+    def _repl_bracket_suffix(m: re.Match[str]) -> str:
+        if (m.group(1) == "【" and m.group(3) != "】") or (m.group(1) == "[" and m.group(3) != "]"):
+            return m.group(0)
+        if _preceded_by_other_party(m.string, m.start(), m.group(2)):
+            return m.group(0)
+        ph = _map_cn_field_to_placeholder(m.group(2), strict_generic=False)
+        return ph if ph is not None else m.group(0)
+
+    if any(tok in result for tok in ("待填", "待补", "请填", "填写", "填入")):
+        result = _BRACKET_PREFIX_PLACEHOLDER_RE.sub(_repl_bracket_prefix, result)
+        result = _BRACKET_SUFFIX_PLACEHOLDER_RE.sub(_repl_bracket_suffix, result)
+
+    # 2) 行内键值与 Markdown 表格水平键值清洗（按行检查，防止把采购人/代理机构/项目经理行误替为投标人信息）
+    if any(tok in result for tok in ("待填", "待补", "请填")):
+        out_lines: list[str] = []
+        for raw_ln in result.splitlines():
+            ln = raw_ln
+            if not any(tok in ln for tok in ("待填", "待补", "请填")):
+                out_lines.append(ln)
+                continue
+
+            has_other_party_ctx = any(ex in ln for ex in _OTHER_PARTY_OR_ROLE_EXCLUSIONS)
+            st = ln.strip()
+            if st.startswith("|") and st.endswith("|") and st.count("|") >= 3:
+                parts = st.split("|")
+                inner = parts[1:-1]
+                changed = False
+                for idx in range(len(inner) - 1):
+                    if _GENERIC_EMPTY_CELL_RE.match(inner[idx + 1]):
+                        label_cell = inner[idx].strip()
+                        if has_other_party_ctx and not any(
+                            bid_cue in label_cell for bid_cue in ("投标人", "投标单位", "供应商", "我方", "企业", "公司", "法定代表人", "授权代表")
+                        ):
+                            continue
+                        ph = _map_cn_field_to_placeholder(label_cell, strict_generic=True)
+                        if ph is not None:
+                            inner[idx + 1] = f" {ph} "
+                            changed = True
+                if changed:
+                    lead_ws = ln[: len(ln) - len(ln.lstrip())]
+                    ln = lead_ws + "|" + "|".join(inner) + "|"
+            else:
+                def _repl_kv(m: re.Match[str]) -> str:
+                    lbl = m.group(2).strip()
+                    if has_other_party_ctx and not any(
+                        bid_cue in lbl for bid_cue in ("投标人", "投标单位", "供应商", "我方", "企业", "公司", "法定代表人", "授权代表")
+                    ):
+                        return m.group(0)
+                    ph = _map_cn_field_to_placeholder(lbl, strict_generic=True)
+                    if ph is None:
+                        return m.group(0)
+                    return f"{m.group(1)}{m.group(2)}{m.group(3)}{ph}"
+
+                ln = _INLINE_KV_PLACEHOLDER_RE.sub(_repl_kv, ln)
+
+            out_lines.append(ln)
+        result = "\n".join(out_lines)
+
+    return result
+
+
 def lint_bid_text(content: str) -> dict[str, Any]:
     """对生成的标书正文做确定性质量体检：禁用空话命中、量化/国标密度、【待补】与企业/证照占位符统计。"""
     from services.company_vault import (
@@ -1649,6 +2432,8 @@ class ContentGenSkill(Skill):
         allowed_cert_slots: list[str] | None = None,
         forbidden_cert_slots: dict[str, str] | None = None,
         allow_illustration_placeholder: bool | None = None,
+        outline_manifest: str = "",
+        project_info: dict[str, Any] | str | None = None,
     ) -> list[dict]:
         """按 UI 四模式语义构建对话消息（流式/非流式共用）。
 
@@ -1730,18 +2515,25 @@ class ContentGenSkill(Skill):
             active_format_rules = FORMAT_RULES_NO_ILLUST
 
         if resolved_type in STRICT_NON_TECH_TYPES:
+            company_ph_hint = (
+                "、投标人基础与身份字段统一使用标准 `{{company.*}}`/`{{legal_rep.*}}`/`{{authorized_rep.*}}` 占位符"
+                if not is_dark_bid
+                else ""
+            )
             anti_fluff_rule = (
                 "【反空话与格式保真硬约束】严禁使用空洞套话（如："
                 + "、".join(BANNED_PHRASES[:8])
-                + "）；忠实遵循本节表格/函件/封面/报价结构，事实数据优先采用招标文件原文、企业档案占位符或知识库真实资料，"
-                "缺失字段一律填写「【待补：具体项】」，严禁编造金额、编号、日期或强行插入无关技术标准号。"
+                + "）；忠实遵循本节表格/函件/封面/报价结构，凡上下文已提供的项目已知客观信息、企业公开档案与证照元数据、知识库真实资料必须直接如实填入"
+                + company_ph_hint
+                + "，严禁对已知事实偷懒写 `待填写`、`【待填写】` 或 `____`；仅所有上下文均未提供的商业决策或缺失公司数据时才填「【待补：具体字段名】」，严禁编造金额、编号、日期或强行插入无关技术标准号。"
             )
         else:
             anti_fluff_rule = (
                 "【反空话与量化硬约束】严禁使用空洞套话（如："
                 + "、".join(BANNED_PHRASES[:8])
                 + "）；每个二级小节必须至少包含 1 处具体量化数字、时限指标、国家/行业标准号（如 GB/T、ISO）或明确责任岗位；"
-                "缺乏真实企业素材的数值、证书号、业绩信息一律填写「【待补：具体项】」，严禁编造。"
+                "凡上下文已提供的项目已知客观信息、企业公开档案/证照元数据与知识库资料必须如实填入，严禁偷懒写 `待填写`；"
+                "凡企业档案与知识库中均未提供的公司专属事实（业绩、人名、证书/软著/检测报告编号、财务数值等）严禁编造，必须诚实填写「【待补：具体缺失的公司资料名】」。"
             )
 
         strict_boundary_block = ""
@@ -1860,15 +2652,70 @@ class ContentGenSkill(Skill):
         else:
             raise ValueError(f"未知模式: {mode}（可选 A/B/C/D）")
 
+        # 所有模式统一注入「公司专属事实反幻觉红线」（有据直填、无据严禁编造、精准标【待补】）
+        system += "\n" + COMPANY_FACT_ANTI_HALLUCINATION_RULES
+
+        # 注入【本项目招标已知客观信息（可直接引用填入正文与表单）】至全类型小节与四模式上下文首部
+        project_facts_block = ""
+        if project_info:
+            project_facts_block = format_known_project_facts(project_info, include_header=True)
+        elif tender_context and PROJECT_FACTS_HEADER not in tender_context:
+            inferred_facts = extract_known_project_facts(tender_text=tender_context)
+            if inferred_facts:
+                project_facts_block = format_known_project_facts(inferred_facts, include_header=True)
+        if project_facts_block and PROJECT_FACTS_HEADER not in user:
+            user = "\n\n".join(p for p in (project_facts_block, user) if p)
+
+        # 为 index / deviation / business 注入《本项目投标文件目录清单》，确保所在章节/附件交叉引用直接填写真实标题
+        clean_manifest = (outline_manifest or "").strip()
+        if clean_manifest and resolved_type in OUTLINE_MANIFEST_TYPES and OUTLINE_MANIFEST_HEADER not in user:
+            user = "\n\n".join(p for p in (user, clean_manifest[:3800]) if p)
+
+        # 评标/评分索引表补充评分细则条目作为对照行参考（不触发 selfcheck 或长文扩写）
+        if (
+            resolved_type == "index"
+            and score_items
+            and ("资格" not in classify_title or any(k in classify_title for k in ("评标", "评分", "评审")))
+            and "SP-" not in user
+            and "评分细则条目" not in user
+        ):
+            idx_sp_lines: list[str] = []
+            for sp in score_items[:20]:
+                if not isinstance(sp, dict):
+                    continue
+                sp_id = str(sp.get("id") or sp.get("sp_id") or "").strip()
+                item_nm = str(sp.get("item") or sp.get("name") or "").strip()
+                sc_val = sp.get("score", 0)
+                crit = str(sp.get("full_score_criteria") or sp.get("criteria") or "").strip()
+                if item_nm:
+                    tag = f"[{sp_id}] " if sp_id else ""
+                    idx_sp_lines.append(f"- {tag}{item_nm}（{sc_val}分）" + (f"：{crit[:100]}" if crit else ""))
+            if idx_sp_lines:
+                user = "\n\n".join(
+                    p
+                    for p in (
+                        user,
+                        "【本项目评分细则条目（供索引表逐行对标填入真实所在章节与明确响应结论）】\n"
+                        + "\n".join(idx_sp_lines)[:2400],
+                    )
+                    if p
+                )
+
         # 标准附件内嵌表格模板保留与对位填空硬约束（问题4生成侧）
         clean_tpl_snippet = (tender_template_snippet or "").strip()
         if clean_tpl_snippet:
+            tpl_company_rule = (
+                "投标人基础与身份字段一律填标准确定性占位符（如 `{{company.name}}`、`{{company.credit_code}}`、`{{company.address}}`、`{{company.phone}}`、`{{legal_rep.name}}`、`{{legal_rep.id_no}}`、`{{authorized_rep.name}}`、`{{company.bank_name}}`、`{{company.bank_account}}`），严禁写成中文 `待填写` 或 `____`；"
+                if not is_dark_bid
+                else "严禁出现任何可识别投标人身份的信息或企业占位符；"
+            )
             system += (
                 "\n【标准附件内嵌表格结构保留与对位填空硬约束】\n"
                 "1. 必须严格沿用下方「招标文件原始附件/表格模板片段」中的表头列名、列数、字段顺序与法定函件句式，输出标准 Markdown 表格或规范函件；\n"
                 "2. 严禁增删/合并/改名原始表头列，严禁将招标文件原始表格改写为大段散文；\n"
-                "3. 对位填空规则：企业基础与身份字段优先填确定性占位符（如 `{{company.name}}`、`{{company.credit_code}}`、`{{legal_rep.name}}`、`{{legal_rep.id_no}}`、`{{company.bank_name}}`、`{{company.bank_account}}`）；"
-                "项目事实/业绩/参数优先引用知识库参考资料精准填入；缺失且无依据的事实一律填「【待补：字段名】」，严禁编造数据。"
+                "3. 对位填空规则：凡【本项目招标已知客观信息】中已给出的项目名称、项目编号、采购人、代理机构、标段、工期/交货期、投标有效期、质保期、实施地点等必须直接如实填入；"
+                + tpl_company_rule
+                + "业绩/人员/技术参数优先引用知识库真实资料填入；仅上下文均未提供的商业决策或缺失数据才填「【待补：具体字段名】」，严禁编造数据。"
             )
             user = "\n\n".join(
                 p
@@ -1942,8 +2789,7 @@ class ContentGenSkill(Skill):
             system += "\n" + DARK_BID_WRITING_RULES
         else:
             clean_company_ctx = (company_context or "").strip()
-            if resolved_type in ("business", "form", "cover", "pricing", "index") or clean_company_ctx:
-                system += "\n" + PLACEHOLDER_WRITING_RULES
+            system += "\n" + PLACEHOLDER_WRITING_RULES
             if resolved_type in ("cover", "pricing", "index"):
                 system += "\n注意：封面、索引表与价格报价小节严禁嵌入任何 `[[证照:...]]` 原件扫描件贴图占位符。"
             else:
@@ -1966,7 +2812,7 @@ class ContentGenSkill(Skill):
                     )
             if clean_company_ctx:
                 user = "\n\n".join(
-                    p for p in (user, clean_company_ctx[:3500]) if p
+                    p for p in (user, clean_company_ctx[:4500]) if p
                 )
 
         if json_output:
@@ -2058,6 +2904,9 @@ class ContentGenSkill(Skill):
         json_output: bool = True,
         include_selfcheck: bool = False,
         retry_hint: str = "",
+        outline_tree: dict | list | None = None,
+        outline_manifest: str = "",
+        project_info: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """为单个叶子小节统一构建上下文、原始附件模板片段、证照挂载约束与 LLM 消息（流式/非流式/批量共用）。"""
         sub_title = str(unit["title"])
@@ -2070,13 +2919,18 @@ class ContentGenSkill(Skill):
         other_titles = [t for t in all_unit_titles if t != sub_title]
 
         allow_item_fallback = leaf_type not in STRICT_NON_TECH_TYPES
-        sub_scores = (
-            []
-            if leaf_type in ("cover", "index")
-            else cls._select_subsection_items(
+        if leaf_type == "cover":
+            sub_scores = []
+        elif leaf_type == "index":
+            # 评标/评分索引表需要全量评分条目作为对照行参考（资格审查索引表主要依赖资格门槛）
+            if score_items and ("资格" not in sub_title or any(k in sub_title for k in ("评标", "评分", "评审"))):
+                sub_scores = list(score_items[:20])
+            else:
+                sub_scores = []
+        else:
+            sub_scores = cls._select_subsection_items(
                 sub_title, sub_outline, score_items, max_items=4, allow_fallback=allow_item_fallback
             )
-        )
         sub_stars = (
             []
             if leaf_type in ("cover", "index", "pricing")
@@ -2098,7 +2952,7 @@ class ContentGenSkill(Skill):
 
         # 封面类仅保留项目概况头部，避免技术要求污染封面
         if leaf_type == "cover":
-            section_tender_ctx = (tender_context or "")[:1200]
+            section_tender_ctx = (tender_context or "")[:1400]
             leaf_kb_ctx = ""
         elif leaf_type in ("pricing", "form", "index"):
             section_tender_ctx = (tender_context or "")[:3200]
@@ -2106,6 +2960,35 @@ class ContentGenSkill(Skill):
         else:
             section_tender_ctx = (tender_context or "")[:4500]
             leaf_kb_ctx = kb_context
+
+        # 为 index / deviation / business 叶子小节准备《本项目投标文件目录清单》
+        effective_manifest = (outline_manifest or "").strip()
+        if not effective_manifest and leaf_type in OUTLINE_MANIFEST_TYPES:
+            if outline_tree is not None:
+                effective_manifest = format_outline_directory_manifest(
+                    outline_tree, current_chapter_title=chapter_title
+                )
+            elif all_unit_titles:
+                effective_manifest = format_outline_directory_manifest(
+                    {
+                        "chapters": [
+                            {
+                                "title": chapter_title,
+                                "children": [{"title": t} for t in all_unit_titles],
+                            }
+                        ]
+                    },
+                    current_chapter_title=chapter_title,
+                )
+
+        # 确保叶子小节获得完整的【本项目招标已知客观信息】（防止被 tender_context 切片截断）
+        effective_project_info: dict[str, Any] | str | None = project_info
+        if not effective_project_info and PROJECT_FACTS_HEADER not in section_tender_ctx:
+            source_for_facts = tender_raw_text or tender_context
+            if source_for_facts:
+                extracted_facts = extract_known_project_facts(tender_text=source_for_facts)
+                if extracted_facts:
+                    effective_project_info = extracted_facts
 
         allowed_certs: list[str] = []
         forbidden_certs: dict[str, str] = {}
@@ -2147,6 +3030,8 @@ class ContentGenSkill(Skill):
             allowed_cert_slots=allowed_certs,
             forbidden_cert_slots=forbidden_certs,
             allow_illustration_placeholder=(leaf_type in ILLUSTRATION_ALLOWED_TYPES),
+            outline_manifest=effective_manifest,
+            project_info=effective_project_info,
         )
         return {
             "messages": messages,
@@ -2214,6 +3099,8 @@ class ContentGenSkill(Skill):
         cancel_event: Any = None,
         pre_seen_cert_keys: set[tuple[str, str]] | None = None,
         pre_seen_cert_owners: dict[tuple[str, str], str] | None = None,
+        outline_manifest: str = "",
+        project_info: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """按子目录/叶子小节逐节独立生成 + 完整性对账自动补齐（Completeness Guard）+ 证照/插图确定性去重。"""
         import asyncio
@@ -2249,6 +3136,13 @@ class ContentGenSkill(Skill):
         if effective_cert_plan is None and not is_dark_bid:
             effective_cert_plan = plan_cert_ownership(
                 outline_tree if outline_tree is not None else {"chapters": [effective_node]}
+            )
+
+        effective_outline_manifest = (outline_manifest or "").strip()
+        if not effective_outline_manifest:
+            effective_outline_manifest = format_outline_directory_manifest(
+                outline_tree if outline_tree is not None else {"chapters": [effective_node]},
+                current_chapter_title=chapter_title,
             )
 
         all_unit_titles = [str(u["title"]) for u in units]
@@ -2295,6 +3189,9 @@ class ContentGenSkill(Skill):
                 json_output=hasattr(ctx.llm, "collect_json"),
                 include_selfcheck=False,
                 retry_hint=retry_hint,
+                outline_tree=outline_tree,
+                outline_manifest=effective_outline_manifest,
+                project_info=project_info,
             )
             temperature, max_tokens = resolve_content_llm_params(
                 ctx.llm, mode, prepared["leaf_words"], explicit_temp
@@ -2313,6 +3210,7 @@ class ContentGenSkill(Skill):
                 chapter_title=chapter_title,
             )
             clean_body = strip_disallowed_illustrations(clean_body, leaf_type)
+            clean_body = normalize_generated_placeholders(clean_body, is_dark_bid=is_dark_bid)
             return clean_body, prepared
 
         # 第一轮：按大纲严格顺序逐小节独立生成
@@ -2437,6 +3335,8 @@ class ContentGenSkill(Skill):
         tender_context = ctx.parameters.get("tender_context", "")
         tender_raw_text = str(ctx.parameters.get("tender_raw_text") or "")
         outline_tree = ctx.parameters.get("outline_tree")
+        outline_manifest = str(ctx.parameters.get("outline_manifest") or "")
+        project_info = ctx.parameters.get("project_info")
         cert_plan = ctx.parameters.get("cert_plan")
         chapter_type_param = ctx.parameters.get("chapter_type")
         score_items = ctx.parameters.get("score_items")
@@ -2552,6 +3452,18 @@ class ContentGenSkill(Skill):
         used_sectioned = False
         chapter_allows_illust = resolved_type in ILLUSTRATION_ALLOWED_TYPES
 
+        effective_outline_manifest = outline_manifest.strip()
+        if not effective_outline_manifest:
+            manifest_src = (
+                outline_tree
+                if outline_tree is not None
+                else ({"chapters": [outline_node]} if isinstance(outline_node, dict) else None)
+            )
+            if manifest_src is not None:
+                effective_outline_manifest = format_outline_directory_manifest(
+                    manifest_src, current_chapter_title=chapter_title
+                )
+
         if (
             len(units) >= 2
             and not is_targeted_rewrite
@@ -2585,6 +3497,8 @@ class ContentGenSkill(Skill):
                 max_leaf_retries=max_leaf_retries,
                 section_progress_callback=section_progress_cb,
                 cancel_event=cancel_event,
+                outline_manifest=effective_outline_manifest,
+                project_info=project_info,
             )
         else:
             # 单节生成路径：自动提取招标附件原表模板 + 注入同册证照去重约束
@@ -2608,6 +3522,12 @@ class ContentGenSkill(Skill):
                     effective_cert_plan, chapter_title
                 )
 
+            effective_project_info = project_info
+            if not effective_project_info and (tender_raw_text or tender_context) and PROJECT_FACTS_HEADER not in tender_context:
+                inferred = extract_known_project_facts(tender_text=tender_raw_text or tender_context)
+                if inferred:
+                    effective_project_info = inferred
+
             try:
                 messages = self.build_messages(
                     mode,
@@ -2630,6 +3550,8 @@ class ContentGenSkill(Skill):
                     allowed_cert_slots=allowed_certs,
                     forbidden_cert_slots=forbidden_certs,
                     allow_illustration_placeholder=(resolved_type in ILLUSTRATION_ALLOWED_TYPES),
+                    outline_manifest=effective_outline_manifest,
+                    project_info=effective_project_info,
                 )
             except ValueError as e:
                 return SkillResult(success=False, error=str(e))
@@ -2646,6 +3568,7 @@ class ContentGenSkill(Skill):
                 raw_single = str(result.get("content") or "")
                 single_clean, single_sc = extract_selfcheck_block(raw_single)
                 single_clean = strip_disallowed_illustrations(single_clean, resolved_type)
+                single_clean = normalize_generated_placeholders(single_clean, is_dark_bid=is_dark_bid)
                 if not is_dark_bid and forbidden_certs:
                     single_clean, reps = deduplicate_cert_placeholders_in_text(
                         single_clean,
@@ -2667,6 +3590,7 @@ class ContentGenSkill(Skill):
         clean_body, inline_sc = extract_selfcheck_block(raw_body)
         if not used_sectioned:
             clean_body = strip_disallowed_illustrations(clean_body, resolved_type)
+        clean_body = normalize_generated_placeholders(clean_body, is_dark_bid=is_dark_bid)
         model_sc = result.get("selfcheck") if isinstance(result.get("selfcheck"), dict) else inline_sc
 
         result = dict(result)

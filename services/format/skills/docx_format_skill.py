@@ -36,7 +36,19 @@ RE_HEADING_H1 = re.compile(r'^' + CHINESE_NUM_PATTERN + r'\s*、')
 RE_HEADING_H2 = re.compile(r'^[（\(]' + CHINESE_NUM_PATTERN + r'[）\)]')
 RE_HEADING_H3 = re.compile(r'^\d+\s*[\.．]')
 RE_HEADING_H4 = re.compile(r'^[（\(]\d+[）\)]')
-RE_ATTACHMENT = re.compile(r'^附件\s*(\d+|[一二三四五六七八九十百千万零]+)?\s*[:：]?$')
+RE_ATTACHMENT = re.compile(
+    r'^(?:(?:'
+    + CHINESE_NUM_PATTERN
+    + r'\s*、|[（\(]'
+    + CHINESE_NUM_PATTERN
+    + r'[）\)]|\d+(?:\.\d+)*\s*[\.．、])\s*)?'
+    r'(?:附件|格式|附表)\s*(?:\d+(?:[-—\.]\d+)?|'
+    + CHINESE_NUM_PATTERN
+    + r')(?:(?:\s*[:：、.．\-—]\s*|\s+|(?=[《（(]))\S.*)?$'
+    + r'|^(?:附件|格式|附表)\s*(?:\d+|'
+    + CHINESE_NUM_PATTERN
+    + r')?\s*[:：]?$'
+)
 # 生成端写入的插图占位段（[插图位置：…] / 【插图】），排版时保持居中灰字原样
 RE_FIGURE_PLACEHOLDER = re.compile(r'^[\[【]插图[^\]】]*[\]】]$')
 # 生成端写入的项目符号段（"• xxx"），排版时保留悬挂缩进、不按正文首行缩进
@@ -822,12 +834,22 @@ class DocxFormatSkill(Skill):
             return False
         return True
 
+    @staticmethod
+    def _looks_like_attachment_heading(text: str) -> bool:
+        """识别 附件1..N / 格式1..N / 附表1..N 短标题（允许含冒号，排除长句与句末标点）。"""
+        s = (text or "").strip()
+        if not s or len(s) > 60:
+            return False
+        if '。' in s or '！' in s or '？' in s or '；' in s:
+            return False
+        return bool(RE_ATTACHMENT.match(s))
+
     def _detect_heading_label(self, text: str, config: dict | None = None) -> str:
         cfg = config or DEFAULT_FORMAT_CONFIG
         heading_format = cfg.get('heading_number_format', 'decimal')
+        if cfg.get('enable_attachment_formatting', True) and self._looks_like_attachment_heading(text):
+            return "attachment"
         if heading_format == 'none':
-            if cfg.get('enable_attachment_formatting', True) and RE_ATTACHMENT.match(text):
-                return "attachment"
             return "正文"
 
         if not self._looks_like_heading(text):
@@ -1014,7 +1036,7 @@ class DocxFormatSkill(Skill):
                 for run in para.runs:
                     if run.text:
                         run.text = self._normalize_cn_punctuation(run.text)
-            if config.get("bold_before_colon", False):
+            if config.get("bold_before_colon", False) and not para._p.findall(".//" + qn("w:fldChar")):
                 full_txt = para.text
                 m_colon = re.match(r"^([^：:\n]{1,20}[：:])(.+)$", full_txt)
                 if m_colon:
@@ -1116,8 +1138,8 @@ class DocxFormatSkill(Skill):
         elif label in ("title", "subtitle", "fig_caption"):
             para.paragraph_format.keep_together = True
 
-        if config.get("set_outline", False) and label.startswith("h"):
-            level = int(label[1:])
+        if config.get("set_outline", False) and (label.startswith("h") or label == "attachment"):
+            level = 2 if label == "attachment" else int(label[1:])
             pPr = para._p.get_or_add_pPr()
             outlineLvl = pPr.find(qn('w:outlineLvl'))
             if outlineLvl is None:

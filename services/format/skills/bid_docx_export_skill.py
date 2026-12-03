@@ -20,6 +20,13 @@ logger = logging.getLogger(__name__)
 _RE_DUP_PREFIX = re.compile(
     r"^(?:第[一二三四五六七八九十百千万\d]+[章节篇部分]\s*|[一二三四五六七八九十]+、\s*|\d+(?:\.\d+)*[\.．、\s]+)"
 )
+_RE_ATTACHMENT_HEADING = re.compile(
+    r"^(?:(?:[一二三四五六七八九十百千万]+\s*、|[（(][一二三四五六七八九十百千万\d]+[）)]|\d+(?:\.\d+)*\s*[\.．、])\s*)?"
+    r"(?:附件|格式|附表)\s*(?:\d+(?:[-—\.]\d+)?|[一二三四五六七八九十百千万零]+)(?:(?:\s*[:：、.．\-—]\s*|\s+|(?=[《（(]))\S.*)?$"
+)
+_RE_ATT_PREFIX = re.compile(
+    r"^(?:附件|格式|附表)\s*(?:\d+(?:[-—\.]\d+)?|[一二三四五六七八九十百千万零]+)\s*[:：、.．\-—\s]*"
+)
 _RE_INLINE_FIG_PLACEHOLDER = re.compile(r"[\[【]插图(?:位置)?[：:]\s*([^\]】]+)[\]】]")
 _RE_STANDALONE_FIG_PLACEHOLDER = re.compile(r"^[\[【]插图(?:位置)?(?:[：:]\s*([^\]】]*))?[\]】]$")
 
@@ -171,6 +178,25 @@ def _add_runs_with_bold(p, text: str, font_name: str, size: float):
             _style_run(p.add_run(_clean_inline(part[2:-2])), font_name, size, bold=True)
         else:
             _style_run(p.add_run(_clean_inline(part)), font_name, size)
+
+
+def _is_attachment_heading_text(text: str) -> bool:
+    """判断段落文本是否为 附件1..N / 格式1..N / 附表1..N 短标题（允许冒号，排除长句与句末标点）。"""
+    s = _normalize_export_text((text or "").strip())
+    if not s or len(s) > 60:
+        return False
+    if any(ch in s for ch in "。！？；"):
+        return False
+    return bool(_RE_ATTACHMENT_HEADING.match(s))
+
+
+def _strip_heading_prefix_for_index(title: str) -> str:
+    """剥离章号/中文序号/附件N/格式N/附表N前缀，便于索引表按核心标题词精准对齐。"""
+    t = _normalize_export_text((title or "").strip())
+    t2 = _RE_DUP_PREFIX.sub("", t).strip() or t
+    t3 = _RE_ATT_PREFIX.sub("", t2).strip() or t2
+    t4 = t3.strip("《》\"' ")
+    return t4 or t3 or t
 
 
 def _normalize_title_for_cmp(title: str) -> str:
@@ -565,15 +591,25 @@ def populate_docx_toc(
             m_h = re.match(r"^Heading\s+(\d+)$", sname) or re.match(r"^标题\s*(\d+)$", sname)
             if m_h:
                 lvl = int(m_h.group(1))
-            elif fmt_helper is not None and txt:
-                lbl = fmt_helper._detect_para_label(
-                    para,
-                    txt,
-                    heading_shift=1,
-                    config={"_has_chinese_headings": has_cn_headings},
-                )
-                if lbl.startswith("h") and lbl[1:].isdigit():
-                    lvl = int(lbl[1:])
+            elif (
+                txt
+                and sname not in ("BidCover", "Title", "标题")
+                and not sname.upper().startswith("TOC")
+                and re.sub(r"\s+", "", txt) != "目录"
+            ):
+                if _is_attachment_heading_text(txt):
+                    lvl = 2
+                elif fmt_helper is not None:
+                    lbl = fmt_helper._detect_para_label(
+                        para,
+                        txt,
+                        heading_shift=1,
+                        config={"_has_chinese_headings": has_cn_headings},
+                    )
+                    if lbl == "attachment":
+                        lvl = 2
+                    elif lbl.startswith("h") and lbl[1:].isdigit():
+                        lvl = int(lbl[1:])
 
             if lvl is not None and 1 <= lvl <= max_level and txt:
                 bm_seq += 1
@@ -825,12 +861,49 @@ def update_docx_toc_page_numbers(doc, page_numbers_by_index: list[int]) -> bool:
     return changed
 
 
-def _sync_table_pageref_cached_pages(doc, bm_to_page: dict[str, int]) -> bool:
-    """将精确页码同步到表格中已存在的 PAGEREF <bookmark> 域缓存文本，确保无域计算器的 PDF 渲染也准确。"""
+def _sync_para_pageref_cached_pages(para, bm_to_page: dict[str, int], pageref_re: re.Pattern[str]) -> bool:
+    """同步单个段落内全部 PAGEREF <bookmark> 域的缓存页码文本。"""
     from docx.oxml.ns import qn
 
     changed = False
+    in_field = False
+    seen_separate = False
+    cur_bm: str | None = None
+    for r_el in para._p.findall(qn("w:r")):
+        for child in r_el:
+            ctag = child.tag
+            if ctag == qn("w:fldChar"):
+                ftype = child.get(qn("w:fldCharType"))
+                if ftype == "begin":
+                    in_field = True
+                    seen_separate = False
+                    cur_bm = None
+                elif ftype == "separate":
+                    seen_separate = True
+                elif ftype == "end":
+                    in_field = False
+                    seen_separate = False
+                    cur_bm = None
+            elif ctag == qn("w:instrText") and in_field and not seen_separate:
+                m = pageref_re.search(child.text or "")
+                if m:
+                    cur_bm = m.group(1)
+            elif ctag == qn("w:t") and in_field and seen_separate and cur_bm:
+                if cur_bm in bm_to_page:
+                    new_txt = str(bm_to_page[cur_bm])
+                    if (child.text or "").strip() != new_txt:
+                        child.text = new_txt
+                        changed = True
+    return changed
+
+
+def _sync_table_pageref_cached_pages(doc, bm_to_page: dict[str, int]) -> bool:
+    """将精确页码同步到全文正文段落与表格单元格中已存在的 PAGEREF <bookmark> 域缓存文本。"""
+    changed = False
     pageref_re = re.compile(r"\bPAGEREF\s+([^\s\\]+)", re.IGNORECASE)
+    for para in doc.paragraphs:
+        if _sync_para_pageref_cached_pages(para, bm_to_page, pageref_re):
+            changed = True
     for tbl in doc.tables:
         seen_tcs: set[Any] = set()
         for row in tbl.rows:
@@ -840,74 +913,400 @@ def _sync_table_pageref_cached_pages(doc, bm_to_page: dict[str, int]) -> bool:
                     continue
                 seen_tcs.add(tc_elem)
                 for para in cell.paragraphs:
-                    in_field = False
-                    seen_separate = False
-                    cur_bm: str | None = None
-                    for r_el in para._p.findall(qn("w:r")):
-                        for child in r_el:
-                            ctag = child.tag
-                            if ctag == qn("w:fldChar"):
-                                ftype = child.get(qn("w:fldCharType"))
-                                if ftype == "begin":
-                                    in_field = True
-                                    seen_separate = False
-                                    cur_bm = None
-                                elif ftype == "separate":
-                                    seen_separate = True
-                                elif ftype == "end":
-                                    in_field = False
-                                    seen_separate = False
-                                    cur_bm = None
-                            elif ctag == qn("w:instrText") and in_field and not seen_separate:
-                                m = pageref_re.search(child.text or "")
-                                if m:
-                                    cur_bm = m.group(1)
-                            elif ctag == qn("w:t") and in_field and seen_separate and cur_bm:
-                                if cur_bm in bm_to_page:
-                                    new_txt = str(bm_to_page[cur_bm])
-                                    if (child.text or "").strip() != new_txt:
-                                        child.text = new_txt
-                                        changed = True
+                    if _sync_para_pageref_cached_pages(para, bm_to_page, pageref_re):
+                        changed = True
     return changed
 
 
 _INDEX_STOP_WORDS: frozenset[str] = frozenset({
-    "投标", "投标人", "投标文件", "响应", "响应文件", "招标", "招标文件", "采购", "采购人",
-    "项目", "文件", "材料", "资料", "证明", "证明材料", "复印件", "扫描件", "原件", "加盖",
-    "公章", "单位", "提供", "具有", "具备", "满足", "符合", "要求", "条款", "内容", "情况",
-    "说明", "相关", "有效", "详见", "参见", "本册", "以下", "如下", "以及", "及其", "或者",
-    "评分", "评审", "标准", "细则", "因素", "要素", "指标", "分值", "得分", "备注", "序号",
-    "完全", "响应情况", "偏离", "无偏离", "正偏离", "负偏离", "是否", "确认",
+    "投标人", "投标文件", "响应文件", "招标", "招标文件", "采购", "采购人", "招标人",
+    "复印件", "扫描件", "原件", "加盖", "公章", "提供", "具有", "具备", "满足", "符合",
+    "要求", "条款", "内容", "情况", "说明", "相关", "有效", "详见", "参见", "本册",
+    "以下", "如下", "以及", "及其", "或者", "评分", "评审", "标准", "细则", "因素",
+    "要素", "指标", "分值", "得分", "备注", "序号", "完全", "响应情况", "偏离",
+    "无偏离", "正偏离", "负偏离", "是否", "确认",
 })
 
 _INDEX_TRIVIAL_CELL_VALUES: frozenset[str] = frozenset({
     "是", "否", "有", "无", "具备", "满足", "符合", "响应", "完全响应", "完全满足",
-    "无偏离", "正偏离", "负偏离", "合格", "通过", "√", "✓", "☑", "—", "-", "/", "略",
+    "满足要求", "无偏离", "正偏离", "负偏离", "合格", "通过", "√", "✓", "☑", "—", "-", "/", "略",
 })
 
 _RE_INDEX_SELF_SECTION = re.compile(
     r"(?:索引表|索引目录|评审索引|评标索引|资格审查索引|内容索引|响应索引|评分索引|偏离索引|封面|扉页|^目\s*录$)"
 )
-_RE_HDR_PAGE_CUE = re.compile(r"(?:页码|所在页|对应页|起止页|页次|页数|响应页|投标页|文件页|^页$)")
+_RE_HDR_PAGE_CUE = re.compile(r"(?:页码|所在页|对应页|起止页|起止页码|页次|页数|响应页|投标页|文件页|参见页|引用页|^页$)")
 _RE_HDR_PAGE_EXCLUDE = re.compile(r"(?:网页|首页|主页|分页)")
-_RE_HDR_COMBINED_CUE = re.compile(r"(?:章节|位置|证明|材料|索引|内容|响应|名称|文件|对应)")
+_RE_HDR_COMBINED_CUE = re.compile(r"(?:章节|位置|证明|材料|佐证|索引|内容|响应|名称|文件|对应|偏离|参见|引用)")
 _RE_HDR_CHAPTER_CUE = re.compile(
-    r"(?:所在章节|对应章节|响应章节|章节号|章节名称|章节位置|响应位置|对应位置|所在位置|章节索引|响应索引|索引位置|内容索引|投标文件对应|^位置$|^索引$|^章节$)"
+    r"(?:所在章节|对应章节|响应章节|参见章节|引用章节|章节号|章节名称|章节位置|响应位置|对应位置|所在位置|引用位置|章节索引|响应索引|索引位置|内容索引|投标文件对应|^位置$|^索引$|^章节$)"
 )
 _RE_HDR_CHAPTER_EXCLUDE = re.compile(r"(?:^序号$|^编号$|^索引号$|^项目编号$|^条款号$|^条款编号$)")
+_RE_HDR_EVIDENCE_CUE = re.compile(
+    r"(?:佐证材料|佐证文件|佐证依据|证明材料|证明文件|证明资料|偏离说明及佐证|偏离说明及证明|对应文件|对应材料|支撑材料|依据文件|响应材料)"
+)
+_RE_HDR_RESPONSE_STATUS_CUE = re.compile(
+    r"(?:我方响应情况|响应情况|响应结论|是否满足|是否响应|响应状态|满足情况|偏离情况|偏离结论|符合情况|是否符合|符合性|响应结果)"
+)
+_RE_HDR_INFER_CANDIDATE = re.compile(
+    r"(?:备注|说明|响应情况|响应说明|偏离说明|具体说明|自评说明|附注|补充说明|其他说明|响应内容|对应说明)"
+)
+_RE_HDR_INDEX_TABLE_SIGNAL = re.compile(
+    r"(?:评审|评标|评分|资格|条款|招标要求|采购需求|技术要求|商务要求|响应|偏离|审查|标准|细则|要素|事项)"
+)
+_RE_HDR_NEVER_REF_COL = re.compile(
+    r"(?:^序号$|^编号$|^索引号$|^项目编号$|^条款号$|^条款编号$|^分值$|^满分$|^权重$"
+    r"|^单价|^总价|^金额|^数量|^单位$|^证书编号|^证书号|^有效期|^发证|^型号|^规格|^品牌|^名称$)"
+)
 _RE_INDEX_SUMMARY_ROW = re.compile(r"^(?:合计|总计|小计|总分|注[：:]|说明[：:])")
 _RE_INDEX_SEQ_ONLY = re.compile(r"^(?:\d+(?:\.\d+)*|[（(]?\d+[）)]|[一二三四五六七八九十]+|[A-Za-z]\d?)$")
 _RE_INDEX_PLACEHOLDER_NOISE = re.compile(
-    r"(?:【[^】]*待补[^】]*】|\[[^\]]*待补[^\]]*\]|【待填[^】]*】|\[待填[^\]]*\]"
-    r"|待补充|待填写|待填写页码|待填|待定|待核对|待确认|自动生成"
-    r"|[（(]\s*(?:详见|见)?\s*第\s*[XxNn？?\d\-~—]*\s*页\s*[）)]"
-    r"|(?:详见|见)?\s*第\s*[XxNn？?]+\s*[章节页]"
-    r"|(?:详见|见)?\s*第\s*\d+\s*(?:[-~—]\s*\d+\s*)?页"
-    r"|\b[Pp]\.?\s*(?:\d+|[XxNn]+)(?:\s*[-~—]\s*\d+)?\b"
+    r"(?:【[^】]*待补[^】]*】|\[[^\]]*待补[^\]]*\]|【待填[^】]*】|\[待填[^\]]*\]|【请填[^】]*】|\[请填[^\]]*\]"
+    r"|待填(?:写)?页码|待补页码|待补充|待填写|待填|待补|待定|待核对|待确认|自动生成"
+    r"|[（(]\s*(?:详见|参见|见)?\s*第\s*[XxNn_＿？?\d\-~—]*\s*页\s*[）)]"
+    r"|(?:详见|参见|见)?\s*第\s*[XxNn_＿？?]+\s*[章节页]"
+    r"|(?:详见|参见|见)?\s*第\s*\d+\s*(?:[-~—]\s*\d+\s*)?页"
+    r"|(?<![A-Za-z0-9])[Pp]\.?\s*(?:\d+|[XxNn]+|[_＿]{2,})(?:\s*[-~—]\s*\d+)?(?![A-Za-z0-9])"
     r"|^[—\-_/\\\.·…\s无略]+$)"
 )
 _RE_HEADING_PREFIX_TAG = re.compile(
-    r"^(第[一二三四五六七八九十百千万\d]+[章节篇部分]|附件\s*[一二三四五六七八九十\d]+|格式\s*[一二三四五六七八九十\d]+|[一二三四五六七八九十]+、|[（(][一二三四五六七八九十\d]+[）)]|\d+(?:\.\d+)*[\.．、]?)"
+    r"^(第[一二三四五六七八九十百千万\d]+[章节篇部分]|(?:附件|格式|附表)\s*(?:\d+(?:[-—\.]\d+)?|[一二三四五六七八九十]+)|[一二三四五六七八九十]+、|[（(][一二三四五六七八九十\d]+[）)]|\d+(?:\.\d+)*[\.．、]?)"
+)
+
+_PH_REF_TOKEN = (
+    r"(?:【[^】]*(?:待补|待填|请填|页码|章节|位置|索引)[^】]*】"
+    r"|\[[^\]]*(?:待补|待填|请填|页码|章节|位置|索引)[^\]]*\]"
+    r"|[XxNn_＿？?]+)"
+)
+_RE_CELL_EXPLICIT_REF_PH = re.compile(
+    r"(?:【[^】]*(?:页码|页次|所在页|对应页|起止页|章节|位置|索引)[^】]*】"
+    r"|\[[^\]]*(?:页码|页次|所在页|对应页|起止页|章节|位置|索引)[^\]]*\]"
+    r"|待填(?:写)?页码|待补页码"
+    r"|(?:详见|参见|见于|见)?\s*第\s*" + _PH_REF_TOKEN + r"\s*[章节页]"
+    r"|(?:详见|参见|见于|见)\s*(?:【[^】]*(?:待补|待填|请填)[^】]*】|\[[^\]]*(?:待补|待填|请填)[^\]]*\]|待填写|待补充|待填|待补|[_＿]{2,}|[XxNn]{2,})"
+    r"|[（(]\s*(?:详见|参见|见于|见)\s*(?:【[^】]*】|\[[^\]]*\]|第?\s*[XxNn_＿？?]+\s*[章节页]|待填写|待补|待补充)\s*[）)]"
+    r"|(?<![A-Za-z0-9])[Pp]\.?\s*(?:[XxNn]+|[_＿]{2,})(?![A-Za-z0-9]))"
+)
+_RE_CELL_GENERIC_PH = re.compile(
+    r"^(?:【\s*(?:待填写|待填|待补|待补充|待定|待核对|待确认|空白|请填写)(?:[：:][^】]*)?\s*】"
+    r"|\[\s*(?:待填写|待填|待补|待补充|待定|待核对|待确认|空白|请填写)(?:[：:][^\]]*)?\s*\]"
+    r"|待填(?:写)?页码|待补页码|待填写|待补充|待填|待补|待定|待核对|待确认|自动生成"
+    r"|第\s*[XxNn_＿？?]+\s*[章节页](?:\s*第\s*[XxNn_＿？?]+\s*[节页])?"
+    r"|[Pp]\.?\s*(?:[XxNn]+|[_＿]{2,})"
+    r"|[—\-_/\\\.·…\s_＿]+)$"
+)
+_RE_CELL_INLINE_PLACEHOLDER = re.compile(
+    r"(?:[（(]\s*(?:详见|参见|见于|见)?\s*(?:第\s*" + _PH_REF_TOKEN + r"\s*章\s*)?(?:第?\s*" + _PH_REF_TOKEN + r"\s*[章节页]|【[^】]*(?:待补|待填|请填|页码|章节|位置|索引)[^】]*】|\[[^\]]*(?:待补|待填|请填|页码|章节|位置|索引)[^\]]*\]|待填(?:写)?页码|待填写|待补充|待填|待补|[Pp]\.?\s*(?:[XxNn]+|[_＿]{2,}))\s*[）)]"
+    r"|(?:详见|参见|见于|见)\s*第\s*" + _PH_REF_TOKEN + r"\s*章\s*第\s*" + _PH_REF_TOKEN + r"\s*[节页]"
+    r"|(?:详见|参见|见于|见)\s*第?\s*" + _PH_REF_TOKEN + r"\s*[章节页]"
+    r"|(?:详见|参见|见于|见)\s*(?:【[^】]*(?:待补|待填|请填|页码|章节|位置|索引)[^】]*】|\[[^\]]*(?:待补|待填|请填|页码|章节|位置|索引)[^\]]*\]|待填(?:写)?页码|待填写|待补充|待填|待补|[_＿]{2,}|[XxNn]{2,}|[Pp]\.?\s*(?:[XxNn]+|[_＿]{2,}))"
+    r"|第\s*" + _PH_REF_TOKEN + r"\s*章(?:\s*第\s*" + _PH_REF_TOKEN + r"\s*[节页])?"
+    r"|第\s*" + _PH_REF_TOKEN + r"\s*[节页]"
+    r"|【[^】]*(?:待补|待填|请填|页码|章节|位置|索引)[^】]*】"
+    r"|\[[^\]]*(?:待补|待填|请填|页码|章节|位置|索引)[^\]]*\]"
+    r"|待填(?:写)?页码|待补页码|待填写|待补充|待填|待补|待定|待核对|待确认|自动生成"
+    r"|(?<![A-Za-z0-9])[Pp]\.?\s*(?:[XxNn]+|[_＿]{2,})(?![A-Za-z0-9]))"
+)
+_RE_INLINE_CROSSREF_PH = re.compile(
+    r"(?:[（(]\s*(?:详见|参见|见于|见)\s*(?:第\s*" + _PH_REF_TOKEN + r"\s*章\s*)?(?:第?\s*" + _PH_REF_TOKEN + r"\s*[章节页]|[Pp]\.?\s*(?:[XxNn]+|[_＿]{2,})|【[^】]*(?:待补|待填|请填|页码|章节|位置|索引)[^】]*】|\[[^\]]*(?:待补|待填|请填|页码|章节|位置|索引)[^\]]*\]|待填(?:写)?页码|待填写|待补充|待填|待补)\s*[）)]"
+    r"|(?:详见|参见|见于|见)\s*第\s*" + _PH_REF_TOKEN + r"\s*章\s*第\s*" + _PH_REF_TOKEN + r"\s*[节页]"
+    r"|(?:详见|参见|见于|见)\s*第?\s*" + _PH_REF_TOKEN + r"\s*[章节页]"
+    r"|(?:详见|参见|见于|见)\s*(?:【[^】]*(?:待补|待填|请填|页码|章节|位置|索引)[^】]*】|\[[^\]]*(?:待补|待填|请填|页码|章节|位置|索引)[^\]]*\]|待填(?:写)?页码|待填写|待补充|待填|待补|[Pp]\.?\s*(?:[XxNn]+|[_＿]{2,}))"
+    r"|第\s*" + _PH_REF_TOKEN + r"\s*章\s*第\s*" + _PH_REF_TOKEN + r"\s*[节页]"
+    r"|第\s*" + _PH_REF_TOKEN + r"\s*[章节页]"
+    r"|【[^】]*(?:待补|待填|请填)[^】]*(?:页码|页次|所在页|对应页|起止页|所在章节|对应章节|章节号|章节及页码|章节与页码|位置及页码|索引位置)[^】]*】"
+    r"|\[[^\]]*(?:待补|待填|请填)[^\]]*(?:页码|页次|所在页|对应页|起止页|所在章节|对应章节|章节号|章节及页码|章节与页码|位置及页码|索引位置)[^\]]*\]"
+    r"|待填(?:写)?页码|待补页码"
+    r"|(?<![A-Za-z0-9])[Pp]\.?\s*(?:[XxNn]{2,}|[_＿]{2,})(?![A-Za-z0-9]))"
+)
+_RE_GEN_INLINE_REF_SPAN = re.compile(
+    r"(?:[（(]详见「[^」]+」[，,]\s*第\s*\d+\s*页[）)]|详见「[^」]+」[（(]\s*第\s*\d+\s*页\s*[）)])"
+)
+_RE_GEN_PLAIN_PAGEREF_SUFFIX = re.compile(r"[（(]\s*第\s*\d+\s*页\s*[）)]$")
+
+# 招投标领域语义意图同义词簇：(查询触发词元组, 目标章节标题/摘要词元组, 标题命中加分, 正文命中加分)
+_BID_DOMAIN_SYNONYM_CLUSTERS: tuple[tuple[tuple[str, ...], tuple[str, ...], float, float], ...] = (
+    # 1. 投标函 / 响应函
+    (
+        ("投标函", "响应函", "投标承诺函", "投标书", "投标有效期", "报价承诺"),
+        ("投标函", "响应函", "投标书"),
+        15.0,
+        5.0,
+    ),
+    # 2. 政府采购法二十二条 / 无重大违法 / 失信 / 信用记录 / 资格声明 / 廉洁 / 保密 / 诚信
+    (
+        ("二十二条", "第22条", "第二十二条", "重大违法", "违法记录", "资格声明", "非外资", "股权结构", "控股关系", "关联关系", "联合体"),
+        ("重大违法", "二十二条", "资格声明", "声明函", "声明"),
+        17.0,
+        5.5,
+    ),
+    (
+        ("二十二条", "第22条", "第二十二条", "重大违法", "违法记录", "无不良记录", "资格声明"),
+        ("承诺书", "承诺", "资格"),
+        10.0,
+        3.5,
+    ),
+    (
+        ("信用中国", "信用记录", "信用查询", "失信被执行人", "失信", "税收违法", "严重违法失信", "征信"),
+        ("信用", "征信", "重大违法"),
+        20.0,
+        6.0,
+    ),
+    (
+        ("信用中国", "信用记录", "信用查询", "失信被执行人", "失信", "税收违法", "严重违法失信", "征信"),
+        ("声明", "承诺", "资格"),
+        9.0,
+        3.0,
+    ),
+    (
+        ("廉洁", "反腐", "廉洁自律", "商业贿赂", "反商业贿赂", "无行贿"),
+        ("廉洁", "反商业贿赂", "反腐"),
+        22.0,
+        7.0,
+    ),
+    (
+        ("廉洁", "反腐", "廉洁自律", "商业贿赂", "反商业贿赂", "无行贿"),
+        ("承诺书", "承诺", "声明"),
+        9.0,
+        3.0,
+    ),
+    (
+        ("保密", "涉密", "保密责任", "保密义务", "信息保密"),
+        ("保密", "涉密"),
+        22.0,
+        7.0,
+    ),
+    (
+        ("保密", "涉密", "保密责任", "保密义务", "信息保密"),
+        ("承诺书", "承诺"),
+        9.0,
+        3.0,
+    ),
+    (
+        ("诚信", "守信", "军队采购", "诚实守信"),
+        ("诚信", "守信"),
+        20.0,
+        6.0,
+    ),
+    (
+        ("诚信", "守信", "军队采购", "诚实守信"),
+        ("承诺书", "承诺", "声明"),
+        9.0,
+        3.0,
+    ),
+    (
+        ("中小企业", "中小微", "小微企业", "监狱企业", "残疾人福利"),
+        ("中小企业", "小微"),
+        22.0,
+        6.0,
+    ),
+    (
+        ("中小企业", "中小微", "小微企业", "监狱企业", "残疾人福利"),
+        ("声明函", "声明"),
+        9.0,
+        3.0,
+    ),
+    # 3. 营业执照 / 法人登记 / 主体资格
+    (
+        ("营业执照", "法人登记", "主体资格", "独立承担民事责任", "民事责任", "独立法人", "法人资格", "三证合一", "统一社会信用代码", "工商登记", "事业单位法人", "基本资格"),
+        ("营业执照", "主体资格", "法人资格", "工商"),
+        20.0,
+        6.0,
+    ),
+    (
+        ("营业执照", "法人登记", "主体资格", "独立承担民事责任", "民事责任", "独立法人", "法人资格", "三证合一", "统一社会信用代码", "工商登记", "事业单位法人", "基本资格"),
+        ("基本资格", "资格证明"),
+        10.0,
+        3.5,
+    ),
+    # 4. 财务 / 审计 / 纳税 / 社保 / 开户
+    (
+        ("财务", "审计", "审计报告", "资产负债", "利润表", "现金流量", "财务状况", "会计师事务所", "财务会计制度"),
+        ("财务", "审计", "财务状况"),
+        20.0,
+        6.0,
+    ),
+    (
+        ("财务", "审计", "审计报告", "资产负债", "利润表", "现金流量", "财务状况", "会计师事务所", "财务会计制度"),
+        ("资信", "资格"),
+        8.0,
+        3.0,
+    ),
+    (
+        ("纳税", "完税", "税收", "税务", "依法缴纳税收", "社保", "社会保障", "社会保险", "缴费"),
+        ("纳税", "完税", "税收", "社保", "社会保障", "缴费"),
+        20.0,
+        6.0,
+    ),
+    (
+        ("纳税", "完税", "税收", "税务", "依法缴纳税收", "社保", "社会保障", "社会保险", "缴费"),
+        ("资格",),
+        8.0,
+        3.0,
+    ),
+    (
+        ("开户许可", "基本户", "基本存款账户", "银行资信", "银行账户"),
+        ("开户", "基本户", "银行"),
+        20.0,
+        6.0,
+    ),
+    (
+        ("开户许可", "基本户", "基本存款账户", "银行资信", "银行账户"),
+        ("资信", "资格"),
+        8.0,
+        3.0,
+    ),
+    # 5. 法定代表人身份证明 / 授权委托书
+    (
+        ("法定代表人身份", "法人身份", "法人身份证", "法定代表人证明", "法定代表人资格"),
+        ("法定代表人身份", "法人身份", "法定代表人", "法人证明"),
+        18.0,
+        5.5,
+    ),
+    (
+        ("授权委托", "授权书", "委托书", "委托代理", "授权代表", "被授权人", "法人授权"),
+        ("授权委托", "授权书", "委托书", "授权", "委托"),
+        18.0,
+        5.5,
+    ),
+    (
+        ("法定代表人", "法人代表"),
+        ("法定代表人", "法人", "授权", "委托"),
+        9.0,
+        3.5,
+    ),
+    # 6. 业绩 / 案例 / 同类项目 / 合同
+    (
+        ("业绩", "案例", "同类项目", "类似项目", "合同", "中标通知书", "验收报告", "项目经验", "履约经历", "成功案例"),
+        ("业绩", "案例", "同类项目", "类似项目", "合同", "经验"),
+        18.0,
+        5.5,
+    ),
+    # 7. 资质 / 认证 / 证书
+    (
+        ("iso9001", "iso14001", "iso45001", "iso27001", "iso20000", "cmmi", "质量管理体系", "信息安全管理体系", "环境管理体系", "职业健康", "高新技术", "涉密资质", "安防", "等保", "软件著作权", "专利", "资质", "证书", "认证"),
+        ("资质", "证书", "认证", "体系", "iso", "cmmi"),
+        18.0,
+        5.5,
+    ),
+    (
+        ("iso9001", "iso14001", "iso45001", "iso27001", "iso20000", "cmmi", "质量管理体系", "信息安全管理体系", "环境管理体系", "职业健康", "高新技术", "涉密资质", "安防", "等保", "软件著作权", "专利", "资质", "证书", "认证"),
+        ("能力", "资格"),
+        8.0,
+        3.0,
+    ),
+    # 8. 团队 / 项目经理 / 人员
+    (
+        ("团队", "项目经理", "人员", "工程师", "技术负责人", "驻场人员", "人员配备", "人员配置", "职称", "执业资格", "项目组成员", "组织机构", "核心成员"),
+        ("团队", "项目经理", "人员", "人力资源"),
+        18.0,
+        5.5,
+    ),
+    (
+        ("团队", "项目经理", "人员", "工程师", "技术负责人", "驻场人员", "人员配备", "人员配置", "职称", "执业资格", "项目组成员", "组织机构", "核心成员"),
+        ("组织", "实施"),
+        9.0,
+        3.0,
+    ),
+    # 9. 售后 / 质保 / 维保 / 培训 / 应急 / 备件 / SLA
+    (
+        ("培训", "技术培训", "操作培训", "用户培训"),
+        ("培训",),
+        20.0,
+        6.0,
+    ),
+    (
+        ("培训", "技术培训", "操作培训", "用户培训"),
+        ("售后", "服务"),
+        9.0,
+        3.0,
+    ),
+    (
+        ("应急", "应急保障", "应急预案", "故障应急", "灾备演练"),
+        ("应急",),
+        20.0,
+        6.0,
+    ),
+    (
+        ("应急", "应急保障", "应急预案", "故障应急", "灾备演练"),
+        ("售后", "运维", "保障"),
+        9.0,
+        3.0,
+    ),
+    (
+        ("售后", "质保", "维保", "运维", "维护", "备件", "备品备件", "sla", "响应时间", "故障处理", "巡检", "驻场保障", "服务承诺", "保修"),
+        ("售后", "质保", "维保", "运维", "维护", "备件"),
+        20.0,
+        6.0,
+    ),
+    (
+        ("售后", "质保", "维保", "运维", "维护", "备件", "备品备件", "sla", "响应时间", "故障处理", "巡检", "驻场保障", "服务承诺", "保修"),
+        ("服务", "保障"),
+        9.0,
+        3.0,
+    ),
+    # 10. 报价 / 价格 / 一览表 / 构成 / 保证金
+    (
+        ("保证金", "投标保证金", "保函", "履约保函"),
+        ("保证金", "保函"),
+        20.0,
+        6.0,
+    ),
+    (
+        ("保证金", "投标保证金", "保函", "履约保函"),
+        ("报价", "资格"),
+        8.0,
+        3.0,
+    ),
+    (
+        ("价格构成", "报价构成", "分项报价", "报价明细", "明细表", "单价", "费用构成"),
+        ("构成", "分项", "明细", "报价", "价格"),
+        15.0,
+        5.0,
+    ),
+    (
+        ("报价", "价格", "总价", "一览表", "开标一览", "报价说明"),
+        ("报价", "价格", "一览表", "开标"),
+        14.0,
+        4.5,
+    ),
+    # 11. 商务偏离 / 技术偏离 / 技术方案 / 实施 / 质量 / 安全 / 验收
+    (
+        ("商务偏离", "商务条款", "付款方式", "交货期", "合同条款", "商务响应"),
+        ("商务偏离", "商务条款", "商务响应", "偏离表", "商务"),
+        15.0,
+        5.0,
+    ),
+    (
+        ("技术偏离", "技术参数", "规格参数", "核心指标", "性能指标", "功能指标", "技术规格", "技术响应"),
+        ("技术偏离", "技术参数", "技术响应", "偏离表", "技术方案", "技术"),
+        14.0,
+        5.0,
+    ),
+    (
+        ("架构", "总体设计", "系统设计", "技术方案", "设计方案", "核心技术", "功能设计", "平台", "国产化", "信创", "性能", "功能", "参数"),
+        ("技术方案", "总体技术", "系统设计", "架构", "总体设计", "方案", "技术"),
+        11.0,
+        4.0,
+    ),
+    (
+        ("实施", "进度", "工期计划", "里程碑", "部署", "施工组织", "项目计划", "交付", "安装调试"),
+        ("实施", "进度", "部署", "施工", "项目计划", "交付", "方案"),
+        13.0,
+        4.5,
+    ),
+    (
+        ("质量保障", "质量控制", "质量管理", "测试", "验收", "联调", "质量保证"),
+        ("质量", "测试", "验收", "保障"),
+        13.0,
+        4.5,
+    ),
+    (
+        ("安全方案", "信息安全", "网络安全", "数据安全", "安全防护", "保密措施", "等保"),
+        ("安全", "防护", "等保", "保密"),
+        13.0,
+        4.5,
+    ),
 )
 
 
@@ -1006,6 +1405,15 @@ def _append_pageref_field(
     r_end._r.append(fld_end)
 
 
+def _cell_has_pageref(cell) -> bool:
+    from docx.oxml.ns import qn
+
+    for instr in cell._tc.findall(".//" + qn("w:instrText")):
+        if instr.text and "PAGEREF" in instr.text.upper():
+            return True
+    return False
+
+
 def _is_index_section_title(title: str) -> bool:
     clean = re.sub(r"\s+", "", (title or "").strip())
     if not clean:
@@ -1027,7 +1435,14 @@ def _dedup_row_cells(row) -> list[tuple[int, Any]]:
 
 
 def _classify_index_table(table) -> dict[str, Any] | None:
-    """识别内容索引表/评标索引表/资格审查索引表/偏离与响应索引表，返回表头行号及目标列索引。"""
+    """识别内容索引表/评标索引表/资格审查索引表/偏离与响应索引表，返回表头行号及目标列索引。
+
+    支持：
+    1. 显式列头：页码/起止页码/页次/所在章节/参见章节/位置/索引/佐证材料/证明材料/证明文件/偏离说明及佐证/对应文件/引用位置；
+    2. 单元格内容反推：即使表头为「备注 / 说明 / 响应情况」，只要列数据格出现章节/页码类占位词（或评审/偏离表中的待填写占位），
+       自动纳入交叉引用回填；
+    3. 同步识别「我方响应情况 / 响应结论 / 是否满足 / 响应状态 / 偏离情况」列用于消除空白/待填写。
+    """
     if len(table.rows) < 2:
         return None
 
@@ -1046,6 +1461,8 @@ def _classify_index_table(table) -> dict[str, Any] | None:
     combined_cols: list[int] = []
     page_cols: list[int] = []
     chapter_cols: list[int] = []
+    evidence_cols: list[int] = []
+    response_status_cols: list[int] = []
 
     for ci, cell in header_cells:
         raw_h = _normalize_export_text((cell.text or "").strip())
@@ -1056,6 +1473,8 @@ def _classify_index_table(table) -> dict[str, Any] | None:
         has_page = bool(_RE_HDR_PAGE_CUE.search(h)) and not bool(_RE_HDR_PAGE_EXCLUDE.search(h))
         has_combined_loc = bool(_RE_HDR_COMBINED_CUE.search(h))
         is_chapter = bool(_RE_HDR_CHAPTER_CUE.search(h)) and not bool(_RE_HDR_CHAPTER_EXCLUDE.search(h))
+        is_evidence = bool(_RE_HDR_EVIDENCE_CUE.search(h)) and not bool(_RE_HDR_CHAPTER_EXCLUDE.search(h))
+        is_resp_status = bool(_RE_HDR_RESPONSE_STATUS_CUE.search(h))
 
         if has_page and has_combined_loc:
             combined_cols.append(ci)
@@ -1063,26 +1482,125 @@ def _classify_index_table(table) -> dict[str, Any] | None:
             page_cols.append(ci)
         elif is_chapter:
             chapter_cols.append(ci)
-
-    if not combined_cols and not page_cols and not chapter_cols:
-        return None
+        elif is_evidence:
+            evidence_cols.append(ci)
+        elif is_resp_status:
+            response_status_cols.append(ci)
 
     chapter_col = chapter_cols[0] if chapter_cols else None
     page_col = page_cols[0] if page_cols else None
     combined_col = combined_cols[0] if combined_cols else None
+    combined_is_evidence = False
+    extra_evidence_cols: list[int] = []
 
-    # 若仅有“响应位置/索引”类列且无单独页码列，将该列作为合并列写入“章节（第 PAGEREF 页）”
+    # 扩展列「佐证材料 / 证明材料 / 证明文件 / 偏离说明及佐证 / 对应文件」归位
+    if evidence_cols:
+        if page_col is not None and chapter_col is None:
+            chapter_col = evidence_cols[0]
+            extra_evidence_cols = evidence_cols[1:]
+        elif combined_col is None and page_col is None:
+            combined_col = evidence_cols[0]
+            combined_is_evidence = True
+            extra_evidence_cols = evidence_cols[1:]
+        else:
+            extra_evidence_cols = list(evidence_cols)
+
+    # 若仅有“响应位置/索引/引用位置”类列且无单独页码列，将该列作为合并列写入“章节（第 PAGEREF 页）”
     if combined_col is None and page_col is None and chapter_col is not None:
         ch_hdr = col_headers.get(chapter_col, "")
-        if any(k in ch_hdr for k in ("位置", "索引")):
+        if any(k in ch_hdr for k in ("位置", "索引", "参见", "引用")):
             combined_col = chapter_col
             chapter_col = None
+
+    # ── 单元格特征反推：扫描非显式列的数据格，发现章节/页码类占位词则纳入交叉引用回填 ──
+    explicit_cols = {
+        c for c in (chapter_col, page_col, combined_col, *extra_evidence_cols) if c is not None
+    }
+    table_has_eval_signal = bool(
+        explicit_cols
+        or response_status_cols
+        or any(_RE_HDR_INDEX_TABLE_SIGNAL.search(hdr) for hdr in col_headers.values())
+    )
+    inferred_ref_cols: list[int] = []
+
+    col_explicit_ref_hits: dict[int, int] = {}
+    col_generic_ph_hits: dict[int, int] = {}
+    col_existing_pageref_hits: dict[int, int] = {}
+
+    for r_idx in range(header_row_idx + 1, len(table.rows)):
+        row_cells = _dedup_row_cells(table.rows[r_idx])
+        if len(row_cells) <= 1:
+            continue
+        for ci, cell in row_cells:
+            if ci in explicit_cols:
+                continue
+            hdr = col_headers.get(ci, "")
+            if _RE_HDR_NEVER_REF_COL.search(hdr):
+                continue
+            txt = _normalize_export_text((cell.text or "").strip())
+            if _cell_has_pageref(cell):
+                col_existing_pageref_hits[ci] = col_existing_pageref_hits.get(ci, 0) + 1
+            if not txt:
+                continue
+            if _RE_CELL_EXPLICIT_REF_PH.search(txt):
+                col_explicit_ref_hits[ci] = col_explicit_ref_hits.get(ci, 0) + 1
+            elif _RE_CELL_GENERIC_PH.match(txt) or _RE_CELL_INLINE_PLACEHOLDER.search(txt):
+                col_generic_ph_hits[ci] = col_generic_ph_hits.get(ci, 0) + 1
+
+    for ci in sorted(col_headers.keys()):
+        if ci in explicit_cols:
+            continue
+        hdr = col_headers.get(ci, "")
+        if _RE_HDR_NEVER_REF_COL.search(hdr):
+            continue
+        if col_explicit_ref_hits.get(ci, 0) > 0 or col_existing_pageref_hits.get(ci, 0) > 0:
+            inferred_ref_cols.append(ci)
+            if ci in response_status_cols:
+                response_status_cols.remove(ci)
+        elif (
+            table_has_eval_signal
+            and col_generic_ph_hits.get(ci, 0) > 0
+            and ci not in response_status_cols
+            and _RE_HDR_INFER_CANDIDATE.search(hdr)
+        ):
+            inferred_ref_cols.append(ci)
+
+    # 若存在响应状态列但该表没有任何显式/反推引用列，仅当响应状态列确实存在空白或待填写占位时才纳入处理
+    has_ref_cols = bool(
+        chapter_col is not None
+        or page_col is not None
+        or combined_col is not None
+        or extra_evidence_cols
+        or inferred_ref_cols
+    )
+    if not has_ref_cols:
+        if not (response_status_cols and table_has_eval_signal):
+            return None
+        has_blank_or_ph_resp = False
+        for r_idx in range(header_row_idx + 1, len(table.rows)):
+            rc_map = {ci: cell for ci, cell in _dedup_row_cells(table.rows[r_idx])}
+            if len(rc_map) <= 1:
+                continue
+            for rc in response_status_cols:
+                if rc in rc_map:
+                    v = _normalize_export_text((rc_map[rc].text or "").strip())
+                    if not v or _RE_CELL_GENERIC_PH.match(v):
+                        has_blank_or_ph_resp = True
+                        break
+            if has_blank_or_ph_resp:
+                break
+        if not has_blank_or_ph_resp:
+            return None
 
     return {
         "header_row_idx": header_row_idx,
         "chapter_col": chapter_col,
         "page_col": page_col,
         "combined_col": combined_col,
+        "combined_is_evidence": combined_is_evidence,
+        "extra_evidence_cols": extra_evidence_cols,
+        "inferred_ref_cols": inferred_ref_cols,
+        "response_status_cols": response_status_cols,
         "col_headers": col_headers,
     }
 
@@ -1091,6 +1609,8 @@ def _strip_index_placeholders(text: str) -> str:
     cleaned = _normalize_export_text((text or "").strip())
     if not cleaned:
         return ""
+    cleaned = _RE_GEN_INLINE_REF_SPAN.sub(" ", cleaned)
+    cleaned = _RE_GEN_PLAIN_PAGEREF_SUFFIX.sub(" ", cleaned)
     cleaned = _RE_INDEX_PLACEHOLDER_NOISE.sub(" ", cleaned)
     cleaned = re.sub(r"^[\s，,、；;：:（）()\[\]【】\-—/]+|[\s，,、；;：:（）()\[\]【】\-—/]+$", "", cleaned)
     return cleaned.strip()
@@ -1130,7 +1650,7 @@ def _index_keywords(text: str) -> list[str]:
         if len(tok) >= 2 and tok not in _INDEX_STOP_WORDS and tok not in seen:
             seen.add(tok)
             tokens.append(tok)
-    return tokens[:24]
+    return tokens[:28]
 
 
 def _score_index_row_to_heading(
@@ -1147,15 +1667,15 @@ def _score_index_row_to_heading(
     clean_l = clean_title.lower()
     body_l = body_snippet.lower()
     parent_l = parent_title.lower()
+    title_norm = _strip_heading_prefix_for_index(raw_title).lower()
 
     score = 0.0
     title_hit = False
 
-    # 1) 优先对齐目标单元格已有的部分章节文字（如“营业执照”、“第三章”、“2.1 系统架构”）
+    # 1) 优先对齐目标单元格已有的部分章节文字（如“营业执照”、“附件3”、“第三章”、“2.1 系统架构”）
     if cell_hint and len(cell_hint) >= 2:
         hint_l = cell_hint.lower()
-        hint_norm = _normalize_title_for_cmp(cell_hint).lower()
-        title_norm = _normalize_title_for_cmp(raw_title).lower()
+        hint_norm = _strip_heading_prefix_for_index(cell_hint).lower()
 
         if hint_l == title_l or (hint_norm and title_norm and hint_norm == title_norm):
             score += 60.0
@@ -1166,18 +1686,18 @@ def _score_index_row_to_heading(
             score += 34.0
             title_hit = True
 
-        # 显式前缀编号对齐（如“附件3”、“第2章”、“2.1”）
+        # 显式前缀编号对齐（如“附件3”、“格式2”、“附表1”、“第2章”、“2.1”）
         m_hp = _RE_HEADING_PREFIX_TAG.match(cell_hint)
         m_tp = _RE_HEADING_PREFIX_TAG.match(raw_title)
         if m_hp and m_tp:
-            hp_norm = re.sub(r"[\s\.．、]+$", "", m_hp.group(1))
-            tp_norm = re.sub(r"[\s\.．、]+$", "", m_tp.group(1))
+            hp_norm = re.sub(r"[\s\.．、:：]+$", "", m_hp.group(1))
+            tp_norm = re.sub(r"[\s\.．、:：]+$", "", m_tp.group(1))
             if hp_norm and hp_norm == tp_norm:
                 score += 28.0
                 title_hit = True
 
         for kw in _index_keywords(cell_hint):
-            if kw in title_l:
+            if kw in title_l or kw in clean_l:
                 score += 7.0
                 title_hit = True
             elif kw in body_l:
@@ -1192,26 +1712,34 @@ def _score_index_row_to_heading(
 
     # 2) 按行内评审要素/条款/事项文本对标题与正文摘要检索
     merged_query = " ".join(p for p in query_parts if p).strip()
-    if not merged_query:
+    if not merged_query and not cell_hint:
         return score
 
     for part in query_parts:
-        p_norm = _normalize_title_for_cmp(part).lower()
-        t_norm = _normalize_title_for_cmp(raw_title).lower()
-        if len(p_norm) >= 2 and len(t_norm) >= 2:
-            if p_norm == t_norm:
-                score += 30.0
+        p_norm = _strip_heading_prefix_for_index(part).lower()
+        if len(p_norm) >= 2 and len(title_norm) >= 2:
+            if p_norm == title_norm:
+                score += 32.0
                 title_hit = True
-            elif p_norm in t_norm or t_norm in p_norm:
-                # 越接近完整标题分越高
-                ratio = min(len(p_norm), len(t_norm)) / max(len(p_norm), len(t_norm))
+            elif p_norm in title_norm or title_norm in p_norm:
+                ratio = min(len(p_norm), len(title_norm)) / max(len(p_norm), len(title_norm))
                 score += 14.0 + 12.0 * ratio
+                title_hit = True
+
+        # 若评审要素中显式提到“附件3 / 格式2 / 附表1”
+        m_qp = _RE_HEADING_PREFIX_TAG.match(part.strip())
+        m_tp = _RE_HEADING_PREFIX_TAG.match(raw_title)
+        if m_qp and m_tp:
+            qp_n = re.sub(r"[\s\.．、:：]+$", "", m_qp.group(1))
+            tp_n = re.sub(r"[\s\.．、:：]+$", "", m_tp.group(1))
+            if qp_n and qp_n == tp_n and re.match(r"^(?:附件|格式|附表)", qp_n):
+                score += 24.0
                 title_hit = True
 
     q_kws = _index_keywords(merged_query)
     body_kw_score = 0.0
     for kw in q_kws:
-        if kw in title_l:
+        if kw in title_l or kw in clean_l:
             score += 5.5
             title_hit = True
         elif kw in body_l:
@@ -1233,12 +1761,74 @@ def _score_index_row_to_heading(
         if b_ov:
             score += min(b_ov * 0.9, 10.0)
 
+    # 3) 招投标领域同义词意图加分（解决“政府采购法第二十二条”→“资格声明函”等词面低重合行）
+    q_all_l = f"{merged_query} {cell_hint}".lower()
+    domain_title_boost = 0.0
+    domain_body_boost = 0.0
+    for q_triggers, h_targets, t_weight, b_weight in _BID_DOMAIN_SYNONYM_CLUSTERS:
+        if any(qt in q_all_l for qt in q_triggers):
+            if any(ht in title_l or ht in clean_l for ht in h_targets):
+                domain_title_boost = max(domain_title_boost, t_weight)
+                title_hit = True
+            elif any(ht in body_l for ht in h_targets):
+                domain_body_boost = max(domain_body_boost, b_weight)
+            elif parent_l and any(ht in parent_l for ht in h_targets):
+                domain_body_boost = max(domain_body_boost, b_weight * 0.5)
+    score += domain_title_boost + domain_body_boost
+
     # 标题命中时，优先略更具体的子章节（避免父级大章抢占具体子节）
     if title_hit:
         lvl = int(heading.get("level") or 1)
         score += 0.4 * min(lvl, 3)
 
     return score
+
+
+def _select_fallback_heading(
+    candidates: list[dict[str, Any]],
+    *,
+    ref_pos: int,
+    context_text: str,
+) -> dict[str, Any]:
+    """当常规检索得分偏低时，按表/行业务类别保底选择最贴近的实质业务章节，杜绝留下待填写。"""
+    ctx_l = (context_text or "").lower()
+    category_rules: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+        (
+            ("资格", "审查", "符合性", "准入", "二十二条", "第22条", "违法", "声明", "承诺", "信用", "执照", "纳税", "社保", "审计", "授权", "法人"),
+            ("资格", "声明", "承诺", "营业执照", "证明", "信用", "财务", "附件"),
+        ),
+        (
+            ("报价", "价格", "总价", "单价", "费用", "一览表", "保证金"),
+            ("报价", "价格", "一览表", "构成", "分项", "保证金"),
+        ),
+        (
+            ("技术", "参数", "架构", "性能", "功能", "方案", "实施", "进度", "部署", "运维", "售后", "质保", "培训", "应急", "安全", "质量", "验收"),
+            ("技术", "方案", "实施", "架构", "售后", "运维", "偏离", "质量", "安全"),
+        ),
+        (
+            ("商务", "业绩", "合同", "团队", "人员", "资质", "证书", "偏离", "投标函"),
+            ("商务", "偏离", "业绩", "资质", "投标函", "团队", "合同"),
+        ),
+    )
+
+    for ctx_kws, target_kws in category_rules:
+        if any(ck in ctx_l for ck in ctx_kws):
+            for cand in candidates:
+                t_all = f"{cand.get('raw_title', '')} {cand.get('parent_title', '')}".lower()
+                if any(tk in t_all for tk in target_kws):
+                    return cand
+
+    # 次优兜底：优先选择位于当前表/段落之后的首个含实质正文的业务章节
+    after_with_body = [c for c in candidates if int(c.get("body_pos", 0)) > ref_pos and int(c.get("snippet_len", 0)) > 0]
+    if after_with_body:
+        return after_with_body[0]
+    after_any = [c for c in candidates if int(c.get("body_pos", 0)) > ref_pos]
+    if after_any:
+        return after_any[0]
+    with_body = [c for c in candidates if int(c.get("snippet_len", 0)) > 0]
+    if with_body:
+        return with_body[0]
+    return candidates[0]
 
 
 def _reset_cell_first_paragraph(cell):
@@ -1269,21 +1859,319 @@ def _format_index_cell_para(para, *, align, line_spacing: float):
         para.paragraph_format.line_spacing = Pt(line_spacing)
 
 
+def _write_combined_ref_cell(
+    cell,
+    raw_text: str,
+    display_ref: str,
+    bm_name: str,
+    est_page: int,
+    *,
+    only_if_placeholder_or_existing_ref: bool,
+    prefer_prefix_style: bool,
+    table_font: str,
+    table_size: float,
+    en_font: str,
+    table_line_h: float,
+    known_headings_set: set[str],
+) -> bool:
+    """向合并引用列/佐证材料列/反推备注列写入章节引用与 PAGEREF 复杂域，保留已有说明前缀并保证幂等。"""
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    has_pageref = _cell_has_pageref(cell)
+    txt = _normalize_export_text((raw_text or "").strip())
+
+    # 1) 幂等重刷：若单元格已含先前生成的 `详见「...」（第 N 页）` 或 `（详见「...」，第 N 页）`
+    if has_pageref:
+        m_gen = _RE_GEN_INLINE_REF_SPAN.search(txt)
+        if m_gen:
+            prefix = txt[: m_gen.start()]
+            suffix = txt[m_gen.end() :]
+            is_paren = m_gen.group(0).startswith(("（", "("))
+            p_cb = _reset_cell_first_paragraph(cell)
+            _format_index_cell_para(p_cb, align=WD_ALIGN_PARAGRAPH.LEFT, line_spacing=table_line_h)
+            if prefix:
+                _style_run(p_cb.add_run(prefix), table_font, table_size, en_font=en_font)
+            if is_paren:
+                _style_run(p_cb.add_run(f"（详见「{display_ref}」，第 "), table_font, table_size, en_font=en_font)
+                _append_pageref_field(p_cb, bm_name, est_page, font_name=table_font, font_size=table_size, en_font=en_font)
+                _style_run(p_cb.add_run(" 页）"), table_font, table_size, en_font=en_font)
+            else:
+                _style_run(p_cb.add_run(f"详见「{display_ref}」（第 "), table_font, table_size, en_font=en_font)
+                _append_pageref_field(p_cb, bm_name, est_page, font_name=table_font, font_size=table_size, en_font=en_font)
+                _style_run(p_cb.add_run(" 页）"), table_font, table_size, en_font=en_font)
+            if suffix:
+                _style_run(p_cb.add_run(suffix), table_font, table_size, en_font=en_font)
+            return True
+        if _RE_GEN_PLAIN_PAGEREF_SUFFIX.search(txt):
+            base_part = _RE_GEN_PLAIN_PAGEREF_SUFFIX.sub("", txt).strip()
+            if not base_part or base_part == display_ref or base_part in known_headings_set:
+                p_cb = _reset_cell_first_paragraph(cell)
+                _format_index_cell_para(p_cb, align=WD_ALIGN_PARAGRAPH.LEFT, line_spacing=table_line_h)
+                _style_run(p_cb.add_run(f"{display_ref}（第 "), table_font, table_size, en_font=en_font)
+                _append_pageref_field(p_cb, bm_name, est_page, font_name=table_font, font_size=table_size, en_font=en_font)
+                _style_run(p_cb.add_run(" 页）"), table_font, table_size, en_font=en_font)
+                return True
+
+    # 2) 纯空或纯占位单元格
+    is_pure_ph = (not txt) or bool(_RE_CELL_GENERIC_PH.match(txt)) or (_strip_index_placeholders(txt) == "")
+    if is_pure_ph:
+        if only_if_placeholder_or_existing_ref and not txt:
+            return False
+        p_cb = _reset_cell_first_paragraph(cell)
+        _format_index_cell_para(p_cb, align=WD_ALIGN_PARAGRAPH.LEFT, line_spacing=table_line_h)
+        if prefer_prefix_style:
+            _style_run(p_cb.add_run(f"详见「{display_ref}」（第 "), table_font, table_size, en_font=en_font)
+        else:
+            _style_run(p_cb.add_run(f"{display_ref}（第 "), table_font, table_size, en_font=en_font)
+        _append_pageref_field(p_cb, bm_name, est_page, font_name=table_font, font_size=table_size, en_font=en_font)
+        _style_run(p_cb.add_run(" 页）"), table_font, table_size, en_font=en_font)
+        return True
+
+    # 3) 含有前缀/上下文说明 + 占位词（如「已附营业执照副本，【待补：页码】」「已提供，详见第XX页」）
+    m_ph = _RE_CELL_INLINE_PLACEHOLDER.search(txt)
+    if m_ph:
+        prefix = txt[: m_ph.start()]
+        suffix = txt[m_ph.end() :]
+        # 若有多个占位残留（例如「第X章，第XX页」），清理尾部多余占位
+        suffix_clean = _RE_CELL_INLINE_PLACEHOLDER.sub("", suffix).strip()
+        if suffix_clean and set(suffix_clean) <= set("，,、；;：:（）() "):
+            suffix_clean = ""
+        else:
+            suffix_clean = _RE_CELL_INLINE_PLACEHOLDER.sub("", suffix)
+
+        is_paren = m_ph.group(0).startswith(("（", "(")) and m_ph.group(0).endswith(("）", ")"))
+        # 避免“详见详见”重复
+        prefix_clean = re.sub(r"(?:详见|参见|见于|见)\s*$", "", prefix) if not is_paren else prefix
+
+        p_cb = _reset_cell_first_paragraph(cell)
+        _format_index_cell_para(p_cb, align=WD_ALIGN_PARAGRAPH.LEFT, line_spacing=table_line_h)
+        if prefix_clean:
+            _style_run(p_cb.add_run(prefix_clean), table_font, table_size, en_font=en_font)
+        if is_paren:
+            _style_run(p_cb.add_run(f"（详见「{display_ref}」，第 "), table_font, table_size, en_font=en_font)
+            _append_pageref_field(p_cb, bm_name, est_page, font_name=table_font, font_size=table_size, en_font=en_font)
+            _style_run(p_cb.add_run(" 页）"), table_font, table_size, en_font=en_font)
+        else:
+            _style_run(p_cb.add_run(f"详见「{display_ref}」（第 "), table_font, table_size, en_font=en_font)
+            _append_pageref_field(p_cb, bm_name, est_page, font_name=table_font, font_size=table_size, en_font=en_font)
+            _style_run(p_cb.add_run(" 页）"), table_font, table_size, en_font=en_font)
+        if suffix_clean:
+            _style_run(p_cb.add_run(suffix_clean), table_font, table_size, en_font=en_font)
+        return True
+
+    # 4) 无占位词且无已有 PAGEREF
+    if only_if_placeholder_or_existing_ref:
+        return False
+
+    # 显式佐证材料/合并引用列中已有纯说明文字（如「营业执照副本」），保留说明并追加真实章节与 PAGEREF
+    p_cb = _reset_cell_first_paragraph(cell)
+    _format_index_cell_para(p_cb, align=WD_ALIGN_PARAGRAPH.LEFT, line_spacing=table_line_h)
+    if txt == display_ref or txt in known_headings_set:
+        _style_run(p_cb.add_run(f"{display_ref}（第 "), table_font, table_size, en_font=en_font)
+    else:
+        sep = "" if txt.endswith(("，", ",", "；", ";", "：", ":")) else "，"
+        _style_run(p_cb.add_run(f"{txt}{sep}详见「{display_ref}」（第 "), table_font, table_size, en_font=en_font)
+    _append_pageref_field(p_cb, bm_name, est_page, font_name=table_font, font_size=table_size, en_font=en_font)
+    _style_run(p_cb.add_run(" 页）"), table_font, table_size, en_font=en_font)
+    return True
+
+
+def _extract_para_run_style(para, default_font: str, default_size: float, default_en: str) -> tuple[str, float, str, bool]:
+    """提取段落首非空 run 的字体、字号与加粗状态，供原位重建带 PAGEREF 域的段落使用。"""
+    from docx.oxml.ns import qn
+
+    for r in para.runs:
+        if not (r.text or "").strip():
+            continue
+        cn_font = default_font
+        en_font = default_en
+        sz = default_size
+        is_bold = bool(r.font.bold)
+        try:
+            if r.font.size is not None:
+                sz = float(r.font.size.pt)
+            rPr = r._element.rPr
+            if rPr is not None:
+                rf = rPr.find(qn("w:rFonts"))
+                if rf is not None:
+                    ea = rf.get(qn("w:eastAsia"))
+                    asc = rf.get(qn("w:ascii"))
+                    if ea:
+                        cn_font = ea
+                    if asc:
+                        en_font = asc
+        except Exception:
+            pass
+        return cn_font, sz, en_font, is_bold
+    return default_font, default_size, default_en, False
+
+
+def _replace_inline_crossrefs_in_paragraph(
+    para,
+    headings: list[dict[str, Any]],
+    *,
+    enclosing_pos: int | None,
+    row_context_text: str = "",
+    default_font: str = "仿宋",
+    default_size: float = 12.0,
+    default_en: str = "Times New Roman",
+) -> int:
+    """扫描单个段落中的行内章节/页码占位，按局部语义匹配书签并原位替换为真实章节引用 + PAGEREF 复杂域。"""
+    from docx.oxml.ns import qn
+
+    if not headings:
+        return 0
+    if para._p.findall(".//" + qn("w:drawing")):
+        return 0
+    # 跳过已有 TOC 域的段落
+    for instr in para._p.findall(".//" + qn("w:instrText")):
+        if instr.text and "TOC" in instr.text.upper():
+            return 0
+
+    full_text = _normalize_export_text(para.text or "")
+    if not full_text:
+        return 0
+
+    matches = list(_RE_INLINE_CROSSREF_PH.finditer(full_text))
+    if not matches:
+        return 0
+
+    candidates = [
+        h
+        for h in headings
+        if not _is_index_section_title(h["raw_title"])
+        and (enclosing_pos is None or h["body_pos"] != enclosing_pos)
+    ]
+    if not candidates:
+        candidates = [h for h in headings if not _is_index_section_title(h["raw_title"])]
+    if not candidates:
+        candidates = list(headings)
+
+    cn_font, sz_pt, en_font, is_bold = _extract_para_run_style(para, default_font, default_size, default_en)
+
+    # 先为每个占位片段计算最佳目标章节
+    replacements: list[tuple[re.Match[str], dict[str, Any]]] = []
+    for m in matches:
+        # 优先截取占位前最近逗号/句号内子句（避免同段并列两个子句互相串台）
+        before_seg = full_text[: m.start()]
+        clause_parts = re.split(r"[。！？；;，,\n]", before_seg)
+        local_clause = clause_parts[-1].strip() if clause_parts else before_seg.strip()
+        sent_parts = re.split(r"[。！？；;\n]", before_seg)
+        local_sentence = sent_parts[-1].strip() if sent_parts else before_seg.strip()
+        after_seg = full_text[m.end() : m.end() + 40].strip()
+
+        raw_m = m.group(0)
+        inner_hint = ""
+        m_inner = re.search(r"[【\[][^】\]]*[：:]\s*([^】\]]+)[】\]]", raw_m)
+        if m_inner:
+            inner_clean = re.sub(
+                r"(?:所在|对应|起止)?(?:页码|页次|章节|位置|索引|及|与|和)",
+                "",
+                m_inner.group(1),
+            ).strip()
+            if len(inner_clean) >= 2:
+                inner_hint = inner_clean
+
+        # 优先用局部子句 + 内嵌提示评分，仅在局部信号不足时再扩展到整句/同行上下文
+        local_queries = [p for p in (local_clause,) if p]
+        best_h: dict[str, Any] | None = None
+        best_score = 0.0
+        if local_queries or inner_hint:
+            for cand in candidates:
+                sc = _score_index_row_to_heading(local_queries, inner_hint, cand)
+                if sc > best_score:
+                    best_score = sc
+                    best_h = cand
+
+        if best_h is None or best_score < 6.0:
+            broader_queries = [p for p in (local_clause, local_sentence, row_context_text, full_text, after_seg) if p]
+            broad_h: dict[str, Any] | None = None
+            broad_score = 0.0
+            for cand in candidates:
+                sc = _score_index_row_to_heading(broader_queries, inner_hint, cand)
+                if sc > broad_score:
+                    broad_score = sc
+                    broad_h = cand
+            if broad_h is not None and broad_score > best_score:
+                best_h = broad_h
+                best_score = broad_score
+
+        if best_h is None or best_score < 2.0:
+            if best_h is None or best_score <= 0.0:
+                best_h = _select_fallback_heading(
+                    candidates,
+                    ref_pos=enclosing_pos if enclosing_pos is not None else 0,
+                    context_text=" ".join(p for p in (local_clause, row_context_text, full_text) if p),
+                )
+        replacements.append((m, best_h))
+
+    # 重建段落 runs：保留原文文本，原位插入章节标题与 PAGEREF 复杂域
+    for child in list(para._p):
+        if child.tag != qn("w:pPr"):
+            para._p.remove(child)
+
+    cursor = 0
+    for m, target_h in replacements:
+        seg_before = full_text[cursor : m.start()]
+        raw_m = m.group(0)
+        display_ref = str(target_h["display_ref"])
+        bm_name = str(target_h["bookmark_name"])
+        est_page = int(target_h["est_page"])
+
+        is_paren = raw_m.startswith(("（", "(")) and raw_m.endswith(("）", ")"))
+        starts_with_see = bool(re.match(r"^(?:详见|参见|见于|见)", raw_m))
+        prev_ends_with_see = bool(re.search(r"(?:详见|参见|见于|见)\s*$", seg_before))
+        prev_ends_with_at = bool(re.search(r"(?:位于|在|于)\s*$", seg_before))
+
+        if seg_before:
+            _style_run(para.add_run(seg_before), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+
+        if is_paren:
+            _style_run(para.add_run(f"（详见「{display_ref}」，第 "), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+            _append_pageref_field(para, bm_name, est_page, font_name=cn_font, font_size=sz_pt, en_font=en_font)
+            _style_run(para.add_run(" 页）"), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+        elif prev_ends_with_see:
+            _style_run(para.add_run(f"「{display_ref}」（第 "), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+            _append_pageref_field(para, bm_name, est_page, font_name=cn_font, font_size=sz_pt, en_font=en_font)
+            _style_run(para.add_run(" 页）"), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+        elif starts_with_see:
+            _style_run(para.add_run(f"详见「{display_ref}」（第 "), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+            _append_pageref_field(para, bm_name, est_page, font_name=cn_font, font_size=sz_pt, en_font=en_font)
+            _style_run(para.add_run(" 页）"), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+        elif prev_ends_with_at:
+            _style_run(para.add_run(f"「{display_ref}」第 "), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+            _append_pageref_field(para, bm_name, est_page, font_name=cn_font, font_size=sz_pt, en_font=en_font)
+            _style_run(para.add_run(" 页"), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+        else:
+            _style_run(para.add_run(f"「{display_ref}」（第 "), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+            _append_pageref_field(para, bm_name, est_page, font_name=cn_font, font_size=sz_pt, en_font=en_font)
+            _style_run(para.add_run(" 页）"), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+
+        cursor = m.end()
+
+    if cursor < len(full_text):
+        _style_run(para.add_run(full_text[cursor:]), cn_font, sz_pt, bold=is_bold, en_font=en_font)
+
+    return len(replacements)
+
+
 def populate_docx_index_tables(
     doc,
     config: dict[str, Any] | None = None,
     *,
     exact_page_map: dict[str, int] | None = None,
+    inline_stats_out: dict[str, int] | None = None,
 ) -> int:
-    """自动回填文档中的内容索引表/评标索引表/资格审查索引表/偏离与响应索引表。
+    """自动回填文档中的内容索引表/评标索引表/资格审查索引表/偏离与响应索引表，并消解全文行内章节/页码占位。
 
-    1. 收集当前 .docx 内全部 1~4 级标题段落的真实编号标题、后续正文摘要（前 450 字）与估算页码，
+    1. 收集当前 .docx 内全部 1~4 级标题及 附件1..N/格式1..N/附表1..N 标题的真实编号、后续正文摘要与估算页码，
        并确保每个标题带有唯一 Word 书签（优先复用 TOC 的 _TocBid_* 书签）；
-    2. 识别含页码列或位置/章节列的索引表，逐行检索最佳匹配响应章节（排除索引表自身所在小节）；
-    3. 在章节列填入真实章节编号与标题，在页码/合并列插入 Word 原生 PAGEREF <bookmark> \\h 复杂域
-       （含估算页码缓存值），配合 w:updateFields=true 实现章节号与真实页码精准联动。
+    2. 识别含页码/章节/佐证材料/位置/索引列或通过单元格反推含章节页码占位的表格，逐行结合招投标领域同义词
+       与零空白兜底机制检索目标章节，写入章节号与 Word 原生 PAGEREF 复杂域，同时补全空白/待填写响应结论；
+    3. 全篇扫描正文段落与普通表格单元格中的行内交叉引用占位（如「详见第【待补】页」「（详见【待补：页码】）」
+       「见第___页」「第XX页」），原位替换为真实章节引用与原生 PAGEREF 复杂域。
 
-    返回已成功回填的索引数据行数。
+    返回已成功回填的索引表数据行数（行内引用消解数可通过 inline_stats_out['inline_refs_populated'] 读取）。
     """
     import math
     from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -1326,6 +2214,7 @@ def populate_docx_index_tables(
     usable_w_cm = max(10.0, page_w_cm - margin_l - margin_r)
     usable_h_pt = max(420.0, (page_h_cm - margin_t - margin_b) * 28.3465)
 
+    body_font = str(cfg.get("body_font") or "仿宋")
     body_size = float(cfg.get("body_size", 12) or 12)
     body_line_h = float(cfg.get("line_spacing", 25) or 25)
     table_line_h = float(cfg.get("table_line_spacing", 19) or 19)
@@ -1348,9 +2237,11 @@ def populate_docx_index_tables(
 
     max_bm_id, used_bm_names = _collect_existing_bookmark_state(doc)
 
-    # ── 第一遍：扫描全部 1~4 级标题、书签、估算页码、正文摘要及全部表格位置 ──
+    # ── 第一遍：扫描全部 1~4 级标题与附件/格式/附表标题、书签、估算页码、正文摘要及全部表格位置 ──
     headings: list[dict[str, Any]] = []
     tables_info: list[tuple[int, Any, dict[str, Any]]] = []
+    all_tables_pos: list[tuple[int, Any]] = []
+    body_prose_paras: list[tuple[int, Any]] = []
     heading_stack: list[dict[str, Any]] = []
     toc_heading_count = 0
 
@@ -1395,15 +2286,20 @@ def populate_docx_index_tables(
             m_h = re.match(r"^Heading\s+(\d+)$", sname) or re.match(r"^标题\s*(\d+)$", sname)
             if m_h:
                 lvl = int(m_h.group(1))
-            elif fmt_helper is not None and txt and re.sub(r"\s+", "", txt) != "目录":
-                lbl = fmt_helper._detect_para_label(
-                    para,
-                    txt,
-                    heading_shift=1 if has_toc or any(h["level"] == 1 for h in headings) else 0,
-                    config={"_has_chinese_headings": has_cn_headings},
-                )
-                if lbl.startswith("h") and lbl[1:].isdigit():
-                    lvl = int(lbl[1:])
+            elif txt and re.sub(r"\s+", "", txt) != "目录":
+                if _is_attachment_heading_text(txt):
+                    lvl = 2
+                elif fmt_helper is not None:
+                    lbl = fmt_helper._detect_para_label(
+                        para,
+                        txt,
+                        heading_shift=1 if has_toc or any(h["level"] == 1 for h in headings) else 0,
+                        config={"_has_chinese_headings": has_cn_headings},
+                    )
+                    if lbl == "attachment":
+                        lvl = 2
+                    elif lbl.startswith("h") and lbl[1:].isdigit():
+                        lvl = int(lbl[1:])
 
             if lvl is not None and 1 <= lvl <= 4 and txt:
                 if lvl <= 3:
@@ -1429,7 +2325,7 @@ def populate_docx_index_tables(
                     if (exact_page_map and bm_name in exact_page_map)
                     else page_num
                 )
-                clean_title = _RE_DUP_PREFIX.sub("", txt).strip() or txt
+                clean_title = _strip_heading_prefix_for_index(txt)
                 h_entry: dict[str, Any] = {
                     "body_pos": abs_pos,
                     "level": lvl,
@@ -1445,13 +2341,16 @@ def populate_docx_index_tables(
                 }
                 headings.append(h_entry)
                 heading_stack.append(h_entry)
-            elif headings and txt and not _RE_STANDALONE_FIG_PLACEHOLDER.match(txt):
-                cur_h = headings[-1]
-                if cur_h["snippet_len"] < 460:
-                    remain = 460 - cur_h["snippet_len"]
-                    piece = txt[:remain]
-                    cur_h["snippet_parts"].append(piece)
-                    cur_h["snippet_len"] += len(piece)
+            else:
+                if txt and not has_drawing and re.sub(r"\s+", "", txt) != "目录":
+                    body_prose_paras.append((abs_pos, para))
+                if headings and txt and not _RE_STANDALONE_FIG_PLACEHOLDER.match(txt):
+                    cur_h = headings[-1]
+                    if cur_h["snippet_len"] < 460:
+                        remain = 460 - cur_h["snippet_len"]
+                        piece = txt[:remain]
+                        cur_h["snippet_parts"].append(piece)
+                        cur_h["snippet_len"] += len(piece)
 
             if has_drawing:
                 img_h = 210.0
@@ -1483,6 +2382,7 @@ def populate_docx_index_tables(
         elif tag == qn("w:tbl"):
             body_started = True
             tbl = Table(child, doc)
+            all_tables_pos.append((abs_pos, tbl))
             idx_meta = _classify_index_table(tbl)
             if idx_meta is not None:
                 tables_info.append((abs_pos, tbl, idx_meta))
@@ -1520,7 +2420,7 @@ def populate_docx_index_tables(
                 else:
                     used_h_pt += row_h
 
-    if not headings or not tables_info:
+    if not headings:
         return 0
 
     # 与 populate_docx_toc 保持一致：单节有目录模式下补偿目录自身所占页数
@@ -1532,17 +2432,29 @@ def populate_docx_index_tables(
     for h in headings:
         h["body_snippet"] = " ".join(h["snippet_parts"])[:460]
 
-    # ── 第二遍：逐张索引表逐行对标章节号并写入原生 PAGEREF 复杂域 ──
+    known_headings_set = {str(h["display_ref"]) for h in headings}
+
+    # ── 第二遍：逐张索引表逐行对标章节号、写入原生 PAGEREF 复杂域与响应结论 ──
     updated_rows = 0
+    processed_index_tcs: set[Any] = set()
 
     for tbl_pos, tbl, idx_meta in tables_info:
         header_row_idx = int(idx_meta["header_row_idx"])
         chapter_col = idx_meta["chapter_col"]
         page_col = idx_meta["page_col"]
         combined_col = idx_meta["combined_col"]
+        combined_is_evidence = bool(idx_meta.get("combined_is_evidence", False))
+        extra_evidence_cols: list[int] = list(idx_meta.get("extra_evidence_cols") or [])
+        inferred_ref_cols: list[int] = list(idx_meta.get("inferred_ref_cols") or [])
+        response_status_cols: list[int] = list(idx_meta.get("response_status_cols") or [])
         col_headers: dict[int, str] = idx_meta["col_headers"]
 
-        target_cols = {c for c in (chapter_col, page_col, combined_col) if c is not None}
+        ref_target_cols = {
+            c
+            for c in (chapter_col, page_col, combined_col, *extra_evidence_cols, *inferred_ref_cols)
+            if c is not None
+        }
+        all_target_cols = ref_target_cols | set(response_status_cols)
 
         # 确定本索引表所属的直接小节及父容器，防止行自引用索引表自身
         enclosing_heading: dict[str, Any] | None = None
@@ -1555,7 +2467,6 @@ def populate_docx_index_tables(
         excluded_positions: set[int] = set()
         if enclosing_heading is not None:
             excluded_positions.add(enclosing_heading["body_pos"])
-            # 若父容器章节仅有索引表或标题含“索引”，同样排除
             for anc_pos in enclosing_heading["ancestor_positions"]:
                 anc_h = next((x for x in headings if x["body_pos"] == anc_pos), None)
                 if anc_h is not None and (
@@ -1571,6 +2482,11 @@ def populate_docx_index_tables(
             candidates = [h for h in headings if h["body_pos"] not in excluded_positions]
         if not candidates:
             continue
+
+        table_ctx_header = " ".join(
+            [enclosing_heading["raw_title"] if enclosing_heading else ""]
+            + list(col_headers.values())
+        )
 
         for r_idx in range(header_row_idx + 1, len(tbl.rows)):
             row = tbl.rows[r_idx]
@@ -1593,22 +2509,50 @@ def populate_docx_index_tables(
             # 收集该行评审要素/条款/事项描述文本
             query_parts: list[str] = []
             for ci, txt_val in raw_texts.items():
-                if ci in target_cols or not txt_val:
+                if ci in all_target_cols or not txt_val:
                     continue
                 compact = re.sub(r"\s+", "", txt_val)
                 if not compact or _RE_INDEX_SEQ_ONLY.match(compact) or compact in _INDEX_TRIVIAL_CELL_VALUES:
                     continue
                 query_parts.append(txt_val)
 
-            # 提取目标格已有部分章节文字作为优先对齐线索
-            hint_source = ""
-            if chapter_col is not None and chapter_col in raw_texts:
-                hint_source = raw_texts[chapter_col]
-            elif combined_col is not None and combined_col in raw_texts:
-                hint_source = raw_texts[combined_col]
-            cell_hint = _strip_index_placeholders(hint_source)
+            # 提取目标格已有部分章节/佐证文字作为优先对齐线索
+            hint_candidates: list[str] = []
+            for hc in (chapter_col, combined_col, *extra_evidence_cols, *inferred_ref_cols):
+                if hc is not None and hc in raw_texts and raw_texts[hc]:
+                    stripped_h = _strip_index_placeholders(raw_texts[hc])
+                    if stripped_h:
+                        hint_candidates.append(stripped_h)
+            cell_hint = hint_candidates[0] if hint_candidates else ""
 
             if not query_parts and not cell_hint:
+                continue
+
+            row_touched = False
+
+            # 1) 补全空白/待填写的「我方响应情况 / 响应结论 / 是否满足 / 偏离情况」列
+            for rc in response_status_cols:
+                if rc not in col_map:
+                    continue
+                raw_resp = raw_texts.get(rc, "")
+                if not raw_resp or _RE_CELL_GENERIC_PH.match(raw_resp):
+                    hdr_r = col_headers.get(rc, "")
+                    if "偏离" in hdr_r:
+                        fill_resp = "无偏离"
+                    elif "满足" in hdr_r or "符合" in hdr_r:
+                        fill_resp = "满足要求"
+                    else:
+                        fill_resp = "完全响应"
+                    p_r = _reset_cell_first_paragraph(col_map[rc])
+                    _format_index_cell_para(p_r, align=WD_ALIGN_PARAGRAPH.CENTER, line_spacing=table_line_h)
+                    _style_run(p_r.add_run(fill_resp), table_font, table_size, en_font=en_font)
+                    processed_index_tcs.add(col_map[rc]._tc)
+                    row_touched = True
+
+            # 2) 若无任何引用列（仅补响应结论的纯响应表），直接进入下一行
+            if not ref_target_cols:
+                if row_touched:
+                    updated_rows += 1
                 continue
 
             best_h: dict[str, Any] | None = None
@@ -1619,19 +2563,51 @@ def populate_docx_index_tables(
                     best_score = sc
                     best_h = cand
 
+            # 废除 best_score < 2.0 直接 continue 留白：若任意目标格为空或含占位词，必须保底匹配最贴近章节
             if best_h is None or best_score < 2.0:
-                continue
+                needs_fallback = False
+                for tc_idx in ref_target_cols:
+                    if tc_idx in col_map:
+                        tv = raw_texts.get(tc_idx, "")
+                        if (
+                            not tv
+                            or _RE_CELL_GENERIC_PH.match(tv)
+                            or _RE_CELL_INLINE_PLACEHOLDER.search(tv)
+                            or _cell_has_pageref(col_map[tc_idx])
+                        ):
+                            needs_fallback = True
+                            break
+                if needs_fallback or best_score > 0.0:
+                    if best_h is None or best_score <= 0.0:
+                        best_h = _select_fallback_heading(
+                            candidates,
+                            ref_pos=tbl_pos,
+                            context_text=f"{table_ctx_header} {' '.join(query_parts)} {cell_hint}",
+                        )
+                else:
+                    if row_touched:
+                        updated_rows += 1
+                    continue
 
             display_ref = str(best_h["display_ref"])
             bm_name = str(best_h["bookmark_name"])
             est_page = int(best_h["est_page"])
-            row_touched = False
 
             if chapter_col is not None and chapter_col in col_map:
                 cell_ch = col_map[chapter_col]
+                raw_ch = raw_texts.get(chapter_col, "")
+                # 若章节/佐证列既有说明前缀又有占位词（如「已附营业执照，【待补】」），保留说明前缀
+                m_ch_ph = _RE_CELL_INLINE_PLACEHOLDER.search(raw_ch) if raw_ch else None
+                ch_is_pure = (not raw_ch) or bool(_RE_CELL_GENERIC_PH.match(raw_ch)) or (_strip_index_placeholders(raw_ch) == "")
                 p_ch = _reset_cell_first_paragraph(cell_ch)
                 _format_index_cell_para(p_ch, align=WD_ALIGN_PARAGRAPH.LEFT, line_spacing=table_line_h)
-                _style_run(p_ch.add_run(display_ref), table_font, table_size, en_font=en_font)
+                if m_ch_ph and not ch_is_pure:
+                    pre = re.sub(r"(?:详见|参见|见于|见)\s*$", "", raw_ch[: m_ch_ph.start()])
+                    suf = _RE_CELL_INLINE_PLACEHOLDER.sub("", raw_ch[m_ch_ph.end() :])
+                    _style_run(p_ch.add_run(f"{pre}{display_ref}{suf}"), table_font, table_size, en_font=en_font)
+                else:
+                    _style_run(p_ch.add_run(display_ref), table_font, table_size, en_font=en_font)
+                processed_index_tcs.add(cell_ch._tc)
                 row_touched = True
 
             if page_col is not None and page_col in col_map:
@@ -1648,26 +2624,120 @@ def populate_docx_index_tables(
                     en_font=en_font,
                 )
                 _style_run(p_pg.add_run(" 页"), table_font, table_size, en_font=en_font)
+                processed_index_tcs.add(cell_pg._tc)
                 row_touched = True
 
             if combined_col is not None and combined_col in col_map:
                 cell_cb = col_map[combined_col]
-                p_cb = _reset_cell_first_paragraph(cell_cb)
-                _format_index_cell_para(p_cb, align=WD_ALIGN_PARAGRAPH.LEFT, line_spacing=table_line_h)
-                _style_run(p_cb.add_run(f"{display_ref}（第 "), table_font, table_size, en_font=en_font)
-                _append_pageref_field(
-                    p_cb,
+                if _write_combined_ref_cell(
+                    cell_cb,
+                    raw_texts.get(combined_col, ""),
+                    display_ref,
                     bm_name,
                     est_page,
-                    font_name=table_font,
-                    font_size=table_size,
+                    only_if_placeholder_or_existing_ref=False,
+                    prefer_prefix_style=combined_is_evidence,
+                    table_font=table_font,
+                    table_size=table_size,
                     en_font=en_font,
-                )
-                _style_run(p_cb.add_run(" 页）"), table_font, table_size, en_font=en_font)
-                row_touched = True
+                    table_line_h=table_line_h,
+                    known_headings_set=known_headings_set,
+                ):
+                    processed_index_tcs.add(cell_cb._tc)
+                    row_touched = True
+
+            for ev_col in extra_evidence_cols:
+                if ev_col in col_map:
+                    if _write_combined_ref_cell(
+                        col_map[ev_col],
+                        raw_texts.get(ev_col, ""),
+                        display_ref,
+                        bm_name,
+                        est_page,
+                        only_if_placeholder_or_existing_ref=True,
+                        prefer_prefix_style=True,
+                        table_font=table_font,
+                        table_size=table_size,
+                        en_font=en_font,
+                        table_line_h=table_line_h,
+                        known_headings_set=known_headings_set,
+                    ):
+                        processed_index_tcs.add(col_map[ev_col]._tc)
+                        row_touched = True
+
+            for inf_col in inferred_ref_cols:
+                if inf_col in col_map:
+                    if _write_combined_ref_cell(
+                        col_map[inf_col],
+                        raw_texts.get(inf_col, ""),
+                        display_ref,
+                        bm_name,
+                        est_page,
+                        only_if_placeholder_or_existing_ref=True,
+                        prefer_prefix_style=True,
+                        table_font=table_font,
+                        table_size=table_size,
+                        en_font=en_font,
+                        table_line_h=table_line_h,
+                        known_headings_set=known_headings_set,
+                    ):
+                        processed_index_tcs.add(col_map[inf_col]._tc)
+                        row_touched = True
 
             if row_touched:
                 updated_rows += 1
+
+    # ── 第三遍：全篇正文段落与普通表格单元格行内章节/页码引用占位原位回填 ──
+    inline_refs_populated = 0
+    body_en_font = str(cfg.get("english_font") or "Times New Roman") if use_en else body_font
+
+    for p_pos, para in body_prose_paras:
+        enc_h: dict[str, Any] | None = None
+        for h in headings:
+            if h["body_pos"] < p_pos:
+                enc_h = h
+            else:
+                break
+        inline_refs_populated += _replace_inline_crossrefs_in_paragraph(
+            para,
+            headings,
+            enclosing_pos=enc_h["body_pos"] if enc_h else None,
+            default_font=body_font,
+            default_size=body_size,
+            default_en=body_en_font,
+        )
+
+    for tbl_pos, tbl in all_tables_pos:
+        enc_h = None
+        for h in headings:
+            if h["body_pos"] < tbl_pos:
+                enc_h = h
+            else:
+                break
+        enc_pos = enc_h["body_pos"] if enc_h else None
+        for row in tbl.rows:
+            row_cells = _dedup_row_cells(row)
+            row_ctx = " ".join(
+                _normalize_export_text((c.text or "").strip())
+                for _, c in row_cells
+                if (c.text or "").strip()
+            )
+            for _, cell in row_cells:
+                if cell._tc in processed_index_tcs:
+                    continue
+                for cp in cell.paragraphs:
+                    inline_refs_populated += _replace_inline_crossrefs_in_paragraph(
+                        cp,
+                        headings,
+                        enclosing_pos=enc_pos,
+                        row_context_text=row_ctx,
+                        default_font=table_font,
+                        default_size=table_size,
+                        default_en=en_font,
+                    )
+
+    if inline_stats_out is not None:
+        inline_stats_out["inline_refs_populated"] = inline_refs_populated
 
     return updated_rows
 
@@ -2101,6 +3171,1236 @@ def _sweep_document_placeholders(
                     )
 
 
+_SEMANTIC_GARBAGE_VALUES: frozenset[str] = frozenset({
+    "null", "none", "n/a", "na", "nil", "无", "暂无", "未提及", "未明确", "未提供",
+    "待填写", "待补充", "待补", "待填", "待定", "不详", "未知", "-", "—", "/",
+})
+
+
+def _clean_known_scalar(val: Any) -> str:
+    """清洗从项目/解读/企业档案提取的标量值，过滤无意义空值与占位噪音。"""
+    if val is None or isinstance(val, (bool, dict, list)):
+        return ""
+    s = _normalize_export_text(str(val).strip())
+    if not s:
+        return ""
+    low = s.lower()
+    if low in _SEMANTIC_GARBAGE_VALUES:
+        return ""
+    if re.match(r"^[【\[].*(?:待补|待填|请填).*[】\]]$", s):
+        return ""
+    return s
+
+
+def _pick_first_dict_val(d: Any, *keys: str) -> str:
+    if not isinstance(d, dict):
+        return ""
+    for k in keys:
+        if k in d:
+            v = _clean_known_scalar(d.get(k))
+            if v:
+                return v
+    return ""
+
+
+def _pick_from_kp_list(items: Any, topic_keywords: tuple[str, ...], *value_keys: str) -> str:
+    if not isinstance(items, list):
+        return ""
+    vkeys = value_keys or ("value", "detail", "requirement", "deadline_or_location")
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        topic = str(item.get("topic") or item.get("name") or item.get("title") or "")
+        if any(kw in topic for kw in topic_keywords):
+            for vk in vkeys:
+                v = _clean_known_scalar(item.get(vk))
+                if v:
+                    return v
+    return ""
+
+
+async def resolve_project_export_context(
+    db: Any,
+    project: Any,
+    *,
+    cover: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """查询项目及最新 Analysis，汇总导出期已知客观项目上下文（供语义占位符自动消解）。"""
+    from sqlalchemy import select
+
+    from services.check.skills._passage_matcher import extract_analysis_context
+    from services.models import Analysis
+
+    saved_cover: dict[str, Any] = {}
+    if isinstance(getattr(project, "config", None), dict):
+        if isinstance(project.config.get("cover"), dict):
+            saved_cover.update(project.config["cover"])
+        if isinstance(project.config.get("bid_cover"), dict):
+            saved_cover.update(project.config["bid_cover"])
+
+    ctx_data: dict[str, Any] = {}
+    clean_dims: dict[str, Any] = {}
+    raw_dims: dict[str, Any] = {}
+    if db is not None and getattr(project, "id", None):
+        try:
+            ana_res = await db.execute(
+                select(Analysis)
+                .where(Analysis.project_id == project.id)
+                .order_by(Analysis.created_at.desc())
+                .limit(1)
+            )
+            analysis = ana_res.scalar_one_or_none()
+            if analysis is not None:
+                ctx_data = extract_analysis_context(analysis)
+                clean_dims = ctx_data.get("clean_dims") or {}
+                if isinstance(getattr(analysis, "dimensions", None), dict):
+                    raw_dims = analysis.dimensions
+        except Exception as e:
+            logger.debug(f"[导出上下文] 读取项目解读 Analysis 失败(忽略): {e}")
+
+    proj_info = ctx_data.get("project_info") or {}
+    raw_proj = raw_dims.get("project_info") if isinstance(raw_dims.get("project_info"), dict) else {}
+    buyer_dim = clean_dims.get("buyer_info") if isinstance(clean_dims.get("buyer_info"), dict) else {}
+    contract_dim = clean_dims.get("contract") if isinstance(clean_dims.get("contract"), dict) else {}
+    opening_dim = clean_dims.get("opening") if isinstance(clean_dims.get("opening"), dict) else {}
+    timeline_dim = clean_dims.get("timeline") if isinstance(clean_dims.get("timeline"), dict) else {}
+    deposit_dim = clean_dims.get("deposit") if isinstance(clean_dims.get("deposit"), dict) else {}
+    contacts_dim = clean_dims.get("contacts") if isinstance(clean_dims.get("contacts"), dict) else {}
+    tech_dim = clean_dims.get("technical") if isinstance(clean_dims.get("technical"), dict) else {}
+    commercial_kp = ctx_data.get("commercial_contract") or []
+    submission_kp = ctx_data.get("submission_format") or []
+
+    cov = cover if isinstance(cover, dict) else {}
+
+    def _first(*cands: str) -> str:
+        for c in cands:
+            cl = _clean_known_scalar(c)
+            if cl:
+                return cl
+        return ""
+
+    project_name = _first(
+        cov.get("project_name"),
+        getattr(project, "name", ""),
+        proj_info.get("project_name"),
+        _pick_first_dict_val(raw_proj, "project_name", "项目名称"),
+    )
+    project_code = _first(
+        cov.get("project_code"),
+        cov.get("tender_no"),
+        saved_cover.get("project_code"),
+        saved_cover.get("tender_no"),
+        proj_info.get("project_code"),
+        _pick_first_dict_val(raw_proj, "project_code", "项目编号", "招标编号", "采购编号", "文件编号"),
+    )
+    lot_no = _first(
+        cov.get("lot_no"),
+        saved_cover.get("lot_no"),
+        proj_info.get("lot_no"),
+        _pick_first_dict_val(raw_proj, "lot_no", "标段", "标段号", "包号", "分包号", "标包", "标段/包号"),
+    )
+    purchaser = _first(
+        proj_info.get("procurement_unit"),
+        _pick_first_dict_val(
+            raw_proj,
+            "procurement_unit", "purchaser", "buyer", "buyer_name",
+            "采购人", "招标人", "采购单位", "招标单位", "甲方", "业主单位",
+        ),
+        _pick_first_dict_val(buyer_dim, "unit_name", "采购单位名称", "单位名称", "采购人", "招标人"),
+    )
+    purchaser_address = _first(
+        _pick_first_dict_val(buyer_dim, "address", "单位地址", "地址", "采购人地址"),
+        _pick_first_dict_val(raw_proj, "purchaser_address", "采购人地址", "招标人地址"),
+    )
+    purchaser_contact = _first(
+        _pick_first_dict_val(buyer_dim, "contact_person", "联系人"),
+        _pick_first_dict_val(contacts_dim, "buyer_contact_person", "采购人联系人"),
+    )
+    purchaser_phone = _first(
+        _pick_first_dict_val(buyer_dim, "contact_phone", "联系电话"),
+        _pick_first_dict_val(contacts_dim, "buyer_contact_info", "采购人联系方式", "采购人联系电话"),
+    )
+    agency = _first(
+        _pick_first_dict_val(
+            raw_proj,
+            "agency", "procurement_agency", "bidding_agency", "tender_agency",
+            "代理机构", "招标代理机构", "采购代理机构", "招标代理", "采购代理",
+        ),
+        _pick_first_dict_val(buyer_dim, "agency", "代理机构", "招标代理机构", "采购代理机构"),
+        _pick_first_dict_val(contacts_dim, "agency_name", "agency", "代理机构", "招标代理机构"),
+        _pick_from_kp_list(submission_kp, ("代理机构", "招标代理", "采购代理")),
+        _pick_from_kp_list(commercial_kp, ("代理机构", "招标代理", "采购代理")),
+    )
+    agency_contact = _first(
+        _pick_first_dict_val(contacts_dim, "agency_contact_person", "代理机构联系人"),
+    )
+    agency_phone = _first(
+        _pick_first_dict_val(contacts_dim, "agency_contact_info", "代理机构联系方式", "代理机构联系电话"),
+    )
+    procurement_method = _first(
+        proj_info.get("procurement_method"),
+        _pick_first_dict_val(raw_proj, "procurement_method", "采购方式", "招标方式"),
+    )
+    budget_amount = _first(
+        ctx_data.get("budget_display"),
+        proj_info.get("budget_amount"),
+        _pick_first_dict_val(raw_proj, "max_price", "最高限价", "招标控制价", "控制价", "budget_amount", "预算金额", "采购预算"),
+    )
+    bid_validity = _first(
+        _pick_first_dict_val(raw_proj, "bid_validity", "validity_period", "投标有效期", "响应有效期", "报价有效期"),
+        _pick_first_dict_val(opening_dim, "bid_validity", "投标有效期", "响应有效期"),
+        _pick_first_dict_val(contract_dim, "bid_validity", "投标有效期", "响应有效期"),
+        _pick_first_dict_val(timeline_dim, "bid_validity", "投标有效期"),
+        _pick_from_kp_list(commercial_kp, ("投标有效期", "响应有效期", "有效期")),
+        _pick_from_kp_list(submission_kp, ("投标有效期", "响应有效期", "有效期")),
+    )
+    delivery_period = _first(
+        _pick_first_dict_val(
+            raw_proj,
+            "delivery_period", "service_period", "construction_period", "project_period", "duration",
+            "工期", "交货期", "交货期限", "服务期", "服务期限", "实施周期", "履约期限", "交付期", "工期/交货期/服务期",
+        ),
+        _pick_first_dict_val(
+            contract_dim,
+            "delivery_period", "service_period", "construction_period",
+            "工期", "交货期", "服务期", "实施周期", "履约期限",
+        ),
+        _pick_first_dict_val(tech_dim, "delivery_period", "service_period", "工期", "交货期", "服务期"),
+        _pick_from_kp_list(commercial_kp, ("工期", "交货期", "交货期限", "服务期", "实施周期", "履约期限", "交付期")),
+    )
+    delivery_location = _first(
+        _pick_first_dict_val(
+            raw_proj,
+            "delivery_location", "project_location", "service_location", "implementation_location", "location",
+            "交货地点", "实施地点", "项目地点", "服务地点", "履约地点", "实施/交货地点", "交货/实施地点", "建设地点",
+        ),
+        _pick_first_dict_val(contract_dim, "delivery_location", "交货地点", "实施地点", "服务地点", "履约地点"),
+        _pick_from_kp_list(commercial_kp, ("交货地点", "实施地点", "项目地点", "服务地点", "履约地点", "建设地点")),
+    )
+    warranty_period = _first(
+        _pick_first_dict_val(contract_dim, "warranty_period", "质保期", "免费质保期", "质量保证期", "维保期", "保修期"),
+        _pick_first_dict_val(raw_proj, "warranty_period", "质保期", "质量保证期", "免费质保期", "维保期"),
+        _pick_from_kp_list(commercial_kp, ("质保期", "质量保证期", "维保期", "保修期", "质保")),
+    )
+    bid_deadline = _first(
+        ctx_data.get("bid_deadline"),
+        _pick_first_dict_val(raw_proj, "bid_deadline", "投标截止时间", "投标截止日期"),
+    )
+    opening_time = _first(
+        _pick_first_dict_val(opening_dim, "opening_time", "开标时间"),
+        _pick_first_dict_val(timeline_dim, "opening_date", "开标日期", "开标时间"),
+    )
+    opening_location = _first(
+        _pick_first_dict_val(opening_dim, "opening_location", "开标地点", "递交地点"),
+    )
+    deposit_amount = _first(
+        _pick_first_dict_val(deposit_dim, "amount", "保证金金额", "投标保证金"),
+        _pick_from_kp_list(commercial_kp, ("投标保证金", "保证金金额")),
+    )
+    bid_date = _first(
+        cov.get("bid_date"),
+        saved_cover.get("bid_date"),
+        datetime.now().strftime("%Y年%m月%d日"),
+    )
+    copy_type = _first(cov.get("copy_type"), saved_cover.get("copy_type"), "正本")
+
+    return {
+        k: v
+        for k, v in {
+            "project_name": project_name,
+            "project_code": project_code,
+            "lot_no": lot_no,
+            "purchaser": purchaser,
+            "purchaser_address": purchaser_address,
+            "purchaser_contact": purchaser_contact,
+            "purchaser_phone": purchaser_phone,
+            "agency": agency,
+            "agency_contact": agency_contact,
+            "agency_phone": agency_phone,
+            "procurement_method": procurement_method,
+            "budget_amount": budget_amount,
+            "bid_validity": bid_validity,
+            "delivery_period": delivery_period,
+            "delivery_location": delivery_location,
+            "warranty_period": warranty_period,
+            "bid_deadline": bid_deadline,
+            "opening_time": opening_time,
+            "opening_location": opening_location,
+            "deposit_amount": deposit_amount,
+            "bid_date": bid_date,
+            "copy_type": copy_type,
+        }.items()
+        if v
+    }
+
+
+_PROJECT_CTX_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "project_name": ("project_name", "项目名称", "采购项目名称", "招标项目名称"),
+    "project_code": ("project_code", "项目编号", "招标编号", "采购编号", "文件编号"),
+    "lot_no": ("lot_no", "标段", "标段号", "包号", "分包号", "标段/包号", "标包"),
+    "purchaser": ("purchaser", "procurement_unit", "buyer", "buyer_name", "采购人", "招标人", "采购单位", "招标单位", "甲方", "业主单位"),
+    "purchaser_address": ("purchaser_address", "采购人地址", "招标人地址", "采购单位地址"),
+    "purchaser_contact": ("purchaser_contact", "采购人联系人", "招标人联系人"),
+    "purchaser_phone": ("purchaser_phone", "采购人电话", "采购人联系电话", "招标人联系电话"),
+    "agency": ("agency", "procurement_agency", "bidding_agency", "代理机构", "招标代理机构", "采购代理机构", "招标代理", "采购代理"),
+    "agency_contact": ("agency_contact", "代理机构联系人"),
+    "agency_phone": ("agency_phone", "代理机构电话", "代理机构联系电话"),
+    "procurement_method": ("procurement_method", "采购方式", "招标方式"),
+    "budget_amount": ("budget_amount", "max_price", "budget", "预算金额", "采购预算", "最高限价", "招标控制价", "控制价"),
+    "bid_validity": ("bid_validity", "validity_period", "投标有效期", "响应有效期", "报价有效期"),
+    "delivery_period": ("delivery_period", "service_period", "construction_period", "工期", "交货期", "服务期", "实施周期", "履约期限", "工期/交货期/服务期"),
+    "delivery_location": ("delivery_location", "project_location", "service_location", "交货地点", "实施地点", "项目地点", "服务地点", "履约地点", "实施/交货地点", "交货/实施地点"),
+    "warranty_period": ("warranty_period", "质保期", "质量保证期", "免费质保期", "维保期", "保修期"),
+    "bid_deadline": ("bid_deadline", "投标截止时间", "投标截止日期", "递交截止时间"),
+    "opening_time": ("opening_time", "开标时间", "开标日期"),
+    "opening_location": ("opening_location", "开标地点", "递交地点"),
+    "deposit_amount": ("deposit_amount", "投标保证金", "保证金金额"),
+    "bid_date": ("bid_date", "投标日期", "编制日期", "日期"),
+    "copy_type": ("copy_type", "正副本"),
+}
+
+
+def _normalize_project_context(
+    project_name: str,
+    project_context: dict[str, Any] | None,
+    cover: dict[str, Any] | None,
+) -> dict[str, str]:
+    """统一归一化外部传入的 project_context 与 cover 字段（兼容中英文别名）。"""
+    src = project_context if isinstance(project_context, dict) else {}
+    cov = cover if isinstance(cover, dict) else {}
+    out: dict[str, str] = {}
+
+    for canonical_k, aliases in _PROJECT_CTX_KEY_ALIASES.items():
+        val = ""
+        for ak in aliases:
+            if ak in src:
+                val = _clean_known_scalar(src.get(ak))
+                if val:
+                    break
+        if not val and canonical_k in cov:
+            val = _clean_known_scalar(cov.get(canonical_k))
+        if val:
+            out[canonical_k] = val
+
+    if not out.get("project_name"):
+        pn = _clean_known_scalar(project_name)
+        if pn:
+            out["project_name"] = pn
+    if not out.get("bid_date"):
+        out["bid_date"] = datetime.now().strftime("%Y年%m月%d日")
+    return out
+
+
+_ASSET_SLOT_MATCH_ALIASES: dict[str, tuple[str, ...]] = {
+    "iso_9001": ("iso9001", "9001", "质量管理体系"),
+    "iso_14001": ("iso14001", "14001", "环境管理体系"),
+    "iso_45001": ("iso45001", "45001", "职业健康"),
+    "iso_27001": ("iso27001", "27001", "信息安全管理"),
+    "iso_20000": ("iso20000", "20000", "it服务管理", "信息技术服务管理"),
+    "cmmi": ("cmmi", "能力成熟度", "软件能力成熟度"),
+    "business_license": ("营业执照", "法人执照", "工商执照"),
+    "bank_permit": ("开户许可", "基本存款账户", "基本户"),
+    "credit_report": ("信用中国", "信用记录", "信用报告"),
+    "audit_report": ("审计报告", "财务审计"),
+    "tax_social_proof": ("完税", "纳税证明", "社保证明", "社会保障"),
+}
+
+
+def _match_company_asset(text: str, company_assets: list[Any]) -> Any | None:
+    """根据证照名称/段落上下文匹配最吻合的企业证照（CompanyAsset）。"""
+    if not text or not company_assets:
+        return None
+    from services.company_vault import get_slot_label
+
+    compact = re.sub(r"[\s\-_/·、，,：:（）()《》\[\]【】]+", "", text.lower())
+    if not compact:
+        return None
+
+    best_asset = None
+    best_score = 0.0
+
+    for asset in company_assets:
+        slot_k = str(getattr(asset, "slot_key", "") or "").strip().lower()
+        title = str(getattr(asset, "title", "") or "").strip()
+        slot_lbl = get_slot_label(slot_k)
+        title_c = re.sub(r"[\s\-_/·、，,：:（）()《》\[\]【】]+", "", title.lower())
+        slot_c = re.sub(r"[\s\-_/·、，,：:（）()《》\[\]【】]+", "", slot_lbl.lower())
+
+        score = 0.0
+        aliases = _ASSET_SLOT_MATCH_ALIASES.get(slot_k, ())
+        for al in aliases:
+            al_c = re.sub(r"[\s\-_]+", "", al.lower())
+            if al_c and al_c in compact:
+                score = max(score, 45.0)
+                break
+
+        if title_c and len(title_c) >= 2:
+            if title_c == compact:
+                score += 50.0
+            elif title_c in compact or (len(compact) >= 3 and compact in title_c):
+                score += 36.0
+        if slot_c and len(slot_c) >= 2 and slot_c != slot_k:
+            if slot_c in compact or (len(compact) >= 3 and compact in slot_c):
+                score += 24.0
+
+        # 英文标准代号（如 ISO9001, CMMI5, CS3, ITSS）与中文核心双字重合
+        asset_codes = set(re.findall(r"[a-z]+\d*|\d{4,5}", title_c))
+        text_codes = set(re.findall(r"[a-z]+\d*|\d{4,5}", compact))
+        code_ov = {c for c in (asset_codes & text_codes) if len(c) >= 2}
+        if code_ov:
+            score += min(len(code_ov) * 18.0, 36.0)
+
+        if title_c and len(title_c) >= 2 and len(compact) >= 2:
+            t_bgs = {title_c[i : i + 2] for i in range(len(title_c) - 1)}
+            c_bgs = {compact[i : i + 2] for i in range(len(compact) - 1)}
+            bg_ov = len(t_bgs & c_bgs)
+            if bg_ov >= 2:
+                score += min(bg_ov * 3.0, 24.0)
+
+        if score > best_score:
+            best_score = score
+            best_asset = asset
+
+    return best_asset if best_score >= 12.0 else None
+
+
+_SEMANTIC_FORBIDDEN_PRICE_HINTS: tuple[str, ...] = (
+    "投标总价", "投标报价", "总报价", "报价金额", "合同总价", "最终报价",
+    "竞标价", "报价合计", "投标价", "总价", "单价", "小写", "大写", "合价", "分项报价",
+)
+_SEMANTIC_PURCHASER_SCOPE_HINTS: tuple[str, ...] = (
+    "采购人", "招标人", "采购单位", "招标单位", "甲方", "业主", "买方", "发包人", "建设单位",
+)
+_SEMANTIC_AGENCY_SCOPE_HINTS: tuple[str, ...] = (
+    "代理机构", "招标代理", "采购代理",
+)
+_SEMANTIC_CROSSREF_SCOPE_HINTS: tuple[str, ...] = (
+    "页码", "页次", "所在页", "对应页", "起止页", "所在章节", "对应章节", "章节号", "索引位置",
+)
+
+# 规范化字段中文标签 -> 内部键名（按精确匹配与最长后缀匹配使用）
+_SEMANTIC_LABEL_TO_KEY: dict[str, str] = {
+    # 项目与招标已知信息
+    "项目名称": "ctx:project_name",
+    "采购项目名称": "ctx:project_name",
+    "招标项目名称": "ctx:project_name",
+    "本招标项目名称": "ctx:project_name",
+    "工程名称": "ctx:project_name",
+    "项目全称": "ctx:project_name",
+    "项目编号": "ctx:project_code",
+    "招标编号": "ctx:project_code",
+    "采购编号": "ctx:project_code",
+    "招标文件编号": "ctx:project_code",
+    "采购文件编号": "ctx:project_code",
+    "项目代码": "ctx:project_code",
+    "标书编号": "ctx:project_code",
+    "标段": "ctx:lot_no",
+    "标段号": "ctx:lot_no",
+    "标段名称": "ctx:lot_no",
+    "包号": "ctx:lot_no",
+    "分包号": "ctx:lot_no",
+    "标段/包号": "ctx:lot_no",
+    "标包号": "ctx:lot_no",
+    "标包": "ctx:lot_no",
+    "分包名称": "ctx:lot_no",
+    "采购人": "ctx:purchaser",
+    "采购人名称": "ctx:purchaser",
+    "招标人": "ctx:purchaser",
+    "招标人名称": "ctx:purchaser",
+    "采购单位": "ctx:purchaser",
+    "采购单位名称": "ctx:purchaser",
+    "招标单位": "ctx:purchaser",
+    "招标单位名称": "ctx:purchaser",
+    "甲方": "ctx:purchaser",
+    "甲方名称": "ctx:purchaser",
+    "买方": "ctx:purchaser",
+    "业主单位": "ctx:purchaser",
+    "发包人": "ctx:purchaser",
+    "建设单位": "ctx:purchaser",
+    "采购人地址": "ctx:purchaser_address",
+    "招标人地址": "ctx:purchaser_address",
+    "采购单位地址": "ctx:purchaser_address",
+    "甲方地址": "ctx:purchaser_address",
+    "采购人联系人": "ctx:purchaser_contact",
+    "招标人联系人": "ctx:purchaser_contact",
+    "甲方联系人": "ctx:purchaser_contact",
+    "采购人电话": "ctx:purchaser_phone",
+    "采购人联系电话": "ctx:purchaser_phone",
+    "招标人电话": "ctx:purchaser_phone",
+    "招标人联系电话": "ctx:purchaser_phone",
+    "代理机构": "ctx:agency",
+    "招标代理机构": "ctx:agency",
+    "采购代理机构": "ctx:agency",
+    "招标代理": "ctx:agency",
+    "采购代理": "ctx:agency",
+    "代理机构名称": "ctx:agency",
+    "招标代理机构名称": "ctx:agency",
+    "采购代理机构名称": "ctx:agency",
+    "代理机构联系人": "ctx:agency_contact",
+    "招标代理联系人": "ctx:agency_contact",
+    "代理机构电话": "ctx:agency_phone",
+    "代理机构联系电话": "ctx:agency_phone",
+    "采购方式": "ctx:procurement_method",
+    "招标方式": "ctx:procurement_method",
+    "预算金额": "ctx:budget_amount",
+    "采购预算": "ctx:budget_amount",
+    "项目预算": "ctx:budget_amount",
+    "最高限价": "ctx:budget_amount",
+    "最高投标限价": "ctx:budget_amount",
+    "招标控制价": "ctx:budget_amount",
+    "控制价": "ctx:budget_amount",
+    "投标有效期": "ctx:bid_validity",
+    "响应有效期": "ctx:bid_validity",
+    "报价有效期": "ctx:bid_validity",
+    "投标文件有效期": "ctx:bid_validity",
+    "响应文件有效期": "ctx:bid_validity",
+    "工期": "ctx:delivery_period",
+    "交货期": "ctx:delivery_period",
+    "交货期限": "ctx:delivery_period",
+    "服务期": "ctx:delivery_period",
+    "服务期限": "ctx:delivery_period",
+    "实施周期": "ctx:delivery_period",
+    "实施期限": "ctx:delivery_period",
+    "履约期限": "ctx:delivery_period",
+    "交付期": "ctx:delivery_period",
+    "交付周期": "ctx:delivery_period",
+    "计划工期": "ctx:delivery_period",
+    "供货期": "ctx:delivery_period",
+    "工期/交货期": "ctx:delivery_period",
+    "交货期/服务期": "ctx:delivery_period",
+    "工期/交货期/服务期": "ctx:delivery_period",
+    "交货地点": "ctx:delivery_location",
+    "实施地点": "ctx:delivery_location",
+    "项目地点": "ctx:delivery_location",
+    "服务地点": "ctx:delivery_location",
+    "履约地点": "ctx:delivery_location",
+    "项目实施地点": "ctx:delivery_location",
+    "交付地点": "ctx:delivery_location",
+    "施工地点": "ctx:delivery_location",
+    "工程地点": "ctx:delivery_location",
+    "建设地点": "ctx:delivery_location",
+    "实施/交货地点": "ctx:delivery_location",
+    "交货/实施地点": "ctx:delivery_location",
+    "质保期": "ctx:warranty_period",
+    "质量保证期": "ctx:warranty_period",
+    "免费质保期": "ctx:warranty_period",
+    "质保期限": "ctx:warranty_period",
+    "免费维保期": "ctx:warranty_period",
+    "维保期": "ctx:warranty_period",
+    "保修期": "ctx:warranty_period",
+    "缺陷责任期": "ctx:warranty_period",
+    "投标截止时间": "ctx:bid_deadline",
+    "投标截止日期": "ctx:bid_deadline",
+    "递交截止时间": "ctx:bid_deadline",
+    "开标时间": "ctx:opening_time",
+    "开标日期": "ctx:opening_time",
+    "开标地点": "ctx:opening_location",
+    "递交地点": "ctx:opening_location",
+    "投标保证金": "ctx:deposit_amount",
+    "保证金金额": "ctx:deposit_amount",
+    "投标保证金金额": "ctx:deposit_amount",
+    "投标日期": "ctx:bid_date",
+    "日期": "ctx:bid_date",
+    "签署日期": "ctx:bid_date",
+    "编制日期": "ctx:bid_date",
+    "递交日期": "ctx:bid_date",
+    "报价日期": "ctx:bid_date",
+    "落款日期": "ctx:bid_date",
+    "填报日期": "ctx:bid_date",
+    "承诺日期": "ctx:bid_date",
+    "声明日期": "ctx:bid_date",
+    "出具日期": "ctx:bid_date",
+    "授权日期": "ctx:bid_date",
+    "年月日": "ctx:bid_date",
+    "正副本": "ctx:copy_type",
+    # 投标企业档案字段（含本地敏感字段，仅在非暗标模式下启用）
+    "投标人": "company.name",
+    "投标人名称": "company.name",
+    "投标人全称": "company.name",
+    "投标单位": "company.name",
+    "投标单位名称": "company.name",
+    "供应商": "company.name",
+    "供应商名称": "company.name",
+    "响应供应商": "company.name",
+    "响应供应商名称": "company.name",
+    "企业名称": "company.name",
+    "企业全称": "company.name",
+    "公司名称": "company.name",
+    "公司全称": "company.name",
+    "单位名称": "company.name",
+    "单位全称": "company.name",
+    "报价人": "company.name",
+    "报价人名称": "company.name",
+    "承诺人": "company.name",
+    "声明人": "company.name",
+    "授权单位": "company.name",
+    "委托单位": "company.name",
+    "企业简称": "company.short_name",
+    "公司简称": "company.short_name",
+    "投标人简称": "company.short_name",
+    "统一社会信用代码": "company.credit_code",
+    "社会信用代码": "company.credit_code",
+    "信用代码": "company.credit_code",
+    "统一信用代码": "company.credit_code",
+    "纳税人识别号": "company.credit_code",
+    "营业执照号": "company.credit_code",
+    "营业执照编号": "company.credit_code",
+    "营业执照注册号": "company.credit_code",
+    "工商注册号": "company.credit_code",
+    "统一社会信用代码/注册号": "company.credit_code",
+    "注册资本": "company.registered_capital",
+    "注册资金": "company.registered_capital",
+    "注册资本金": "company.registered_capital",
+    "成立日期": "company.established_date",
+    "成立时间": "company.established_date",
+    "设立日期": "company.established_date",
+    "注册日期": "company.established_date",
+    "企业类型": "company.company_type",
+    "公司类型": "company.company_type",
+    "单位性质": "company.company_type",
+    "企业性质": "company.company_type",
+    "注册地址": "company.address",
+    "企业地址": "company.address",
+    "公司地址": "company.address",
+    "单位地址": "company.address",
+    "投标人地址": "company.address",
+    "通讯地址": "company.address",
+    "联系地址": "company.address",
+    "办公地址": "company.address",
+    "经营地址": "company.address",
+    "详细地址": "company.address",
+    "住所": "company.address",
+    "地址": "company.address",
+    "经营范围": "company.business_scope",
+    "业务范围": "company.business_scope",
+    "企业电话": "company.phone",
+    "企业联系电话": "company.phone",
+    "公司电话": "company.phone",
+    "单位电话": "company.phone",
+    "投标人电话": "company.phone",
+    "联系电话": "company.phone",
+    "联系方式": "company.phone",
+    "电话": "company.phone",
+    "电话号码": "company.phone",
+    "固定电话": "company.phone",
+    "办公电话": "company.phone",
+    "电子邮箱": "company.email",
+    "企业邮箱": "company.email",
+    "企业电子邮箱": "company.email",
+    "联系邮箱": "company.email",
+    "电子邮件": "company.email",
+    "邮箱": "company.email",
+    "email": "company.email",
+    "e-mail": "company.email",
+    "企业官网": "company.website",
+    "公司网站": "company.website",
+    "官网": "company.website",
+    "网址": "company.website",
+    "网站": "company.website",
+    "邮政编码": "company.postal_code",
+    "邮编": "company.postal_code",
+    "开户银行": "company.bank_name",
+    "开户行": "company.bank_name",
+    "基本户开户行": "company.bank_name",
+    "基本户开户银行": "company.bank_name",
+    "基本存款账户开户行": "company.bank_name",
+    "银行名称": "company.bank_name",
+    "开户行名称": "company.bank_name",
+    "银行账号": "company.bank_account",
+    "基本户账号": "company.bank_account",
+    "基本户银行账号": "company.bank_account",
+    "开户账号": "company.bank_account",
+    "开户银行账号": "company.bank_account",
+    "账户号码": "company.bank_account",
+    "账号": "company.bank_account",
+    "法定代表人": "legal_rep.name",
+    "法定代表人姓名": "legal_rep.name",
+    "法人代表": "legal_rep.name",
+    "法人代表姓名": "legal_rep.name",
+    "法人姓名": "legal_rep.name",
+    "单位负责人": "legal_rep.name",
+    "法定代表人职务": "legal_rep.title",
+    "法人职务": "legal_rep.title",
+    "法人代表职务": "legal_rep.title",
+    "法定代表人电话": "legal_rep.phone",
+    "法定代表人联系电话": "legal_rep.phone",
+    "法人电话": "legal_rep.phone",
+    "法人联系电话": "legal_rep.phone",
+    "法人手机": "legal_rep.phone",
+    "法定代表人身份证号": "legal_rep.id_no",
+    "法定代表人身份证号码": "legal_rep.id_no",
+    "法定代表人证件号": "legal_rep.id_no",
+    "法定代表人证件号码": "legal_rep.id_no",
+    "法人身份证号": "legal_rep.id_no",
+    "法人身份证号码": "legal_rep.id_no",
+    "法人证件号": "legal_rep.id_no",
+    "授权代表": "authorized_rep.name",
+    "授权代表姓名": "authorized_rep.name",
+    "委托代理人": "authorized_rep.name",
+    "委托代理人姓名": "authorized_rep.name",
+    "被授权人": "authorized_rep.name",
+    "被授权人姓名": "authorized_rep.name",
+    "授权委托人": "authorized_rep.name",
+    "授权委托人姓名": "authorized_rep.name",
+    "投标人代表": "authorized_rep.name",
+    "代理人姓名": "authorized_rep.name",
+    "代理人": "authorized_rep.name",
+    "法定代表人或其授权代表": "rep.any",
+    "法定代表人或授权代表": "rep.any",
+    "法定代表人或其委托代理人": "rep.any",
+    "授权代表职务": "authorized_rep.title",
+    "委托代理人职务": "authorized_rep.title",
+    "被授权人职务": "authorized_rep.title",
+    "代理人职务": "authorized_rep.title",
+    "授权代表电话": "authorized_rep.phone",
+    "授权代表联系电话": "authorized_rep.phone",
+    "委托代理人电话": "authorized_rep.phone",
+    "委托代理人联系电话": "authorized_rep.phone",
+    "被授权人电话": "authorized_rep.phone",
+    "被授权人联系电话": "authorized_rep.phone",
+    "代理人电话": "authorized_rep.phone",
+    "代理人联系电话": "authorized_rep.phone",
+    "授权代表身份证号": "authorized_rep.id_no",
+    "授权代表身份证号码": "authorized_rep.id_no",
+    "授权代表证件号": "authorized_rep.id_no",
+    "委托代理人身份证号": "authorized_rep.id_no",
+    "委托代理人身份证号码": "authorized_rep.id_no",
+    "被授权人身份证号": "authorized_rep.id_no",
+    "被授权人身份证号码": "authorized_rep.id_no",
+    "代理人身份证号": "authorized_rep.id_no",
+    "代理人身份证号码": "authorized_rep.id_no",
+}
+
+_SEMANTIC_SUFFIX_KEYS_SORTED: list[tuple[str, str]] = sorted(
+    [(k, v) for k, v in _SEMANTIC_LABEL_TO_KEY.items() if len(k) >= 3 or k in ("工期", "日期", "邮编", "网址", "邮箱", "标段", "包号", "账号")],
+    key=lambda kv: len(kv[0]),
+    reverse=True,
+)
+
+_RE_LABEL_DECORATION = re.compile(r"[（(][^）)\n]{1,18}[）)]")
+_RE_SEMANTIC_BRACKET_PH = re.compile(
+    r"(?:【\s*(?:待补|待填写|待填|请填写|填写)\s*[：:]\s*([^】]{1,42}?)\s*】"
+    r"|\[\s*(?:待补|待填写|待填|请填写|填写)\s*[：:]\s*([^\]]{1,42}?)\s*\])"
+)
+_RE_SEMANTIC_KV_INLINE = re.compile(
+    r"([^：:\s，,。；;、（）()\[\]【】]{1,22}(?:[（(][^）)\n]{1,14}[）)])?)\s*([：:])\s*"
+    r"(【\s*(?:待填写|待填|待补|待补充|请填写|空白)\s*】"
+    r"|\[\s*(?:待填写|待填|待补|待补充|请填写|空白)\s*\]"
+    r"|待填写|待补充|待填|待补|[_＿]{3,}|[Xx]{3,})"
+    r"(?:\s*(日历天|工作日|天|年|个月|月))?"
+)
+_RE_DATE_TEMPLATE_PH = re.compile(
+    r"(?:20[0-9Xx_＿]{2}|[Xx_＿]{4})\s*年\s*(?:[0-9Xx_＿]{1,2})\s*月\s*(?:[0-9Xx_＿]{1,2})\s*日"
+)
+_RE_SEMANTIC_PURE_PLACEHOLDER = re.compile(
+    r"^(?:【\s*(?:待填写|待填|待补|待补充|请填写|空白)(?:[：:][^】]*)?\s*】"
+    r"|\[\s*(?:待填写|待填|待补|待补充|请填写|空白)(?:[：:][^\]]*)?\s*\]"
+    r"|待填写|待补充|待填|待补|[_＿]{2,}|[Xx]{2,}|[—\-/]+)$"
+)
+_RE_CERT_HDR_NO = re.compile(r"(?:证书编号|证书号|证照编号|证件编号|证书代码|^编号$)")
+_RE_CERT_HDR_ISSUER = re.compile(r"(?:发证机构|发证机关|颁发机构|颁发单位|认证机构|颁证机构|签发机关|发证单位)")
+_RE_CERT_HDR_EXPIRES = re.compile(r"(?:有效期至|有效期限|有效期|到期日|到期时间|截止日期)")
+_RE_CERT_HDR_ISSUE_DATE = re.compile(r"(?:发证日期|颁发日期|获证日期|签发日期|初次获证)")
+
+
+def _clean_semantic_label(raw_label: str) -> str:
+    s = _normalize_export_text((raw_label or "").strip())
+    s = re.sub(r"^[：:\s\*·•\-]+|[：:\s\*·•\-]+$", "", s)
+    s_no_paren = _RE_LABEL_DECORATION.sub("", s).strip()
+    return re.sub(r"\s+", "", s_no_paren or s)
+
+
+def _lookup_semantic_field_value(
+    raw_label: str,
+    *,
+    ctx_values: dict[str, str],
+    company_values: dict[str, str],
+    extra_fields: dict[str, str],
+    company_assets: list[Any],
+    context_text: str = "",
+    exact_only: bool = False,
+) -> str:
+    """根据中文语义标签从 project_context / company_profile / company_assets 精确查找已知真实值。
+
+    安全铁律：
+    - 采购人/招标人/甲方 严禁回退至投标人企业名；
+    - 投标总价/投标报价/单价 等未知商业价格严禁借用预算/限价胡编；
+    - 授权代表/法定代表人 缺失字段不跨主体串填；
+    - 页码/所在章节 留交交叉引用引擎处理。
+    """
+    lbl = _clean_semantic_label(raw_label)
+    if not lbl:
+        return ""
+    lbl_l = lbl.lower()
+
+    # 护栏 1：未知商业报价绝不胡编（预算/最高限价/保证金/注册资本除外）
+    if any(k in lbl for k in _SEMANTIC_FORBIDDEN_PRICE_HINTS) and not any(
+        ok in lbl for ok in ("预算", "限价", "控制价", "保证金", "注册资本", "注册资金")
+    ):
+        return ""
+
+    # 护栏 2：章节/页码交叉引用留给索引与行内 PAGEREF 引擎
+    if any(k in lbl for k in _SEMANTIC_CROSSREF_SCOPE_HINTS):
+        return ""
+
+    # 特殊礼貌称呼「致：...」-> 仅取采购人名称
+    if lbl == "致":
+        return ctx_values.get("purchaser", "")
+
+    def _get_by_internal_key(ikey: str) -> str:
+        if ikey.startswith("ctx:"):
+            return ctx_values.get(ikey[4:], "")
+        if ikey == "rep.any":
+            return company_values.get("authorized_rep.name") or company_values.get("legal_rep.name") or ""
+        return company_values.get(ikey, "")
+
+    # 护栏 3：采购人/招标人/甲方/代理机构 严格隔离，绝不查企业档案
+    if any(k in lbl for k in _SEMANTIC_PURCHASER_SCOPE_HINTS) or any(k in lbl for k in _SEMANTIC_AGENCY_SCOPE_HINTS):
+        if lbl in _SEMANTIC_LABEL_TO_KEY:
+            ikey = _SEMANTIC_LABEL_TO_KEY[lbl]
+            if ikey.startswith("ctx:"):
+                return _get_by_internal_key(ikey)
+        if not exact_only:
+            for suf, ikey in _SEMANTIC_SUFFIX_KEYS_SORTED:
+                if ikey.startswith("ctx:") and lbl.endswith(suf):
+                    return _get_by_internal_key(ikey)
+        return ""
+
+    # 护栏 4：授权代表/法定代表人 独立域隔离，防缺失字段串填
+    is_combined_rep = any(k in lbl for k in ("法定代表人或其授权", "法定代表人或授权", "法定代表人或其委托"))
+    if not is_combined_rep:
+        if any(k in lbl for k in ("授权代表", "委托代理", "被授权", "授权委托人")):
+            if lbl in _SEMANTIC_LABEL_TO_KEY and _SEMANTIC_LABEL_TO_KEY[lbl].startswith("authorized_rep."):
+                return _get_by_internal_key(_SEMANTIC_LABEL_TO_KEY[lbl])
+            if not exact_only:
+                for suf, ikey in _SEMANTIC_SUFFIX_KEYS_SORTED:
+                    if ikey.startswith("authorized_rep.") and lbl.endswith(suf):
+                        return _get_by_internal_key(ikey)
+            return ""
+        if any(k in lbl for k in ("法定代表人", "法人代表", "法人姓名", "法人职务", "法人电话", "法人手机", "法人身份证", "法人证件")):
+            if lbl in _SEMANTIC_LABEL_TO_KEY and _SEMANTIC_LABEL_TO_KEY[lbl].startswith("legal_rep."):
+                return _get_by_internal_key(_SEMANTIC_LABEL_TO_KEY[lbl])
+            if not exact_only:
+                for suf, ikey in _SEMANTIC_SUFFIX_KEYS_SORTED:
+                    if ikey.startswith("legal_rep.") and lbl.endswith(suf):
+                        return _get_by_internal_key(ikey)
+            return ""
+
+    # 证书元数据查询（证书编号 / 发证机构 / 有效期 / 发证日期，排除投标有效期）
+    if company_assets and not any(k in lbl for k in ("投标有效期", "响应有效期", "报价有效期")):
+        cert_attr: str | None = None
+        if any(k in lbl for k in ("证书编号", "证书号", "证照编号", "证件编号", "认证编号")):
+            cert_attr = "cert_no"
+        elif any(k in lbl for k in ("发证机构", "发证机关", "颁发机构", "颁发单位", "认证机构", "颁证机构", "签发机关")):
+            cert_attr = "issued_by"
+        elif any(k in lbl for k in ("有效期至", "有效期限", "证书有效期", "有效期", "到期日", "到期时间")):
+            cert_attr = "expires_at"
+        elif any(k in lbl for k in ("发证日期", "颁发日期", "获证日期", "签发日期")):
+            cert_attr = "issue_date"
+
+        if cert_attr is not None:
+            matched_asset = _match_company_asset(lbl, company_assets) or _match_company_asset(context_text, company_assets)
+            if matched_asset is not None:
+                aval = _clean_known_scalar(getattr(matched_asset, cert_attr, ""))
+                if not aval and cert_attr == "cert_no" and str(getattr(matched_asset, "slot_key", "") or "").lower() == "business_license":
+                    aval = company_values.get("company.credit_code", "")
+                if aval:
+                    return aval
+            return ""
+
+    # 1) 精确匹配标准字典与企业扩展字段
+    if lbl in _SEMANTIC_LABEL_TO_KEY:
+        return _get_by_internal_key(_SEMANTIC_LABEL_TO_KEY[lbl])
+    if lbl_l in _SEMANTIC_LABEL_TO_KEY:
+        return _get_by_internal_key(_SEMANTIC_LABEL_TO_KEY[lbl_l])
+    if lbl in extra_fields:
+        return extra_fields[lbl]
+
+    if exact_only:
+        return ""
+
+    # 2) 最长后缀匹配（如「本项目项目编号」->「项目编号」、「我公司统一社会信用代码」->「统一社会信用代码」）
+    for suf, ikey in _SEMANTIC_SUFFIX_KEYS_SORTED:
+        if lbl.endswith(suf):
+            # 防止「发票日期」「合同日期」「证书名称」等无关词误命中
+            if suf == "日期" and any(bad in lbl for bad in ("有效期", "到期", "截止", "发证", "颁发", "合同", "竣工", "验收", "开标", "成立", "出生")):
+                continue
+            val = _get_by_internal_key(ikey)
+            if val:
+                return val
+
+    for ek, ev in extra_fields.items():
+        if len(ek) >= 2 and lbl.endswith(ek) and ev:
+            return ev
+
+    return ""
+
+
+def _resolve_semantic_placeholders_in_text(
+    text: str,
+    *,
+    ctx_values: dict[str, str],
+    company_values: dict[str, str],
+    extra_fields: dict[str, str],
+    company_assets: list[Any],
+    row_context_text: str = "",
+) -> tuple[str, int]:
+    """对单段文本执行已知语义占位符消解，返回 (替换后文本, 替换次数)。"""
+    if not text:
+        return text, 0
+
+    changed_count = 0
+    full_ctx = f"{row_context_text} {text}".strip() if row_context_text else text
+
+    # 1) 【待补：XXX】 / 【待填写：XXX】 / [待补：XXX] / [待填写：XXX]
+    def _repl_bracket(m: re.Match[str]) -> str:
+        nonlocal changed_count
+        hint = (m.group(1) or m.group(2) or "").strip()
+        val = _lookup_semantic_field_value(
+            hint,
+            ctx_values=ctx_values,
+            company_values=company_values,
+            extra_fields=extra_fields,
+            company_assets=company_assets,
+            context_text=full_ctx,
+        )
+        if val:
+            changed_count += 1
+            return val
+        return m.group(0)
+
+    out = _RE_SEMANTIC_BRACKET_PH.sub(_repl_bracket, text)
+
+    # 2) 字段名：待填写 / 【待填写】 / 【待补】 / ______ / XXXX
+    def _repl_kv(m: re.Match[str]) -> str:
+        nonlocal changed_count
+        raw_lbl = m.group(1) or ""
+        colon = m.group(2) or "："
+        unit = m.group(4) or ""
+        val = _lookup_semantic_field_value(
+            raw_lbl,
+            ctx_values=ctx_values,
+            company_values=company_values,
+            extra_fields=extra_fields,
+            company_assets=company_assets,
+            context_text=full_ctx,
+        )
+        if not val:
+            return m.group(0)
+        changed_count += 1
+        if unit and not any(val.endswith(u) for u in ("日历天", "工作日", "天", "日", "年", "个月", "月")):
+            return f"{raw_lbl}{colon}{val}{unit}"
+        return f"{raw_lbl}{colon}{val}"
+
+    out = _RE_SEMANTIC_KV_INLINE.sub(_repl_kv, out)
+
+    # 3) 日期模板占位（如 202X年XX月XX日 / ____年__月__日 / 2026年XX月XX日）
+    bid_date = ctx_values.get("bid_date", "")
+    if bid_date and ("年" in out and "月" in out and "日" in out):
+        def _repl_date_tpl(m: re.Match[str]) -> str:
+            nonlocal changed_count
+            tok = m.group(0)
+            # 仅替换真正含占位符号（X/x/_/＿）的日期模板，绝不改动真实日期
+            if not any(ch in tok for ch in ("X", "x", "_", "＿")):
+                return tok
+            prefix = out[max(0, m.start() - 14) : m.start()]
+            if any(k in prefix for k in ("有效期", "到期", "截止")):
+                matched_asset = _match_company_asset(full_ctx, company_assets)
+                if matched_asset is not None:
+                    exp = _clean_known_scalar(getattr(matched_asset, "expires_at", ""))
+                    if exp:
+                        changed_count += 1
+                        return exp
+                return tok
+            if any(k in prefix for k in ("成立", "设立", "注册")):
+                est = company_values.get("company.established_date", "")
+                if est:
+                    changed_count += 1
+                    return est
+                return tok
+            changed_count += 1
+            return bid_date
+
+        out = _RE_DATE_TEMPLATE_PH.sub(_repl_date_tpl, out)
+
+    return out, changed_count
+
+
+def _apply_semantic_text_to_para(
+    para,
+    *,
+    ctx_values: dict[str, str],
+    company_values: dict[str, str],
+    extra_fields: dict[str, str],
+    company_assets: list[Any],
+    row_context_text: str = "",
+) -> int:
+    """对段落应用语义占位符消解，尽量保持原有 run 样式，且不触碰含域/图片的段落。"""
+    from docx.oxml.ns import qn
+
+    if para._p.findall(".//" + qn("w:drawing")) or para._p.findall(".//" + qn("w:fldChar")):
+        return 0
+    full_text = para.text or ""
+    if not full_text.strip():
+        return 0
+
+    # 先尝试逐 run 替换（保留粗体等混合样式），若存在跨 run 拆分的占位符再整体合并替换
+    total_cnt = 0
+    for run in para.runs:
+        if not run.text:
+            continue
+        new_rt, cnt = _resolve_semantic_placeholders_in_text(
+            run.text,
+            ctx_values=ctx_values,
+            company_values=company_values,
+            extra_fields=extra_fields,
+            company_assets=company_assets,
+            row_context_text=f"{row_context_text} {full_text}".strip(),
+        )
+        if cnt > 0 and new_rt != run.text:
+            run.text = new_rt
+            total_cnt += cnt
+
+    after_runs_text = para.text or ""
+    new_full, cnt2 = _resolve_semantic_placeholders_in_text(
+        after_runs_text,
+        ctx_values=ctx_values,
+        company_values=company_values,
+        extra_fields=extra_fields,
+        company_assets=company_assets,
+        row_context_text=row_context_text,
+    )
+    if cnt2 > 0 and new_full != after_runs_text:
+        if para.runs:
+            para.runs[0].text = new_full
+            for extra_r in para.runs[1:]:
+                extra_r.text = ""
+        else:
+            para.text = new_full
+        total_cnt += cnt2
+
+    return total_cnt
+
+
+def _is_fillable_cell_placeholder(text: str, *, allow_empty: bool = False) -> bool:
+    s = _normalize_export_text((text or "").strip())
+    if not s:
+        return allow_empty
+    if _RE_SEMANTIC_PURE_PLACEHOLDER.match(s):
+        return True
+    if _RE_DATE_TEMPLATE_PH.fullmatch(s) and any(ch in s for ch in ("X", "x", "_", "＿")):
+        return True
+    return False
+
+
+def _set_cell_plain_text_keep_style(cell, value: str) -> None:
+    """向表格单元格写入纯文本值，保留单元格首段首 run 的字体样式。"""
+    p = cell.paragraphs[0]
+    if p.runs:
+        p.runs[0].text = value
+        for extra_r in p.runs[1:]:
+            extra_r.text = ""
+    else:
+        _style_run(p.add_run(value), "仿宋", 10.5)
+
+
+def _resolve_known_semantic_placeholders(
+    doc,
+    *,
+    project_name: str,
+    project_context: dict[str, Any] | None = None,
+    cover: dict[str, Any] | None = None,
+    company_profile: Any | None = None,
+    company_assets: list[Any] | None = None,
+    is_dark_bid: bool = False,
+) -> int:
+    """导出期全源已知数据智能消解器（仅在非暗标模式生效）。
+
+    自动消解：
+    1. 正文段落与表格单元格内的中文语义占位符（【待补：项目编号】、【待填写：统一社会信用代码】、项目编号：待填写、日期：202X年XX月XX日等）；
+    2. 键值表单格（[标签格 | 待填写/【待补...】/______/空白]）与横向字段表头表单格；
+    3. 《企业资质清单表》等多列证照表：命中已上传 CompanyAsset 后自动回填 证书编号 / 发证机构 / 有效期 / 发证日期。
+    """
+    if is_dark_bid:
+        return 0
+
+    from services.company_vault import resolve_profile_field_map
+
+    ctx_values = _normalize_project_context(project_name, project_context, cover)
+    raw_fmap = resolve_profile_field_map(company_profile)
+    company_values: dict[str, str] = {}
+    extra_fields: dict[str, str] = {}
+    for k, (val, _lbl) in raw_fmap.items():
+        clean_v = _clean_known_scalar(val)
+        if not clean_v or clean_v == "__TABLE__":
+            continue
+        if k.startswith("company.extra."):
+            ek = _clean_semantic_label(k[len("company.extra.") :])
+            if ek:
+                extra_fields[ek] = clean_v
+        else:
+            company_values[k] = clean_v
+
+    # 若未绑定 profile 但 cover 提供了投标人/法人/授权代表，也纳入可用值
+    if isinstance(cover, dict):
+        if not company_values.get("company.name") and _clean_known_scalar(cover.get("bidder_name")):
+            company_values["company.name"] = _clean_known_scalar(cover.get("bidder_name"))
+        if not company_values.get("legal_rep.name") and _clean_known_scalar(cover.get("legal_rep")):
+            company_values["legal_rep.name"] = _clean_known_scalar(cover.get("legal_rep"))
+        if not company_values.get("authorized_rep.name") and _clean_known_scalar(cover.get("authorized_rep")):
+            company_values["authorized_rep.name"] = _clean_known_scalar(cover.get("authorized_rep"))
+
+    assets_list = list(company_assets or [])
+    resolved_count = 0
+
+    # 1) 全篇正文段落（跳过封面 BidCover、大标题 Title 与 TOC 段）
+    for para in doc.paragraphs:
+        sname = (para.style.name if para.style is not None else "") or ""
+        if sname in ("BidCover", "Title", "标题") or sname.upper().startswith("TOC"):
+            continue
+        resolved_count += _apply_semantic_text_to_para(
+            para,
+            ctx_values=ctx_values,
+            company_values=company_values,
+            extra_fields=extra_fields,
+            company_assets=assets_list,
+        )
+
+    # 2) 全篇表格（行内文本占位 + 证照清单多列表 + 键值表单格 + 横向表头表单格）
+    for tbl in doc.tables:
+        if not tbl.rows:
+            continue
+
+        # 2a) 先逐单元格处理行内文本语义占位（传入整行上下文，便于证书编号/有效期精准命中同行证书）
+        for row in tbl.rows:
+            row_cells = _dedup_row_cells(row)
+            row_ctx = " ".join(
+                _normalize_export_text((c.text or "").strip())
+                for _, c in row_cells
+                if (c.text or "").strip()
+            )
+            for _, cell in row_cells:
+                for cp in cell.paragraphs:
+                    resolved_count += _apply_semantic_text_to_para(
+                        cp,
+                        ctx_values=ctx_values,
+                        company_values=company_values,
+                        extra_fields=extra_fields,
+                        company_assets=assets_list,
+                        row_context_text=row_ctx,
+                    )
+
+        # 确定表头行号（兼容首行合并横幅）
+        row0_cells = _dedup_row_cells(tbl.rows[0])
+        row0_non_empty = [re.sub(r"\s+", "", (c.text or "").strip()) for _, c in row0_cells if (c.text or "").strip()]
+        hdr_idx = 1 if (len(row0_non_empty) <= 1 and len(tbl.rows) >= 3) else 0
+        hdr_cells = _dedup_row_cells(tbl.rows[hdr_idx])
+        col_headers = {ci: re.sub(r"\s+", "", _normalize_export_text((c.text or "").strip())) for ci, c in hdr_cells}
+
+        # 2b) 《企业资质清单表》等多列证照表回填
+        cert_col_map: dict[int, str] = {}
+        for ci, h in col_headers.items():
+            if not h or len(h) > 20:
+                continue
+            if _RE_CERT_HDR_NO.search(h) and not any(bad in h for bad in ("项目编号", "招标编号", "条款编号", "序号")):
+                cert_col_map[ci] = "cert_no"
+            elif _RE_CERT_HDR_ISSUER.search(h):
+                cert_col_map[ci] = "issued_by"
+            elif _RE_CERT_HDR_EXPIRES.search(h) and not any(bad in h for bad in ("投标有效期", "响应有效期", "报价有效期")):
+                cert_col_map[ci] = "expires_at"
+            elif _RE_CERT_HDR_ISSUE_DATE.search(h):
+                cert_col_map[ci] = "issue_date"
+
+        if cert_col_map and assets_list and len(tbl.rows) > hdr_idx + 1:
+            for r_idx in range(hdr_idx + 1, len(tbl.rows)):
+                row_cells = _dedup_row_cells(tbl.rows[r_idx])
+                if len(row_cells) <= 1:
+                    continue
+                col_map = {ci: c for ci, c in row_cells}
+                name_ctx = " ".join(
+                    _normalize_export_text((c.text or "").strip())
+                    for ci, c in row_cells
+                    if ci not in cert_col_map and (c.text or "").strip()
+                )
+                matched_asset = _match_company_asset(name_ctx, assets_list)
+                if matched_asset is None:
+                    continue
+                for ci, attr_name in cert_col_map.items():
+                    if ci not in col_map:
+                        continue
+                    cell_v = col_map[ci]
+                    if not _is_fillable_cell_placeholder(cell_v.text or "", allow_empty=True):
+                        continue
+                    aval = _clean_known_scalar(getattr(matched_asset, attr_name, ""))
+                    if not aval and attr_name == "cert_no" and str(getattr(matched_asset, "slot_key", "") or "").lower() == "business_license":
+                        aval = company_values.get("company.credit_code", "")
+                    if aval:
+                        _set_cell_plain_text_keep_style(cell_v, aval)
+                        resolved_count += 1
+
+        # 2c) 键值表单格（[标签格 | 待填写/【待补...】/______/空白]，兼容 2/4/6 列成对排版）
+        first_col_hdr = col_headers.get(0, "")
+        is_seq_list_table = first_col_hdr in ("序号", "编号", "条款号")
+        if not is_seq_list_table:
+            for row in tbl.rows:
+                row_cells = _dedup_row_cells(row)
+                n_c = len(row_cells)
+                if n_c not in (2, 4, 6):
+                    continue
+                for pair_i in range(0, n_c, 2):
+                    _, lbl_cell = row_cells[pair_i]
+                    _, val_cell = row_cells[pair_i + 1]
+                    lbl_txt = _normalize_export_text((lbl_cell.text or "").strip())
+                    if not lbl_txt or len(lbl_txt) > 28 or any(ch in lbl_txt for ch in "。！？"):
+                        continue
+                    val_txt = _normalize_export_text((val_cell.text or "").strip())
+                    if not _is_fillable_cell_placeholder(val_txt, allow_empty=True):
+                        continue
+                    resolved_val = _lookup_semantic_field_value(
+                        lbl_txt,
+                        ctx_values=ctx_values,
+                        company_values=company_values,
+                        extra_fields=extra_fields,
+                        company_assets=assets_list,
+                        exact_only=True,
+                    )
+                    if resolved_val:
+                        _set_cell_plain_text_keep_style(val_cell, resolved_val)
+                        resolved_count += 1
+
+        # 2d) 横向表头字段表（如 | 项目编号 | 采购人 | 投标有效期 | 统一社会信用代码 | 下方单元格为待填写）
+        if len(tbl.rows) > hdr_idx + 1:
+            hdr_field_vals: dict[int, str] = {}
+            for ci, h in col_headers.items():
+                if ci in cert_col_map or not h or len(h) > 22:
+                    continue
+                fv = _lookup_semantic_field_value(
+                    h,
+                    ctx_values=ctx_values,
+                    company_values=company_values,
+                    extra_fields=extra_fields,
+                    company_assets=assets_list,
+                    exact_only=True,
+                )
+                if fv:
+                    hdr_field_vals[ci] = fv
+            if hdr_field_vals:
+                single_data_row = (len(tbl.rows) - (hdr_idx + 1)) == 1
+                for r_idx in range(hdr_idx + 1, len(tbl.rows)):
+                    col_map = {ci: c for ci, c in _dedup_row_cells(tbl.rows[r_idx])}
+                    if len(col_map) <= 1:
+                        continue
+                    for ci, fv in hdr_field_vals.items():
+                        if ci not in col_map:
+                            continue
+                        cell_v = col_map[ci]
+                        if _is_fillable_cell_placeholder(cell_v.text or "", allow_empty=single_data_row):
+                            _set_cell_plain_text_keep_style(cell_v, fv)
+                            resolved_count += 1
+
+    return resolved_count
+
+
 def build_bid_document(
     project_name: str,
     chapters: list[tuple[str, str]],
@@ -2110,6 +4410,7 @@ def build_bid_document(
     *,
     company_profile: Any | None = None,
     company_assets: list[Any] | None = None,
+    project_context: dict[str, Any] | None = None,
     is_dark_bid: bool = False,
     enable_watermark: bool = False,
     watermark_text: str = "",
@@ -2194,10 +4495,16 @@ def build_bid_document(
     has_toc = bool(include_toc and chapters)
 
     if use_formal_cover:
+        cover_for_render = dict(cover or {})
+        if project_context and not is_dark_bid:
+            norm_ctx_cov = _normalize_project_context(project_name, project_context, cover_for_render)
+            for ck in ("project_code", "lot_no"):
+                if ck not in cover_for_render and norm_ctx_cov.get(ck):
+                    cover_for_render[ck] = norm_ctx_cov[ck]
         _insert_cover(
             doc,
             project_name or "投标文件",
-            cover or {},
+            cover_for_render,
             volume_title=clean_volume_title or None,
             extra_lines=cover_extra_lines,
         )
@@ -2477,7 +4784,7 @@ def build_bid_document(
             return bool(re.match(r"^图\s*[\d一二三四五六七八九十]+(?:[\-—.．][\d]+)*\s*\S", nxt_txt))
 
         _re_plain_subhead = re.compile(
-            r"^(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[）)]|(?:附件|格式)\s*(?:\d+|[一二三四五六七八九十]+)|\d+\.\d+\s+\S)"
+            r"^(?:[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[）)]|(?:附件|格式|附表)\s*(?:\d+|[一二三四五六七八九十]+)|\d+\.\d+\s+\S)"
         )
 
         for ch_idx, (ch_title, ch_content) in enumerate(chapters):
@@ -2733,9 +5040,27 @@ def build_bid_document(
         dark_stats=dark_stats,
     )
 
+    # 非暗标模式下，结合项目上下文、封面、企业档案与证照元数据自动消解已知中文语义占位符
+    semantic_placeholders_resolved = 0
+    if not is_dark_bid:
+        semantic_placeholders_resolved = _resolve_known_semantic_placeholders(
+            doc,
+            project_name=project_name or "投标文件",
+            project_context=project_context,
+            cover=cover,
+            company_profile=effective_profile,
+            company_assets=effective_assets,
+            is_dark_bid=False,
+        )
+
     if has_toc:
         populate_docx_toc(doc, config=None, max_level=3, _sync_index=False)
-    index_rows_populated = populate_docx_index_tables(doc, config=None)
+    inline_ref_stats: dict[str, int] = {}
+    index_rows_populated = populate_docx_index_tables(
+        doc,
+        config=None,
+        inline_stats_out=inline_ref_stats,
+    )
 
     if use_formal_cover:
         _configure_three_section_headers_footers(
@@ -2762,6 +5087,8 @@ def build_bid_document(
             "embedded_illustrations": embedded_illustration_count,
             "skipped_illustrations": skipped_illustrations,
             "index_rows_populated": index_rows_populated,
+            "inline_refs_populated": int(inline_ref_stats.get("inline_refs_populated", 0)),
+            "semantic_placeholders_resolved": semantic_placeholders_resolved,
             "dark_bid_blocked_placeholders": dark_stats["blocked_placeholder_count"],
             "dark_bid_blocked_certs": dark_stats["blocked_cert_count"],
         })
@@ -2808,7 +5135,7 @@ _RE_VOL_DEC_2 = re.compile(r"^\d+\.\d+(?!\.\d)\s+\S")
 _RE_VOL_DEC_3 = re.compile(r"^\d+\.\d+\.\d+(?!\.\d)\s+\S")
 _RE_VOL_DEC_4 = re.compile(r"^\d+\.\d+\.\d+\.\d+\s+\S")
 _RE_VOL_ATTACHMENT = re.compile(
-    r"^(?:附件|格式)\s*(?:\d+|[一二三四五六七八九十百]+)(?:[\s、.．:：\-—]+\S.*)?$"
+    r"^(?:附件|格式|附表)\s*(?:\d+(?:[-—\.]\d+)?|[一二三四五六七八九十百]+)(?:[\s、.．:：\-—]+\S.*)?$"
 )
 _RE_VOL_PART_SEC = re.compile(r"^第[一二三四五六七八九十百千万\d]+[节篇项]\s*\S")
 _RE_VOL_COVER_KV = re.compile(r"^([^：:\n]{2,24})[：:]\s*(.*)$")
@@ -3249,6 +5576,7 @@ def build_volume_document(
     cover: dict[str, Any] | None = None,
     company_profile: Any | None = None,
     company_assets: list[Any] | None = None,
+    project_context: dict[str, Any] | None = None,
     is_dark_bid: bool = False,
     enable_watermark: bool = False,
     watermark_text: str = "",
@@ -3283,6 +5611,7 @@ def build_volume_document(
         cover=effective_cover,
         company_profile=company_profile,
         company_assets=company_assets,
+        project_context=project_context,
         is_dark_bid=is_dark_bid,
         enable_watermark=enable_watermark,
         watermark_text=watermark_text,
@@ -3428,6 +5757,14 @@ async def export_project_volumes(
             company_profile=company_profile,
         )
 
+    project_context: dict[str, str] | None = None
+    if not is_dark_bid:
+        project_context = await resolve_project_export_context(
+            db,
+            project,
+            cover=base_cover,
+        )
+
     settings = get_settings()
     export_dir = (settings.get_exports_dir() / str(project.id)).resolve()
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -3468,6 +5805,7 @@ async def export_project_volumes(
                 cover=base_cover,
                 company_profile=company_profile,
                 company_assets=company_assets,
+                project_context=project_context,
                 is_dark_bid=is_dark_bid,
                 enable_watermark=effective_wm_enabled,
                 watermark_text=effective_wm_text,
@@ -3714,6 +6052,14 @@ class BidDocxExportSkill(Skill):
                 company_profile=company_profile,
             )
 
+        project_context: dict[str, str] | None = None
+        if not is_dark_bid:
+            project_context = await resolve_project_export_context(
+                ctx.db,
+                project,
+                cover=cover_data,
+            )
+
         assembly_report: dict[str, Any] = {}
         doc = build_bid_document(
             project.name or "投标文件",
@@ -3723,6 +6069,7 @@ class BidDocxExportSkill(Skill):
             cover=cover_data,
             company_profile=company_profile,
             company_assets=company_assets,
+            project_context=project_context,
             is_dark_bid=is_dark_bid,
             enable_watermark=enable_watermark,
             watermark_text=watermark_text,

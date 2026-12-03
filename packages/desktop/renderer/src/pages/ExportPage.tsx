@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { toast } from 'sonner';
 import {
   Download,
   FileText,
@@ -26,6 +27,8 @@ import {
   Lock,
   Upload,
   Layers,
+  Database,
+  MapPin,
 } from 'lucide-react';
 import {
   generateApi,
@@ -48,13 +51,14 @@ import {
   type CompanyProfileSummary,
   type ExportReadinessReport,
   type ExportVolumesResponse,
-} from '../services/api';
-import { useAppStore } from '../stores/appStore';
-import { useTaskStore } from '../stores/taskStore';
-import { hasPermission } from '../utils/permissions';
-import { getProjectWorkflowState } from '../utils/workflow';
-import StepHeader from '../components/common/StepHeader';
-import Tooltip, { InfoTip } from '../components/common/Tooltip';
+  type PendingManualItem,
+} from '@/services/api';
+import { useAppStore } from '@/stores/appStore';
+import { useTaskStore } from '@/stores/taskStore';
+import { hasPermission } from '@/utils/permissions';
+import { getProjectWorkflowState } from '@/utils/workflow';
+import StepHeader from '@/components/common/StepHeader';
+import Tooltip, { InfoTip } from '@/components/common/Tooltip';
 import PageContainer from '@/components/common/PageContainer';
 import SectionHeader from '@/components/common/SectionHeader';
 import { Alert, AlertAction, AlertDescription, AlertHeader, AlertTitle } from '@/components/ui/alert';
@@ -62,6 +66,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Field, FieldLabel, FieldTitle } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -79,6 +84,7 @@ import {
 } from '@/components/ui/select';
 import { Spinner } from '@/components/ui/spinner';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { TabsCount } from '@/components/ui/tabs';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import type { Tone } from '@/lib/tone';
 import { cn } from '@/lib/utils';
@@ -254,6 +260,7 @@ export default function ExportPage() {
   const [readinessLoading, setReadinessLoading] = useState<boolean>(false);
   const [readinessError, setReadinessError] = useState<string>('');
   const [allowExpiredCerts, setAllowExpiredCerts] = useState<boolean>(false);
+  const [showPendingManualItems, setShowPendingManualItems] = useState<boolean>(true);
 
   // 一键版式合规预检与异步导出进度
   const [formatChecking, setFormatChecking] = useState(false);
@@ -446,6 +453,31 @@ export default function ExportPage() {
       }
     }
   }, []);
+
+  const handleJumpToPendingManualItem = useCallback(
+    (item: PendingManualItem) => {
+      if (selectedProjectId) {
+        setCurrentProject(selectedProjectId);
+      }
+      const params = new URLSearchParams();
+      params.set('tab', 'generate');
+      if (item.chapter_id) {
+        params.set('chapterId', item.chapter_id);
+      }
+      if (item.raw_marker) {
+        params.set('highlight', item.raw_marker);
+      }
+      const targetLoc = [item.chapter_title, item.sub_section, item.location]
+        .filter(Boolean)
+        .join(' · ');
+      toast.info(
+        `已跳转至正文生成页，请打开「${targetLoc}」补充「${item.label}」`,
+        { id: 'export-pending-manual-jump', duration: 7000 },
+      );
+      navigate(`/generate?${params.toString()}`);
+    },
+    [navigate, selectedProjectId, setCurrentProject],
+  );
 
   const loadExportReadiness = useCallback(
     async (projectId: string, templateName: string, profileId: string) => {
@@ -2883,7 +2915,33 @@ export default function ExportPage() {
             : [];
           const refPlaceholders = Array.isArray(r?.referenced_placeholders) ? r.referenced_placeholders : [];
           const refCertSlots = Array.isArray(r?.referenced_cert_slots) ? r.referenced_cert_slots : [];
+          const pendingManualItems = Array.isArray(r?.pending_manual_items) ? r.pending_manual_items : [];
+          const pendingManualCount =
+            typeof r?.pending_manual_count === 'number'
+              ? r.pending_manual_count
+              : pendingManualItems.length;
           const hasBlockingExpired = Boolean(r && !r.is_dark_bid && r.has_blocking_expired_certs);
+
+          const pendingManualGroups: Array<{
+            key: string;
+            chapterTitle: string;
+            items: PendingManualItem[];
+          }> = [];
+          const pendingGroupIndexMap = new Map<string, number>();
+          for (const item of pendingManualItems) {
+            const groupKey = item.chapter_id || item.chapter_title || '未命名章节';
+            const existingIdx = pendingGroupIndexMap.get(groupKey);
+            if (existingIdx !== undefined) {
+              pendingManualGroups[existingIdx].items.push(item);
+            } else {
+              pendingGroupIndexMap.set(groupKey, pendingManualGroups.length);
+              pendingManualGroups.push({
+                key: groupKey,
+                chapterTitle: item.chapter_title || '未命名章节',
+                items: [item],
+              });
+            }
+          }
 
           // 暗标模式下的防护说明只在下方说明条里讲一次，状态徽标仅在有泄密风险时出现；
           // 未绑定企业档案时不能显示"已就绪"
@@ -2892,22 +2950,33 @@ export default function ExportPage() {
             : isDarkBidSelected
               ? literalLeaks.length > 0
                 ? { tone: 'danger', text: `检测到 ${literalLeaks.length} 处暗标泄密风险` }
-                : null
+                : pendingManualCount > 0
+                  ? { tone: 'warning', text: `${pendingManualCount} 处正文待人工补充` }
+                  : null
               : hasBlockingExpired
                 ? { tone: 'danger', text: '证照已过期 · 正式导出已拦截' }
                 : missingFields.length > 0 || missingCerts.length > 0 || expiredCerts.length > 0
                   ? { tone: 'warning', text: '存在待补资料或证照提醒' }
-                  : expiringSoonCerts.length > 0
-                    ? { tone: 'warning', text: `${expiringSoonCerts.length} 份证照即将到期` }
-                    : r
-                      ? r.profile_id
-                        ? { tone: 'success', text: '企业资料与证照已就绪' }
-                        : { tone: 'neutral', text: '未绑定企业档案' }
-                      : { tone: 'neutral', text: '待核验' };
+                  : pendingManualCount > 0
+                    ? { tone: 'warning', text: `${pendingManualCount} 处正文待人工补充` }
+                    : expiringSoonCerts.length > 0
+                      ? { tone: 'warning', text: `${expiringSoonCerts.length} 份证照即将到期` }
+                      : r
+                        ? r.profile_id
+                          ? { tone: 'success', text: '企业资料与证照已就绪' }
+                          : { tone: 'neutral', text: '未绑定企业档案' }
+                        : { tone: 'neutral', text: '待核验' };
 
           return (
             <div
-              className={cn('flex flex-col gap-2.5 rounded-lg px-4 py-3.5', hasBlockingExpired || (isDarkBidSelected && literalLeaks.length > 0) ? 'border border-destructive-border bg-destructive-soft/40' : missingFields.length > 0 || missingCerts.length > 0 || isDarkBidSelected ? 'border border-warning-border bg-muted/50' : 'border bg-muted/50')}
+              className={cn(
+                'flex flex-col gap-2.5 rounded-lg px-4 py-3.5',
+                hasBlockingExpired || (isDarkBidSelected && literalLeaks.length > 0)
+                  ? 'border border-destructive-border bg-destructive-soft/40'
+                  : missingFields.length > 0 || missingCerts.length > 0 || pendingManualCount > 0 || isDarkBidSelected
+                    ? 'border border-warning-border bg-muted/50'
+                    : 'border bg-muted/50',
+              )}
               aria-label="导出前企业资料与证照核验"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3299,6 +3368,130 @@ export default function ExportPage() {
                       </div>
                     )}
                 </>
+              )}
+
+              {/* 6. 需人工补充项定位清单（知识库/企业档案暂无对应真实数据） */}
+              {r && pendingManualItems.length > 0 && (
+                <Collapsible
+                  open={showPendingManualItems}
+                  onOpenChange={setShowPendingManualItems}
+                  className="w-full"
+                >
+                  <Alert
+                    variant="warning"
+                    layout="stacked"
+                    role="status"
+                    className="gap-2 px-3 py-2.5"
+                    aria-label="需人工补充项定位清单"
+                  >
+                    <AlertHeader>
+                      <AlertTitle className="text-xs">
+                        <AlertTriangle className="size-3.5" />
+                        <span>
+                          发现 {pendingManualCount} 处需人工补充内容（知识库/企业档案暂无对应真实数据，系统未编造）
+                        </span>
+                      </AlertTitle>
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          type="button"
+                          onClick={() => navigate('/knowledge?tab=kb')}
+                          className="h-6 px-2 py-0 text-2xs"
+                        >
+                          <Database />
+                          <span>去知识库补充资料</span>
+                          <ArrowRight />
+                        </Button>
+                        <CollapsibleTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            className="h-6 px-2 py-0 text-2xs text-warning-strong hover:not-disabled:text-warning-strong [&[data-state=open]>svg]:rotate-180"
+                          >
+                            <ChevronDown className="transition-transform duration-200" />
+                            <span>
+                              {showPendingManualItems
+                                ? '收起清单'
+                                : `展开清单（${pendingManualCount} 处）`}
+                            </span>
+                          </Button>
+                        </CollapsibleTrigger>
+                      </div>
+                    </AlertHeader>
+                    <AlertDescription className="text-xs leading-relaxed text-body">
+                      索引页码及已维护的企业/项目基础信息将在导出时自动填入，以下项目因缺乏真实素材保留待补，请核对位置后补充
+                    </AlertDescription>
+                    <CollapsibleContent className="w-full">
+                      <div className="flex max-h-96 flex-col gap-2.5 overflow-y-auto pr-0.5">
+                        {pendingManualGroups.map((group) => (
+                          <div
+                            key={group.key}
+                            className="flex flex-col gap-1.5 rounded-md border border-warning-border/80 bg-card/90 p-2.5"
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <BookOpen className="size-3.5 shrink-0 text-warning" />
+                              <span className="text-xs font-semibold text-foreground">
+                                {group.chapterTitle}
+                              </span>
+                              <TabsCount>{group.items.length}</TabsCount>
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                              {group.items.map((item, idx) => {
+                                const pathPrefix = [item.chapter_title, item.sub_section]
+                                  .filter(Boolean)
+                                  .join(' → ');
+                                const fullLocation = item.location
+                                  ? `${pathPrefix} · ${item.location}`
+                                  : pathPrefix;
+                                return (
+                                  <div
+                                    key={`${item.chapter_id}-${item.location}-${item.raw_marker}-${idx}`}
+                                    className="flex flex-wrap items-start justify-between gap-2 rounded-sm border border-border bg-card px-2.5 py-2 text-xs"
+                                  >
+                                    <div className="flex min-w-0 flex-1 flex-col gap-1">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-semibold text-foreground">
+                                          {item.label}
+                                        </span>
+                                        <Badge
+                                          variant="warning"
+                                          size="sm"
+                                          className="max-w-full"
+                                          title={fullLocation}
+                                        >
+                                          <MapPin />
+                                          <span className="truncate">{fullLocation}</span>
+                                        </Badge>
+                                      </div>
+                                      {item.snippet && (
+                                        <div className="rounded-xs bg-muted/60 px-2 py-1 text-2xs leading-relaxed break-words text-muted-foreground">
+                                          {item.snippet}
+                                        </div>
+                                      )}
+                                    </div>
+                                    <div className="flex shrink-0 flex-nowrap items-center gap-1.5 max-md:w-full max-md:justify-end max-md:border-t max-md:border-muted max-md:pt-2">
+                                      <Button
+                                        variant="soft"
+                                        size="sm"
+                                        type="button"
+                                        onClick={() => handleJumpToPendingManualItem(item)}
+                                      >
+                                        <PenTool />
+                                        <span>前往该章补充</span>
+                                      </Button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </CollapsibleContent>
+                  </Alert>
+                </Collapsible>
               )}
             </div>
           );

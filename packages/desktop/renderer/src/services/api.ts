@@ -3420,6 +3420,16 @@ export interface ExportCheckDarkBidGuard {
   literal_leaks: ExportCheckDarkBidLeak[];
 }
 
+export interface PendingManualItem {
+  chapter_id: string;
+  chapter_title: string;
+  sub_section: string;
+  location: string;
+  label: string;
+  raw_marker: string;
+  snippet: string;
+}
+
 export interface ExportReadinessReport {
   project_id: string;
   template: string;
@@ -3435,6 +3445,8 @@ export interface ExportReadinessReport {
   expired_certificates: ExportCheckExpiredCert[];
   expiring_soon_certificates: ExportCheckExpiringSoonCert[];
   dark_bid_guard: ExportCheckDarkBidGuard;
+  pending_manual_items?: PendingManualItem[];
+  pending_manual_count?: number;
 }
 
 export const projectCompanyApi = {

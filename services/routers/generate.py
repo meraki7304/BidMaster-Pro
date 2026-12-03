@@ -1785,9 +1785,13 @@ async def _build_chapter_tender_context_bundle(
         select_relevant_passages,
     )
     from services.generate.skills.content_gen_skill import (
+        OUTLINE_MANIFEST_TYPES,
         STRICT_NON_TECH_TYPES,
         classify_chapter_type,
         estimate_chapter_target_words,
+        extract_known_project_facts,
+        format_known_project_facts,
+        format_outline_directory_manifest,
     )
     from services.routers.interpret import get_project_tender_text
 
@@ -1842,21 +1846,31 @@ async def _build_chapter_tender_context_bundle(
     sections: list[str] = []
     extra_keywords: list[str] = []
 
+    # 0) 招标已知客观元信息（全类型小节统一置顶注入，严禁模型对已知事实写“待填写”）
+    project_facts = extract_known_project_facts(
+        project=project,
+        analysis_ctx=analysis_ctx,
+        tender_text=tender_text,
+    )
+    project_facts_text = format_known_project_facts(project_facts, include_header=True)
+    if project_facts_text:
+        sections.append(project_facts_text)
+
+    # 生成完整项目大纲目录清单（供索引表/偏离表/商务资信准确填入真实章节与附件标题）
+    outline_tree_src = (
+        outline.tree
+        if (outline and outline.tree)
+        else ({"chapters": [outline_node]} if isinstance(outline_node, dict) else None)
+    )
+    outline_manifest = (
+        format_outline_directory_manifest(outline_tree_src, current_chapter_title=chapter_title)
+        if outline_tree_src is not None
+        else ""
+    )
+
     # 1) 项目概况与商务/废标红线（~1300 字）
     overview_lines: list[str] = []
     pinfo = analysis_ctx.get("project_info") or {}
-    if pinfo.get("project_name"):
-        overview_lines.append(f"- 项目名称：{pinfo['project_name']}")
-    if pinfo.get("project_code"):
-        overview_lines.append(f"- 项目编号：{pinfo['project_code']}")
-    if pinfo.get("lot_no"):
-        overview_lines.append(f"- 标段/包号：{pinfo['lot_no']}")
-    if analysis_ctx.get("budget_display"):
-        overview_lines.append(f"- 预算/最高限价：{analysis_ctx['budget_display']}")
-    if pinfo.get("procurement_unit"):
-        overview_lines.append(f"- 采购人：{pinfo['procurement_unit']}")
-    if analysis_ctx.get("bid_deadline"):
-        overview_lines.append(f"- 投标截止时间：{analysis_ctx['bid_deadline']}")
     if pinfo.get("project_overview") and chapter_type != "cover":
         overview_lines.append(f"- 项目概况：{pinfo['project_overview'][:260]}")
 
@@ -1891,44 +1905,54 @@ async def _build_chapter_tender_context_bundle(
     if overview_lines:
         sections.append("【一、项目概况与商务/资格硬红线】\n" + "\n".join(overview_lines)[:1800])
 
+    if outline_manifest and chapter_type in OUTLINE_MANIFEST_TYPES:
+        sections.append(outline_manifest[:3500])
+
     # 2) 与当前章节匹配的评分细则得分点（优先大纲节点显式映射，其次关键词相关性）
     scoring_points = analysis_ctx.get("scoring_points") or []
     chosen_sp: list[dict] = []
     if scoring_points:
-        mapped_sp_ids: set[str] = set()
-        for raw_sm in (chapter_meta.get("score_mapping") or []) + (
-            (outline_node.get("score_mapping") or []) if isinstance(outline_node, dict) and isinstance(outline_node.get("score_mapping"), list) else []
+        if chapter_type == "index" and (
+            "资格" not in (chapter_title or "")
+            or any(k in (chapter_title or "") for k in ("评标", "评分", "评审"))
         ):
-            if isinstance(raw_sm, str):
-                mapped_sp_ids.add(raw_sm.strip())
-            elif isinstance(raw_sm, dict):
-                sid = str(raw_sm.get("sp_id") or raw_sm.get("id") or "").strip()
-                if sid:
-                    mapped_sp_ids.add(sid)
+            # 评标/评分索引表需要全量评分条目以便逐行对标填入真实所在章节
+            chosen_sp = list(scoring_points[:16])
+        else:
+            mapped_sp_ids: set[str] = set()
+            for raw_sm in (chapter_meta.get("score_mapping") or []) + (
+                (outline_node.get("score_mapping") or []) if isinstance(outline_node, dict) and isinstance(outline_node.get("score_mapping"), list) else []
+            ):
+                if isinstance(raw_sm, str):
+                    mapped_sp_ids.add(raw_sm.strip())
+                elif isinstance(raw_sm, dict):
+                    sid = str(raw_sm.get("sp_id") or raw_sm.get("id") or "").strip()
+                    if sid:
+                        mapped_sp_ids.add(sid)
 
-        seen_sp_ids: set[str] = set()
-        for sp in scoring_points:
-            sid = str(sp.get("id") or "")
-            if sid and sid in mapped_sp_ids and sid not in seen_sp_ids:
-                chosen_sp.append(sp)
-                seen_sp_ids.add(sid)
-
-        if len(chosen_sp) < 8:
-            scored_sp: list[tuple[int, float, dict]] = []
+            seen_sp_ids: set[str] = set()
             for sp in scoring_points:
                 sid = str(sp.get("id") or "")
-                if sid and sid in seen_sp_ids:
-                    continue
-                hay = f"{sp.get('category', '')} {sp.get('item', '')} {sp.get('suggested_section', '')} {sp.get('full_score_criteria', '')} {sp.get('evidence_or_focus', '')}"
-                rel = _score_item_relevance(hay, chapter_title, chapter_keywords)
-                scored_sp.append((rel, float(sp.get("score") or 0), sp))
-            matched_sp = [x for x in scored_sp if x[0] > 0]
-            matched_sp.sort(key=lambda x: (-x[0], -x[1]))
-            for _, _, sp in matched_sp[: max(0, 8 - len(chosen_sp))]:
-                chosen_sp.append(sp)
-            if not chosen_sp and not is_strict_non_tech:
-                scored_sp.sort(key=lambda x: -x[1])
-                chosen_sp = [x[2] for x in scored_sp[:4]]
+                if sid and sid in mapped_sp_ids and sid not in seen_sp_ids:
+                    chosen_sp.append(sp)
+                    seen_sp_ids.add(sid)
+
+            if len(chosen_sp) < 8:
+                scored_sp: list[tuple[int, float, dict]] = []
+                for sp in scoring_points:
+                    sid = str(sp.get("id") or "")
+                    if sid and sid in seen_sp_ids:
+                        continue
+                    hay = f"{sp.get('category', '')} {sp.get('item', '')} {sp.get('suggested_section', '')} {sp.get('full_score_criteria', '')} {sp.get('evidence_or_focus', '')}"
+                    rel = _score_item_relevance(hay, chapter_title, chapter_keywords)
+                    scored_sp.append((rel, float(sp.get("score") or 0), sp))
+                matched_sp = [x for x in scored_sp if x[0] > 0]
+                matched_sp.sort(key=lambda x: (-x[0], -x[1]))
+                for _, _, sp in matched_sp[: max(0, 8 - len(chosen_sp))]:
+                    chosen_sp.append(sp)
+                if not chosen_sp and not is_strict_non_tech:
+                    scored_sp.sort(key=lambda x: -x[1])
+                    chosen_sp = [x[2] for x in scored_sp[:4]]
 
         sp_lines: list[str] = []
         for sp in chosen_sp:
@@ -2070,6 +2094,9 @@ async def _build_chapter_tender_context_bundle(
         "text": "\n\n".join(sections)[:budget],
         "tender_raw_text": tender_text,
         "outline_node": outline_node,
+        "outline_manifest": outline_manifest,
+        "project_info": project_facts,
+        "project_facts_text": project_facts_text,
         "score_items": chosen_sp,
         "star_items": chosen_mt,
         "chapter_type": chapter_type,
@@ -2262,6 +2289,8 @@ async def generate_chapter(
             "tender_context": ctx_bundle["text"],
             "tender_raw_text": ctx_bundle.get("tender_raw_text", ""),
             "outline_tree": outline_tree,
+            "outline_manifest": ctx_bundle.get("outline_manifest", ""),
+            "project_info": ctx_bundle.get("project_info"),
             "cert_plan": cert_plan,
             "score_items": ctx_bundle["score_items"],
             "star_items": ctx_bundle["star_items"],
@@ -2497,6 +2526,8 @@ async def _stream_generate_chapter_impl(
     tender_context = ctx_bundle["text"]
     tender_raw_text = ctx_bundle.get("tender_raw_text", "")
     outline_node = ctx_bundle.get("outline_node")
+    outline_manifest = ctx_bundle.get("outline_manifest", "")
+    project_info = ctx_bundle.get("project_info")
     score_items = ctx_bundle["score_items"]
     star_items = ctx_bundle["star_items"]
     chapter_type = ctx_bundle["chapter_type"]
@@ -2530,6 +2561,7 @@ async def _stream_generate_chapter_impl(
         get_section_cert_constraints,
         is_valid_leaf_body,
         lint_bid_text,
+        normalize_generated_placeholders,
         plan_cert_ownership,
         resolve_content_llm_params,
         strip_disallowed_illustrations,
@@ -2605,6 +2637,8 @@ async def _stream_generate_chapter_impl(
                 allowed_cert_slots=single_allowed_certs,
                 forbidden_cert_slots=single_forbidden_certs,
                 allow_illustration_placeholder=(chapter_type in ILLUSTRATION_ALLOWED_TYPES),
+                outline_manifest=outline_manifest,
+                project_info=project_info,
             )
     except ValueError as e:
         precheck_error = str(e)
@@ -2775,6 +2809,9 @@ async def _stream_generate_chapter_impl(
                             json_output=False,
                             include_selfcheck=False,
                             retry_hint=retry_hint,
+                            outline_tree=outline_tree,
+                            outline_manifest=outline_manifest,
+                            project_info=project_info,
                         )
                         leaf_temp, leaf_max_tokens = resolve_content_llm_params(
                             gateway, mode, leaf_prepared["leaf_words"]
@@ -2809,6 +2846,9 @@ async def _stream_generate_chapter_impl(
                                 chapter_title=ctitle,
                             )
                             cleaned_leaf = strip_disallowed_illustrations(cleaned_leaf, leaf_type)
+                            cleaned_leaf = normalize_generated_placeholders(
+                                cleaned_leaf, is_dark_bid=is_dark_bid
+                            )
                             if is_valid_leaf_body(cleaned_leaf, leaf_type):
                                 leaf_body = cleaned_leaf
                                 break
@@ -2895,6 +2935,9 @@ async def _stream_generate_chapter_impl(
                 raw_full = "".join(collected_content)
                 clean_content, model_sc = extract_selfcheck_block(raw_full)
                 clean_content = strip_disallowed_illustrations(clean_content, chapter_type)
+                clean_content = normalize_generated_placeholders(
+                    clean_content, is_dark_bid=is_dark_bid
+                )
                 if not is_dark_bid and (single_forbidden_certs or pre_seen_keys):
                     clean_content, _ = deduplicate_cert_placeholders_in_text(
                         clean_content,
@@ -3235,6 +3278,7 @@ async def _do_batch_chapters(
         extract_tender_attachment_template,
         get_section_cert_constraints,
         is_valid_leaf_body,
+        normalize_generated_placeholders,
         plan_cert_ownership,
         resolve_content_llm_params,
         strip_disallowed_illustrations,
@@ -3451,6 +3495,8 @@ async def _do_batch_chapters(
                 target_words = int(ctx_bundle.get("target_words") or 2000)
                 outline_node = ctx_bundle.get("outline_node")
                 tender_raw_text = ctx_bundle.get("tender_raw_text", "")
+                ch_outline_manifest = ctx_bundle.get("outline_manifest", "")
+                ch_project_info = ctx_bundle.get("project_info")
                 ch_type = str(ctx_bundle.get("chapter_type") or "tech")
                 leaf_units = collect_generation_units(outline_node)
                 use_leaf_mode = len(leaf_units) >= 2
@@ -3537,6 +3583,9 @@ async def _do_batch_chapters(
                                 json_output=False,
                                 include_selfcheck=False,
                                 retry_hint=retry_hint,
+                                outline_tree=ch_outline_tree,
+                                outline_manifest=ch_outline_manifest,
+                                project_info=ch_project_info,
                             )
                             leaf_temp, leaf_max_tokens = resolve_content_llm_params(
                                 gateway, norm_mode, prepared["leaf_words"]
@@ -3577,6 +3626,9 @@ async def _do_batch_chapters(
                                         chapter_title=ch_title,
                                     )
                                     cleaned_leaf = strip_disallowed_illustrations(cleaned_leaf, leaf_type)
+                                    cleaned_leaf = normalize_generated_placeholders(
+                                        cleaned_leaf, is_dark_bid=is_dark_bid
+                                    )
                                     if is_valid_leaf_body(cleaned_leaf, leaf_type):
                                         total_chars_acc += len(cleaned_leaf)
                                     return cleaned_leaf, prepared
@@ -3708,6 +3760,8 @@ async def _do_batch_chapters(
                                     "tender_context": ctx_bundle["text"],
                                     "tender_raw_text": tender_raw_text,
                                     "outline_tree": ch_outline_tree,
+                                    "outline_manifest": ch_outline_manifest,
+                                    "project_info": ch_project_info,
                                     "cert_plan": effective_cert_plan,
                                     "kb_context": kb_context,
                                     "score_items": ctx_bundle["score_items"],
@@ -3775,6 +3829,8 @@ async def _do_batch_chapters(
                         allowed_cert_slots=single_allowed_certs,
                         forbidden_cert_slots=single_forbidden_certs,
                         allow_illustration_placeholder=(ch_type in ILLUSTRATION_ALLOWED_TYPES),
+                        outline_manifest=ch_outline_manifest,
+                        project_info=ch_project_info,
                     )
                     stream_temp, stream_max_tokens = resolve_content_llm_params(
                         gateway, norm_mode, target_words
@@ -3816,6 +3872,9 @@ async def _do_batch_chapters(
                                 raw_full = "".join(collected)
                                 clean_content, _ = extract_selfcheck_block(raw_full)
                                 clean_content = strip_disallowed_illustrations(clean_content, ch_type)
+                                clean_content = normalize_generated_placeholders(
+                                    clean_content, is_dark_bid=is_dark_bid
+                                )
                                 if not is_dark_bid and single_forbidden_certs:
                                     clean_content, _ = deduplicate_cert_placeholders_in_text(
                                         clean_content,
@@ -3836,6 +3895,8 @@ async def _do_batch_chapters(
                                             "tender_context": ctx_bundle["text"],
                                             "tender_raw_text": tender_raw_text,
                                             "outline_tree": ch_outline_tree,
+                                            "outline_manifest": ch_outline_manifest,
+                                            "project_info": ch_project_info,
                                             "cert_plan": effective_cert_plan,
                                             "kb_context": kb_context,
                                             "score_items": ctx_bundle["score_items"],

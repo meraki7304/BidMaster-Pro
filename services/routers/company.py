@@ -23,6 +23,7 @@ from services.company_vault import (
     default_slot_multi_allowed,
     delete_asset_files,
     delete_profile_files,
+    extract_project_known_meta,
     get_assets_root,
     get_slot_label,
     ingest_asset_file_sync,
@@ -45,7 +46,7 @@ from services.middleware.rbac_middleware import (
     load_project_with_access,
     require_permission,
 )
-from services.models import Chapter, CompanyAsset, CompanyProfile, User
+from services.models import Analysis, Chapter, CompanyAsset, CompanyProfile, User
 from services.assistant_service import AssistantChatRequest, chat_with_assistant
 from services.placement_advisor import ADVISOR_EXAMPLES, advise_placement
 
@@ -907,7 +908,21 @@ async def check_project_export_readiness(
             .order_by(Chapter.sort_order.asc())
         )
     ).scalars().all()
-    chapters = [(str(c.title or ""), str(c.content or "")) for c in ch_rows if c.content and c.content.strip()]
+    chapters = [
+        (str(c.id), str(c.title or ""), str(c.content or ""))
+        for c in ch_rows
+        if c.content and c.content.strip()
+    ]
+
+    analysis_row = (
+        await db.execute(
+            select(Analysis)
+            .where(Analysis.project_id == project.id)
+            .order_by(Analysis.created_at.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+    project_meta = extract_project_known_meta(project, analysis_row)
 
     return build_export_readiness_report(
         project_id=str(project.id),
@@ -916,6 +931,7 @@ async def check_project_export_readiness(
         chapters=chapters,
         profile=profile,
         assets=assets,
+        project_meta=project_meta,
     )
 
 

@@ -6,11 +6,13 @@ import {
   ArrowRight,
   Building2,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Database,
   Download,
   FileCheck2,
   FileText,
+  MapPin,
   RefreshCw,
   RotateCcw,
   Save,
@@ -49,6 +51,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
 import { Field, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
@@ -132,15 +135,22 @@ export default function TemplateFillerPage() {
   const [leftPanelCollapsed, setLeftPanelCollapsed] = useState<boolean>(
     () => Boolean(initialSnapshot?.leftPanelCollapsed),
   );
+  const [unfilledLocatorOpen, setUnfilledLocatorOpen] = useState<boolean>(true);
+  const [pendingFocusTarget, setPendingFocusTarget] = useState<{ fieldId: string; seq: number } | null>(null);
+  const [highlightedFieldId, setHighlightedFieldId] = useState<string>('');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
   const analyzeSeqRef = useRef(0);
+  const highlightTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
     };
   }, []);
 
@@ -271,6 +281,7 @@ export default function TemplateFillerPage() {
       setEditedValues({});
       setStatusFilter('all');
       setSearchQuery('');
+      setUnfilledLocatorOpen(true);
       patchSnapshot({
         result: data,
         editedValues: {},
@@ -299,6 +310,49 @@ export default function TemplateFillerPage() {
         : [],
     [result, statusFilter, searchQuery, editedValues],
   );
+
+  const unfilledFields = useMemo(
+    () => (result ? result.fields.filter((f) => f.status === 'unfilled') : []),
+    [result],
+  );
+
+  const handleJumpToUnfilledField = useCallback(
+    (fieldId: string) => {
+      if (statusFilter === 'filled') {
+        setStatusFilter('unfilled');
+        patchSnapshot({ statusFilter: 'unfilled' });
+      }
+      if (searchQuery.trim() && !filteredFields.some((f) => f.field_id === fieldId)) {
+        setSearchQuery('');
+        patchSnapshot({ searchQuery: '' });
+      }
+      setPendingFocusTarget((prev) => ({ fieldId, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    [filteredFields, patchSnapshot, searchQuery, statusFilter],
+  );
+
+  useEffect(() => {
+    if (!pendingFocusTarget) return;
+    const { fieldId } = pendingFocusTarget;
+    const targetEl = document.getElementById(`tf-field-${fieldId}`);
+    if (!targetEl) return;
+    setPendingFocusTarget(null);
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (targetEl instanceof HTMLInputElement || targetEl instanceof HTMLTextAreaElement) {
+      targetEl.focus({ preventScroll: true });
+    } else {
+      targetEl.focus();
+    }
+    setHighlightedFieldId(fieldId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) {
+        setHighlightedFieldId('');
+      }
+    }, 1800);
+  }, [pendingFocusTarget, filteredFields]);
 
   const handleFieldValueChange = (fieldId: string, nextValue: string, baseValue: string) => {
     setEditedValues((prev) => {
@@ -908,6 +962,94 @@ export default function TemplateFillerPage() {
                   />
                 </div>
 
+                {/* 知识库未命中 · 待人工补充项定位汇总（可折叠，默认展开） */}
+                {result.summary.unfilled_count > 0 && unfilledFields.length > 0 && (
+                  <Collapsible
+                    open={unfilledLocatorOpen}
+                    onOpenChange={setUnfilledLocatorOpen}
+                  >
+                    <div
+                      role="status"
+                      aria-label="待人工补充位置清单"
+                      className="flex flex-col gap-2.5 rounded-lg border border-warning-border bg-warning-soft/30 px-3.5 py-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                          <MapPin className="size-4 shrink-0 text-warning" />
+                          <span className="text-sm font-semibold text-foreground">
+                            待人工补充位置清单（共 {unfilledFields.length} 项知识库未命中）
+                          </span>
+                        </div>
+                        <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            onClick={() => navigate('/knowledge?tab=kb')}
+                            className="h-6 px-2 py-0 text-2xs text-primary hover:not-disabled:text-primary"
+                          >
+                            <Database />
+                            <span>去知识库补充</span>
+                            <ArrowRight />
+                          </Button>
+                          <CollapsibleTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              className="h-6 px-2 py-0 text-2xs text-warning-strong hover:not-disabled:text-warning-strong [&[data-state=open]>svg]:rotate-180"
+                            >
+                              <ChevronDown className="transition-transform duration-200" />
+                              <span>{unfilledLocatorOpen ? '收起' : '展开'}</span>
+                            </Button>
+                          </CollapsibleTrigger>
+                        </div>
+                      </div>
+                      <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+                        以下槽位在企业档案与已选知识库中暂无匹配数据，已留空不编造；点击任意项即可自动定位到下方卡片并聚焦输入框人工补填。
+                      </p>
+                      <CollapsibleContent>
+                        <div className="flex max-h-52 flex-wrap gap-1.5 overflow-y-auto pr-0.5">
+                          {unfilledFields.map((field, idx) => {
+                            const locallyFilled = Boolean((editedValues[field.field_id] ?? '').trim());
+                            return (
+                              <Button
+                                key={field.field_id}
+                                variant="chip"
+                                size="sm"
+                                type="button"
+                                onClick={() => handleJumpToUnfilledField(field.field_id)}
+                                className={cn(
+                                  'h-auto min-h-7.5 max-w-full flex-wrap justify-start gap-1.5 px-2.5 py-1 text-left font-normal whitespace-normal',
+                                  locallyFilled
+                                    ? 'border-primary-border bg-primary-soft/40 text-primary-strong hover:not-disabled:border-primary'
+                                    : 'border-warning-border bg-card text-body hover:not-disabled:border-warning hover:not-disabled:bg-warning-soft/50',
+                                )}
+                              >
+                                <span
+                                  className={cn(
+                                    'text-2xs font-semibold tabular-nums',
+                                    locallyFilled ? 'text-primary' : 'text-warning-strong',
+                                  )}
+                                >
+                                  {String(idx + 1).padStart(2, '0')}
+                                </span>
+                                <span className="font-medium text-foreground">
+                                  {field.label || field.field_id}
+                                </span>
+                                <span className="text-2xs text-muted-foreground">
+                                  · {field.location}
+                                </span>
+                                {locallyFilled && <CheckCircle2 className="text-primary" />}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </CollapsibleContent>
+                    </div>
+                  </Collapsible>
+                )}
+
                 {/* 状态筛选分段控件 + 关键词搜索 */}
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <ToggleGroup
@@ -1004,16 +1146,20 @@ export default function TemplateFillerPage() {
                       const useMultiline = shouldUseMultilineFieldInput(field, currentValue);
                       const inputId = `tf-field-${field.field_id}`;
 
+                      const isHighlighted = highlightedFieldId === field.field_id;
+
                       return (
                         <div
                           key={field.field_id}
                           className={cn(
                             'flex flex-col gap-2 rounded-lg border p-3 transition-colors',
-                            isDirty
-                              ? 'border-primary-border bg-primary-soft/25'
-                              : field.status === 'unfilled'
-                                ? 'border-warning-border/70 bg-warning-soft/20'
-                                : 'border-border bg-card',
+                            isHighlighted
+                              ? 'border-warning bg-warning-soft/45'
+                              : isDirty
+                                ? 'border-primary-border bg-primary-soft/25'
+                                : field.status === 'unfilled'
+                                  ? 'border-warning-border/70 bg-warning-soft/20'
+                                  : 'border-border bg-card',
                           )}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">

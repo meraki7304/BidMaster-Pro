@@ -1392,6 +1392,8 @@ export default function GeneratePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedTab = searchParams.get('tab');
   const requestedDrawer = searchParams.get('drawer');
+  const requestedChapterId = searchParams.get('chapterId')?.trim() || '';
+  const requestedHighlight = searchParams.get('highlight')?.trim() || '';
   const { currentProjectId, projects, refreshProjects, user, authRequired } = useAppStore();
   const canManageLlm = hasPermission(user, 'settings.llm', authRequired);
   const canWriteCompany = hasPermission(user, 'company.write', authRequired);
@@ -1401,7 +1403,7 @@ export default function GeneratePage() {
     [projects, selectedProjectId],
   );
   const [activeSection, setActiveSection] = useState<'outline' | 'generate'>(() =>
-    requestedTab === 'generate' || requestedDrawer === 'supplement'
+    requestedTab === 'generate' || requestedDrawer === 'supplement' || Boolean(requestedChapterId)
       ? 'generate'
       : 'outline',
   );
@@ -1471,9 +1473,16 @@ export default function GeneratePage() {
   // Tab 2: Master-Detail Chapter Writing & Revision Workbench
   const [chapters, setChapters] = useState<ChapterInfo[]>([]);
   const [chaptersLoading, setChaptersLoading] = useState(false);
+  const [chaptersLoadedProjectId, setChaptersLoadedProjectId] = useState<string>('');
   const [chaptersError, setChaptersError] = useState<string>('');
   const chaptersReqSeqRef = useRef(0);
   const [selectedChapterId, setSelectedChapterId] = useState<string>('');
+  const [contentLoadedChapterId, setContentLoadedChapterId] = useState<string>('');
+  const [pendingHighlight, setPendingHighlight] = useState<{
+    chapterId: string;
+    marker: string;
+  } | null>(null);
+  const pendingEditorSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const [genMode, setGenMode] = useState<string>(
     () => usePreferencesStore.getState().defaultGenMode,
   );
@@ -1957,6 +1966,7 @@ export default function GeneratePage() {
       const list = res.data?.chapters || [];
       setChapters(list);
       setChaptersError('');
+      setChaptersLoadedProjectId(projectId);
       setSelectedChapterId((prev) => {
         if (prev && list.some((c) => c.id === prev)) return prev;
         const preferred = preferredChapterIdRef.current;
@@ -1985,6 +1995,7 @@ export default function GeneratePage() {
       }
       console.error('加载章节列表失败', e);
       setChaptersError(getApiErrorMessage(e, '加载章节列表失败'));
+      setChaptersLoadedProjectId(projectId);
       setChaptersLoading(false);
     }
   }, [refreshProjects]);
@@ -2314,6 +2325,7 @@ export default function GeneratePage() {
           setStreamContent(ch?.content || '');
           setContentDirty(false);
         }
+        setContentLoadedChapterId(chapterId);
         setChapterSupplement(ch?.supplement || '');
         setChapterHints(ch?.chapter_hints || null);
         setChapterHasIllustration(Boolean(ch?.has_illustration || illUrl));
@@ -3854,7 +3866,7 @@ export default function GeneratePage() {
 
         // 1) 大纲生成任务恢复 / 终态错误回显
         if (activeOutline) {
-          if (!requestedTab && !activeBatch && activeChapters.length === 0) {
+          if (!requestedTab && !requestedChapterId && !activeBatch && activeChapters.length === 0) {
             setActiveSection('outline');
           }
           void pollOutlineTask(projectId, activeOutline.task_id, reqSeq, activeOutline);
@@ -3949,7 +3961,7 @@ export default function GeneratePage() {
           syncActiveChapterTasks(nextMap);
           const activeIds = Object.keys(nextMap);
           if (activeIds.length > 0) {
-            if (!requestedTab) {
+            if (!requestedTab && !requestedChapterId) {
               setActiveSection('generate');
             }
             const targetFocusId =
@@ -4002,7 +4014,7 @@ export default function GeneratePage() {
 
         // 5) 标准目录骨架异步生成任务恢复 / 终态回显
         if (activeStructure) {
-          if (!requestedTab && !activeBatch && activeChapters.length === 0) {
+          if (!requestedTab && !requestedChapterId && !activeBatch && activeChapters.length === 0) {
             setActiveSection('outline');
           }
           setShowTemplateDrawer(true);
@@ -4130,6 +4142,7 @@ export default function GeneratePage() {
     },
     [
       requestedTab,
+      requestedChapterId,
       pollOutlineTask,
       pollPipelineTask,
       pollBatchTask,
@@ -4221,8 +4234,12 @@ export default function GeneratePage() {
     setCoverageFeedbackMsg('');
     setChapters([]);
     setChaptersLoading(Boolean(selectedProjectId));
+    setChaptersLoadedProjectId('');
     setChaptersError('');
     setSelectedChapterId('');
+    setContentLoadedChapterId('');
+    setPendingHighlight(null);
+    pendingEditorSelectionRef.current = null;
     setChapterLoading(false);
     setStreamContent('');
     setStreamProgressMessage('');
@@ -4271,7 +4288,7 @@ export default function GeneratePage() {
         }>(`generate:${selectedProjectId}`)
       : undefined;
 
-    preferredChapterIdRef.current = snap?.selectedChapterId || '';
+    preferredChapterIdRef.current = requestedChapterId || snap?.selectedChapterId || '';
     restoredExpandRef.current =
       snap?.expandPreview && snap?.selectedChapterId
         ? {
@@ -4282,7 +4299,7 @@ export default function GeneratePage() {
           }
         : null;
 
-    if (!requestedTab && requestedDrawer !== 'supplement') {
+    if (!requestedTab && requestedDrawer !== 'supplement' && !requestedChapterId) {
       setActiveSection(snap?.activeSection === 'generate' ? 'generate' : 'outline');
     }
     const latestPrefs = usePreferencesStore.getState();
@@ -4319,7 +4336,7 @@ export default function GeneratePage() {
       void loadPipelineGates(selectedProjectId);
       void loadChapters(selectedProjectId);
       void loadOutline(selectedProjectId);
-      void recoverProjectTasks(selectedProjectId, reqSeq, snap?.selectedChapterId);
+      void recoverProjectTasks(selectedProjectId, reqSeq, requestedChapterId || snap?.selectedChapterId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedProjectId]);
@@ -4430,41 +4447,108 @@ export default function GeneratePage() {
     refreshSelectedChapterContent,
   ]);
 
-  // 响应 URL ?tab=generate / ?tab=outline 及 ?drawer=supplement 参数（如从归类助手直达章节补充素材抽屉）
+  // 响应 URL ?tab=generate / ?tab=outline、?drawer=supplement 及 ?chapterId=&highlight= 参数（如从导出页定位清单或归类助手直达指定章节）
   useEffect(() => {
-    if (!requestedTab && !requestedDrawer) return;
+    if (!requestedTab && !requestedDrawer && !requestedChapterId && !requestedHighlight) return;
     const wantsSupplementDrawer = requestedDrawer === 'supplement';
-    if (!wantsSupplementDrawer && requestedTab !== 'generate') {
-      setActiveSection('outline');
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.delete('tab');
-      setSearchParams(nextParams, { replace: true });
-      return;
-    }
-    if (requestedTab === 'generate' || wantsSupplementDrawer) {
-      if (!selectedProjectId || chaptersLoading) return;
-      if (chapters.length > 0) {
-        setActiveSection('generate');
-        if (wantsSupplementDrawer) {
-          setActiveToolDrawer('supplement');
-        }
-      } else {
+    const wantsGenerate =
+      requestedTab === 'generate' || wantsSupplementDrawer || Boolean(requestedChapterId);
+    if (!wantsGenerate) {
+      if (requestedTab) {
         setActiveSection('outline');
       }
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete('tab');
-      nextParams.delete('drawer');
+      nextParams.delete('chapterId');
+      nextParams.delete('highlight');
       setSearchParams(nextParams, { replace: true });
+      return;
     }
+    if (!selectedProjectId || chaptersLoading || chaptersLoadedProjectId !== selectedProjectId) {
+      return;
+    }
+    if (chapters.length > 0) {
+      setActiveSection('generate');
+      if (requestedChapterId) {
+        const matchedChapter = chapters.find((c) => c.id === requestedChapterId);
+        if (matchedChapter) {
+          preferredChapterIdRef.current = '';
+          selectedChapterIdRef.current = matchedChapter.id;
+          setSelectedChapterId(matchedChapter.id);
+          if (requestedHighlight) {
+            setPendingHighlight({ chapterId: matchedChapter.id, marker: requestedHighlight });
+          }
+        }
+      }
+      if (wantsSupplementDrawer) {
+        setActiveToolDrawer('supplement');
+      }
+    } else {
+      setActiveSection('outline');
+    }
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('tab');
+    nextParams.delete('drawer');
+    nextParams.delete('chapterId');
+    nextParams.delete('highlight');
+    setSearchParams(nextParams, { replace: true });
   }, [
     requestedTab,
     requestedDrawer,
+    requestedChapterId,
+    requestedHighlight,
     selectedProjectId,
-    chapters.length,
+    chapters,
     chaptersLoading,
+    chaptersLoadedProjectId,
     searchParams,
     setSearchParams,
   ]);
+
+  // 消费来自导出页「前往该章补充」的一次性占位符高亮定位：章节正文就绪后切入编辑态并选中目标标记
+  useEffect(() => {
+    if (!pendingHighlight) return;
+    if (selectedChapterId !== pendingHighlight.chapterId) return;
+    if (contentLoadedChapterId !== pendingHighlight.chapterId) return;
+    if (chapterLoading || isSelectedChapterStreaming) return;
+    const marker = pendingHighlight.marker;
+    setPendingHighlight(null);
+    if (!marker || !streamContent) return;
+    const idx = streamContent.indexOf(marker);
+    if (idx < 0) return;
+    pendingEditorSelectionRef.current = { start: idx, end: idx + marker.length };
+    if (manualEditMode && manualEditorRef.current) {
+      const el = manualEditorRef.current;
+      pendingEditorSelectionRef.current = null;
+      requestAnimationFrame(() => {
+        el.focus();
+        el.setSelectionRange(idx, idx + marker.length);
+      });
+    } else {
+      setManualEditMode(true);
+    }
+  }, [
+    pendingHighlight,
+    selectedChapterId,
+    contentLoadedChapterId,
+    chapterLoading,
+    isSelectedChapterStreaming,
+    streamContent,
+    manualEditMode,
+  ]);
+
+  // 切入编辑态后执行待处理的编辑器选区聚焦（仅消费一次）
+  useEffect(() => {
+    if (!manualEditMode || !pendingEditorSelectionRef.current) return;
+    const el = manualEditorRef.current;
+    if (!el) return;
+    const { start, end } = pendingEditorSelectionRef.current;
+    pendingEditorSelectionRef.current = null;
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(start, end);
+    });
+  }, [manualEditMode, selectedChapterId]);
 
   // 退出编辑态时自动关闭企业信息快捷插入菜单
   useEffect(() => {
@@ -4514,6 +4598,7 @@ export default function GeneratePage() {
       setExpandPreview(null);
       setExpandSelectionRange(null);
       setChapterLint(null);
+      setContentLoadedChapterId('');
       setChapterLoading(false);
       return;
     }
@@ -4569,6 +4654,7 @@ export default function GeneratePage() {
     const reqSeq = ++chapterLoadSeqRef.current;
     expandSeqRef.current += 1;
     // 立即清空上一章内容，防止串章显示
+    setContentLoadedChapterId('');
     setStreamContent('');
     setStreamProgressMessage('');
     setChapterSupplement('');
@@ -4614,6 +4700,7 @@ export default function GeneratePage() {
             ?.illustration_data_url || '',
         );
         setStreamContent(ch?.content || '');
+        setContentLoadedChapterId(reqChapterId);
         setChapterSupplement(ch?.supplement || '');
         setChapterHints(ch?.chapter_hints || null);
         setChapterHasIllustration(Boolean(ch?.has_illustration || illUrl));
@@ -6011,6 +6098,8 @@ export default function GeneratePage() {
       setShowOverwriteConfirm(true);
       return;
     }
+    setPendingHighlight(null);
+    pendingEditorSelectionRef.current = null;
     setSelectedChapterId(chapterId);
   };
 
@@ -10702,6 +10791,8 @@ export default function GeneratePage() {
                 } else if (action?.type === 'switch_section') {
                   setActiveSection(action.targetSection);
                 } else if (action?.type === 'switch_chapter') {
+                  setPendingHighlight(null);
+                  pendingEditorSelectionRef.current = null;
                   setSelectedChapterId(action.chapterId);
                 } else if (action?.type === 'batch_force_regenerate') {
                   void handleBatchGenerate(true);

@@ -113,9 +113,12 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
     assert.ok(apiSrc.includes('export interface TemplateFillResponse'));
     assert.ok(apiSrc.includes('export interface ExportVolumeItem'));
     assert.ok(apiSrc.includes('export interface ExportVolumesResponse'));
+    assert.ok(apiSrc.includes('export interface PendingManualItem'));
+    assert.ok(apiSrc.includes('pending_manual_items?: PendingManualItem[]'));
+    assert.ok(apiSrc.includes('pending_manual_count?: number'));
   });
 
-  it('TemplateFillerPage 完整注册路由/侧栏/顶栏，并 100% 遵循 shadcn/ui 与设计令牌规范', () => {
+  it('TemplateFillerPage 完整注册路由/侧栏/顶栏，包含待人工补充定位清单并 100% 遵循 shadcn/ui 规范', () => {
     const appSrc = read('App.tsx');
     const sidebarSrc = read('components/layout/Sidebar.tsx');
     const headerSrc = read('components/layout/Header.tsx');
@@ -132,6 +135,13 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
       'PageHeader',
       'SectionHeader',
       'KpiCard',
+      'Collapsible',
+      'CollapsibleTrigger',
+      'CollapsibleContent',
+      '待人工补充位置清单',
+      'handleJumpToUnfilledField',
+      'tf-field-',
+      'scrollIntoView',
       'ToggleGroup',
       'variant="segmented"',
       'InputGroupButton',
@@ -164,7 +174,7 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
     assert.strictEqual(/#[0-9a-fA-F]{3,8}\b/.test(pageSrc), false, '禁止硬编码十六进制颜色');
   });
 
-  it('ExportPage、StyleTemplateSettingsPanel 与 GeneratePage 完整支持分册独立导出、部队采购模板与小节进度', () => {
+  it('ExportPage、StyleTemplateSettingsPanel 与 GeneratePage 完整支持分册独立导出、需人工补充定位清单、部队采购模板与小节进度', () => {
     const exportSrc = read('pages/ExportPage.tsx');
     const settingsPanelSrc = read('components/settings/StyleTemplateSettingsPanel.tsx');
     const generateSrc = read('pages/GeneratePage.tsx');
@@ -174,11 +184,25 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
     assert.ok(exportSrc.includes('formatApi.exportVolumes'));
     assert.ok(exportSrc.includes('formatApi.download('));
 
+    // ExportPage 需人工补充项定位清单契约与规范
+    assert.ok(exportSrc.includes('pending_manual_items'));
+    assert.ok(exportSrc.includes('处需人工补充内容（知识库/企业档案暂无对应真实数据，系统未编造）'));
+    assert.ok(exportSrc.includes('前往该章补充'));
+    assert.ok(exportSrc.includes('去知识库补充资料'));
+    assert.ok(exportSrc.includes('Collapsible'));
+    assert.ok(exportSrc.includes('role="status"'));
+    assert.strictEqual(/from '\.\.\//.test(exportSrc), false, 'ExportPage 应统一使用 @/ 别名导入');
+
     assert.ok(settingsPanelSrc.includes("'部队采购标书'"));
 
     assert.ok(generateSrc.includes("key: 'military'"));
     assert.ok(generateSrc.includes('部队采购标书（三册）'));
     assert.ok(generateSrc.includes('selectedChapterTaskProgressMsg'));
     assert.ok(generateSrc.includes('batchProgress.message'));
+    // GeneratePage 消费来自导出页「前往该章补充」的 ?chapterId=&highlight= 参数并在应用一次后清理
+    assert.ok(generateSrc.includes("searchParams.get('chapterId')"));
+    assert.ok(generateSrc.includes("searchParams.get('highlight')"));
+    assert.ok(generateSrc.includes("nextParams.delete('chapterId')"));
+    assert.ok(generateSrc.includes("nextParams.delete('highlight')"));
   });
 });

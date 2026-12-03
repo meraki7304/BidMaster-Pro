@@ -105,6 +105,7 @@ export const DEFAULT_TEMPLATE_NAME = '通用标准标书';
 export const BUILTIN_TEMPLATES = [
   '通用标准标书',
   '政府采购标书',
+  '部队采购标书',
   '工程建设标书',
   '技术标暗标',
   '信息化现代标书',
@@ -112,6 +113,7 @@ export const BUILTIN_TEMPLATES = [
 export const FALLBACK_TEMPLATES: StyleTemplateItem[] = [
   { name: '通用标准标书', description: '仿宋小四正文+黑体标题+五号表格，通用商务与技术标规范' },
   { name: '政府采购标书', description: 'GB/T 9704公文版心+黑楷仿宋分级+五号页码表格，政采与公文规范' },
+  { name: '部队采购标书', description: '军队采购规范版心+黑楷仿宋安全字体，适配价格文件、商务技术文件、资格文件三部分制式' },
   { name: '工程建设标书', description: '宋体紧凑正文(23磅)+黑体标题+五号宽表小五页码，施工组织与工程规范' },
   { name: '技术标暗标', description: '全篇黑体+宋体+固定28磅+无页码+自动脱敏去封面去页眉，盲评防废标专用' },
   { name: '信息化现代标书', description: '全套微软雅黑+Arial+11pt正文22磅行距+10pt紧凑表，软件/算力电子标规范' },

@@ -9,6 +9,7 @@ import GeneratePage from './pages/GeneratePage';
 import ExportPage from './pages/ExportPage';
 import CheckPage from './pages/CheckPage';
 import FormatPage from './pages/FormatPage';
+import TemplateFillerPage from './pages/TemplateFillerPage';
 import KnowledgePage from './pages/KnowledgePage';
 import NewsPage from './pages/NewsPage';
 import SettingsPage from './pages/SettingsPage';
@@ -651,6 +652,7 @@ export default function App() {
             />
             <Route path="/check" element={<CheckPage />} />
             <Route path="/format" element={<FormatPage />} />
+            <Route path="/template-filler" element={<TemplateFillerPage />} />
             <Route path="/knowledge" element={<KnowledgePage />} />
             <Route path="/news" element={<NewsPage />} />
             <Route path="/admin" element={<AdminConsolePage />} />

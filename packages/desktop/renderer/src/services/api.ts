@@ -550,7 +550,9 @@ export interface OutlineNode {
   title: string;
   level: number;
   children: OutlineNode[];
-  chapter_type?: 'business' | 'tech' | 'impl' | 'service' | 'deviation' | 'form' | string;
+  chapter_type?: 'business' | 'tech' | 'impl' | 'service' | 'deviation' | 'form' | 'pricing' | 'cover' | 'index' | string;
+  is_volume?: boolean;
+  format_locked?: boolean;
   score_mapping?: Array<string | { sp_id: string; score?: number }>;
   req_mapping?: Array<{ req_id: string; marker?: string; clause_no?: string }>;
   target_words?: number;
@@ -1197,6 +1199,7 @@ export const generateApi = {
     },
     handlers: {
       onTaskId?: (taskId: string) => void;
+      onProgress?: (info: { progress?: number; progress_message?: string }) => void;
       onChunk: (chunk: string) => void;
       onDone: (meta: {
         word_count?: number;
@@ -1318,6 +1321,8 @@ export const generateApi = {
           const parsed = JSON.parse(dataStr) as {
             content?: string;
             done?: boolean;
+            progress?: number;
+            progress_message?: string;
             word_count?: number;
             illustration_saved?: boolean;
             illustration_error?: string;
@@ -1332,6 +1337,13 @@ export const generateApi = {
           };
           if (typeof parsed.task_id === 'string' && parsed.task_id.trim()) {
             emitTaskId(parsed.task_id);
+          }
+          if (typeof parsed.progress_message === 'string' || typeof parsed.progress === 'number') {
+            handlers.onProgress?.({
+              progress: typeof parsed.progress === 'number' ? parsed.progress : undefined,
+              progress_message:
+                typeof parsed.progress_message === 'string' ? parsed.progress_message : undefined,
+            });
           }
           if (parsed.error) {
             emitError(String(parsed.error));
@@ -1760,6 +1772,71 @@ export const checkApi = {
     api.delete<{ success: boolean; deleted: number }>(`/check/${projectId}/bid-documents`),
 };
 
+export interface ExportVolumeItem {
+  volume_index: number;
+  chapter_id: string;
+  title: string;
+  docx_path: string;
+  filename: string;
+  pdf_path?: string | null;
+  sub_section_count: number;
+  word_count: number;
+}
+
+export interface ExportVolumesResponse {
+  project_id: string;
+  template: string;
+  zip_path: string;
+  zip_filename: string;
+  volumes: ExportVolumeItem[];
+}
+
+export interface TemplateFillField {
+  field_id: string;
+  location: string;
+  section_type: string;
+  label: string;
+  filled_value: string;
+  status: 'filled' | 'unfilled';
+  source: string;
+  evidence?: string;
+}
+
+export interface TemplateFillResponse {
+  session_id: string;
+  original_filename: string;
+  output_filename: string;
+  summary: {
+    total_fields: number;
+    filled_count: number;
+    unfilled_count: number;
+  };
+  fields: TemplateFillField[];
+}
+
+export type TemplateFillResult = TemplateFillResponse;
+
+export async function getBlobApiErrorMessage(err: unknown, fallback: string): Promise<string> {
+  const axiosErr = err as { response?: { status?: number; data?: unknown } };
+  if (axiosErr?.response?.data instanceof Blob) {
+    try {
+      const text = await axiosErr.response.data.text();
+      if (text.trim()) {
+        try {
+          const parsed = JSON.parse(text) as { detail?: unknown; error?: unknown };
+          const formatted = formatValidationDetail(parsed.detail ?? parsed.error);
+          if (formatted) return formatted;
+        } catch {
+          return summarizeErrorText(text) || fallback;
+        }
+      }
+    } catch {
+      // 回落通用错误解析
+    }
+  }
+  return getApiErrorMessage(err, fallback);
+}
+
 export const formatApi = {
   format: (
     file: File,
@@ -1812,7 +1889,24 @@ export const formatApi = {
   saveTemplate: (name: string, config: Record<string, unknown>) => api.put(`/format/templates/${encodeURIComponent(name)}`, config),
   deleteTemplate: (name: string) => api.delete(`/format/templates/${encodeURIComponent(name)}`),
   downloadFile: (path: string) =>
-    api.get(`/format/download?path=${encodeURIComponent(path)}`, { responseType: 'blob' }),
+    api.get(`/format/download?path=${encodeURIComponent(path)}`, {
+      responseType: 'blob',
+      timeout: 180000,
+    }),
+  download: (path: string) =>
+    api.get(`/format/download?path=${encodeURIComponent(path)}`, {
+      responseType: 'blob',
+      timeout: 180000,
+    }),
+  exportVolumes: (
+    projectId: string,
+    payload: { template: string; include_pdf?: boolean },
+  ) =>
+    api.post<ExportVolumesResponse>(
+      `/format/export-volumes/${encodeURIComponent(projectId)}`,
+      payload,
+      { timeout: 300000 },
+    ),
   getProjectCover: (projectId: string) =>
     api.get<{
       project_id: string;
@@ -1867,6 +1961,37 @@ export const formatApi = {
       params: options?.asyncMode ? { async_mode: true } : undefined,
     });
   },
+};
+
+export const templateFillerApi = {
+  analyzeAndFill: (
+    file: File,
+    options?: { kbNames?: string[]; extraInstruction?: string },
+  ) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (options?.kbNames !== undefined) {
+      formData.append('kb_names', JSON.stringify(options.kbNames));
+    }
+    if (options?.extraInstruction && options.extraInstruction.trim()) {
+      formData.append('extra_instruction', options.extraInstruction.trim());
+    }
+    return api.post<TemplateFillResponse>('/template-filler/analyze-and-fill', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 300000,
+    });
+  },
+  applyEdits: (sessionId: string, updates: Record<string, string>) =>
+    api.post<TemplateFillResponse>(
+      '/template-filler/apply-edits',
+      { session_id: sessionId, updates },
+      { timeout: 120000 },
+    ),
+  download: (sessionId: string) =>
+    api.get(`/template-filler/download?session_id=${encodeURIComponent(sessionId)}`, {
+      responseType: 'blob',
+      timeout: 180000,
+    }),
 };
 
 export interface SkillSummary {

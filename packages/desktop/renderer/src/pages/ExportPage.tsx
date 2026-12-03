@@ -25,6 +25,7 @@ import {
   EyeOff,
   Lock,
   Upload,
+  Layers,
 } from 'lucide-react';
 import {
   generateApi,
@@ -34,6 +35,7 @@ import {
   tasksApi,
   projectCompanyApi,
   getApiErrorMessage,
+  getBlobApiErrorMessage,
   getDefaultWatermarkText,
   applyProfileToCover,
   buildKnowledgeJumpRoute,
@@ -45,6 +47,7 @@ import {
   type BidCoverConfig,
   type CompanyProfileSummary,
   type ExportReadinessReport,
+  type ExportVolumesResponse,
 } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
@@ -81,7 +84,14 @@ import type { Tone } from '@/lib/tone';
 import { cn } from '@/lib/utils';
 
 const DEFAULT_TEMPLATE_NAME = '通用标准标书';
-const BUILTIN_TEMPLATE_NAMES = ['通用标准标书', '政府采购标书', '工程建设标书', '技术标暗标', '信息化现代标书'];
+const BUILTIN_TEMPLATE_NAMES = [
+  '通用标准标书',
+  '政府采购标书',
+  '部队采购标书',
+  '工程建设标书',
+  '技术标暗标',
+  '信息化现代标书',
+];
 
 const DEFAULT_COVER_CONFIG: BidCoverConfig = {
   bidder_name: '',
@@ -134,6 +144,10 @@ interface ExportProjectSnapshot {
   coverSaving?: boolean;
   coverMsg?: { type: 'success' | 'error'; text: string } | null;
   markingCompleted?: boolean;
+  volumeExporting?: boolean;
+  volumeIncludePdf?: boolean;
+  volumeExportResult?: ExportVolumesResponse | null;
+  volumeExportError?: string;
 }
 
 function mapExportTypeToKind(raw: unknown): 'docx' | 'pdf' | 'zip' {
@@ -249,6 +263,11 @@ export default function ExportPage() {
   const [exportTaskProgress, setExportTaskProgress] = useState<ExportTaskProgressState | null>(null);
   const [readyExportDownload, setReadyExportDownload] = useState<ReadyExportDownloadState | null>(null);
   const [downloadingReadyFile, setDownloadingReadyFile] = useState(false);
+  const [volumeExporting, setVolumeExporting] = useState(false);
+  const [volumeIncludePdf, setVolumeIncludePdf] = useState(false);
+  const [volumeExportResult, setVolumeExportResult] = useState<ExportVolumesResponse | null>(null);
+  const [volumeExportError, setVolumeExportError] = useState('');
+  const [volumeDownloadingKey, setVolumeDownloadingKey] = useState<string | null>(null);
   const [showCoverForm, setShowCoverForm] = useState(false);
   const [showTemplateGrid, setShowTemplateGrid] = useState(false);
 
@@ -1064,6 +1083,11 @@ export default function ExportPage() {
     setReadyExportDownload(snap?.readyExportDownload ?? null);
     setExportMsg(snap?.exportMsg ?? null);
     setMarkingCompleted(Boolean(snap?.markingCompleted));
+    setVolumeExporting(Boolean(snap?.volumeExporting));
+    setVolumeIncludePdf(Boolean(snap?.volumeIncludePdf));
+    setVolumeExportResult(snap?.volumeExportResult ?? null);
+    setVolumeExportError(snap?.volumeExportError || '');
+    setVolumeDownloadingKey(null);
     setTemplateSaveError('');
     setFormatChecking(Boolean(snap?.formatChecking));
     setFormatCheckProgress(snap?.formatCheckProgress ?? null);
@@ -1165,6 +1189,18 @@ export default function ExportPage() {
     }
     if ('markingCompleted' in exportSnapshot) {
       setMarkingCompleted(Boolean(exportSnapshot.markingCompleted));
+    }
+    if ('volumeExporting' in exportSnapshot) {
+      setVolumeExporting(Boolean(exportSnapshot.volumeExporting));
+    }
+    if ('volumeIncludePdf' in exportSnapshot) {
+      setVolumeIncludePdf(Boolean(exportSnapshot.volumeIncludePdf));
+    }
+    if ('volumeExportResult' in exportSnapshot) {
+      setVolumeExportResult(exportSnapshot.volumeExportResult ?? null);
+    }
+    if ('volumeExportError' in exportSnapshot) {
+      setVolumeExportError(exportSnapshot.volumeExportError || '');
     }
   }, [selectedProjectId, exportSnapshot]);
 
@@ -1700,6 +1736,90 @@ export default function ExportPage() {
     }
   };
 
+  const handleExportVolumes = async () => {
+    if (!selectedProjectId || volumeExporting) return;
+    const reqSeq = projectSeqRef.current;
+    const reqProjectId = selectedProjectId;
+    const reqTemplate = exportTemplate === 'none' ? DEFAULT_TEMPLATE_NAME : exportTemplate;
+
+    setVolumeExportError('');
+    patchProjectSnapshot(reqProjectId, { volumeExportError: '' });
+    const savedOk = await saveCoverIfDirty(reqProjectId, reqSeq);
+    if (!savedOk || !isSameProjectContext(reqProjectId, reqSeq)) return;
+    const bindingSavedOk = await saveBindingIfDirty(reqProjectId, reqSeq);
+    if (!bindingSavedOk || !isSameProjectContext(reqProjectId, reqSeq)) return;
+
+    setVolumeExporting(true);
+    patchProjectSnapshot(reqProjectId, {
+      volumeExporting: true,
+      volumeExportError: '',
+      volumeIncludePdf,
+    });
+    try {
+      const res = await formatApi.exportVolumes(reqProjectId, {
+        template: reqTemplate,
+        include_pdf: volumeIncludePdf,
+      });
+      const data = res.data;
+      patchProjectSnapshot(reqProjectId, {
+        volumeExporting: false,
+        volumeExportResult: data,
+        volumeExportError: '',
+      });
+      if (isSameProjectContext(reqProjectId, reqSeq)) {
+        setVolumeExportResult(data);
+        setVolumeExportError('');
+      }
+      void useAppStore.getState().refreshProjects().catch(() => undefined);
+    } catch (e: unknown) {
+      const errText = getApiErrorMessage(e, '分册独立导出失败，请稍后重试');
+      patchProjectSnapshot(reqProjectId, {
+        volumeExporting: false,
+        volumeExportError: errText,
+      });
+      if (isSameProjectContext(reqProjectId, reqSeq)) {
+        setVolumeExportError(errText);
+      }
+    } finally {
+      patchProjectSnapshot(reqProjectId, { volumeExporting: false });
+      if (isSameProjectContext(reqProjectId, reqSeq)) {
+        setVolumeExporting(false);
+      }
+    }
+  };
+
+  const handleDownloadVolumeFile = async (
+    downloadKey: string,
+    filePath: string,
+    filename: string,
+    mimeType: string,
+  ) => {
+    if (!filePath || volumeDownloadingKey) return;
+    setVolumeDownloadingKey(downloadKey);
+    setVolumeExportError('');
+    try {
+      const res = await formatApi.download(filePath);
+      const blob = new Blob([res.data as unknown as BlobPart], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+    } catch (e: unknown) {
+      const errText = await getBlobApiErrorMessage(e, '下载分册文件失败，文件可能已过期，请重新执行分册导出');
+      if (mountedRef.current) {
+        setVolumeExportError(errText);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setVolumeDownloadingKey(null);
+      }
+    }
+  };
+
   const handleMarkProjectCompleted = async () => {
     if (!selectedProjectId || markingCompleted) return;
     const reqSeq = projectSeqRef.current;
@@ -1783,6 +1903,12 @@ export default function ExportPage() {
       title: '政府采购标书',
       tag: '政采',
       desc: 'GB/T 9704公文版心+黑楷仿宋分级+五号页码表格，政采与公文规范',
+    },
+    {
+      value: '部队采购标书',
+      title: '部队采购标书',
+      tag: '部队三册',
+      desc: '军队采购规范版心+黑楷仿宋安全字体，适配价格文件、商务技术文件、资格文件三部分制式',
     },
     {
       value: '工程建设标书',
@@ -3430,6 +3556,213 @@ export default function ExportPage() {
             <AlertDescription>{exportMsg.text}</AlertDescription>
           </Alert>
         )}
+
+        {/* 分册独立导出（按顶层目录拆分为多个独立 Word 文件） */}
+        <div
+          className="flex flex-col gap-3 rounded-lg border border-teal-border/80 bg-teal-soft/30 px-4 py-3.5"
+          aria-label="分册独立导出"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 flex-[1_1_280px] flex-col gap-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Layers className="size-4 text-teal" />
+                <span className="text-base font-semibold text-foreground">
+                  分册独立导出（拆分为多个 Word 文件）
+                </span>
+                <Badge variant="teal" size="sm">独立封面 · 独立目录 · 独立页码</Badge>
+              </div>
+              <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+                当目录顶层按《资格文件》《商务技术文件》《价格文件》（或自定义多册）组织时，可一键拆分为多个完全独立的 .docx 文件，各自生成专属分册封面、仅含本册内容的自动目录与从第 1 页独立起算的页码，严禁串册。
+              </p>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+              <div className="inline-flex items-center gap-1.5">
+                <Checkbox
+                  id="export-volume-include-pdf"
+                  checked={volumeIncludePdf}
+                  disabled={volumeExporting || exportDisabled}
+                  onCheckedChange={(checked) => {
+                    const nextVal = checked === true;
+                    setVolumeIncludePdf(nextVal);
+                    if (selectedProjectId) {
+                      patchProjectSnapshot(selectedProjectId, { volumeIncludePdf: nextVal });
+                    }
+                  }}
+                />
+                <Label
+                  htmlFor="export-volume-include-pdf"
+                  className="cursor-pointer text-xs font-medium text-body"
+                >
+                  同时生成各分册 PDF
+                </Label>
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                type="button"
+                disabled={exportDisabled || volumeExporting}
+                onClick={() => void handleExportVolumes()}
+              >
+                {volumeExporting ? <Spinner aria-hidden="true" /> : <Layers />}
+                <span>{volumeExporting ? '正在分册导出...' : '一键分册独立导出'}</span>
+              </Button>
+            </div>
+          </div>
+
+          {generatedChapters.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              <span>当前将按 {generatedChapters.length} 个已生成顶层目录拆册：</span>
+              {generatedChapters.map((ch, idx) => (
+                <Badge key={ch.id} variant="neutral" size="sm" className="max-w-55">
+                  <span className="truncate">
+                    {String(idx + 1).padStart(2, '0')} {ch.title}
+                  </span>
+                </Badge>
+              ))}
+            </div>
+          )}
+
+          {volumeExporting && (
+            <Alert variant="info" role="status">
+              <Spinner aria-hidden="true" />
+              <AlertDescription className="text-xs">
+                正在按顶层目录逐册生成独立封面、目录与页码，并打包分册 ZIP 压缩包，请稍候...
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {volumeExportError && (
+            <Alert variant="danger" role="alert">
+              <AlertTriangle />
+              <AlertDescription>{volumeExportError}</AlertDescription>
+            </Alert>
+          )}
+
+          {volumeExportResult &&
+            volumeExportResult.project_id === selectedProjectId &&
+            !volumeExporting && (
+              <div className="flex flex-col gap-2.5 rounded-md border bg-card p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-semibold text-foreground">
+                    <CheckCircle2 className="size-4 text-success" />
+                    <span>
+                      已拆分为 {volumeExportResult.volumes.length} 个独立分册（模板：{volumeExportResult.template}）
+                    </span>
+                  </div>
+                  {volumeExportResult.zip_path && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      type="button"
+                      disabled={volumeDownloadingKey !== null}
+                      onClick={() =>
+                        void handleDownloadVolumeFile(
+                          'zip',
+                          volumeExportResult.zip_path,
+                          volumeExportResult.zip_filename || '分册标书包.zip',
+                          'application/zip',
+                        )
+                      }
+                    >
+                      {volumeDownloadingKey === 'zip' ? (
+                        <Spinner aria-hidden="true" />
+                      ) : (
+                        <Archive />
+                      )}
+                      <span>
+                        {volumeDownloadingKey === 'zip'
+                          ? '正在下载总包...'
+                          : `下载全部分册 (.zip)`}
+                      </span>
+                    </Button>
+                  )}
+                </div>
+
+                {volumeExportResult.volumes.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {volumeExportResult.volumes.map((vol) => {
+                      const docxKey = `vol-docx-${vol.volume_index}-${vol.chapter_id}`;
+                      const pdfKey = `vol-pdf-${vol.volume_index}-${vol.chapter_id}`;
+                      return (
+                        <div
+                          key={`${vol.volume_index}-${vol.chapter_id}`}
+                          className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border bg-muted/40 px-3 py-2.5"
+                        >
+                          <div className="flex min-w-0 flex-[1_1_220px] flex-wrap items-center gap-2">
+                            <Badge variant="teal" size="sm" className="tabular-nums">
+                              第 {String(vol.volume_index).padStart(2, '0')} 册
+                            </Badge>
+                            <span className="font-semibold text-sm text-foreground">
+                              {vol.title}
+                            </span>
+                            <span
+                              className="truncate text-xs text-muted-foreground"
+                              title={vol.filename}
+                            >
+                              {vol.filename}
+                            </span>
+                            <span className="text-xs text-muted-foreground tabular-nums">
+                              · {vol.sub_section_count} 个子节 · {vol.word_count.toLocaleString()} 字
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              type="button"
+                              disabled={volumeDownloadingKey !== null}
+                              onClick={() =>
+                                void handleDownloadVolumeFile(
+                                  docxKey,
+                                  vol.docx_path,
+                                  vol.filename || `${vol.title}.docx`,
+                                  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                                )
+                              }
+                            >
+                              {volumeDownloadingKey === docxKey ? (
+                                <Spinner aria-hidden="true" />
+                              ) : (
+                                <Download />
+                              )}
+                              <span>
+                                {volumeDownloadingKey === docxKey ? '下载中...' : '下载 .docx'}
+                              </span>
+                            </Button>
+                            {vol.pdf_path && (
+                              <Button
+                                variant="soft"
+                                size="sm"
+                                type="button"
+                                disabled={volumeDownloadingKey !== null}
+                                onClick={() =>
+                                  void handleDownloadVolumeFile(
+                                    pdfKey,
+                                    vol.pdf_path!,
+                                    (vol.filename || `${vol.title}.docx`).replace(/\.docx$/i, '.pdf'),
+                                    'application/pdf',
+                                  )
+                                }
+                              >
+                                {volumeDownloadingKey === pdfKey ? (
+                                  <Spinner aria-hidden="true" />
+                                ) : (
+                                  <FileText />
+                                )}
+                                <span>
+                                  {volumeDownloadingKey === pdfKey ? '下载中...' : '下载 .pdf'}
+                                </span>
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+        </div>
 
         {/* 合规审查入口底栏：上方已有门禁提醒或审查已通过提示时不再重复 */}
         {!needsRiskConfirm && !(selfcheckGate.loaded && selfcheckGate.canSubmit === true) && (

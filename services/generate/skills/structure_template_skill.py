@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from typing import Any
@@ -7,6 +8,46 @@ from typing import Any
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 
 logger = logging.getLogger(__name__)
+
+
+class _AliasAwareDict(dict):
+    """支持别名查找但迭代与序列化仅暴露规范键的字典。"""
+
+    def __init__(self, data: dict[str, Any], aliases: dict[str, str]):
+        super().__init__(data)
+        self._aliases = dict(aliases)
+
+    def _resolve_key(self, key: Any) -> Any:
+        if super().__contains__(key):
+            return key
+        if isinstance(key, str):
+            stripped = key.strip()
+            if super().__contains__(stripped):
+                return stripped
+            mapped = self._aliases.get(stripped) or self._aliases.get(stripped.lower())
+            if mapped and super().__contains__(mapped):
+                return mapped
+        return key
+
+    def __contains__(self, key: object) -> bool:
+        resolved = self._resolve_key(key)
+        return super().__contains__(resolved)
+
+    def __getitem__(self, key: str) -> Any:
+        resolved = self._resolve_key(key)
+        return super().__getitem__(resolved)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        resolved = self._resolve_key(key)
+        if super().__contains__(resolved):
+            return super().__getitem__(resolved)
+        return default
+
+    def __copy__(self) -> _AliasAwareDict:
+        return _AliasAwareDict(dict(self), self._aliases)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _AliasAwareDict:
+        return _AliasAwareDict(copy.deepcopy(dict(self), memo), copy.deepcopy(self._aliases, memo))
 
 
 def _coerce_score(value: Any) -> float:
@@ -23,7 +64,25 @@ def _coerce_score(value: Any) -> float:
             return float(m.group())
     return 0.0
 
-BID_STRUCTURES = {
+
+STRUCTURE_TYPE_ALIASES: dict[str, str] = {
+    "military": "military",
+    "部队采购": "military",
+    "部队采购标书": "military",
+    "军队采购": "military",
+    "军队采购标书": "military",
+    "部队标书": "military",
+    "军队标书": "military",
+    "三部分标书": "military",
+    "投标函": "bid_letter",
+    "资格审查": "qualification",
+    "技术标": "technical",
+    "商务标": "commercial",
+    "售后服务": "service",
+}
+
+
+_RAW_BID_STRUCTURES: dict[str, dict[str, Any]] = {
     "bid_letter": {
         "name": "投标函",
         "sections": [
@@ -120,58 +179,433 @@ BID_STRUCTURES = {
              "content_hint": "备件清单、库存策略、供应周期"},
         ],
     },
+    "military": {
+        "name": "部队采购标书（三部分）",
+        "is_multi_volume": True,
+        "recommended_format_template": "部队采购标书",
+        "sections": [
+            # 第一部分：资格文件
+            {
+                "id": "ml_1",
+                "title": "资格文件",
+                "level": 1,
+                "is_volume": True,
+                "volume_index": 1,
+                "chapter_type": "business",
+                "page_target": 12,
+                "content_hint": "部队采购标书第一部分独立分册：主体资格、授权证明与保密廉洁诚信承诺文件",
+            },
+            {
+                "id": "ml_1_1",
+                "title": "资格文件封面",
+                "level": 2,
+                "chapter_type": "cover",
+                "page_target": 1,
+                "content_hint": "项目名称、项目编号、分册名称（资格文件）、供应商名称、日期",
+            },
+            {
+                "id": "ml_1_2",
+                "title": "资格审查索引表",
+                "level": 2,
+                "chapter_type": "index",
+                "page_target": 1,
+                "content_hint": "逐条对照资格审查条件的响应材料及对应页码索引表",
+            },
+            {
+                "id": "ml_1_3",
+                "title": "营业执照等基本资格证明",
+                "level": 2,
+                "chapter_type": "business",
+                "page_target": 2,
+                "content_hint": "营业执照副本、非外资独资或控股声明、财务审计报告、依法缴纳税收及社保记录",
+            },
+            {
+                "id": "ml_1_4",
+                "title": "法定代表人身份证明",
+                "level": 2,
+                "chapter_type": "form",
+                "page_target": 1,
+                "content_hint": "法定代表人姓名、性别、年龄、职务及身份证正反面扫描件",
+            },
+            {
+                "id": "ml_1_5",
+                "title": "法定代表人授权书",
+                "level": 2,
+                "chapter_type": "form",
+                "page_target": 1,
+                "content_hint": "委托代理人姓名、职务、授权权限、授权期限及身份证正反面扫描件",
+            },
+            {
+                "id": "ml_1_6",
+                "title": "保密承诺书",
+                "level": 2,
+                "chapter_type": "form",
+                "page_target": 1,
+                "content_hint": "严格遵守军队保密法规、不泄露项目涉密及敏感资料的书面承诺",
+            },
+            {
+                "id": "ml_1_7",
+                "title": "廉洁承诺书",
+                "level": 2,
+                "chapter_type": "form",
+                "page_target": 1,
+                "content_hint": "反商业贿赂、不围标串标、严守军队采购纪律的廉洁承诺",
+            },
+            {
+                "id": "ml_1_8",
+                "title": "军队采购供应商诚信承诺书",
+                "level": 2,
+                "chapter_type": "form",
+                "page_target": 1,
+                "content_hint": "承诺未被列入军队采购失信名单、政府采购严重违法失信记录及材料真实性承诺",
+            },
+            {
+                "id": "ml_1_9",
+                "title": "近三年无重大违法记录声明",
+                "level": 2,
+                "chapter_type": "form",
+                "page_target": 1,
+                "content_hint": "参加军队采购活动前3年内在经营活动中没有重大违法记录的书面声明",
+            },
+            {
+                "id": "ml_1_10",
+                "title": "其他资格证明文件",
+                "level": 2,
+                "chapter_type": "business",
+                "page_target": 2,
+                "content_hint": "特定行业资质证书、军工/涉密相关资质（如适用）、主要股东及关联关系声明等",
+            },
+            # 第二部分：商务技术文件
+            {
+                "id": "ml_2",
+                "title": "商务技术文件",
+                "level": 1,
+                "is_volume": True,
+                "volume_index": 2,
+                "chapter_type": "tech",
+                "page_target": 33,
+                "content_hint": "部队采购标书第二部分独立分册：评标索引、商务技术偏离表、同类业绩与技术实施售后应急方案",
+            },
+            {
+                "id": "ml_2_1",
+                "title": "商务技术文件封面",
+                "level": 2,
+                "chapter_type": "cover",
+                "page_target": 1,
+                "content_hint": "项目名称、项目编号、分册名称（商务技术文件）、供应商名称、日期",
+            },
+            {
+                "id": "ml_2_2",
+                "title": "评标索引表",
+                "level": 2,
+                "chapter_type": "index",
+                "page_target": 2,
+                "content_hint": "逐项对照商务及技术评分细则的响应章节与页码索引表",
+            },
+            {
+                "id": "ml_2_3",
+                "title": "商务条款响应偏离表",
+                "level": 2,
+                "chapter_type": "deviation",
+                "page_target": 2,
+                "content_hint": "交货期、交货地点、付款方式、质保期、验收与违约责任等商务条款点对点偏离表",
+            },
+            {
+                "id": "ml_2_4",
+                "title": "同类项目业绩及证明",
+                "level": 2,
+                "chapter_type": "business",
+                "page_target": 4,
+                "content_hint": "近三年同类军队/政府项目业绩一览表、合同关键页及验收证明材料",
+            },
+            {
+                "id": "ml_2_5",
+                "title": "技术参数响应偏离表",
+                "level": 2,
+                "chapter_type": "deviation",
+                "page_target": 4,
+                "content_hint": "逐条对照招标文件全部★/▲及一般技术参数指标的点对点响应偏离表与佐证说明",
+            },
+            {
+                "id": "ml_2_6",
+                "title": "总体技术与实施方案",
+                "level": 2,
+                "chapter_type": "tech",
+                "page_target": 10,
+                "content_hint": "需求理解、总体技术架构/产品方案、项目组织实施计划、进度里程碑与验收方案",
+            },
+            {
+                "id": "ml_2_7",
+                "title": "质量保障与售后服务方案",
+                "level": 2,
+                "chapter_type": "service",
+                "page_target": 5,
+                "content_hint": "质量控制体系、检验检测措施、质保与维保承诺、SLA响应时限、备品备件与培训方案",
+            },
+            {
+                "id": "ml_2_8",
+                "title": "应急保障方案",
+                "level": 2,
+                "chapter_type": "service",
+                "page_target": 3,
+                "content_hint": "战备/突发任务紧急供货与故障抢修机制、应急备机与值守保障、风险处置预案",
+            },
+            {
+                "id": "ml_2_9",
+                "title": "其他商务技术文件",
+                "level": 2,
+                "chapter_type": "business",
+                "page_target": 2,
+                "content_hint": "产品检测报告、厂家授权书、体系认证证书及供应商认为需补充的其他商务技术材料",
+            },
+            # 第三部分：价格文件
+            {
+                "id": "ml_3",
+                "title": "价格文件",
+                "level": 1,
+                "is_volume": True,
+                "volume_index": 3,
+                "chapter_type": "pricing",
+                "page_target": 7,
+                "content_hint": "部队采购标书第三部分独立分册：报价一览表、价格构成与分项报价明细及报价说明",
+            },
+            {
+                "id": "ml_3_1",
+                "title": "价格文件封面",
+                "level": 2,
+                "chapter_type": "cover",
+                "page_target": 1,
+                "content_hint": "项目名称、项目编号、分册名称（价格文件）、供应商名称、日期",
+            },
+            {
+                "id": "ml_3_2",
+                "title": "报价一览表",
+                "level": 2,
+                "chapter_type": "pricing",
+                "page_target": 1,
+                "content_hint": "含税总报价（大小写）、交货/服务期、交货地点、质保期及优惠承诺汇总表",
+            },
+            {
+                "id": "ml_3_3",
+                "title": "价格构成表/分项报价表",
+                "level": 2,
+                "chapter_type": "pricing",
+                "page_target": 3,
+                "content_hint": "按设备/物资/服务分项列明规格型号、品牌产地、数量、单价、合价、税费及运费明细",
+            },
+            {
+                "id": "ml_3_4",
+                "title": "报价说明及其他与价格有关的文件",
+                "level": 2,
+                "chapter_type": "pricing",
+                "page_target": 2,
+                "content_hint": "报价编制依据、备品备件与易损件价格清单、价格有效期及中小企业声明函（如适用）等",
+            },
+        ],
+    },
 }
+
+BID_STRUCTURES: dict[str, dict[str, Any]] = _AliasAwareDict(_RAW_BID_STRUCTURES, STRUCTURE_TYPE_ALIASES)
+
+
+def resolve_structure_type(structure_type: str | None) -> str:
+    """将结构模板键名或中文别名解析为规范键名（如 '部队采购' -> 'military'）。"""
+    raw = str(structure_type or "").strip()
+    if not raw:
+        return "all"
+    if raw in _RAW_BID_STRUCTURES:
+        return raw
+    mapped = STRUCTURE_TYPE_ALIASES.get(raw) or STRUCTURE_TYPE_ALIASES.get(raw.lower())
+    if mapped:
+        return mapped
+    return raw
+
+
+def get_bid_structure(structure_type: str) -> dict[str, Any] | None:
+    """按规范键名或中文别名获取结构模板深拷贝。"""
+    resolved = resolve_structure_type(structure_type)
+    entry = _RAW_BID_STRUCTURES.get(resolved)
+    return copy.deepcopy(entry) if entry is not None else None
+
+
+def sections_to_outline_tree(sections: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """将扁平 sections（含 level=1/2/3 与 is_volume/chapter_type）转为标准嵌套大纲树。"""
+    roots: list[dict[str, Any]] = []
+    last_l1: dict[str, Any] | None = None
+    last_l2: dict[str, Any] | None = None
+
+    for idx, sec in enumerate(sections or []):
+        if not isinstance(sec, dict):
+            continue
+        title = str(sec.get("title") or "").strip() or f"标准章节 {idx + 1}"
+        try:
+            level = int(sec.get("level") or 1)
+        except (TypeError, ValueError):
+            level = 1
+
+        node: dict[str, Any] = {
+            "id": str(sec.get("id") or f"sec_{idx + 1}"),
+            "title": title,
+            "level": level,
+            "children": [],
+        }
+        if sec.get("is_volume"):
+            node["is_volume"] = True
+        if sec.get("volume_index") is not None:
+            node["volume_index"] = sec["volume_index"]
+        if sec.get("chapter_type"):
+            node["chapter_type"] = str(sec["chapter_type"])
+        if isinstance(sec.get("page_target"), (int, float)):
+            node["page_target"] = sec["page_target"]
+        if sec.get("content_hint"):
+            node["content_hint"] = str(sec["content_hint"])
+
+        if level <= 1 or last_l1 is None:
+            node["level"] = 1
+            roots.append(node)
+            last_l1 = node
+            last_l2 = None
+        elif level == 2 or last_l2 is None:
+            node["level"] = 2
+            last_l1["children"].append(node)
+            last_l2 = node
+        else:
+            node["level"] = 3
+            last_l2["children"].append(node)
+
+    return roots
 
 
 class StructureTemplateSkill(Skill):
     name = "structure_template"
-    description = "标书5大结构模板生成"
+    description = "标书标准结构模板生成（含通用5大模板及部队采购三部分标书模板）"
     category = "generate"
-    version = "1.0.0"
-    triggers = ["结构模板", "标书结构", "投标函", "技术标", "商务标"]
+    version = "2.0.0"
+    triggers = ["结构模板", "标书结构", "投标函", "技术标", "商务标", "部队采购", "军队采购", "部队采购标书"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
-        structure_type = ctx.parameters.get("structure_type", "all")
+        raw_type = str(ctx.parameters.get("structure_type", "all") or "all").strip()
+        resolved_type = resolve_structure_type(raw_type)
         tender_text = ctx.parameters.get("tender_text", "")
+        skip_llm_customize = bool(ctx.parameters.get("skip_llm_customize", False))
 
-        if structure_type == "all":
-            selected = BID_STRUCTURES
-        elif structure_type in BID_STRUCTURES:
-            selected = {structure_type: BID_STRUCTURES[structure_type]}
+        if resolved_type == "all":
+            selected = _RAW_BID_STRUCTURES
+        elif resolved_type in _RAW_BID_STRUCTURES:
+            selected = {resolved_type: _RAW_BID_STRUCTURES[resolved_type]}
         else:
-            return SkillResult(success=False, error=f"未知结构类型: {structure_type}")
+            return SkillResult(success=False, error=f"未知结构类型: {raw_type}")
 
-        result_structures = {}
+        raw_result_structures: dict[str, dict[str, Any]] = {}
         for key, struct in selected.items():
-            sections = struct["sections"]
-            if tender_text and len(tender_text) > 100:
+            default_sections = copy.deepcopy(struct["sections"])
+            sections = default_sections
+            preserve_volumes = any(bool(s.get("is_volume")) for s in default_sections)
+            if not skip_llm_customize and ctx.llm is not None and tender_text and len(tender_text) > 100:
                 try:
-                    sections = await self._customize_with_tender(sections, tender_text, ctx)
+                    sections = await self._customize_with_tender(
+                        default_sections,
+                        tender_text,
+                        ctx,
+                        preserve_volumes=preserve_volumes,
+                    )
                 except Exception as e:
                     logger.warning(f"定制化结构失败，使用默认: {e}")
 
-            result_structures[key] = {
+            outline_chapters = sections_to_outline_tree(sections)
+            entry: dict[str, Any] = {
                 "name": struct["name"],
                 "sections": sections,
+                "chapters": outline_chapters,
+                "is_multi_volume": preserve_volumes or any(bool(s.get("is_volume")) for s in sections),
                 "total_pages": sum(s.get("page_target", 0) for s in sections),
                 "total_sections": len(sections),
             }
+            if struct.get("recommended_format_template"):
+                entry["recommended_format_template"] = struct["recommended_format_template"]
+            raw_result_structures[key] = entry
 
-        total_pages = sum(v["total_pages"] for v in result_structures.values())
-        total_sections = sum(v["total_sections"] for v in result_structures.values())
+        total_pages = sum(v["total_pages"] for v in raw_result_structures.values())
+        total_sections = sum(v["total_sections"] for v in raw_result_structures.values())
+        result_structures = _AliasAwareDict(raw_result_structures, STRUCTURE_TYPE_ALIASES)
 
         return SkillResult(
             success=True,
             data={
                 "structures": result_structures,
+                "resolved_type": resolved_type,
                 "total_pages": total_pages,
                 "total_sections": total_sections,
-                "available_types": list(BID_STRUCTURES.keys()),
+                "available_types": list(_RAW_BID_STRUCTURES.keys()),
+                "aliases": dict(STRUCTURE_TYPE_ALIASES),
             },
         )
 
+    @staticmethod
+    def _restore_volume_metadata(
+        customized: list[dict[str, Any]],
+        defaults: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """确保多册模板经 LLM 定制后仍完整保留全部顶层分册的 is_volume 与 chapter_type 属性。"""
+        default_volumes = [s for s in defaults if s.get("is_volume") and int(s.get("level") or 1) == 1]
+        if not default_volumes:
+            return customized
+
+        default_by_title = {str(s.get("title") or "").strip(): s for s in defaults}
+        sanitized: list[dict[str, Any]] = []
+        found_vol_titles: set[str] = set()
+
+        for idx, item in enumerate(customized):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            copy_item = dict(item)
+            try:
+                level = int(copy_item.get("level") or 1)
+            except (TypeError, ValueError):
+                level = 1
+            copy_item["level"] = level
+            if not copy_item.get("id"):
+                copy_item["id"] = f"ml_custom_{idx + 1}"
+
+            matched_default = default_by_title.get(title)
+            if matched_default is None and level == 1:
+                for dv in default_volumes:
+                    dv_title = str(dv.get("title") or "")
+                    if dv_title and (dv_title in title or title in dv_title):
+                        matched_default = dv
+                        break
+
+            if level == 1:
+                copy_item["is_volume"] = True
+                if matched_default:
+                    found_vol_titles.add(str(matched_default["title"]))
+                    if not copy_item.get("chapter_type"):
+                        copy_item["chapter_type"] = matched_default.get("chapter_type", "business")
+                    if matched_default.get("volume_index") is not None:
+                        copy_item.setdefault("volume_index", matched_default["volume_index"])
+                elif not copy_item.get("chapter_type"):
+                    copy_item["chapter_type"] = "business"
+            elif matched_default and not copy_item.get("chapter_type") and matched_default.get("chapter_type"):
+                copy_item["chapter_type"] = matched_default["chapter_type"]
+
+            sanitized.append(copy_item)
+
+        # 若 LLM 丢失了任意标准顶层分册（如丢掉了资格文件/商务技术文件/价格文件），安全回退默认三部分完整骨架
+        required_vol_titles = {str(dv["title"]) for dv in default_volumes}
+        if not required_vol_titles.issubset(found_vol_titles):
+            return defaults
+        return sanitized
+
     async def _customize_with_tender(
-        self, sections: list[dict], tender_text: str, ctx: SkillContext
+        self,
+        sections: list[dict],
+        tender_text: str,
+        ctx: SkillContext,
+        *,
+        preserve_volumes: bool = False,
     ) -> list[dict]:
         from services.check.skills._passage_matcher import select_relevant_passages
 
@@ -181,25 +615,47 @@ class StructureTemplateSkill(Skill):
             budget=10000,
             include_starred=True,
         )
-        section_titles = [s["title"] for s in sections]
+        section_brief = [
+            {
+                "id": s.get("id"),
+                "title": s.get("title"),
+                "level": s.get("level", 1),
+                **({"is_volume": True} if s.get("is_volume") else {}),
+                **({"chapter_type": s["chapter_type"]} if s.get("chapter_type") else {}),
+            }
+            for s in sections
+        ]
+        volume_rule = ""
+        if preserve_volumes:
+            volume_rule = (
+                "\n4. 【分册强约束】必须严格保留全部 level=1 的顶层分册（如资格文件、商务技术文件、价格文件），"
+                "保留 is_volume=true 与 chapter_type 字段，仅在各分册下的 level=2 子节做针对性增补或页数调整。"
+            )
         messages = [
             {
                 "role": "system",
-                "content": """你是标书结构优化专家。根据招标文件内容，调整标书结构模板：
-1. 根据招标文件要求增删章节
-2. 调整页数目标
-3. 添加招标文件特别要求的章节
-
-返回JSON格式的sections数组，每个元素包含id/title/level/page_target/content_hint字段。""",
+                "content": (
+                    "你是标书结构优化专家。根据招标文件内容，调整标书结构模板：\n"
+                    "1. 根据招标文件要求增删章节\n"
+                    "2. 调整页数目标\n"
+                    "3. 添加招标文件特别要求的章节"
+                    f"{volume_rule}\n\n"
+                    "返回JSON格式的sections数组，每个元素包含id/title/level/page_target/content_hint字段"
+                    "（分册节点保留is_volume和chapter_type）。"
+                ),
             },
             {
                 "role": "user",
-                "content": f"默认结构: {json.dumps(section_titles, ensure_ascii=False)}\n\n招标文件关键内容:\n{focused_tender}",
+                "content": f"默认结构: {json.dumps(section_brief, ensure_ascii=False)}\n\n招标文件关键内容:\n{focused_tender}",
             },
         ]
 
         result = await ctx.llm.collect_json(messages=messages, temperature=0.2)
+        if isinstance(result, dict) and isinstance(result.get("sections"), list):
+            result = result["sections"]
         if result and isinstance(result, list):
+            if preserve_volumes:
+                return self._restore_volume_metadata(result, sections)
             return result
         return sections
 

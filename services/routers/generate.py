@@ -696,6 +696,12 @@ def _nodes_to_outline_tree(nodes: list) -> dict:
             d["target_words"] = n["target_words"]
         if n.get("page_target"):
             d["page_target"] = n["page_target"]
+        if n.get("format_locked") is not None:
+            d["format_locked"] = bool(n["format_locked"])
+        if n.get("is_volume") is not None:
+            d["is_volume"] = bool(n["is_volume"])
+        if n.get("description"):
+            d["description"] = str(n["description"])
         children = [convert(c) for c in (n.get("children") or [])]
         if children:
             d["children"] = children
@@ -865,6 +871,9 @@ _STRUCTURE_TYPE_LABELS: dict[str, str] = {
     "technical": "技术标目录",
     "qualification": "资格审查目录",
     "service": "售后服务方案",
+    "military": "部队采购标书（三部分）",
+    "部队采购": "部队采购标书（三部分）",
+    "部队采购标书": "部队采购标书（三部分）",
     "pricing": "报价文件目录",
     "response": "响应文件目录",
     "full": "完整标书目录",
@@ -928,6 +937,14 @@ def _parse_flat_sections_to_outline_nodes(
         }
         if isinstance(sec.get("page_target"), (int, float)):
             node["page_target"] = sec["page_target"]
+        if sec.get("chapter_type"):
+            node["chapter_type"] = str(sec["chapter_type"])
+        if sec.get("format_locked") is not None:
+            node["format_locked"] = bool(sec["format_locked"])
+        if sec.get("is_volume") is not None:
+            node["is_volume"] = bool(sec["is_volume"])
+        if sec.get("description"):
+            node["description"] = str(sec["description"])
         if level <= 1 or last_level1 is None:
             node["level"] = 1
             roots.append(node)
@@ -1768,6 +1785,7 @@ async def _build_chapter_tender_context_bundle(
         select_relevant_passages,
     )
     from services.generate.skills.content_gen_skill import (
+        STRICT_NON_TECH_TYPES,
         classify_chapter_type,
         estimate_chapter_target_words,
     )
@@ -1795,23 +1813,30 @@ async def _build_chapter_tender_context_bundle(
         if isinstance(ch_map, dict) and chapter_id and isinstance(ch_map.get(chapter_id), dict):
             chapter_meta = ch_map[chapter_id]
 
-    chapter_type = str(chapter_meta.get("chapter_type") or "") or classify_chapter_type(
-        chapter_title, outline_node
-    )
+    meta_type = str(chapter_meta.get("chapter_type") or "").strip().lower()
+    inferred_type = classify_chapter_type(chapter_title, outline_node)
+    if meta_type and meta_type != "tech":
+        chapter_type = "cover" if inferred_type == "cover" else meta_type
+    else:
+        chapter_type = inferred_type
+
     raw_tw = chapter_meta.get("target_words") or (outline_node.get("target_words") if outline_node else None)
-    target_words = (
-        int(raw_tw)
-        if isinstance(raw_tw, (int, float)) and int(raw_tw) >= 800
-        else estimate_chapter_target_words(chapter_title, outline_node, chapter_type)
-    )
+    if isinstance(raw_tw, (int, float)) and int(raw_tw) >= 150 and chapter_type not in STRICT_NON_TECH_TYPES:
+        target_words = int(raw_tw)
+    else:
+        target_words = estimate_chapter_target_words(chapter_title, outline_node, chapter_type)
 
     chapter_keywords = extract_query_keywords(
         [chapter_title, chapter_outline[:800]],
         max_keywords=28,
     )
-    is_tech_chapter = chapter_type in ("tech", "deviation", "impl", "service") or any(
-        w in (chapter_title or "")
-        for w in ("技术", "参数", "方案", "架构", "偏离", "需求", "性能", "安全", "指标", "响应", "设备", "系统", "实施", "运维", "售后")
+    is_strict_non_tech = chapter_type in STRICT_NON_TECH_TYPES
+    is_tech_chapter = (not is_strict_non_tech) and (
+        chapter_type in ("tech", "deviation", "impl", "service")
+        or any(
+            w in (chapter_title or "")
+            for w in ("技术", "参数", "方案", "架构", "偏离", "需求", "性能", "安全", "指标", "设备", "系统", "实施", "运维", "售后")
+        )
     )
 
     sections: list[str] = []
@@ -1832,25 +1857,26 @@ async def _build_chapter_tender_context_bundle(
         overview_lines.append(f"- 采购人：{pinfo['procurement_unit']}")
     if analysis_ctx.get("bid_deadline"):
         overview_lines.append(f"- 投标截止时间：{analysis_ctx['bid_deadline']}")
-    if pinfo.get("project_overview"):
+    if pinfo.get("project_overview") and chapter_type != "cover":
         overview_lines.append(f"- 项目概况：{pinfo['project_overview'][:260]}")
 
-    comm_items = analysis_ctx.get("commercial_contract") or []
-    redline_comm = [c for c in comm_items if c.get("is_redline")] + [c for c in comm_items if not c.get("is_redline")]
-    for cc in redline_comm[:6]:
-        topic = str(cc.get("topic") or "").strip()
-        val = str(cc.get("value") or "").strip()
-        detail = str(cc.get("detail") or "").strip()
-        if topic or val:
-            flag = "[红线]" if cc.get("is_redline") else ""
-            overview_lines.append(f"- {flag}{topic}：{val}" + (f"（{detail[:80]}）" if detail and detail != val else ""))
+    if chapter_type != "cover":
+        comm_items = analysis_ctx.get("commercial_contract") or []
+        redline_comm = [c for c in comm_items if c.get("is_redline")] + [c for c in comm_items if not c.get("is_redline")]
+        for cc in redline_comm[:6]:
+            topic = str(cc.get("topic") or "").strip()
+            val = str(cc.get("value") or "").strip()
+            detail = str(cc.get("detail") or "").strip()
+            if topic or val:
+                flag = "[红线]" if cc.get("is_redline") else ""
+                overview_lines.append(f"- {flag}{topic}：{val}" + (f"（{detail[:80]}）" if detail and detail != val else ""))
 
-    dq_items = analysis_ctx.get("disqualification_clauses") or []
-    if dq_items:
-        overview_lines.append("- 关键废标红线提示：" + "；".join(str(d.get("content") or "")[:60] for d in dq_items[:4]))
+        dq_items = analysis_ctx.get("disqualification_clauses") or []
+        if dq_items:
+            overview_lines.append("- 关键废标红线提示：" + "；".join(str(d.get("content") or "")[:60] for d in dq_items[:4]))
 
-    # 商务资信/格式章补充全量资格门槛红线
-    if chapter_type in ("business", "form"):
+    # 商务资信/格式/索引章补充全量资格门槛红线
+    if chapter_type in ("business", "form", "index"):
         qr_items = analysis_ctx.get("qualification_redlines") or []
         for qr in qr_items[:10]:
             q_id = str(qr.get("id") or "")
@@ -1900,7 +1926,7 @@ async def _build_chapter_tender_context_bundle(
             matched_sp.sort(key=lambda x: (-x[0], -x[1]))
             for _, _, sp in matched_sp[: max(0, 8 - len(chosen_sp))]:
                 chosen_sp.append(sp)
-            if not chosen_sp:
+            if not chosen_sp and not is_strict_non_tech:
                 scored_sp.sort(key=lambda x: -x[1])
                 chosen_sp = [x[2] for x in scored_sp[:4]]
 
@@ -1964,7 +1990,7 @@ async def _build_chapter_tender_context_bundle(
             })
 
     chosen_mt: list[dict] = []
-    if mandatory_tech:
+    if mandatory_tech and chapter_type not in ("cover", "index", "pricing"):
         if chapter_type == "deviation":
             # 偏离表章节：全量传递全部 ★/▲ 条款，不设 12 条上限
             chosen_mt = list(mandatory_tech)
@@ -2022,10 +2048,15 @@ async def _build_chapter_tender_context_bundle(
     # 4) 按章节关键词从招标文件全书智能召回相关原文片段（填充剩余预算）
     used_chars = sum(len(s) + 2 for s in sections)
     remaining_budget = max(3000, budget - used_chars)
-    if tender_text:
+    if tender_text and chapter_type != "cover":
         from core.doc_engine.parsers.pdf_parser import strip_page_anchors
 
-        search_kws = list(dict.fromkeys(chapter_keywords + extra_keywords + ["技术要求", "采购需求", "评分标准"]))
+        default_tail_kws = (
+            ["报价", "价格", "投标文件格式", "附件"]
+            if chapter_type in ("pricing", "form", "index")
+            else ["技术要求", "采购需求", "评分标准"]
+        )
+        search_kws = list(dict.fromkeys(chapter_keywords + extra_keywords + default_tail_kws))
         excerpt = select_relevant_passages(
             strip_page_anchors(tender_text),
             keywords=search_kws,
@@ -2037,6 +2068,8 @@ async def _build_chapter_tender_context_bundle(
 
     return {
         "text": "\n\n".join(sections)[:budget],
+        "tender_raw_text": tender_text,
+        "outline_node": outline_node,
         "score_items": chosen_sp,
         "star_items": chosen_mt,
         "chapter_type": chapter_type,
@@ -2087,6 +2120,52 @@ async def _resolve_generation_company_context(
         return ("", False)
     assets = await load_profile_assets(db, profile.id)
     return (build_llm_safe_company_context(profile, assets), False)
+
+
+async def _collect_same_scope_seen_certs(
+    db: AsyncSession,
+    project_id: str,
+    current_chapter_id: str,
+    current_chapter_title: str,
+    outline_tree: dict | list | None,
+) -> tuple[set[tuple[str, str]], dict[tuple[str, str], str]]:
+    """收集同一分册作用域内、其他已生成章节已经输出的证照 key（独立分册间完全隔离，互不误删）。"""
+    from services.company_vault import CERT_PLACEHOLDER_RE, parse_cert_tag_match
+    from services.generate.skills.content_gen_skill import (
+        _cert_dedup_keys,
+        resolve_volume_scopes,
+    )
+
+    is_multi_vol, scope_map = resolve_volume_scopes(outline_tree)
+    cur_scope = scope_map.get((current_chapter_title or "").strip(), "__single_book__")
+    # 独立分册模式下，单册仅包含自身章节，不跨分册继承已输出证照
+    if is_multi_vol:
+        return set(), {}
+
+    sibling_rows = (
+        await db.execute(
+            select(Chapter)
+            .where(Chapter.project_id == project_id)
+            .order_by(Chapter.sort_order)
+        )
+    ).scalars().all()
+    seen_keys: set[tuple[str, str]] = set()
+    seen_owners: dict[tuple[str, str], str] = {}
+    for ch in sibling_rows:
+        if str(ch.id) == str(current_chapter_id):
+            continue
+        ch_title = str(ch.title or "").strip()
+        if scope_map and scope_map.get(ch_title, "__single_book__") != cur_scope:
+            continue
+        body = str(ch.content or "")
+        if "[[证照" not in body:
+            continue
+        for m in CERT_PLACEHOLDER_RE.finditer(body):
+            info = parse_cert_tag_match(m)
+            for k in _cert_dedup_keys(info["slot_key"], info["keyword"]):
+                seen_keys.add(k)
+                seen_owners.setdefault(k, ch_title)
+    return seen_keys, seen_owners
 
 
 @router.post("/{project_id}/content/{chapter_id}")
@@ -2151,7 +2230,20 @@ async def generate_chapter(
     )
     company_context, is_dark_bid = await _resolve_generation_company_context(db, project)
 
-    from services.generate.skills.content_gen_skill import ContentGenSkill
+    from services.generate.skills.content_gen_skill import (
+        ContentGenSkill,
+        deduplicate_cert_placeholders_in_text,
+        plan_cert_ownership,
+    )
+
+    outline_tree = outline.tree if outline and outline.tree else None
+    cert_plan = plan_cert_ownership(outline_tree) if (outline_tree and not is_dark_bid) else None
+    pre_seen_keys: set[tuple[str, str]] = set()
+    pre_seen_owners: dict[tuple[str, str], str] = {}
+    if not is_dark_bid and outline_tree:
+        pre_seen_keys, pre_seen_owners = await _collect_same_scope_seen_certs(
+            db, project_id, str(chapter.id), chapter.title, outline_tree
+        )
 
     normalized_illustration_provider = (
         "" if (illustration_provider or "").strip().lower() in ("", "default") else illustration_provider.strip()
@@ -2168,6 +2260,9 @@ async def generate_chapter(
             "chapter_title": chapter.title,
             "chapter_outline": chapter_outline_text,
             "tender_context": ctx_bundle["text"],
+            "tender_raw_text": ctx_bundle.get("tender_raw_text", ""),
+            "outline_tree": outline_tree,
+            "cert_plan": cert_plan,
             "score_items": ctx_bundle["score_items"],
             "star_items": ctx_bundle["star_items"],
             "chapter_type": ctx_bundle["chapter_type"],
@@ -2189,6 +2284,20 @@ async def generate_chapter(
 
     if skill_result.success and skill_result.data:
         new_content = str(skill_result.data.get("content") or "")
+        if new_content.strip() and not is_dark_bid and pre_seen_keys:
+            deduped_content, reps = deduplicate_cert_placeholders_in_text(
+                new_content,
+                seen_keys=set(pre_seen_keys),
+                current_section_title=chapter.title,
+                seen_owner_map=dict(pre_seen_owners),
+            )
+            if reps:
+                new_content = deduped_content
+                skill_result.data["content"] = new_content
+                skill_result.data["word_count"] = len(new_content.strip())
+                skill_result.data["cert_dedup_replacements"] = (
+                    list(skill_result.data.get("cert_dedup_replacements") or []) + reps
+                )
         if new_content.strip():
             await _persist_chapter_content(
                 db,
@@ -2386,6 +2495,8 @@ async def _stream_generate_chapter_impl(
         budget=10000,
     )
     tender_context = ctx_bundle["text"]
+    tender_raw_text = ctx_bundle.get("tender_raw_text", "")
+    outline_node = ctx_bundle.get("outline_node")
     score_items = ctx_bundle["score_items"]
     star_items = ctx_bundle["star_items"]
     chapter_type = ctx_bundle["chapter_type"]
@@ -2393,7 +2504,7 @@ async def _stream_generate_chapter_impl(
     company_context, is_dark_bid = await _resolve_generation_company_context(db, project)
 
     # 按 UI 四模式语义构建 prompt（A=知识库+大纲/B=纯知识库/C=纯大纲/D=自由生成），
-    # 与非流式端点共用 ContentGenSkill.build_messages，保证两条生成路径行为一致
+    # 与非流式端点共用 ContentGenSkill.build_messages / prepare_leaf_context，保证两条生成路径行为一致
     mode = (mode or "A").strip().upper() or "A"
     kb_context = ""
     if mode in ("A", "B"):
@@ -2406,22 +2517,73 @@ async def _stream_generate_chapter_impl(
         kb_context = format_kb_context(await search_all_knowledge(query, top_k=5))
 
     from services.generate.skills.content_gen_skill import (
+        ILLUSTRATION_ALLOWED_TYPES,
         NO_KB_ERROR,
         SELFCHECK_DELIMITER,
         SELFCHECK_MARKER_RE,
+        TEMPLATE_DRIVEN_TYPES,
         ContentGenSkill,
+        collect_generation_units,
+        deduplicate_cert_placeholders_in_text,
         extract_selfcheck_block,
+        extract_tender_attachment_template,
+        get_section_cert_constraints,
+        is_valid_leaf_body,
         lint_bid_text,
+        plan_cert_ownership,
         resolve_content_llm_params,
+        strip_disallowed_illustrations,
+        strip_duplicate_section_heading,
         verify_chapter_selfcheck,
     )
 
+    outline_tree = outline.tree if outline and outline.tree else None
+    leaf_units = collect_generation_units(outline_node)
+    use_leaf_stream = len(leaf_units) >= 2 and not (rev_text and existing_text)
+    chapter_allows_illust = (
+        any(u["chapter_type"] in ILLUSTRATION_ALLOWED_TYPES for u in leaf_units)
+        if use_leaf_stream
+        else (chapter_type in ILLUSTRATION_ALLOWED_TYPES)
+    )
+    cert_plan = (
+        plan_cert_ownership(
+            outline_tree
+            if outline_tree is not None
+            else ({"chapters": [outline_node]} if isinstance(outline_node, dict) else None)
+        )
+        if not is_dark_bid
+        else None
+    )
+    pre_seen_keys: set[tuple[str, str]] = set()
+    pre_seen_owners: dict[tuple[str, str], str] = {}
+    if not is_dark_bid and outline_tree:
+        pre_seen_keys, pre_seen_owners = await _collect_same_scope_seen_certs(
+            db, project_id, str(chapter.id), chapter.title, outline_tree
+        )
+
     precheck_error: str | None = None
     messages: list[dict] = []
+    single_forbidden_certs: dict[str, str] = {}
     try:
-        if mode == "B" and not kb_context:
+        if mode not in ("A", "B", "C", "D"):
+            precheck_error = f"未知模式: {mode}（可选 A/B/C/D）"
+        elif mode == "B" and not kb_context:
             precheck_error = NO_KB_ERROR
-        else:
+        elif not use_leaf_stream:
+            single_tpl_snippet = ""
+            if chapter_type in TEMPLATE_DRIVEN_TYPES or (
+                isinstance(outline_node, dict) and outline_node.get("format_locked")
+            ):
+                single_tpl_snippet = extract_tender_attachment_template(
+                    tender_raw_text or tender_context,
+                    chapter.title,
+                    max_chars=3500,
+                )
+            single_allowed_certs: list[str] = []
+            if not is_dark_bid and cert_plan:
+                single_allowed_certs, single_forbidden_certs, _ = get_section_cert_constraints(
+                    cert_plan, chapter.title
+                )
             messages = ContentGenSkill.build_messages(
                 mode,
                 chapter.title,
@@ -2439,6 +2601,10 @@ async def _stream_generate_chapter_impl(
                 include_selfcheck=True,
                 company_context=company_context,
                 is_dark_bid=is_dark_bid,
+                tender_template_snippet=single_tpl_snippet,
+                allowed_cert_slots=single_allowed_certs,
+                forbidden_cert_slots=single_forbidden_certs,
+                allow_illustration_placeholder=(chapter_type in ILLUSTRATION_ALLOWED_TYPES),
             )
     except ValueError as e:
         precheck_error = str(e)
@@ -2517,6 +2683,7 @@ async def _stream_generate_chapter_impl(
         return False, wc
 
     async def _run_job(task):
+        from core.llm_gateway.gateway import is_fatal_llm_error
         from services.database import async_session
 
         collected_content: list[str] = []
@@ -2525,50 +2692,217 @@ async def _stream_generate_chapter_impl(
         emitted_chars = 0
         delim_len = max(len(SELFCHECK_DELIMITER) + 4, 20)
         task.progress_message = f"正在生成《{ctitle}》..."
+        completeness_report: dict[str, Any] | None = None
 
-        def _emit(part: str) -> None:
+        def _emit(part: str, *, custom_progress_msg: str | None = None, custom_progress: float | None = None) -> None:
             nonlocal emitted_chars
             if not part:
                 return
             emitted_chars += len(part)
             job.emitted_text += part
-            task.progress = min(0.92, round(len(job.emitted_text) / max(target_words, 600), 2))
-            task.progress_message = f"正在生成《{ctitle}》（已产出 {len(job.emitted_text)} 字）"
+            if custom_progress is not None:
+                task.progress = min(0.94, custom_progress)
+            else:
+                task.progress = min(0.92, round(len(job.emitted_text) / max(target_words, 600), 2))
+            if custom_progress_msg is not None:
+                task.progress_message = custom_progress_msg
+            else:
+                task.progress_message = f"正在生成《{ctitle}》（已产出 {len(job.emitted_text)} 字）"
             job.broadcast({"content": part})
 
         try:
-            stream_kwargs: dict[str, object] = {
-                "messages": messages,
-                "max_tokens": stream_max_tokens,
-            }
-            if stream_temp is not None:
-                stream_kwargs["temperature"] = stream_temp
+            model_sc: dict[str, Any] | None = None
+            if use_leaf_stream:
+                total_units = len(leaf_units)
+                all_unit_titles = [str(u["title"]) for u in leaf_units]
+                per_sec = max(600, target_words // max(total_units, 1))
+                seen_cert_keys = set(pre_seen_keys)
+                seen_cert_owners = dict(pre_seen_owners)
+                written_summaries: list[str] = []
+                retried_sections: list[str] = []
+                missing_sections: list[str] = []
+                assembled_sections: list[str] = []
+                max_leaf_retries = 2
 
-            async for chunk in gateway.stream_chat(**stream_kwargs):
+                for idx, unit in enumerate(leaf_units):
+                    if task.cancel_event.is_set():
+                        raise asyncio.CancelledError("任务已取消")
+                    sub_title = str(unit["title"])
+                    leaf_type = str(unit["chapter_type"])
+                    k = idx + 1
+                    base_prog = round((idx / max(total_units, 1)) * 0.90, 3)
+                    sub_msg = f"正在生成《{ctitle}》子节 {k}/{total_units}：{sub_title}"
+                    task.progress = base_prog
+                    task.progress_message = sub_msg
+                    task.meta["sub_section_index"] = k
+                    task.meta["sub_section_total"] = total_units
+                    task.meta["sub_section_title"] = sub_title
+
+                    leaf_body = ""
+                    leaf_prepared: dict[str, Any] = {}
+                    for attempt in range(max_leaf_retries + 1):
+                        if task.cancel_event.is_set():
+                            raise asyncio.CancelledError("任务已取消")
+                        retry_hint = ""
+                        if attempt > 0:
+                            if sub_title not in retried_sections:
+                                retried_sections.append(sub_title)
+                            retry_hint = (
+                                f"【缺漏小节自动补齐重试（第{attempt}次）】前次生成遗漏了「{sub_title}」，"
+                                f"请务必围绕「{sub_title}」完整输出符合招标格式要求的实质正文/表格，不得留空。"
+                            )
+                            task.progress_message = (
+                                f"正在补齐《{ctitle}》子节 {k}/{total_units}（第{attempt}次重试）：{sub_title}"
+                            )
+                        leaf_prepared = ContentGenSkill.prepare_leaf_context(
+                            mode=mode,
+                            chapter_title=ctitle,
+                            unit=unit,
+                            all_unit_titles=all_unit_titles,
+                            tender_context=tender_context,
+                            tender_raw_text=tender_raw_text,
+                            kb_context=kb_context,
+                            score_items=score_items,
+                            star_items=star_items,
+                            user_supplement=effective_supplement,
+                            written_summaries=written_summaries,
+                            revision_instruction=rev_text,
+                            revision_history=prior_instructions,
+                            per_section_words=per_sec,
+                            company_context=company_context,
+                            is_dark_bid=is_dark_bid,
+                            cert_plan=cert_plan,
+                            json_output=False,
+                            include_selfcheck=False,
+                            retry_hint=retry_hint,
+                        )
+                        leaf_temp, leaf_max_tokens = resolve_content_llm_params(
+                            gateway, mode, leaf_prepared["leaf_words"]
+                        )
+                        try:
+                            leaf_chunks: list[str] = []
+                            if hasattr(gateway, "stream_chat"):
+                                leaf_kwargs: dict[str, object] = {
+                                    "messages": leaf_prepared["messages"],
+                                    "max_tokens": leaf_max_tokens,
+                                }
+                                if leaf_temp is not None:
+                                    leaf_kwargs["temperature"] = leaf_temp
+                                async for chunk in gateway.stream_chat(**leaf_kwargs):
+                                    if task.cancel_event.is_set():
+                                        raise asyncio.CancelledError("任务已取消")
+                                    if chunk:
+                                        leaf_chunks.append(str(chunk))
+                                raw_leaf = "".join(leaf_chunks)
+                            else:
+                                raw_leaf = await ContentGenSkill._invoke_leaf_llm(
+                                    gateway,
+                                    leaf_prepared["messages"],
+                                    temperature=leaf_temp,
+                                    max_tokens=leaf_max_tokens,
+                                )
+                            cleaned_leaf, _ = extract_selfcheck_block(raw_leaf)
+                            cleaned_leaf = strip_duplicate_section_heading(
+                                cleaned_leaf,
+                                sub_title,
+                                unit["formatted_heading"],
+                                chapter_title=ctitle,
+                            )
+                            cleaned_leaf = strip_disallowed_illustrations(cleaned_leaf, leaf_type)
+                            if is_valid_leaf_body(cleaned_leaf, leaf_type):
+                                leaf_body = cleaned_leaf
+                                break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as leaf_err:
+                            if is_fatal_llm_error(leaf_err):
+                                raise
+                            logger.warning(
+                                f"[章节流式逐节] 《{ctitle}》子节 {k}/{total_units}「{sub_title}」第 {attempt + 1} 次尝试异常: {leaf_err}"
+                            )
+
+                    if not is_valid_leaf_body(leaf_body, leaf_type):
+                        missing_sections.append(sub_title)
+                        continue
+
+                    if not is_dark_bid:
+                        leaf_body, _ = deduplicate_cert_placeholders_in_text(
+                            leaf_body,
+                            seen_keys=seen_cert_keys,
+                            forbidden_slot_to_owner=leaf_prepared.get("forbidden_certs") or {},
+                            current_section_title=sub_title,
+                            seen_owner_map=seen_cert_owners,
+                        )
+                    leaf_body = strip_disallowed_illustrations(leaf_body, leaf_type)
+
+                    sec_parts: list[str] = []
+                    if unit.get("emit_group_heading"):
+                        sec_parts.append(str(unit["emit_group_heading"]))
+                    sec_parts.append(f"{unit['formatted_heading']}\n{leaf_body}")
+                    section_block = "\n\n".join(sec_parts)
+                    assembled_sections.append(section_block)
+
+                    emit_prefix = "\n\n" if len(assembled_sections) > 1 else ""
+                    emitted_block = emit_prefix + section_block
+                    collected_content.append(emitted_block)
+                    _emit(
+                        emitted_block,
+                        custom_progress_msg=f"正在生成《{ctitle}》子节 {k}/{total_units}：{sub_title}",
+                        custom_progress=round((k / max(total_units, 1)) * 0.92, 3),
+                    )
+                    compact = re.sub(r"\s+", " ", leaf_body)[:140]
+                    written_summaries.append(f"- {sub_title}: {compact}")
+
+                clean_content = "\n\n".join(assembled_sections)
+                completeness_report = {
+                    "expected_sections": total_units,
+                    "completed_sections": len(assembled_sections),
+                    "retried_sections": retried_sections,
+                    "missing_sections": missing_sections,
+                    "complete": len(missing_sections) == 0,
+                }
+            else:
+                stream_kwargs: dict[str, object] = {
+                    "messages": messages,
+                    "max_tokens": stream_max_tokens,
+                }
+                if stream_temp is not None:
+                    stream_kwargs["temperature"] = stream_temp
+
+                async for chunk in gateway.stream_chat(**stream_kwargs):
+                    if task.cancel_event.is_set():
+                        raise asyncio.CancelledError("任务已取消")
+                    collected_content.append(chunk)
+                    if in_selfcheck:
+                        continue
+                    holdback += chunk
+                    m = SELFCHECK_MARKER_RE.search(holdback)
+                    if m and (emitted_chars + m.start() >= 20):
+                        _emit(holdback[: m.start()])
+                        holdback = ""
+                        in_selfcheck = True
+                    elif len(holdback) > delim_len:
+                        emit_part = holdback[:-delim_len]
+                        holdback = holdback[-delim_len:]
+                        _emit(emit_part)
+
                 if task.cancel_event.is_set():
                     raise asyncio.CancelledError("任务已取消")
-                collected_content.append(chunk)
-                if in_selfcheck:
-                    continue
-                holdback += chunk
-                m = SELFCHECK_MARKER_RE.search(holdback)
-                if m and (emitted_chars + m.start() >= 20):
-                    _emit(holdback[: m.start()])
-                    holdback = ""
-                    in_selfcheck = True
-                elif len(holdback) > delim_len:
-                    emit_part = holdback[:-delim_len]
-                    holdback = holdback[-delim_len:]
-                    _emit(emit_part)
 
-            if task.cancel_event.is_set():
-                raise asyncio.CancelledError("任务已取消")
+                if holdback and not in_selfcheck:
+                    _emit(holdback)
 
-            if holdback and not in_selfcheck:
-                _emit(holdback)
-
-            raw_full = "".join(collected_content)
-            clean_content, model_sc = extract_selfcheck_block(raw_full)
+                raw_full = "".join(collected_content)
+                clean_content, model_sc = extract_selfcheck_block(raw_full)
+                clean_content = strip_disallowed_illustrations(clean_content, chapter_type)
+                if not is_dark_bid and (single_forbidden_certs or pre_seen_keys):
+                    clean_content, _ = deduplicate_cert_placeholders_in_text(
+                        clean_content,
+                        seen_keys=set(pre_seen_keys),
+                        forbidden_slot_to_owner=single_forbidden_certs,
+                        current_section_title=ctitle,
+                        seen_owner_map=dict(pre_seen_owners),
+                    )
 
             session_factory = async_session()
             revision_count = 0
@@ -2606,9 +2940,9 @@ async def _stream_generate_chapter_impl(
                     revision_count = len(_get_chapter_revisions(bg_project, cid))
                     version_count = len(_get_chapter_versions(bg_project, cid))
 
-                # 若开启了自动配图且当前章节尚无已绑定图片，尝试自动生成并落盘（失败不阻塞正文完成，但明文透传失败原因）
+                # 若开启了自动配图、本章允许配图（tech/impl）且尚无已绑定图片，尝试自动生成并落盘
                 illustration_error: str | None = None
-                if enable_illustration and not illustration_saved:
+                if enable_illustration and chapter_allows_illust and not illustration_saved:
                     task.progress_message = f"《{ctitle}》正文已完成，正在生成 AI 配图..."
                     try:
                         from services.generate.skills.ai_image_skill import AiImageSkill
@@ -2686,6 +3020,8 @@ async def _stream_generate_chapter_impl(
                 "lint": lint_report,
                 "selfcheck": selfcheck_report,
             }
+            if completeness_report is not None:
+                done_event["completeness"] = completeness_report
             if illustration_error:
                 done_event["illustration_error"] = illustration_error
                 task.meta["illustration_error"] = illustration_error
@@ -2699,6 +3035,8 @@ async def _stream_generate_chapter_impl(
                 "word_count": word_count,
                 "illustration_saved": illustration_saved,
             }
+            if completeness_report is not None:
+                ret_payload["completeness"] = completeness_report
             if illustration_error:
                 ret_payload["illustration_error"] = illustration_error
                 ret_payload["warnings"] = [f"《{ctitle}》AI 配图失败：{illustration_error}"]
@@ -2886,10 +3224,21 @@ async def _do_batch_chapters(
     """
     from services.database import async_session
     from services.generate.skills.content_gen_skill import (
+        ILLUSTRATION_ALLOWED_TYPES,
         NO_KB_ERROR,
+        TEMPLATE_DRIVEN_TYPES,
         ContentGenSkill,
+        collect_generation_units,
+        deduplicate_cert_placeholders_in_text,
+        deduplicate_volume_chapters,
         extract_selfcheck_block,
+        extract_tender_attachment_template,
+        get_section_cert_constraints,
+        is_valid_leaf_body,
+        plan_cert_ownership,
         resolve_content_llm_params,
+        strip_disallowed_illustrations,
+        strip_duplicate_section_heading,
     )
 
     session_factory = async_session()
@@ -2911,6 +3260,27 @@ async def _do_batch_chapters(
     failed: list[dict[str, str]] = []
     warnings: list[str] = []
     project_missing = False
+    batch_outline_tree: dict | list | None = None
+    batch_is_dark_bid = False
+
+    # 预读项目大纲以规划同分册证照主挂载（确保并发生成多章时各章即时知晓本册主挂载归属）
+    batch_cert_plan: dict[str, Any] | None = None
+    try:
+        async with session_factory() as init_db:
+            init_proj = (
+                await init_db.execute(select(Project).where(Project.id == project_id))
+            ).scalar_one_or_none()
+            if init_proj is not None:
+                _, batch_is_dark_bid = await _resolve_generation_company_context(init_db, init_proj)
+                init_outline = (
+                    await init_db.execute(select(Outline).where(Outline.project_id == project_id))
+                ).scalar_one_or_none()
+                if init_outline and init_outline.tree:
+                    batch_outline_tree = init_outline.tree
+                    if not batch_is_dark_bid:
+                        batch_cert_plan = plan_cert_ownership(batch_outline_tree)
+    except Exception:
+        batch_cert_plan = None
 
     task.meta["concurrency"] = eff_concurrency
     task.meta["active_chapter_ids"] = []
@@ -2919,13 +3289,16 @@ async def _do_batch_chapters(
     task.meta["completed_illustration_chapter_ids"] = []
 
     def _sync_progress_locked(last_completed_title: str = "") -> None:
-        """在持有 state_lock 时原子同步 task.progress / task.meta / task.progress_message。"""
+        """在持有 state_lock 时原子同步 task.progress / task.meta / task.progress_message（含子节进度）。"""
         active_items = [
             {
                 "chapter_id": k,
                 "title": str(v.get("title") or ""),
                 "chars": int(v.get("chars") or 0),
                 "phase": str(v.get("phase") or "content"),
+                "sub_index": int(v.get("sub_index") or 0),
+                "sub_total": int(v.get("sub_total") or 0),
+                "sub_title": str(v.get("sub_title") or ""),
             }
             for k, v in active_map.items()
         ]
@@ -2938,6 +3311,10 @@ async def _do_batch_chapters(
         if active_items:
             task.meta["current_chapter_id"] = active_items[0]["chapter_id"]
             task.meta["current_chapter_title"] = active_items[0]["title"]
+            if active_items[0]["sub_total"] > 1:
+                task.meta["sub_section_index"] = active_items[0]["sub_index"]
+                task.meta["sub_section_total"] = active_items[0]["sub_total"]
+                task.meta["sub_section_title"] = active_items[0]["sub_title"]
         else:
             task.meta["current_chapter_id"] = None
             task.meta["current_chapter_title"] = ""
@@ -2948,9 +3325,14 @@ async def _do_batch_chapters(
             if phase == "illustration":
                 in_flight_fraction += 0.90
             else:
-                chars_val = int(info.get("chars") or 0)
-                target_words_val = int(info.get("target_words") or 600)
-                in_flight_fraction += min(0.85, chars_val / max(target_words_val, 600))
+                sub_tot = int(info.get("sub_total") or 0)
+                sub_idx = int(info.get("sub_index") or 0)
+                if sub_tot > 1 and sub_idx > 0:
+                    in_flight_fraction += min(0.88, (sub_idx - 0.3) / max(sub_tot, 1))
+                else:
+                    chars_val = int(info.get("chars") or 0)
+                    target_words_val = int(info.get("target_words") or 600)
+                    in_flight_fraction += min(0.85, chars_val / max(target_words_val, 600))
 
         task.progress = min(
             0.99,
@@ -2958,7 +3340,11 @@ async def _do_batch_chapters(
         )
 
         if active_items:
-            first_title = active_items[0]["title"]
+            first_item = active_items[0]
+            first_title = first_item["title"]
+            sub_idx = int(first_item.get("sub_index") or 0)
+            sub_tot = int(first_item.get("sub_total") or 0)
+            sub_suffix = f" 子节 {sub_idx}/{sub_tot}" if (sub_tot > 1 and sub_idx > 0) else ""
             illustrating_cnt = sum(1 for item in active_items if item["phase"] == "illustration")
             if illustrating_cnt == len(active_items):
                 task.progress_message = (
@@ -2966,11 +3352,11 @@ async def _do_batch_chapters(
                 )
             elif len(active_items) == 1 and first_title:
                 task.progress_message = (
-                    f"正在编写《{first_title}》（已完成 {completed_count}/{total} 章）"
+                    f"正在编写《{first_title}》{sub_suffix}（已完成 {completed_count}/{total} 章）"
                 )
             elif first_title:
                 task.progress_message = (
-                    f"正在编写《{first_title}》等章节（已完成 {completed_count}/{total} 章）"
+                    f"正在编写《{first_title}》{sub_suffix}等章节（已完成 {completed_count}/{total} 章）"
                 )
             else:
                 task.progress_message = f"正在编写章节正文（已完成 {completed_count}/{total} 章）"
@@ -3056,23 +3442,45 @@ async def _do_batch_chapters(
                     )
                     company_context, is_dark_bid = await _resolve_generation_company_context(read_db, project)
                     gateway = await get_agent_llm("content", read_db, fallback_gateway=get_llm_gateway())
+                    ch_outline_tree = outline.tree if outline and outline.tree else batch_outline_tree
                 # read_db 上下文已退出，连接已归还
 
                 if task.cancel_event.is_set():
                     raise asyncio.CancelledError("任务已取消")
 
                 target_words = int(ctx_bundle.get("target_words") or 2000)
+                outline_node = ctx_bundle.get("outline_node")
+                tender_raw_text = ctx_bundle.get("tender_raw_text", "")
+                ch_type = str(ctx_bundle.get("chapter_type") or "tech")
+                leaf_units = collect_generation_units(outline_node)
+                use_leaf_mode = len(leaf_units) >= 2
+                chapter_allows_illust = (
+                    any(u["chapter_type"] in ILLUSTRATION_ALLOWED_TYPES for u in leaf_units)
+                    if use_leaf_mode
+                    else (ch_type in ILLUSTRATION_ALLOWED_TYPES)
+                )
+                effective_cert_plan = batch_cert_plan
+                if effective_cert_plan is None and not is_dark_bid:
+                    effective_cert_plan = plan_cert_ownership(
+                        ch_outline_tree
+                        if ch_outline_tree is not None
+                        else ({"chapters": [outline_node]} if isinstance(outline_node, dict) else None)
+                    )
+
                 async with state_lock:
                     active_map[cid] = {
                         "title": ch_title,
                         "chars": 0,
                         "phase": "content",
                         "target_words": target_words,
+                        "sub_index": 0,
+                        "sub_total": len(leaf_units) if use_leaf_mode else 0,
+                        "sub_title": "",
                     }
                     entered_active = True
                     _sync_progress_locked()
 
-                # ── Step B：纯异步无 DB 并发阶段（知识库检索 + LLM 流式生成 + 429/超时退避重试） ──
+                # ── Step B：纯异步无 DB 并发阶段（知识库检索 + 按叶子逐节或单节 LLM 生成 + 重试补齐） ──
                 kb_context = ""
                 if norm_mode in ("A", "B"):
                     from services.generate.skills.knowledge_assist_skill import (
@@ -3091,136 +3499,403 @@ async def _do_batch_chapters(
                         failed.append({"chapter_id": cid, "title": ch_title, "error": NO_KB_ERROR})
                     return
 
-                messages = ContentGenSkill.build_messages(
-                    norm_mode,
-                    ch_title,
-                    chapter_outline_text,
-                    ctx_bundle["text"],
-                    kb_context,
-                    word_count=target_words,
-                    user_supplement=effective_supplement,
-                    revision_instruction="",
-                    existing_content="",
-                    revision_history=prior_instructions,
-                    chapter_type=ctx_bundle["chapter_type"],
-                    score_items=ctx_bundle["score_items"],
-                    star_items=ctx_bundle["star_items"],
-                    include_selfcheck=True,
-                    company_context=company_context,
-                    is_dark_bid=is_dark_bid,
-                )
-                stream_temp, stream_max_tokens = resolve_content_llm_params(
-                    gateway, norm_mode, target_words
-                )
-
                 clean_content = ""
                 retry_delays = (2.0, 4.0)
-                for attempt in range(len(retry_delays) + 1):
-                    if task.cancel_event.is_set():
-                        raise asyncio.CancelledError("任务已取消")
-                    try:
-                        if hasattr(gateway, "stream_chat"):
-                            stream_kwargs: dict[str, object] = {
-                                "messages": messages,
-                                "max_tokens": stream_max_tokens,
-                            }
-                            if stream_temp is not None:
-                                stream_kwargs["temperature"] = stream_temp
-                            collected: list[str] = []
-                            char_count = 0
-                            last_reported_chars = 0
-                            async for chunk in gateway.stream_chat(**stream_kwargs):
+
+                if use_leaf_mode:
+                    total_units = len(leaf_units)
+                    all_unit_titles = [str(u["title"]) for u in leaf_units]
+                    per_sec = max(600, target_words // max(total_units, 1))
+                    if hasattr(gateway, "stream_chat"):
+                        leaf_bodies: list[str | None] = [None] * total_units
+                        leaf_meta: list[dict[str, Any]] = [{} for _ in range(total_units)]
+                        written_summaries: list[str] = []
+                        total_chars_acc = 0
+
+                        async def _run_batch_leaf(u_idx: int, *, retry_hint: str = "") -> tuple[str, dict[str, Any]]:
+                            nonlocal total_chars_acc
+                            unit = leaf_units[u_idx]
+                            sub_title = str(unit["title"])
+                            leaf_type = str(unit["chapter_type"])
+                            prepared = ContentGenSkill.prepare_leaf_context(
+                                mode=norm_mode,
+                                chapter_title=ch_title,
+                                unit=unit,
+                                all_unit_titles=all_unit_titles,
+                                tender_context=ctx_bundle["text"],
+                                tender_raw_text=tender_raw_text,
+                                kb_context=kb_context,
+                                score_items=ctx_bundle["score_items"],
+                                star_items=ctx_bundle["star_items"],
+                                user_supplement=effective_supplement,
+                                written_summaries=written_summaries,
+                                revision_history=prior_instructions,
+                                per_section_words=per_sec,
+                                company_context=company_context,
+                                is_dark_bid=is_dark_bid,
+                                cert_plan=effective_cert_plan,
+                                json_output=False,
+                                include_selfcheck=False,
+                                retry_hint=retry_hint,
+                            )
+                            leaf_temp, leaf_max_tokens = resolve_content_llm_params(
+                                gateway, norm_mode, prepared["leaf_words"]
+                            )
+                            for net_try in range(len(retry_delays) + 1):
                                 if task.cancel_event.is_set():
                                     raise asyncio.CancelledError("任务已取消")
-                                text_chunk = str(chunk or "")
-                                if not text_chunk:
-                                    continue
-                                collected.append(text_chunk)
-                                char_count += len(text_chunk)
-                                if char_count - last_reported_chars >= 80 or last_reported_chars == 0:
-                                    last_reported_chars = char_count
-                                    async with state_lock:
-                                        if cid in active_map:
-                                            active_map[cid]["chars"] = char_count
-                                            active_map[cid]["phase"] = "content"
-                                            _sync_progress_locked()
+                                try:
+                                    s_kwargs: dict[str, object] = {
+                                        "messages": prepared["messages"],
+                                        "max_tokens": leaf_max_tokens,
+                                    }
+                                    if leaf_temp is not None:
+                                        s_kwargs["temperature"] = leaf_temp
+                                    collected_leaf: list[str] = []
+                                    leaf_chars = 0
+                                    last_rep = 0
+                                    async for chunk in gateway.stream_chat(**s_kwargs):
+                                        if task.cancel_event.is_set():
+                                            raise asyncio.CancelledError("任务已取消")
+                                        tc = str(chunk or "")
+                                        if not tc:
+                                            continue
+                                        collected_leaf.append(tc)
+                                        leaf_chars += len(tc)
+                                        if leaf_chars - last_rep >= 80 or last_rep == 0:
+                                            last_rep = leaf_chars
+                                            async with state_lock:
+                                                if cid in active_map:
+                                                    active_map[cid]["chars"] = total_chars_acc + leaf_chars
+                                                    _sync_progress_locked()
+                                    raw_leaf = "".join(collected_leaf)
+                                    cleaned_leaf, _ = extract_selfcheck_block(raw_leaf)
+                                    cleaned_leaf = strip_duplicate_section_heading(
+                                        cleaned_leaf,
+                                        sub_title,
+                                        unit["formatted_heading"],
+                                        chapter_title=ch_title,
+                                    )
+                                    cleaned_leaf = strip_disallowed_illustrations(cleaned_leaf, leaf_type)
+                                    if is_valid_leaf_body(cleaned_leaf, leaf_type):
+                                        total_chars_acc += len(cleaned_leaf)
+                                    return cleaned_leaf, prepared
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as net_exc:
+                                    if is_fatal_llm_error(net_exc):
+                                        async with state_lock:
+                                            if fatal_abort_error is None:
+                                                fatal_abort_error = str(net_exc)
+                                        raise
+                                    if net_try < len(retry_delays) and _is_retryable_llm_error(net_exc):
+                                        await _sleep_cancellable(retry_delays[net_try])
+                                        continue
+                                    raise
+                            return "", prepared
+
+                        # 逐节生成主轮
+                        for u_idx, unit in enumerate(leaf_units):
+                            sub_title = str(unit["title"])
+                            leaf_type = str(unit["chapter_type"])
                             async with state_lock:
                                 if cid in active_map:
-                                    active_map[cid]["chars"] = char_count
+                                    active_map[cid]["sub_index"] = u_idx + 1
+                                    active_map[cid]["sub_total"] = total_units
+                                    active_map[cid]["sub_title"] = sub_title
+                                    active_map[cid]["phase"] = "content"
                                     _sync_progress_locked()
-                            raw_full = "".join(collected)
-                            clean_content, _ = extract_selfcheck_block(raw_full)
-                        else:
-                            skill = ContentGenSkill()
-                            skill_res = await skill.safe_execute(
-                                SkillContext(
-                                    project_id=project_id,
-                                    db=None,
-                                    llm=gateway,
-                                    parameters={
-                                        "mode": norm_mode,
-                                        "chapter_title": ch_title,
-                                        "chapter_outline": chapter_outline_text,
-                                        "tender_context": ctx_bundle["text"],
-                                        "kb_context": kb_context,
-                                        "score_items": ctx_bundle["score_items"],
-                                        "star_items": ctx_bundle["star_items"],
-                                        "chapter_type": ctx_bundle["chapter_type"],
-                                        "word_count": target_words,
-                                        "user_supplement": effective_supplement,
-                                        "revision_history": prior_instructions,
-                                        "company_context": company_context,
-                                        "is_dark_bid": is_dark_bid,
-                                    },
+                            try:
+                                body_u, prep_u = await _run_batch_leaf(u_idx)
+                                leaf_meta[u_idx] = prep_u
+                                if is_valid_leaf_body(body_u, leaf_type):
+                                    leaf_bodies[u_idx] = body_u
+                                    written_summaries.append(
+                                        f"- {sub_title}: {re.sub(r'\\s+', ' ', body_u)[:140]}"
+                                    )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as leaf_exc:
+                                if is_fatal_llm_error(leaf_exc):
+                                    raise
+                                logger.warning(
+                                    f"[批量逐节] 《{ch_title}》子节 {u_idx + 1}/{total_units}「{sub_title}」首次失败待补齐: {leaf_exc}"
                                 )
+
+                        # 完整性对账：缺漏小节自动单独补齐重试（最多 2 次）
+                        for u_idx, unit in enumerate(leaf_units):
+                            sub_title = str(unit["title"])
+                            leaf_type = str(unit["chapter_type"])
+                            if is_valid_leaf_body(leaf_bodies[u_idx], leaf_type):
+                                continue
+                            for retry_no in range(1, 3):
+                                async with state_lock:
+                                    if cid in active_map:
+                                        active_map[cid]["sub_index"] = u_idx + 1
+                                        active_map[cid]["sub_total"] = total_units
+                                        active_map[cid]["sub_title"] = f"{sub_title}（补齐重试{retry_no}）"
+                                        _sync_progress_locked()
+                                try:
+                                    hint = (
+                                        f"【缺漏小节自动补齐重试（第{retry_no}次）】请完整输出「{sub_title}」实质正文/表格，严禁留空。"
+                                    )
+                                    body_u, prep_u = await _run_batch_leaf(u_idx, retry_hint=hint)
+                                    leaf_meta[u_idx] = prep_u
+                                    if is_valid_leaf_body(body_u, leaf_type):
+                                        leaf_bodies[u_idx] = body_u
+                                        written_summaries.append(
+                                            f"- {sub_title}: {re.sub(r'\\s+', ' ', body_u)[:140]}"
+                                        )
+                                        break
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as retry_exc:
+                                    if is_fatal_llm_error(retry_exc):
+                                        raise
+                                    logger.warning(
+                                        f"[批量完整性补齐] 《{ch_title}》子节「{sub_title}」第{retry_no}次重试异常: {retry_exc}"
+                                    )
+
+                        # 严格按大纲顺序拼装 + 确定性证照/插图后处理
+                        local_seen_certs: set[tuple[str, str]] = set()
+                        local_cert_owners: dict[tuple[str, str], str] = {}
+                        assembled_parts: list[str] = []
+                        for u_idx, unit in enumerate(leaf_units):
+                            sub_title = str(unit["title"])
+                            leaf_type = str(unit["chapter_type"])
+                            body_u = leaf_bodies[u_idx]
+                            if not is_valid_leaf_body(body_u, leaf_type):
+                                continue
+                            assert body_u is not None
+                            if not is_dark_bid:
+                                body_u, _ = deduplicate_cert_placeholders_in_text(
+                                    body_u,
+                                    seen_keys=local_seen_certs,
+                                    forbidden_slot_to_owner=(leaf_meta[u_idx] or {}).get("forbidden_certs") or {},
+                                    current_section_title=sub_title,
+                                    seen_owner_map=local_cert_owners,
+                                )
+                            body_u = strip_disallowed_illustrations(body_u, leaf_type)
+                            unit_blocks: list[str] = []
+                            if unit.get("emit_group_heading"):
+                                unit_blocks.append(str(unit["emit_group_heading"]))
+                            unit_blocks.append(f"{unit['formatted_heading']}\n{body_u}")
+                            assembled_parts.append("\n\n".join(unit_blocks))
+                        clean_content = "\n\n".join(assembled_parts)
+                        async with state_lock:
+                            if cid in active_map:
+                                active_map[cid]["chars"] = len(clean_content.strip())
+                                _sync_progress_locked()
+                    else:
+                        async def _on_sec_prog(k: int, n_tot: int, stitle: str, _st: str) -> None:
+                            async with state_lock:
+                                if cid in active_map:
+                                    active_map[cid]["sub_index"] = k
+                                    active_map[cid]["sub_total"] = n_tot
+                                    active_map[cid]["sub_title"] = stitle
+                                    _sync_progress_locked()
+
+                        skill = ContentGenSkill()
+                        skill_res = await skill.safe_execute(
+                            SkillContext(
+                                project_id=project_id,
+                                db=None,
+                                llm=gateway,
+                                parameters={
+                                    "mode": norm_mode,
+                                    "chapter_title": ch_title,
+                                    "chapter_outline": chapter_outline_text,
+                                    "tender_context": ctx_bundle["text"],
+                                    "tender_raw_text": tender_raw_text,
+                                    "outline_tree": ch_outline_tree,
+                                    "cert_plan": effective_cert_plan,
+                                    "kb_context": kb_context,
+                                    "score_items": ctx_bundle["score_items"],
+                                    "star_items": ctx_bundle["star_items"],
+                                    "chapter_type": ch_type,
+                                    "word_count": target_words,
+                                    "user_supplement": effective_supplement,
+                                    "revision_history": prior_instructions,
+                                    "company_context": company_context,
+                                    "is_dark_bid": is_dark_bid,
+                                    "section_progress_callback": _on_sec_prog,
+                                    "cancel_event": task.cancel_event,
+                                },
                             )
-                            if not skill_res.success or not skill_res.data:
-                                err_text = skill_res.error or "章节生成失败"
-                                if is_fatal_llm_error(err_text):
+                        )
+                        if not skill_res.success or not skill_res.data:
+                            err_text = skill_res.error or "章节生成失败"
+                            if is_fatal_llm_error(err_text):
+                                async with state_lock:
+                                    if fatal_abort_error is None:
+                                        fatal_abort_error = err_text
+                            async with state_lock:
+                                failed.append({"chapter_id": cid, "title": ch_title, "error": err_text})
+                            return
+                        clean_content = str(skill_res.data.get("content") or "")
+                        async with state_lock:
+                            if cid in active_map:
+                                active_map[cid]["chars"] = len(clean_content.strip())
+                                _sync_progress_locked()
+                else:
+                    single_tpl_snippet = ""
+                    if ch_type in TEMPLATE_DRIVEN_TYPES or (
+                        isinstance(outline_node, dict) and outline_node.get("format_locked")
+                    ):
+                        single_tpl_snippet = extract_tender_attachment_template(
+                            tender_raw_text or ctx_bundle["text"],
+                            ch_title,
+                            max_chars=3500,
+                        )
+                    single_allowed_certs: list[str] = []
+                    single_forbidden_certs: dict[str, str] = {}
+                    if not is_dark_bid and effective_cert_plan:
+                        single_allowed_certs, single_forbidden_certs, _ = get_section_cert_constraints(
+                            effective_cert_plan, ch_title
+                        )
+
+                    messages = ContentGenSkill.build_messages(
+                        norm_mode,
+                        ch_title,
+                        chapter_outline_text,
+                        ctx_bundle["text"],
+                        kb_context,
+                        word_count=target_words,
+                        user_supplement=effective_supplement,
+                        revision_instruction="",
+                        existing_content="",
+                        revision_history=prior_instructions,
+                        chapter_type=ch_type,
+                        score_items=ctx_bundle["score_items"],
+                        star_items=ctx_bundle["star_items"],
+                        include_selfcheck=True,
+                        company_context=company_context,
+                        is_dark_bid=is_dark_bid,
+                        tender_template_snippet=single_tpl_snippet,
+                        allowed_cert_slots=single_allowed_certs,
+                        forbidden_cert_slots=single_forbidden_certs,
+                        allow_illustration_placeholder=(ch_type in ILLUSTRATION_ALLOWED_TYPES),
+                    )
+                    stream_temp, stream_max_tokens = resolve_content_llm_params(
+                        gateway, norm_mode, target_words
+                    )
+
+                    for attempt in range(len(retry_delays) + 1):
+                        if task.cancel_event.is_set():
+                            raise asyncio.CancelledError("任务已取消")
+                        try:
+                            if hasattr(gateway, "stream_chat"):
+                                stream_kwargs: dict[str, object] = {
+                                    "messages": messages,
+                                    "max_tokens": stream_max_tokens,
+                                }
+                                if stream_temp is not None:
+                                    stream_kwargs["temperature"] = stream_temp
+                                collected: list[str] = []
+                                char_count = 0
+                                last_reported_chars = 0
+                                async for chunk in gateway.stream_chat(**stream_kwargs):
+                                    if task.cancel_event.is_set():
+                                        raise asyncio.CancelledError("任务已取消")
+                                    text_chunk = str(chunk or "")
+                                    if not text_chunk:
+                                        continue
+                                    collected.append(text_chunk)
+                                    char_count += len(text_chunk)
+                                    if char_count - last_reported_chars >= 80 or last_reported_chars == 0:
+                                        last_reported_chars = char_count
+                                        async with state_lock:
+                                            if cid in active_map:
+                                                active_map[cid]["chars"] = char_count
+                                                active_map[cid]["phase"] = "content"
+                                                _sync_progress_locked()
+                                async with state_lock:
+                                    if cid in active_map:
+                                        active_map[cid]["chars"] = char_count
+                                        _sync_progress_locked()
+                                raw_full = "".join(collected)
+                                clean_content, _ = extract_selfcheck_block(raw_full)
+                                clean_content = strip_disallowed_illustrations(clean_content, ch_type)
+                                if not is_dark_bid and single_forbidden_certs:
+                                    clean_content, _ = deduplicate_cert_placeholders_in_text(
+                                        clean_content,
+                                        forbidden_slot_to_owner=single_forbidden_certs,
+                                        current_section_title=ch_title,
+                                    )
+                            else:
+                                skill = ContentGenSkill()
+                                skill_res = await skill.safe_execute(
+                                    SkillContext(
+                                        project_id=project_id,
+                                        db=None,
+                                        llm=gateway,
+                                        parameters={
+                                            "mode": norm_mode,
+                                            "chapter_title": ch_title,
+                                            "chapter_outline": chapter_outline_text,
+                                            "tender_context": ctx_bundle["text"],
+                                            "tender_raw_text": tender_raw_text,
+                                            "outline_tree": ch_outline_tree,
+                                            "cert_plan": effective_cert_plan,
+                                            "kb_context": kb_context,
+                                            "score_items": ctx_bundle["score_items"],
+                                            "star_items": ctx_bundle["star_items"],
+                                            "chapter_type": ch_type,
+                                            "word_count": target_words,
+                                            "user_supplement": effective_supplement,
+                                            "revision_history": prior_instructions,
+                                            "company_context": company_context,
+                                            "is_dark_bid": is_dark_bid,
+                                        },
+                                    )
+                                )
+                                if not skill_res.success or not skill_res.data:
+                                    err_text = skill_res.error or "章节生成失败"
+                                    if is_fatal_llm_error(err_text):
+                                        async with state_lock:
+                                            if fatal_abort_error is None:
+                                                fatal_abort_error = err_text
+                                            failed.append({
+                                                "chapter_id": cid,
+                                                "title": ch_title,
+                                                "error": err_text,
+                                            })
+                                        return
+                                    if attempt < len(retry_delays) and _is_retryable_llm_error(RuntimeError(err_text)):
+                                        raise RuntimeError(err_text)
                                     async with state_lock:
-                                        if fatal_abort_error is None:
-                                            fatal_abort_error = err_text
                                         failed.append({
                                             "chapter_id": cid,
                                             "title": ch_title,
                                             "error": err_text,
                                         })
                                     return
-                                if attempt < len(retry_delays) and _is_retryable_llm_error(RuntimeError(err_text)):
-                                    raise RuntimeError(err_text)
+                                clean_content = str(skill_res.data.get("content") or "")
                                 async with state_lock:
-                                    failed.append({
-                                        "chapter_id": cid,
-                                        "title": ch_title,
-                                        "error": err_text,
-                                    })
-                                return
-                            clean_content = str(skill_res.data.get("content") or "")
-                            async with state_lock:
-                                if cid in active_map:
-                                    active_map[cid]["chars"] = len(clean_content.strip())
-                                    _sync_progress_locked()
-                        break
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as llm_exc:
-                        if is_fatal_llm_error(llm_exc):
-                            async with state_lock:
-                                if fatal_abort_error is None:
-                                    fatal_abort_error = str(llm_exc)
+                                    if cid in active_map:
+                                        active_map[cid]["chars"] = len(clean_content.strip())
+                                        _sync_progress_locked()
+                            break
+                        except asyncio.CancelledError:
                             raise
-                        if attempt < len(retry_delays) and _is_retryable_llm_error(llm_exc):
-                            delay = retry_delays[attempt]
-                            logger.warning(
-                                f"[批量并发生成] 《{ch_title}》触发限流/瞬时超时（第 {attempt + 1} 次重试，{delay}s 后重试）: {llm_exc}"
-                            )
-                            async with state_lock:
-                                if cid in active_map:
-                                    active_map[cid]["chars"] = 0
-                                    _sync_progress_locked()
-                            await _sleep_cancellable(delay)
-                            continue
-                        raise
+                        except Exception as llm_exc:
+                            if is_fatal_llm_error(llm_exc):
+                                async with state_lock:
+                                    if fatal_abort_error is None:
+                                        fatal_abort_error = str(llm_exc)
+                                raise
+                            if attempt < len(retry_delays) and _is_retryable_llm_error(llm_exc):
+                                delay = retry_delays[attempt]
+                                logger.warning(
+                                    f"[批量并发生成] 《{ch_title}》触发限流/瞬时超时（第 {attempt + 1} 次重试，{delay}s 后重试）: {llm_exc}"
+                                )
+                                async with state_lock:
+                                    if cid in active_map:
+                                        active_map[cid]["chars"] = 0
+                                        _sync_progress_locked()
+                                await _sleep_cancellable(delay)
+                                continue
+                            raise
 
                 if task.cancel_event.is_set():
                     raise asyncio.CancelledError("任务已取消")
@@ -3249,7 +3924,9 @@ async def _do_batch_chapters(
 
                 # 正文一落库立即追加 completed_chapter_ids，前端不等配图就能立刻刷绿可读
                 need_illustration = (
-                    enable_illustration and not _chapter_illustration_path(project_id, cid).exists()
+                    enable_illustration
+                    and chapter_allows_illust
+                    and not _chapter_illustration_path(project_id, cid).exists()
                 )
                 async with state_lock:
                     if cid not in completed_chapter_ids:
@@ -3391,6 +4068,42 @@ async def _do_batch_chapters(
             "completed": completed_count,
             "failed": failed,
         }
+
+    # 批量并发生成结束后，在同分册作用域内做一次确定性跨章证照去重对账（独立分册互不干扰）
+    if not batch_is_dark_bid and len(completed_chapter_ids) >= 2 and not fatal_abort_error:
+        try:
+            async with session_factory() as dedup_db:
+                all_chs = (
+                    await dedup_db.execute(
+                        select(Chapter)
+                        .where(Chapter.project_id == project_id)
+                        .order_by(Chapter.sort_order)
+                    )
+                ).scalars().all()
+                ch_dicts = [
+                    {
+                        "id": str(c.id),
+                        "title": str(c.title or ""),
+                        "content": str(c.content or ""),
+                    }
+                    for c in all_chs
+                    if c.content and c.content.strip()
+                ]
+                if len(ch_dicts) >= 2:
+                    deduped = deduplicate_volume_chapters(ch_dicts, batch_outline_tree)
+                    changed_any = False
+                    ch_by_id = {str(c.id): c for c in all_chs}
+                    for orig, upd in zip(ch_dicts, deduped):
+                        if upd["content"] != orig["content"]:
+                            ch_obj = ch_by_id.get(orig["id"])
+                            if ch_obj is not None:
+                                ch_obj.content = upd["content"]
+                                ch_obj.word_count = len(upd["content"].strip())
+                                changed_any = True
+                    if changed_any:
+                        await dedup_db.commit()
+        except Exception as dedup_err:
+            logger.warning(f"[批量生成] 跨章证照去重对账异常（已跳过）: {dedup_err}")
 
     task.meta["active_chapter_ids"] = []
     task.meta["active_chapters"] = []

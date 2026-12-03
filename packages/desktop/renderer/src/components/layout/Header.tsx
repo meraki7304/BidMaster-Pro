@@ -159,6 +159,7 @@ const STEP_BADGE_CLASS: Record<StepTone, string> = {
 const otherPageMeta: Record<string, { label: string }> = {
   '/check': { label: '标书合规审查' },
   '/format': { label: 'Word 排版' },
+  '/template-filler': { label: '需求书填充' },
   '/knowledge': { label: '知识库' },
   '/news': { label: '资讯中心' },
   '/admin': { label: '管理中心' },

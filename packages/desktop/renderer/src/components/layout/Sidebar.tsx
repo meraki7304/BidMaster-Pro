@@ -7,6 +7,7 @@ import {
   Download,
   ShieldCheck,
   Wand2,
+  FilePenLine,
   BookOpen,
   Newspaper,
   Gauge,
@@ -199,6 +200,7 @@ const STEP_ITEM_COLLAPSED = 'min-h-10 justify-center px-2 py-2';
 const standaloneTools = [
   { path: '/check', icon: ShieldCheck, label: '标书合规审查', desc: '外部标书对比 / 站内项目体检' },
   { path: '/format', icon: Wand2, label: 'Word 排版', desc: '本地文档排版 / 格式检查' },
+  { path: '/template-filler', icon: FilePenLine, label: '需求书填充', desc: '上传 Word 模板自动填充企业档案与知识库数据' },
 ];
 
 export default function Sidebar() {

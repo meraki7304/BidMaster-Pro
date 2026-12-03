@@ -458,10 +458,15 @@ class MultiAgentPipelineSkill(Skill):
             if stage["id"] == "content" and ctx.db is not None and not ctx.parameters.get("chapter_title"):
                 from sqlalchemy import select
                 from services.generate.persistence import save_chapter_content, upsert_outline
+                from services.generate.skills.content_gen_skill import (
+                    deduplicate_volume_chapters,
+                    plan_cert_ownership,
+                )
                 from services.models import Chapter, Outline, Project
                 from services.routers.generate import (
                     _build_chapter_tender_context_bundle,
                     _extract_chapter_outline,
+                    _resolve_generation_company_context,
                 )
 
                 cancel_event = ctx.parameters.get("cancel_event")
@@ -556,14 +561,37 @@ class MultiAgentPipelineSkill(Skill):
 
                     completed_chs = len(results_by_id)
                     active_chapters: dict[str, str] = {}
+                    active_sub_info: dict[str, tuple[int, int, str]] = {}
                     write_lock = asyncio.Lock()
                     state_lock = asyncio.Lock()
+
+                    pipeline_company_ctx = ""
+                    pipeline_is_dark_bid = False
+                    if proj_obj is not None:
+                        try:
+                            pipeline_company_ctx, pipeline_is_dark_bid = (
+                                await _resolve_generation_company_context(ctx.db, proj_obj)
+                            )
+                        except Exception:
+                            pipeline_company_ctx, pipeline_is_dark_bid = "", False
+                    pipeline_cert_plan = (
+                        plan_cert_ownership(outline_tree)
+                        if (outline_tree and not pipeline_is_dark_bid)
+                        else None
+                    )
 
                     async def _emit_content_subprogress() -> None:
                         if cancel_event is not None and cancel_event.is_set():
                             raise asyncio.CancelledError("任务已取消")
                         active_ids = list(active_chapters.keys())
-                        stage_name = f"正在生成标书正文（已完成 {completed_chs}/{total_chs} 章）"
+                        sub_detail = ""
+                        if active_ids:
+                            first_cid = active_ids[0]
+                            first_title = active_chapters.get(first_cid, "")
+                            sub_tuple = active_sub_info.get(first_cid)
+                            if sub_tuple and sub_tuple[1] > 1:
+                                sub_detail = f"《{first_title}》子节 {sub_tuple[0]}/{sub_tuple[1]}，"
+                        stage_name = f"正在生成标书正文（{sub_detail}已完成 {completed_chs}/{total_chs} 章）"
                         sub_done = done_stages_before + round(
                             completed_chs / max(total_chs, 1), 3
                         )
@@ -632,18 +660,27 @@ class MultiAgentPipelineSkill(Skill):
                                     else:
                                         ctx_bundle = {
                                             "text": ctx.parameters.get("tender_text", "")[:10000],
+                                            "tender_raw_text": ctx.parameters.get("tender_text", ""),
                                             "score_items": [],
                                             "star_items": [],
                                             "chapter_type": None,
                                             "target_words": 3000,
                                         }
+                                    r_outline_tree = (
+                                        r_outline.tree if (r_outline and r_outline.tree) else outline_tree
+                                    )
 
                                 async with state_lock:
                                     active_chapters[cid] = ctitle
                                 await _emit_content_subprogress()
 
+                                async def _on_iso_sec_prog(k: int, n_tot: int, stitle: str, _st: str) -> None:
+                                    async with state_lock:
+                                        active_sub_info[cid] = (k, n_tot, stitle)
+                                    await _emit_content_subprogress()
+
                                 try:
-                                    # Step B: 无 DB 会话状态下执行内容生成
+                                    # Step B: 无 DB 会话状态下执行内容生成（自动按叶子小节逐节生成 + 完整性补齐）
                                     ch_ctx = SkillContext(
                                         project_id=project_id,
                                         db=None,
@@ -653,10 +690,17 @@ class MultiAgentPipelineSkill(Skill):
                                             "chapter_title": ctitle,
                                             "chapter_outline": ch_outline_text,
                                             "tender_context": ctx_bundle["text"],
+                                            "tender_raw_text": ctx_bundle.get("tender_raw_text") or ctx.parameters.get("tender_text", ""),
+                                            "outline_tree": r_outline_tree,
+                                            "cert_plan": pipeline_cert_plan,
                                             "score_items": ctx_bundle.get("score_items") or [],
                                             "star_items": ctx_bundle.get("star_items") or [],
                                             "chapter_type": ctx_bundle.get("chapter_type"),
                                             "word_count": ctx_bundle.get("target_words", 3000),
+                                            "company_context": pipeline_company_ctx,
+                                            "is_dark_bid": pipeline_is_dark_bid,
+                                            "section_progress_callback": _on_iso_sec_prog,
+                                            "cancel_event": cancel_event,
                                         },
                                     )
                                     ch_res = await content_cls().safe_execute(ch_ctx)
@@ -686,6 +730,7 @@ class MultiAgentPipelineSkill(Skill):
                                 finally:
                                     async with state_lock:
                                         active_chapters.pop(cid, None)
+                                        active_sub_info.pop(cid, None)
                                     if cancel_event is None or not cancel_event.is_set():
                                         await _emit_content_subprogress()
 
@@ -742,6 +787,7 @@ class MultiAgentPipelineSkill(Skill):
                             else:
                                 ctx_bundle = {
                                     "text": ctx.parameters.get("tender_text", "")[:10000],
+                                    "tender_raw_text": ctx.parameters.get("tender_text", ""),
                                     "score_items": [],
                                     "star_items": [],
                                     "chapter_type": None,
@@ -749,6 +795,13 @@ class MultiAgentPipelineSkill(Skill):
                                 }
                             active_chapters[cid] = ctitle
                             await _emit_content_subprogress()
+
+                            async def _on_fb_sec_prog(
+                                k: int, n_tot: int, stitle: str, _st: str, _cid: str = cid
+                            ) -> None:
+                                active_sub_info[_cid] = (k, n_tot, stitle)
+                                await _emit_content_subprogress()
+
                             try:
                                 ch_ctx = SkillContext(
                                     project_id=project_id,
@@ -759,10 +812,17 @@ class MultiAgentPipelineSkill(Skill):
                                         "chapter_title": ctitle,
                                         "chapter_outline": ch_outline_text,
                                         "tender_context": ctx_bundle["text"],
+                                        "tender_raw_text": ctx_bundle.get("tender_raw_text") or ctx.parameters.get("tender_text", ""),
+                                        "outline_tree": outline_tree,
+                                        "cert_plan": pipeline_cert_plan,
                                         "score_items": ctx_bundle.get("score_items") or [],
                                         "star_items": ctx_bundle.get("star_items") or [],
                                         "chapter_type": ctx_bundle.get("chapter_type"),
                                         "word_count": ctx_bundle.get("target_words", 3000),
+                                        "company_context": pipeline_company_ctx,
+                                        "is_dark_bid": pipeline_is_dark_bid,
+                                        "section_progress_callback": _on_fb_sec_prog,
+                                        "cancel_event": cancel_event,
                                     },
                                 )
                                 ch_res = await content_cls().safe_execute(ch_ctx)
@@ -786,10 +846,43 @@ class MultiAgentPipelineSkill(Skill):
                                     completed_chs += 1
                             finally:
                                 active_chapters.pop(cid, None)
+                                active_sub_info.pop(cid, None)
                                 if cancel_event is None or not cancel_event.is_set():
                                     await _emit_content_subprogress()
                         if not commit_each_stage:
                             await ctx.db.flush()
+
+                    # 同分册跨章节证照确定性去重对账（独立分册间互不误删）
+                    if not pipeline_is_dark_bid and len(results_by_id) >= 2:
+                        ordered_ch_dicts = [
+                            {"id": cid, "title": ctitle, "content": results_by_id[cid]}
+                            for cid, ctitle in chapter_order
+                            if cid in results_by_id
+                        ]
+                        deduped_chs = deduplicate_volume_chapters(ordered_ch_dicts, outline_tree)
+                        changed_ids: list[tuple[str, str]] = []
+                        for orig, upd in zip(ordered_ch_dicts, deduped_chs):
+                            if upd["content"] != orig["content"]:
+                                results_by_id[orig["id"]] = upd["content"]
+                                changed_ids.append((orig["id"], upd["content"]))
+                        if changed_ids:
+                            try:
+                                for cid_chg, new_body in changed_ids:
+                                    await save_chapter_content(
+                                        ctx.db,
+                                        project_id,
+                                        cid_chg,
+                                        new_body,
+                                        mode=gen_mode,
+                                        status="generated",
+                                        source="ai_generate",
+                                    )
+                                if commit_each_stage:
+                                    await ctx.db.commit()
+                                else:
+                                    await ctx.db.flush()
+                            except Exception as dedup_save_err:
+                                logger.warning(f"[流水线] 跨章证照去重回写异常: {dedup_save_err}")
 
                     # 按章节原始 sort_order 组装 bid_text，保持输出顺序稳定（不触碰已 expire 的 ORM 实例）
                     generated_parts = [

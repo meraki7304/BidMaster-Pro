@@ -947,6 +947,10 @@ export function getAssistantPageContext(
     return { route, tab: '', label: 'Word 排版' };
   }
 
+  if (route === '/template-filler') {
+    return { route, tab: '', label: '需求书填充' };
+  }
+
   if (route === '/news') {
     return { route, tab: '', label: '资讯中心' };
   }
@@ -1040,6 +1044,14 @@ export function getRouteStarterQuestions(
       '老旧 .doc 或外部 Word 怎么转成标准 .docx 排版？',
       '深度美化能自动去掉标题双重编号和空行吗？',
       '双版本标书修订对比怎么保留批注和修改痕迹？',
+    ];
+  }
+
+  if (ctx.route === '/template-filler') {
+    return [
+      '需求书填充会修改原模板的表格边框和合并单元格吗？',
+      '企业档案里的身份证号和银行账号会外发给大模型吗？',
+      '知识库里没有数据的字段会被 AI 编造吗？',
     ];
   }
 

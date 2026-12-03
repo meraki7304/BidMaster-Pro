@@ -27,7 +27,10 @@ class BidPackageSkill(Skill):
     async def execute(self, ctx: SkillContext) -> SkillResult:
         from sqlalchemy import select
 
-        from services.format.skills.docx_format_skill import normalize_template_name
+        from services.format.skills.bid_docx_export_skill import (
+            export_project_volumes,
+            normalize_export_template,
+        )
         from services.models import Project
 
         project_id = str(ctx.parameters.get("project_id") or ctx.project_id or "").strip()
@@ -35,6 +38,7 @@ class BidPackageSkill(Skill):
         copy_type = str(ctx.parameters.get("copy_type") or "").strip() or None
         include_pdf = bool(ctx.parameters.get("include_pdf", True))
         fresh_export = bool(ctx.parameters.get("fresh_export", False))
+        split_volumes = bool(ctx.parameters.get("split_volumes", False))
 
         if not ctx.db:
             return SkillResult(success=False, error="缺少数据库上下文，无法查询项目")
@@ -48,7 +52,46 @@ class BidPackageSkill(Skill):
 
         if not raw_template and isinstance(project.config, dict) and project.config.get("export_template"):
             raw_template = project.config.get("export_template")
-        template = normalize_template_name(raw_template)
+        template = normalize_export_template(raw_template)
+
+        if split_volumes:
+            vol_kwargs: dict = {
+                "template": template,
+                "include_pdf": include_pdf,
+                "copy_type": copy_type,
+                "llm": ctx.llm,
+            }
+            for forward_key in (
+                "company_profile_id",
+                "enable_watermark",
+                "watermark_text",
+                "allow_expired_certs",
+            ):
+                if forward_key in ctx.parameters and ctx.parameters[forward_key] is not None:
+                    vol_kwargs[forward_key] = ctx.parameters[forward_key]
+            try:
+                vol_res = await export_project_volumes(project_id, ctx.db, **vol_kwargs)
+            except (LookupError, ValueError) as exc:
+                return SkillResult(success=False, error=str(exc))
+            except Exception as exc:
+                return SkillResult(success=False, error=f"分册打包失败：{exc}")
+
+            return SkillResult(
+                success=True,
+                data={
+                    "output_path": vol_res["zip_path"],
+                    "zip_path": vol_res["zip_path"],
+                    "filename": vol_res["zip_filename"],
+                    "zip_filename": vol_res["zip_filename"],
+                    "template": vol_res["template"],
+                    "split_volumes": True,
+                    "volumes": vol_res["volumes"],
+                    "generated_chapters": vol_res.get("generated_chapters", ""),
+                    "files": vol_res.get("files", []),
+                    "total_size": vol_res.get("total_size", 0),
+                },
+                warnings=vol_res.get("warnings") or [],
+            )
 
         safe_name = re.sub(r'[\\/:*?"<>|]', "_", (project.name or "投标文件"))[:50]
         export_dir = get_settings().get_exports_dir() / str(project.id)
@@ -116,7 +159,11 @@ class BidPackageSkill(Skill):
             success=True,
             data={
                 "output_path": str(zip_path),
+                "zip_path": str(zip_path),
                 "filename": f"{safe_name}.zip",
+                "zip_filename": f"{safe_name}.zip",
+                "template": template,
+                "split_volumes": False,
                 "generated_chapters": generated_chapters,
                 "files": [{"name": arc, "size": src.stat().st_size} for src, arc in files],
                 "total_size": zip_path.stat().st_size,

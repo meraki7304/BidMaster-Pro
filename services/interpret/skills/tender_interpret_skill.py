@@ -546,9 +546,28 @@ class TenderInterpretSkill(Skill):
                 data={"dimensions": results},
             )
 
+        format_spec = None
+        try:
+            from services.generate.skills.outline_gen_skill import extract_tender_format_spec
+
+            raw_spec = extract_tender_format_spec(document_text, max_chars=4000)
+            format_spec = {
+                "has_strict_format": bool(raw_spec.get("has_strict_format")),
+                "volumes": list(raw_spec.get("volumes") or []),
+                "required_chapters": list(raw_spec.get("required_chapters") or []),
+                "required_attachments": list(raw_spec.get("required_attachments") or []),
+                "format_tree": list(raw_spec.get("format_tree") or []),
+            }
+        except Exception:
+            format_spec = None
+
+        result_data: dict = {"dimensions": results}
+        if format_spec is not None:
+            result_data["format_spec"] = format_spec
+
         return SkillResult(
             success=True,
-            data={"dimensions": results},
+            data=result_data,
         )
 
     def _build_prompt(

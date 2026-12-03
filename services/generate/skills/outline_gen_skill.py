@@ -19,6 +19,7 @@ from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 from services.generate.skills.content_gen_skill import (
+    SECTION_SKELETONS,
     classify_chapter_type,
     estimate_chapter_target_words,
 )
@@ -26,28 +27,250 @@ from services.generate.skills.content_gen_skill import (
 logger = logging.getLogger(__name__)
 
 _FORMAT_ANCHOR_RE = re.compile(
-    r"(?:投标文件(?:的)?(?:组成|构成|格式|编制)|响应文件(?:的)?(?:组成|构成|格式)|评标办法|评分标准)"
+    r"(?:投标文件(?:的)?(?:组成|构成|格式|编制|内容|目录)|响应文件(?:的)?(?:组成|构成|格式|编制|内容|目录)|"
+    r"报价文件(?:的)?(?:组成|构成|格式)|标书(?:的)?(?:组成|格式)|附件格式|评标办法|评分标准)"
 )
 _FORMAT_ONLY_RE = re.compile(
-    r"(?:投标文件(?:的)?(?:组成|构成|格式|编制)|响应文件(?:的)?(?:组成|构成|格式))"
+    r"(?:投标文件(?:的)?(?:组成|构成|格式|编制|内容|目录)|响应文件(?:的)?(?:组成|构成|格式|编制|内容|目录)|"
+    r"报价文件(?:的)?(?:组成|构成|格式)|标书(?:的)?(?:组成|格式)|附件格式)"
 )
 _MAJOR_HEADING_RE = re.compile(
-    r"^(?:#{1,2}\s+\S|第[一二三四五六七八九十百零\d]+[章部分篇]\s*\S)"
+    r"^(?:#{1,2}\s+\S|第[一二三四五六七八九十百零\d]+(?:章|部分|篇)\s*\S)"
+)
+_CHAPTER_LEVEL_RE = re.compile(
+    r"^(?:#{1,2}\s+)?第([一二三四五六七八九十百零\d]+)(章|篇|部分|册|卷)\s*[：:、.．\-\s]*(.*)$"
 )
 # 仅匹配单级目录条目，排除 1.1 / 3.1.1 等多级正文编号
 _LIST_ITEM_RE = re.compile(
-    r"^(?:（[一二三四五六七八九十\d]+）|\([一二三四五六七八九十\d]+\)|[一二三四五六七八九十]+[、.．]|\d+(?!\.\d)[、.．)]\s*)(.+)$"
+    r"^(?:（([一二三四五六七八九十\d]+)）|\(([一二三四五六七八九十\d]+)\)|"
+    r"([一二三四五六七八九十]+)[、.．]\s*|(\d+)(?!\.\d)[、.．)]\s*)(.+)$"
+)
+# 标准附件/格式/附表条目（支持 附件1 / 附件一 / 附件 12 / 附件3-1 / 格式1 / 附表二 / 样表1 等）
+_ATTACHMENT_ITEM_RE = re.compile(
+    r"^(?:#{1,6}\s*)?((?:附件|附表|格式|样表|文件格式|表格)\s*"
+    r"(?:[一二三四五六七八九十百零]+|\d+)(?:[-—.．]\d+)?)"
+    r"(?:(?:\s*[：:、.．\-—]\s*|\s+)(.*)|\s*)$"
+)
+# 分册/部分标题关键词（必须显式含 文件/分册/部分/标/册/卷 后缀，避免把普通章节“资格审查”误判为分册）
+_VOLUME_KEYWORD_RE = re.compile(
+    r"(?:资格(?:证明|审查)?(?:文件|分册|部分|标|册|卷)|商务(?:及|与|和)?技术(?:文件|分册|部分|标|册|卷)|"
+    r"技术(?:及|与|和)?商务(?:文件|分册|部分|标|册|卷)|商务(?:文件|分册|标|册|卷)|技术(?:文件|分册|标|册|卷)|"
+    r"价格(?:文件|分册|部分|标|册|卷)|报价(?:文件|分册|部分|标|册|卷)|资信(?:文件|分册|标|册|卷)|"
+    r"经济(?:文件|分册|标|册|卷)|开标一览表(?:分册|文件)|综合(?:文件|标)|服务(?:文件|标))$"
+)
+_VOLUME_PART_RE = re.compile(
+    r"^(?:#{1,4}\s*)?(第[一二三四五六七八九十\d]+(?:部分|册|卷))\s*[：:、.．\-—\s]*(.+)$"
 )
 _TOC_LINE_RE = re.compile(r"(?:[.·…\-_]{4,}|\s{4,})\s*\d+\s*$")
 _LEAD_IN_PHRASE_RE = re.compile(
-    r"(?:应包括|包括以下|包括下列|由以下|由下列|组成如下|构成如下|如下内容|详见下表|详见附件)"
+    r"(?:应包括|包括以下|包括下列|由以下|由下列|组成如下|构成如下|如下内容|详见下表|详见附件|分为以下|由下列.*组成)"
 )
+_SKIP_ITEM_TITLE_RE = re.compile(
+    r"^(?:目\s*录|附件目录|附件清单|格式目录|格式清单|投标文件格式目录|响应文件格式目录|说明|注意事项|备注|附注)$"
+)
+# 过滤附件正文里的承诺条款/句式，防止把函件第1条/第2条误提取为目录章节
+_PROSE_ITEM_START_RE = re.compile(
+    r"^(?:我方|本公司|本单位|本企业|本人|贵方|采购人|招标人|投标人应|投标人须|供应商应|供应商须|"
+    r"投标文件应|响应文件应|如[果若]|若|凡|为确保|根据|按照|依据|严格|保证|同意|确认|郑重|"
+    r"承诺|遵守|接受|承担|注[：:]|说明[：:]|提示[：:]|备注[：:]|致[：:])"
+)
+_ATTACHMENT_PROSE_FOLLOW_RE = re.compile(
+    r"^(?:至附件|至格式|至附表|[、,，](?:附件|格式|附表)|为|须|应|由|中|的|均|不得|必须|应当|需要|可)"
+)
+_FORM_CHAPTER_KEYWORD_RE = re.compile(
+    r"(?:封面|目录|索引|投标函|响应函|报价|价格|一览表|构成表|明细表|汇总表|清单表|偏离表|响应表|"
+    r"法定代表人|身份证明|授权|委托书|承诺书|声明|保证金|退还|开户|基本情况表|企业概况表|"
+    r"营业执照|资格证明|资质证明|审计|纳税|社保|信用|业绩表|人员表|简历表|设备表|样表|附表|格式|函$|书$|表$)"
+)
+_NARRATIVE_PROPOSAL_RE = re.compile(
+    r"(?:总体技术|技术方案|实施方案|施工组织|组织设计|项目管理|售后服务方案|运维方案|培训方案|应急(?:保障)?方案|质量保障方案|安全管理方案)"
+)
+_SIBLING_STOP_HEADINGS_RE = re.compile(
+    r"(?:投标报价|投标有效期|投标保证金|投标文件的签署|投标文件的密封|密封和标记|投标文件的递交|"
+    r"开标|评标|合同授予|纪律和监督|需要补充的其他内容|合同条款|合同范本|采购需求|技术需求|评标办法|评分标准)"
+)
+_CN_DIGITS: dict[str, int] = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_DISTINCT_CONFLICT_PAIRS: tuple[tuple[str, str], ...] = (
+    ("商务", "技术"),
+    ("资格", "价格"),
+    ("资格", "报价"),
+    ("技术", "价格"),
+    ("技术", "报价"),
+    ("保密", "廉洁"),
+    ("保密", "诚信"),
+    ("廉洁", "诚信"),
+    ("身份证明", "授权"),
+    ("一览表", "构成表"),
+    ("一览表", "分项报价"),
+    ("一览表", "明细表"),
+    ("报价一览表", "报价说明"),
+    ("封面", "索引"),
+)
+_VALID_CHAPTER_TYPES = frozenset(SECTION_SKELETONS.keys())
+_LOCKED_NON_NARRATIVE_TYPES = frozenset({"form", "pricing", "cover", "index"})
 _STOP_BIGRAMS = {
     "投标", "文件", "招标", "项目", "方案", "部分", "内容", "要求", "说明", "标准",
     "评分", "细则", "设计", "建设", "系统", "服务", "管理", "相关", "以及", "及其",
     "等级", "保护", "能力", "评价", "指标", "体系", "情况", "响应", "综合", "评审",
     "质量", "保障", "控制", "规范", "措施", "总体", "核心", "主要", "基本", "其他",
 }
+
+
+def _parse_cn_or_arabic_num(token: str) -> int | None:
+    """将中文数字或阿拉伯数字（如 '十二' / '12' / '03'）转为整数。"""
+    s = (token or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    total = 0
+    current = 0
+    matched = False
+    for ch in s:
+        if ch in _CN_DIGITS:
+            current = _CN_DIGITS[ch]
+            matched = True
+        elif ch == "十":
+            total += (current if current > 0 else 1) * 10
+            current = 0
+            matched = True
+        elif ch == "百":
+            total += (current if current > 0 else 1) * 100
+            current = 0
+            matched = True
+        else:
+            return None
+    total += current
+    return total if matched and total > 0 else None
+
+
+def _normalize_attachment_code_key(code: str) -> tuple[str, str] | None:
+    """将 '附件 1' / '附件01' / '附件一' / '附件3-1' 归一化为可比对键 ('附件', '1') / ('附件', '3-1')。"""
+    raw = re.sub(r"\s+", "", str(code or ""))
+    m = re.match(
+        r"^(附件|附表|格式|样表|文件格式|表格)([一二三四五六七八九十百零]+|\d+)(?:[-—.．](\d+))?$",
+        raw,
+    )
+    if not m:
+        return None
+    prefix, num_part, sub_part = m.group(1), m.group(2), m.group(3)
+    num_val = _parse_cn_or_arabic_num(num_part)
+    if num_val is None:
+        return None
+    canon_prefix = "附件" if prefix in ("附件", "附表", "表格") else ("格式" if prefix in ("格式", "文件格式", "样表") else prefix)
+    num_str = f"{num_val}-{int(sub_part)}" if sub_part else str(num_val)
+    return canon_prefix, num_str
+
+
+def _extract_attachment_code_from_title(title: str) -> tuple[str, str]:
+    """从标题中分离标准附件编号与核心名称，例如 '附件3：分项报价表（含税）' -> ('附件3', '分项报价表（含税）')。"""
+    s = re.sub(r"^#{1,6}\s*", "", str(title or "").strip())
+    m = _ATTACHMENT_ITEM_RE.match(s)
+    if not m:
+        return "", s
+    code = re.sub(r"\s+", "", m.group(1))
+    name = (m.group(2) or "").strip()
+    return code, name
+
+
+def _clean_format_item_title(raw: str) -> str:
+    """清洗提取的目录/附件标题：保留完整名称及合理冒号/括号后缀，仅去除尾注与冗余标点。"""
+    s = re.sub(r"^#{1,6}\s*", "", str(raw or "").strip())
+    # 去除行尾孤立页码（如 "... 12"）与制表符
+    s = re.sub(r"\t+", " ", s)
+    s = re.sub(r"\s{3,}\d{1,3}\s*$", "", s)
+    # 仅截掉句号之后显式的填表说明/注释，不切掉标题自身的括号和冒号名称
+    s = re.split(r"[。；;]\s*(?:注[：:]|说明[：:]|提示[：:]|备注[：:]|本表|以上)", s)[0]
+    s = re.sub(r"\s+(?:注[：:]|说明[：:]|备注[：:]).*$", "", s)
+    s = s.strip().rstrip("：:；;。，,")
+    # 规范多余空格但保留原字词
+    s = re.sub(r"\s{2,}", " ", s)
+    return s
+
+
+def _is_likely_prose_line(text: str) -> bool:
+    """判断是否为条款正文/填表说明而非目录或附件标题。"""
+    s = (text or "").strip()
+    if not s:
+        return True
+    if "|" in s or "____" in s or "＿＿" in s:
+        return True
+    if _PROSE_ITEM_START_RE.match(s):
+        return True
+    if _LEAD_IN_PHRASE_RE.search(s):
+        return True
+    if _SKIP_ITEM_TITLE_RE.match(s):
+        return True
+    if s.endswith("。") and len(s) > 18:
+        return True
+    if re.search(r"(?:人民币|日历天|无效投标|按无效|否决投标|废标|加盖公章|签字盖章|不得修改)", s):
+        return True
+    # 包含多个中文逗号/句号的长句通常是正文说明
+    if (s.count("，") + s.count("。")) >= 2 and len(s) > 26:
+        return True
+    return False
+
+
+def _classify_format_item_type(title: str, *, is_volume: bool = False, is_attachment: bool = False) -> str:
+    """为从招标文件格式提取的节点判定 chapter_type（表单附件统一标注 'form'）。"""
+    t = str(title or "").strip()
+    if is_volume:
+        if any(k in t for k in ("价格", "报价", "经济")):
+            return "form"
+        if any(k in t for k in ("资格", "资信")) and "技术" not in t:
+            return "business"
+        if any(k in t for k in ("商务技术", "技术商务", "技术")):
+            return "tech"
+        if "商务" in t:
+            return "business"
+        return classify_chapter_type(t)
+
+    if is_attachment:
+        # 仅当明确为纯长文叙事方案（不含 表/函/书/声明/证明/封面/目录/报价）时归入叙事类，其余标准附件均为 form
+        if _NARRATIVE_PROPOSAL_RE.search(t) and not re.search(r"(?:表|函|承诺书|声明|证明|封面|目录|报价|价格)$", t):
+            if any(k in t for k in ("售后", "运维", "维保", "培训", "应急")):
+                return "service"
+            if any(k in t for k in ("实施", "施工组织", "项目管理", "质量保障", "安全管理")) and "技术" not in t:
+                return "impl"
+            return "tech"
+        return "form"
+
+    if _FORM_CHAPTER_KEYWORD_RE.search(t) and not _NARRATIVE_PROPOSAL_RE.search(t):
+        return "form"
+    return classify_chapter_type(t)
+
+
+def _is_volume_heading_line(line: str) -> tuple[bool, str]:
+    """检测一行是否为分册标题（如 '第一部分 资格文件' / '一、商务技术文件' / '（三）价格文件'）。"""
+    s = _clean_format_item_title(line)
+    if not s or len(s) > 45 or _is_likely_prose_line(s):
+        return False, ""
+
+    m_part = _VOLUME_PART_RE.match(s)
+    if m_part:
+        part_prefix = m_part.group(1).strip()
+        part_body = m_part.group(2).strip().strip("：:、.．")
+        if 2 <= len(part_body) <= 30 and not _SIBLING_STOP_HEADINGS_RE.search(part_body):
+            # 确认属于投标分册内容（包含分册关键词，或标号从第一部分开始且语义为投标组成）
+            if _VOLUME_KEYWORD_RE.search(part_body) or any(
+                k in part_body for k in ("资格", "商务", "技术", "价格", "报价", "资信", "经济", "开标", "服务", "综合", "证明")
+            ):
+                return True, f"{part_prefix} {part_body}"
+
+    m_list = _LIST_ITEM_RE.match(s)
+    if m_list:
+        body = m_list.group(5).strip().strip("：:、.．")
+        if 2 <= len(body) <= 24 and _VOLUME_KEYWORD_RE.search(body):
+            return True, body
+
+    # 纯标题形式（如 '## 资格文件' 或单独一行 '商务技术文件'）
+    if 3 <= len(s) <= 20 and _VOLUME_KEYWORD_RE.match(s):
+        return True, s
+
+    return False, ""
 
 
 def _resolve_outline_temperature(llm: Any, explicit_temp: Any = None) -> float | None:
@@ -97,26 +320,265 @@ def _keyword_bigram_score(query_text: str, candidate_text: str) -> float:
     return score
 
 
-def _extract_anchored_format_section(text: str, max_chars: int = 6000) -> tuple[str, list[str]]:
-    """锚点正则定位“投标文件组成/构成/格式/评标办法/评分标准”整章并抽取必备组成目录顺序。
+def _parse_format_segment_structure(seg_lines: list[str]) -> dict[str, Any]:
+    """从单个“投标文件格式/组成”段落中提取完整分册层级与全部标准附件（不截断数量与全称）。"""
+    # 预扫描确认该段是否以显式 附件N/格式N/附表N 为主线
+    explicit_attachment_count = 0
+    for raw_ln in seg_lines[1:]:
+        st = raw_ln.strip()
+        if not st or st.startswith("|") or _TOC_LINE_RE.search(st):
+            continue
+        m_att = _ATTACHMENT_ITEM_RE.match(st)
+        if m_att:
+            rest = (m_att.group(2) or "").strip()
+            if not rest or (not _ATTACHMENT_PROSE_FOLLOW_RE.match(rest) and not _is_likely_prose_line(rest)):
+                explicit_attachment_count += 1
 
-    - 跳过目录区点线行，防止目录行抢占锚点；
-    - 遇到下一同级章或下一个新锚点标题立即分段，防止“评标办法”吞掉后续“投标文件格式”；
-    - 预算优先分配给“投标文件组成/格式”段，剩余预算补充评标办法段；
-    - 排除 1.1/3.1.1 多级正文编号与引导句，精准抽取必备目录骨架。
+    has_explicit_attachments = explicit_attachment_count >= 2
+
+    tree: list[dict[str, Any]] = []
+    volumes: list[dict[str, Any]] = []
+    vol_by_norm: dict[str, dict[str, Any]] = {}
+    attachments: list[dict[str, Any]] = []
+    att_by_code: dict[tuple[str, str], dict[str, Any]] = {}
+    seen_titles: set[str] = set()
+
+    current_volume: dict[str, Any] | None = None
+    inside_attachment_body = False
+
+    def _norm_title_key(t: str) -> str:
+        base = re.sub(r"^(?:第[一二三四五六七八九十百零\d]+(?:部分|册|卷|章|篇)\s*)", "", t.strip())
+        return re.sub(r"[\s：:、.．\-—（）()《》【】]+", "", base).lower()
+
+    def _ensure_volume(vol_title: str) -> dict[str, Any]:
+        nk = _norm_title_key(vol_title)
+        if nk in vol_by_norm:
+            return vol_by_norm[nk]
+        vol_node: dict[str, Any] = {
+            "title": vol_title,
+            "is_volume": True,
+            "format_locked": True,
+            "chapter_type": _classify_format_item_type(vol_title, is_volume=True),
+            "children": [],
+        }
+        vol_by_norm[nk] = vol_node
+        volumes.append(vol_node)
+        tree.append(vol_node)
+        seen_titles.add(nk)
+        return vol_node
+
+    idx = 1
+    total = len(seg_lines)
+    while idx < total:
+        raw_ln = seg_lines[idx]
+        st = raw_ln.strip()
+        idx += 1
+
+        if not st or st.startswith("|") or _TOC_LINE_RE.search(st):
+            continue
+
+        # 1) 优先识别标准附件/格式/附表条目（支持跨两行：第一行“附件1”，下一行标题）
+        m_att = _ATTACHMENT_ITEM_RE.match(st)
+        if m_att:
+            raw_code = re.sub(r"\s+", "", m_att.group(1))
+            raw_name = (m_att.group(2) or "").strip()
+            code_key = _normalize_attachment_code_key(raw_code)
+            if code_key is not None:
+                if raw_name and (_ATTACHMENT_PROSE_FOLLOW_RE.match(raw_name) or _is_likely_prose_line(raw_name)):
+                    continue
+
+                # 跨两行格式：“附件1”独占一行，下一非空行为附件标题
+                if not raw_name:
+                    look = idx
+                    while look < total and not seg_lines[look].strip():
+                        look += 1
+                    if look < total:
+                        nxt_st = seg_lines[look].strip()
+                        if (
+                            nxt_st
+                            and not nxt_st.startswith("|")
+                            and not _TOC_LINE_RE.search(nxt_st)
+                            and not _ATTACHMENT_ITEM_RE.match(nxt_st)
+                            and not _is_volume_heading_line(nxt_st)[0]
+                            and not _is_likely_prose_line(nxt_st)
+                        ):
+                            cand_nxt = _clean_format_item_title(nxt_st)
+                            if 2 <= len(cand_nxt) <= 75:
+                                raw_name = cand_nxt
+                                idx = look + 1
+
+                clean_name = _clean_format_item_title(raw_name) if raw_name else ""
+                if clean_name and (_is_likely_prose_line(clean_name) or len(clean_name) > 75):
+                    continue
+
+                if raw_name:
+                    full_title = _clean_format_item_title(st) if (m_att.group(2) or "").strip() else f"{raw_code} {clean_name}"
+                else:
+                    full_title = raw_code
+
+                if len(full_title) > 90:
+                    continue
+
+                inside_attachment_body = True
+
+                # 若编号已见过（如前文有附件清单目录，后文又有附件正文抬头），原地补全名称而非重复添加
+                if code_key in att_by_code:
+                    existing_att = att_by_code[code_key]
+                    if not existing_att["name"] and clean_name:
+                        existing_att["name"] = clean_name
+                        existing_att["full_title"] = full_title
+                        existing_att["_node"]["title"] = full_title
+                        existing_att["_node"]["chapter_type"] = _classify_format_item_type(
+                            full_title, is_attachment=True
+                        )
+                    continue
+
+                ctype = _classify_format_item_type(full_title, is_attachment=True)
+                node: dict[str, Any] = {
+                    "title": full_title,
+                    "attachment_code": raw_code,
+                    "is_attachment": True,
+                    "format_locked": True,
+                    "chapter_type": ctype,
+                    "children": [],
+                }
+                if current_volume is not None:
+                    current_volume["children"].append(node)
+                    vol_name = current_volume["title"]
+                else:
+                    tree.append(node)
+                    vol_name = ""
+
+                num_val = _parse_cn_or_arabic_num(code_key[1].split("-")[0])
+                att_rec = {
+                    "code": raw_code,
+                    "code_key": f"{code_key[0]}:{code_key[1]}",
+                    "num": num_val,
+                    "name": clean_name,
+                    "full_title": full_title,
+                    "volume": vol_name,
+                    "chapter_type": ctype,
+                    "_node": node,
+                }
+                att_by_code[code_key] = att_rec
+                attachments.append(att_rec)
+                seen_titles.add(_norm_title_key(full_title))
+                continue
+
+        # 2) 识别分册/部分标题（如 第一部分 资格文件 / 一、商务技术文件 / 第三部分 价格文件）
+        is_vol, vol_title = _is_volume_heading_line(st)
+        if is_vol and vol_title:
+            current_volume = _ensure_volume(vol_title)
+            inside_attachment_body = False
+            continue
+
+        # 3) 识别普通编号目录条目（一、 / （一） / 1.）
+        if has_explicit_attachments and inside_attachment_body:
+            # 已进入某标准附件正文内部，忽略函件/承诺书内的第1条/第2条正文条款
+            continue
+        if has_explicit_attachments and current_volume is None:
+            # 当前章明确采用 附件N/格式N 体系且未划分分册，避免把“一、编制说明”混作独立附件
+            continue
+
+        m_list = _LIST_ITEM_RE.match(st)
+        if m_list:
+            cand = _clean_format_item_title(m_list.group(5))
+            if not cand or len(cand) < 2 or len(cand) > 75:
+                continue
+            if _is_likely_prose_line(cand):
+                continue
+            nk = _norm_title_key(cand)
+            if not nk or nk in seen_titles:
+                continue
+            seen_titles.add(nk)
+            ctype = _classify_format_item_type(cand, is_attachment=False)
+            node = {
+                "title": cand,
+                "format_locked": True,
+                "chapter_type": ctype,
+                "children": [],
+            }
+            if current_volume is not None:
+                current_volume["children"].append(node)
+            else:
+                tree.append(node)
+
+    # 防误判兜底：若整段只出现 1 个疑似分册节点且同级已有普通平铺章节（如“一、投标函；二、资格证明文件；三、技术方案”），
+    # 说明该项只是平铺目录中的普通章而非分册容器，应展平回顶层避免吞并后续平级章节
+    if len(volumes) == 1 and len(tree) > 1:
+        flattened_tree: list[dict[str, Any]] = []
+        for nd in tree:
+            if nd.get("is_volume"):
+                promoted_children = list(nd.get("children") or [])
+                plain_nd = dict(nd)
+                plain_nd.pop("is_volume", None)
+                plain_nd["children"] = []
+                flattened_tree.append(plain_nd)
+                flattened_tree.extend(promoted_children)
+            else:
+                flattened_tree.append(nd)
+        tree = flattened_tree
+        volumes = []
+
+    # 清除内部引用 _node
+    clean_attachments = [
+        {k: v for k, v in a.items() if k != "_node"}
+        for a in attachments
+    ]
+    return {
+        "tree": tree,
+        "volumes": [v["title"] for v in volumes],
+        "attachments": clean_attachments,
+    }
+
+
+def _collect_format_tree_titles(format_tree: list[dict[str, Any]]) -> list[str]:
+    """按顺序提取 format_tree 中的必备目录标题列表（含分册及所有锁定子项/附件）。"""
+    titles: list[str] = []
+    seen: set[str] = set()
+    for node in format_tree or []:
+        t = str(node.get("title") or "").strip()
+        if t and t not in seen:
+            seen.add(t)
+            titles.append(t)
+        for ch in node.get("children") or []:
+            ct = str(ch.get("title") or "").strip()
+            if ct and ct not in seen:
+                seen.add(ct)
+                titles.append(ct)
+    return titles
+
+
+def extract_tender_format_spec(text: str, max_chars: int = 10000) -> dict[str, Any]:
+    """锚点定位招标文件《投标/响应文件格式与组成》并完整提取分册层级、章节顺序及全部标准附件。
+
+    彻底消除旧版仅扫前 60 行、截断 28 字、切掉冒号/括号后缀及遇到“第一部分”误断章的问题。
+    返回：
+    - has_strict_format: bool（是否存在招标文件明确规定的目录/分册/标准附件强约束）
+    - format_section: str（用于大纲生成上下文的锚点原文节选）
+    - required_chapters: list[str]（按原顺序保留全称的必备章节/分册/附件标题列表）
+    - required_attachments: list[dict]（全部提取到的标准附件清单，含 code/name/full_title/volume/chapter_type）
+    - format_tree: list[dict]（带层级、is_volume、format_locked、chapter_type 的完整格式树）
+    - volumes: list[str]（识别出的顶层分册列表）
     """
+    empty: dict[str, Any] = {
+        "has_strict_format": False,
+        "format_section": "",
+        "required_chapters": [],
+        "required_attachments": [],
+        "format_tree": [],
+        "volumes": [],
+    }
     if not text:
-        return "", []
+        return empty
 
     from core.doc_engine.parsers.pdf_parser import strip_page_anchors
 
     clean_text = strip_page_anchors(text)
     lines = clean_text.splitlines()
     n = len(lines)
-    format_segments: list[str] = []
+    format_segments: list[tuple[str, list[str]]] = []
     eval_segments: list[str] = []
-    required_chapters: list[str] = []
-    seen_req_titles: set[str] = set()
     used_ranges: list[tuple[int, int]] = []
 
     in_toc_section = False
@@ -144,19 +606,67 @@ def _extract_anchored_format_section(text: str, max_chars: int = 6000) -> tuple[
 
         if _FORMAT_ANCHOR_RE.search(line) and len(line) <= 100:
             is_format_anchor = bool(_FORMAT_ONLY_RE.search(line))
+            # 识别锚点标题的层级类型，用于准确判断章节结束边界
+            anchor_chap_m = _CHAPTER_LEVEL_RE.match(line)
+            anchor_unit = anchor_chap_m.group(2) if anchor_chap_m else ""
+            anchor_list_m = _LIST_ITEM_RE.match(line)
+            anchor_cn_num = (
+                _parse_cn_or_arabic_num(anchor_list_m.group(3))
+                if (anchor_list_m and anchor_list_m.group(3))
+                else None
+            )
+
+            # 对格式章使用超大扫描上限（150,000 字符），彻底覆盖 12~30+ 个附件及全部内嵌范本
+            scan_char_limit = 150000 if is_format_anchor else max_chars
             start = i
             j = i + 1
             chars = len(line) + 1
-            while j < n and chars < max_chars:
+            while j < n and chars < scan_char_limit:
                 nxt = lines[j].strip()
                 if j > start + 1 and nxt:
-                    # 遇到新章标题或下一个独立锚点标题即切段（绝不吞掉下一锚点章）
-                    if _MAJOR_HEADING_RE.match(nxt):
-                        break
-                    if len(nxt) <= 60 and _FORMAT_ANCHOR_RE.search(nxt) and not _LIST_ITEM_RE.match(nxt):
-                        # 仅当锚点性质切换（如评标办法 -> 投标文件格式）或新小节标题时分段
-                        if bool(_FORMAT_ONLY_RE.search(nxt)) != is_format_anchor:
+                    if is_format_anchor:
+                        # 遇到新的“第X章/第X篇”结束格式章；但“第一部分 资格文件”等分册标题不能打断格式章！
+                        nxt_chap_m = _CHAPTER_LEVEL_RE.match(nxt)
+                        if nxt_chap_m:
+                            nxt_unit = nxt_chap_m.group(2)
+                            is_vol_hdr, _ = _is_volume_heading_line(nxt)
+                            if nxt_unit in ("章", "篇"):
+                                break
+                            if nxt_unit in ("部分", "册", "卷") and not is_vol_hdr:
+                                # 只有非投标分册的新部分（如“第六部分 合同条款”）才结束
+                                if anchor_unit in ("部分", "册", "卷", ""):
+                                    break
+                        elif re.match(r"^#{1,2}\s+\S", nxt):
+                            is_vol_hdr, _ = _is_volume_heading_line(nxt)
+                            if not is_vol_hdr and not _ATTACHMENT_ITEM_RE.match(nxt) and not _FORMAT_ONLY_RE.search(nxt):
+                                break
+
+                        # 锚点若为“三、投标文件的组成”，遇到同级下一条非分册须知（如“四、投标报价”）即结束
+                        if anchor_cn_num is not None:
+                            nxt_lm = _LIST_ITEM_RE.match(nxt)
+                            if nxt_lm and nxt_lm.group(3):
+                                nxt_num = _parse_cn_or_arabic_num(nxt_lm.group(3))
+                                if nxt_num == anchor_cn_num + 1 and not _is_volume_heading_line(nxt)[0]:
+                                    if _SIBLING_STOP_HEADINGS_RE.search(nxt_lm.group(5)) or len(nxt_lm.group(5).strip()) <= 20:
+                                        break
+                        if re.match(r"^\d+\.\d+\s+", nxt) and _SIBLING_STOP_HEADINGS_RE.search(nxt):
                             break
+
+                        # 遇到非格式类锚点（如“评标办法/评分标准”）切段
+                        if (
+                            len(nxt) <= 60
+                            and _FORMAT_ANCHOR_RE.search(nxt)
+                            and not _FORMAT_ONLY_RE.search(nxt)
+                            and not _LIST_ITEM_RE.match(nxt)
+                            and not _ATTACHMENT_ITEM_RE.match(nxt)
+                        ):
+                            break
+                    else:
+                        if _MAJOR_HEADING_RE.match(nxt):
+                            break
+                        if len(nxt) <= 60 and _FORMAT_ANCHOR_RE.search(nxt) and not _LIST_ITEM_RE.match(nxt):
+                            if bool(_FORMAT_ONLY_RE.search(nxt)) != is_format_anchor:
+                                break
                 chars += len(lines[j]) + 1
                 j += 1
 
@@ -165,47 +675,119 @@ def _extract_anchored_format_section(text: str, max_chars: int = 6000) -> tuple[
                 seg_lines = [ln for ln in lines[start:j] if not _TOC_LINE_RE.search(ln.strip())]
                 seg_text = "\n".join(seg_lines)
                 if is_format_anchor:
-                    format_segments.append(seg_text)
-                    for raw_ln in seg_lines[1:60]:
-                        st = raw_ln.strip()
-                        if not st or len(st) > 70:
-                            continue
-                        if _MAJOR_HEADING_RE.match(st):
-                            break
-                        if _LEAD_IN_PHRASE_RE.search(st):
-                            continue
-                        m = _LIST_ITEM_RE.match(st)
-                        if m:
-                            cand = m.group(1).strip().strip("；;。，,：:")
-                            cand = re.split(r"[（(：:；;。]", cand)[0].strip()
-                            if (
-                                2 <= len(cand) <= 28
-                                and not _LEAD_IN_PHRASE_RE.search(cand)
-                                and cand not in seen_req_titles
-                            ):
-                                seen_req_titles.add(cand)
-                                required_chapters.append(cand)
+                    format_segments.append((seg_text, seg_lines))
                 else:
                     eval_segments.append(seg_text)
             i = j
             continue
         i += 1
 
-    # 预算优先保障“投标文件格式/组成”段，剩余预算再拼评标办法段
+    # 解析所有格式段的结构并择优合并
+    parsed_segments = [_parse_format_segment_structure(seg_lines) for _, seg_lines in format_segments]
+
+    format_tree: list[dict[str, Any]] = []
+    required_attachments: list[dict[str, Any]] = []
+    volumes: list[str] = []
+
+    if parsed_segments:
+        # 优先选择包含最完整结构（附件数 + 分册数 + 条目数最高）的主格式段
+        def _seg_score(ps: dict[str, Any]) -> tuple[int, int, int]:
+            att_n = len(ps["attachments"])
+            vol_n = len(ps["volumes"])
+            node_n = sum(1 + len(nd.get("children") or []) for nd in ps["tree"])
+            # 同时带分册与附件的段优先级最高，其次附件最多的段，再次节点最多的段
+            return (1 if (vol_n >= 2 and att_n >= 2) else 0, att_n, node_n)
+
+        best_idx = max(range(len(parsed_segments)), key=lambda idx_: _seg_score(parsed_segments[idx_]))
+        best = parsed_segments[best_idx]
+        format_tree = list(best["tree"])
+        required_attachments = list(best["attachments"])
+        volumes = list(best["volumes"])
+
+        # 若其他格式段还有未出现在主段里的标准附件（如分散在前后两章的补充附件），按顺序补充
+        existing_att_keys = {a["code_key"] for a in required_attachments if a.get("code_key")}
+        for idx_, ps in enumerate(parsed_segments):
+            if idx_ == best_idx:
+                continue
+            if not volumes and len(ps["volumes"]) >= 2:
+                volumes = list(ps["volumes"])
+            for att in ps["attachments"]:
+                ck = att.get("code_key")
+                if ck and ck not in existing_att_keys:
+                    existing_att_keys.add(ck)
+                    required_attachments.append(att)
+                    format_tree.append({
+                        "title": att["full_title"],
+                        "attachment_code": att["code"],
+                        "is_attachment": True,
+                        "format_locked": True,
+                        "chapter_type": att["chapter_type"],
+                        "children": [],
+                    })
+
+    # 顶层必备章节/分册/附件列表（保留全称与顺序）
+    required_chapters = _collect_format_tree_titles(format_tree)
+
+    # 判断是否存在招标文件给定格式强约束
+    has_strict_format = bool(
+        len(required_attachments) >= 2
+        or len(volumes) >= 2
+        or len(format_tree) >= 3
+    )
+
+    # 预算优先保障“投标文件格式/组成”段原文节选，剩余预算补充评标办法段
     ordered_parts: list[str] = []
     used_len = 0
-    for seg in format_segments + eval_segments:
-        if not seg.strip():
+    for seg_text in [s for s, _ in format_segments] + eval_segments:
+        if not seg_text.strip():
             continue
         sep_cost = 6 if ordered_parts else 0
         remain = max_chars - used_len - sep_cost
         if remain <= 120:
             break
-        piece = seg if len(seg) <= remain else seg[:remain]
+        piece = seg_text if len(seg_text) <= remain else seg_text[:remain]
         ordered_parts.append(piece)
         used_len += len(piece) + sep_cost
 
-    return "\n\n……\n\n".join(ordered_parts), required_chapters
+    return {
+        "has_strict_format": has_strict_format,
+        "format_section": "\n\n……\n\n".join(ordered_parts),
+        "required_chapters": required_chapters,
+        "required_attachments": required_attachments,
+        "format_tree": format_tree,
+        "volumes": volumes,
+    }
+
+
+def _extract_anchored_format_section(text: str, max_chars: int = 6000) -> tuple[str, list[str]]:
+    """锚点正则定位“投标文件组成/构成/格式/评标办法/评分标准”整章并抽取必备组成目录顺序（向后兼容接口）。"""
+    spec = extract_tender_format_spec(text, max_chars=max_chars)
+    return spec["format_section"], spec["required_chapters"]
+
+
+def _format_locked_tree_text(format_tree: list[dict[str, Any]]) -> str:
+    """将提取到的招标文件锁定分册/章节/附件树格式化为完整清单文本（不截断 12+ 个附件）。"""
+    if not format_tree:
+        return ""
+    lines: list[str] = []
+    for idx, node in enumerate(format_tree, start=1):
+        title = str(node.get("title") or "").strip()
+        if not title:
+            continue
+        tags: list[str] = []
+        if node.get("is_volume"):
+            tags.append("独立分册 is_volume=true")
+        if node.get("chapter_type") == "form":
+            tags.append("表单附件 chapter_type=form")
+        tag_str = f" [{' | '.join(tags)}]" if tags else ""
+        lines.append(f"{idx}. {title}{tag_str}")
+        for sub_idx, child in enumerate(node.get("children") or [], start=1):
+            ctitle = str(child.get("title") or "").strip()
+            if not ctitle:
+                continue
+            ctag = " [表单附件 chapter_type=form]" if child.get("chapter_type") == "form" else ""
+            lines.append(f"   {idx}.{sub_idx} {ctitle}{ctag}")
+    return "\n".join(lines)
 
 
 def build_outline_context(
@@ -214,7 +796,7 @@ def build_outline_context(
     scoring_matrix: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """三路召回构建大纲生成上下文（彻底替代 [:8000] 头部盲截）：
-    ① 投标文件组成/格式/评标办法锚点整章 + 必备目录骨架；
+    ① 投标文件组成/格式/评标办法锚点整章 + 完整分册/章节/附件锁定骨架（has_strict_format）；
     ② 全量 scoring_points（含 sp_id、分值、档位）；
     ③ 全量 ★/▲ 条款与废标资格红线。
     """
@@ -222,8 +804,27 @@ def build_outline_context(
 
     actx = actx if isinstance(actx, dict) else {}
 
-    # ── 路 1：锚点格式/组成整章召回 ──
-    format_section, required_chapters = _extract_anchored_format_section(text, max_chars=6000)
+    # ── 路 1：锚点格式/组成整章召回与严格格式规范提取 ──
+    format_spec = extract_tender_format_spec(text, max_chars=10000)
+    if not format_spec["has_strict_format"] and isinstance(actx.get("format_spec"), dict):
+        fallback_spec = actx["format_spec"]
+        if fallback_spec.get("has_strict_format"):
+            format_spec = {
+                "has_strict_format": True,
+                "format_section": format_spec["format_section"] or str(fallback_spec.get("format_section") or ""),
+                "required_chapters": list(fallback_spec.get("required_chapters") or []),
+                "required_attachments": list(fallback_spec.get("required_attachments") or []),
+                "format_tree": list(fallback_spec.get("format_tree") or []),
+                "volumes": list(fallback_spec.get("volumes") or []),
+            }
+
+    format_section = format_spec["format_section"]
+    required_chapters = format_spec["required_chapters"]
+    required_attachments = format_spec["required_attachments"]
+    format_tree = format_spec["format_tree"]
+    volumes = format_spec["volumes"]
+    has_strict_format = bool(format_spec["has_strict_format"])
+
     if not format_section and text:
         format_section = build_topic_context(
             text=text,
@@ -346,7 +947,12 @@ def build_outline_context(
 
     # 汇总三路文本
     summary_parts: list[str] = []
-    if required_chapters:
+    if format_tree:
+        summary_parts.append(
+            "【法定必备投标文件组成与标准附件骨架（最高优先级，必须按原顺序与完整原名严格保留）】\n"
+            + _format_locked_tree_text(format_tree)
+        )
+    elif required_chapters:
         summary_parts.append(
             "【法定必备投标文件组成骨架（必须按顺序完整保留）】\n"
             + "\n".join(f"{i}. {t}" for i, t in enumerate(required_chapters, 1))
@@ -359,13 +965,17 @@ def build_outline_context(
         summary_parts.append(f"【三、全量 ★/▲ 实质性要求与废标资格红线（含 req_id）】\n{mandatory_text[:4000]}")
 
     return {
+        "has_strict_format": has_strict_format,
         "format_section": format_section,
         "required_chapters": required_chapters,
+        "required_attachments": required_attachments,
+        "format_tree": format_tree,
+        "volumes": volumes,
         "scoring_points": scoring_points,
         "scoring_text": scoring_text,
         "mandatory_reqs": mandatory_reqs,
         "mandatory_text": mandatory_text,
-        "summary_text": "\n\n".join(summary_parts)[:16000],
+        "summary_text": "\n\n".join(summary_parts)[:18000],
     }
 
 
@@ -374,7 +984,7 @@ def build_outline_context(
 # ─────────────────────────────────────────────
 
 def _fix_outline_node(node: dict, parent_id: str = "", seq: int = 0, level: int = 1) -> dict:
-    """Fix and normalize a single outline node while preserving enriched fields."""
+    """Fix and normalize a single outline node while preserving enriched and format-locked fields."""
     node_id = str(node.get("id", "")).strip()
     if not node_id or node_id in (" ", "null", "None"):
         node_id = f"{parent_id}.{seq}" if parent_id else str(seq)
@@ -407,8 +1017,18 @@ def _fix_outline_node(node: dict, parent_id: str = "", seq: int = 0, level: int 
         "level": node_level,
         "children": fixed_children,
     }
+    if node.get("format_locked"):
+        fixed["format_locked"] = True
+    if node.get("is_volume"):
+        fixed["is_volume"] = True
+    if node.get("attachment_code"):
+        fixed["attachment_code"] = str(node["attachment_code"]).strip()
+    if isinstance(node.get("page_target"), (int, float)):
+        fixed["page_target"] = node["page_target"]
+
+    explicit_ctype = str(node.get("chapter_type") or "").strip().lower()
     if node_level == 1:
-        ctype = classify_chapter_type(title, node)
+        ctype = explicit_ctype if explicit_ctype in _VALID_CHAPTER_TYPES else classify_chapter_type(title, node)
         fixed["chapter_type"] = ctype
         raw_tw = node.get("target_words")
         fixed["target_words"] = (
@@ -424,6 +1044,9 @@ def _fix_outline_node(node: dict, parent_id: str = "", seq: int = 0, level: int 
             fixed["req_mapping"] = list(node["req_mapping"])
         else:
             fixed["req_mapping"] = []
+    elif explicit_ctype in _VALID_CHAPTER_TYPES:
+        fixed["chapter_type"] = explicit_ctype
+
     if node.get("description"):
         fixed["description"] = str(node["description"]).strip()
     return fixed
@@ -459,12 +1082,349 @@ def _fix_outline(data: dict) -> dict:
     return result
 
 
+# ─────────────────────────────────────────────
+# 招标文件给定格式确定性对齐校验、自动补齐与锁定
+# ─────────────────────────────────────────────
+
+def _norm_core_title_for_match(title: str) -> str:
+    """剥离附件编号/分册编号与标点，提取用于等价比对的核心标题文本。"""
+    _, after_att = _extract_attachment_code_from_title(title)
+    core = re.sub(
+        r"^(?:第[一二三四五六七八九十百零\d]+(?:部分|册|卷|章|篇|节)\s*|[一二三四五六七八九十]+[、.．]\s*|"
+        r"（[一二三四五六七八九十\d]+）\s*|\([一二三四五六七八九十\d]+\)\s*|\d+(?:\.\d+)*[、.．\s]+)",
+        "",
+        after_att.strip(),
+    ).strip()
+    # 去掉尾部常见辅助标注“（格式）”/“(范本)”
+    core = re.sub(r"[（(](?:格式|范本|样表|示例|参考格式|如适用)[）)]$", "", core).strip()
+    return re.sub(r"[\s：:、.．\-—《》【】]+", "", core).lower()
+
+
+def _has_distinct_conflict(title_a: str, title_b: str) -> bool:
+    """检测两个标题是否命中互斥区分词对（防止商务偏离表误配技术偏离表、保密承诺书误配廉洁承诺书等）。"""
+    a = str(title_a or "")
+    b = str(title_b or "")
+    for left, right in _DISTINCT_CONFLICT_PAIRS:
+        a_has_l, a_has_r = left in a, right in a
+        b_has_l, b_has_r = left in b, right in b
+        if a_has_l and not a_has_r and b_has_r and not b_has_l:
+            return True
+        if a_has_r and not a_has_l and b_has_l and not b_has_r:
+            return True
+    return False
+
+
+def _match_format_item(
+    spec_item: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    used_indices: set[int],
+) -> int | None:
+    """在候选 LLM 章节列表中为招标文件给定条目找到最可靠匹配索引（防错号漂移与互斥误配）。"""
+    spec_title = str(spec_item.get("title") or "").strip()
+    spec_code = str(spec_item.get("attachment_code") or "").strip()
+    if not spec_code:
+        spec_code, _ = _extract_attachment_code_from_title(spec_title)
+    spec_code_key = _normalize_attachment_code_key(spec_code) if spec_code else None
+    spec_core = _norm_core_title_for_match(spec_title)
+
+    # 1) 编号一致且核心名称兼容（最高置信，防 LLM 漏掉前置附件后顺移编号导致张冠李戴）
+    if spec_code_key is not None:
+        for idx, cand in enumerate(candidates):
+            if idx in used_indices or not isinstance(cand, dict):
+                continue
+            cand_title = str(cand.get("title") or "").strip()
+            cand_code = str(cand.get("attachment_code") or "").strip()
+            if not cand_code:
+                cand_code, _ = _extract_attachment_code_from_title(cand_title)
+            cand_code_key = _normalize_attachment_code_key(cand_code) if cand_code else None
+            if cand_code_key == spec_code_key:
+                cand_core = _norm_core_title_for_match(cand_title)
+                if not spec_core or not cand_core:
+                    return idx
+                if _has_distinct_conflict(spec_core, cand_core):
+                    continue
+                if spec_core == cand_core or spec_core in cand_core or cand_core in spec_core:
+                    return idx
+                if _keyword_bigram_score(spec_core, cand_core) >= 4.0:
+                    return idx
+
+    # 2) 核心名称完全一致（即使 LLM 省略了“附件N”前缀或改错了编号，也能精准找回）
+    if spec_core:
+        for idx, cand in enumerate(candidates):
+            if idx in used_indices or not isinstance(cand, dict):
+                continue
+            cand_title = str(cand.get("title") or "").strip()
+            cand_core = _norm_core_title_for_match(cand_title)
+            if cand_core and cand_core == spec_core:
+                return idx
+
+    # 3) 高置信语义/双字词组匹配（带互斥区分词拦截）
+    best_idx: int | None = None
+    best_score = 0.0
+    query = spec_core or spec_title
+    for idx, cand in enumerate(candidates):
+        if idx in used_indices or not isinstance(cand, dict):
+            continue
+        cand_title = str(cand.get("title") or "").strip()
+        cand_core = _norm_core_title_for_match(cand_title)
+        if _has_distinct_conflict(spec_core or spec_title, cand_core or cand_title):
+            continue
+        sc = _keyword_bigram_score(query, cand_core or cand_title)
+        if spec_core and cand_core and (spec_core in cand_core or cand_core in spec_core) and min(len(spec_core), len(cand_core)) >= 3:
+            sc += 8.0
+        if sc > best_score:
+            best_score = sc
+            best_idx = idx
+    if best_idx is not None and best_score >= 9.0:
+        return best_idx
+
+    # 4) 兜底：编号完全一致且无互斥冲突（LLM 将附件标题大幅改写但保留原编号）
+    if spec_code_key is not None:
+        for idx, cand in enumerate(candidates):
+            if idx in used_indices or not isinstance(cand, dict):
+                continue
+            cand_title = str(cand.get("title") or "").strip()
+            cand_code, _ = _extract_attachment_code_from_title(cand_title)
+            if cand_code and _normalize_attachment_code_key(cand_code) == spec_code_key:
+                if not _has_distinct_conflict(spec_title, cand_title):
+                    return idx
+
+    return None
+
+
+def _renumber_children(children: list[dict[str, Any]], parent_id: str, level: int) -> list[dict[str, Any]]:
+    """递归规范子节点 id 与 level，保留全部锁定与类型字段。"""
+    out: list[dict[str, Any]] = []
+    for idx, ch in enumerate(children or [], start=1):
+        if not isinstance(ch, dict):
+            continue
+        cid = f"{parent_id}.{idx}"
+        node = dict(ch)
+        node["id"] = cid
+        node["level"] = level
+        sub = node.get("children") if isinstance(node.get("children"), list) else []
+        node["children"] = _renumber_children(sub, cid, level + 1) if level < 3 else []
+        out.append(node)
+    return out
+
+
+def _align_top_chapters_to_format(
+    top_chapters: list[dict[str, Any]],
+    outline_ctx: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Step1 完成后立即按招标文件 format_tree 确定性对齐顶层章节/分册，避免 Step2 对改名/遗漏/无关章节浪费调用。"""
+    format_tree = outline_ctx.get("format_tree") or []
+    if not outline_ctx.get("has_strict_format") or not format_tree:
+        return top_chapters
+
+    valid_cands = [c for c in top_chapters if isinstance(c, dict)]
+    used: set[int] = set()
+    aligned: list[dict[str, Any]] = []
+
+    for idx, spec in enumerate(format_tree, start=1):
+        matched_idx = _match_format_item(spec, valid_cands, used)
+        matched = valid_cands[matched_idx] if matched_idx is not None else None
+        if matched_idx is not None:
+            used.add(matched_idx)
+
+        ctype = str(spec.get("chapter_type") or "form")
+        node: dict[str, Any] = {
+            "id": str(idx),
+            "title": str(spec["title"]),
+            "level": 1,
+            "chapter_type": ctype,
+            "format_locked": True,
+            "description": str(matched.get("description") or "").strip() if matched else "",
+            "score_mapping": list(matched.get("score_mapping") or []) if matched and isinstance(matched.get("score_mapping"), list) else [],
+            "req_mapping": list(matched.get("req_mapping") or []) if matched and isinstance(matched.get("req_mapping"), list) else [],
+            "target_words": matched.get("target_words") if matched else None,
+            "_spec_children": list(spec.get("children") or []),
+        }
+        if spec.get("is_volume"):
+            node["is_volume"] = True
+        if spec.get("attachment_code"):
+            node["attachment_code"] = str(spec["attachment_code"])
+        aligned.append(node)
+
+    # 若招标文件仅给出极少量（<3个且非分册）表单附件，保留与评分/技术相关的剩余非冲突 LLM 章节
+    is_complete_spec = len(format_tree) >= 3 or any(bool(s.get("is_volume")) for s in format_tree)
+    if not is_complete_spec:
+        for idx, cand in enumerate(valid_cands):
+            if idx in used:
+                continue
+            aligned.append(dict(cand))
+
+    return aligned
+
+
+def _align_and_lock_outline(
+    outline: dict[str, Any],
+    outline_ctx: dict[str, Any],
+    *,
+    feedback: str = "",
+) -> dict[str, Any]:
+    """招标文件给定格式的确定性对齐校验、顺序还原、遗漏自动补齐与 format_locked 标记。"""
+    format_tree = outline_ctx.get("format_tree") or []
+    has_strict_format = bool(outline_ctx.get("has_strict_format"))
+    if not has_strict_format or not format_tree or (feedback or "").strip():
+        return outline
+
+    llm_chapters = [c for c in (outline.get("chapters") or []) if isinstance(c, dict)]
+
+    # 构建扁平候选池（含顶层及二级子节点），即使 LLM 把分册打平或把附件放错分册也能找回其已生成的子节与映射
+    global_pool: list[dict[str, Any]] = []
+    for ch in llm_chapters:
+        global_pool.append(ch)
+        for sub in ch.get("children") or []:
+            if isinstance(sub, dict):
+                global_pool.append(sub)
+
+    used_top: set[int] = set()
+    used_pool: set[int] = set()
+    aligned_chapters: list[dict[str, Any]] = []
+
+    for top_idx, spec in enumerate(format_tree, start=1):
+        matched_top_idx = _match_format_item(spec, llm_chapters, used_top)
+        matched_top = llm_chapters[matched_top_idx] if matched_top_idx is not None else None
+        if matched_top_idx is not None:
+            used_top.add(matched_top_idx)
+            # 同步标记 global_pool 中对应元素已使用
+            for p_idx, p_node in enumerate(global_pool):
+                if p_node is matched_top:
+                    used_pool.add(p_idx)
+                    break
+
+        spec_title = str(spec["title"]).strip()
+        spec_ctype = str(spec.get("chapter_type") or _classify_format_item_type(
+            spec_title,
+            is_volume=bool(spec.get("is_volume")),
+            is_attachment=bool(spec.get("is_attachment")),
+        ))
+        spec_children = spec.get("children") or []
+        top_id = str(top_idx)
+
+        aligned_children: list[dict[str, Any]] = []
+        if spec_children:
+            # 先在匹配到的对应分册内查找子节，找不到再跨全树池找回（修复 LLM 打平分册或错放分册）
+            local_cands = [
+                c for c in (matched_top.get("children") or [])
+                if isinstance(c, dict)
+            ] if matched_top else []
+            used_local: set[int] = set()
+
+            for sub_idx, sub_spec in enumerate(spec_children, start=1):
+                sub_id = f"{top_id}.{sub_idx}"
+                sub_title = str(sub_spec["title"]).strip()
+                sub_ctype = str(sub_spec.get("chapter_type") or _classify_format_item_type(
+                    sub_title,
+                    is_attachment=bool(sub_spec.get("is_attachment")),
+                ))
+
+                matched_sub: dict[str, Any] | None = None
+                loc_m = _match_format_item(sub_spec, local_cands, used_local)
+                if loc_m is not None:
+                    used_local.add(loc_m)
+                    matched_sub = local_cands[loc_m]
+                    for p_idx, p_node in enumerate(global_pool):
+                        if p_node is matched_sub:
+                            used_pool.add(p_idx)
+                            break
+                else:
+                    pool_m = _match_format_item(sub_spec, global_pool, used_pool)
+                    if pool_m is not None:
+                        used_pool.add(pool_m)
+                        matched_sub = global_pool[pool_m]
+
+                # 表单/报价/封面/索引等非叙事子节保持干净叶子节点；技术/实施/服务等叙事子节保留 LLM 生成的三级子目录
+                sub_grandchildren: list[dict[str, Any]] = []
+                if sub_ctype not in _LOCKED_NON_NARRATIVE_TYPES and matched_sub and isinstance(matched_sub.get("children"), list):
+                    sub_grandchildren = _renumber_children(matched_sub["children"], sub_id, 3)
+
+                child_node: dict[str, Any] = {
+                    "id": sub_id,
+                    "title": sub_title,
+                    "level": 2,
+                    "chapter_type": sub_ctype,
+                    "format_locked": True,
+                    "children": sub_grandchildren,
+                }
+                if sub_spec.get("attachment_code"):
+                    child_node["attachment_code"] = str(sub_spec["attachment_code"])
+                if matched_sub and matched_sub.get("description"):
+                    child_node["description"] = str(matched_sub["description"]).strip()
+                aligned_children.append(child_node)
+        else:
+            # 顶层为无预设子项的锁定章：表单/报价/封面/索引节点严禁塞入虚构子目录，叙事类章保留 LLM 生成的子目录
+            if spec_ctype not in _LOCKED_NON_NARRATIVE_TYPES and matched_top and isinstance(matched_top.get("children"), list):
+                aligned_children = _renumber_children(matched_top["children"], top_id, 2)
+
+        raw_top: dict[str, Any] = {
+            "id": top_id,
+            "title": spec_title,
+            "level": 1,
+            "chapter_type": spec_ctype,
+            "format_locked": True,
+            "children": aligned_children,
+            "score_mapping": (
+                list(matched_top.get("score_mapping") or [])
+                if matched_top and isinstance(matched_top.get("score_mapping"), list)
+                else []
+            ),
+            "req_mapping": (
+                list(matched_top.get("req_mapping") or [])
+                if matched_top and isinstance(matched_top.get("req_mapping"), list)
+                else []
+            ),
+            "target_words": matched_top.get("target_words") if matched_top else None,
+        }
+        if spec.get("is_volume"):
+            raw_top["is_volume"] = True
+        if spec.get("attachment_code"):
+            raw_top["attachment_code"] = str(spec["attachment_code"])
+        if matched_top and matched_top.get("description"):
+            raw_top["description"] = str(matched_top["description"]).strip()
+
+        aligned_chapters.append(_fix_outline_node(raw_top, "", top_idx, 1))
+
+    # 完整严格格式（>=3 项或明确多册）严禁保留 LLM 擅自增设的无关章节；极稀疏仅2个附件时保留有价值的剩余章
+    is_complete_spec = len(format_tree) >= 3 or any(bool(s.get("is_volume")) for s in format_tree)
+    if not is_complete_spec:
+        next_idx = len(aligned_chapters) + 1
+        for idx, cand in enumerate(llm_chapters):
+            if idx in used_top:
+                continue
+            aligned_chapters.append(_fix_outline_node(dict(cand), "", next_idx, 1))
+            next_idx += 1
+
+    result = dict(outline)
+    result["chapters"] = aligned_chapters
+    result["has_strict_format"] = True
+    result["format_locked"] = True
+    result["required_attachments_count"] = len(outline_ctx.get("required_attachments") or [])
+    return result
+
+
 def _collect_node_text(node: dict) -> str:
     parts = [str(node.get("title") or ""), str(node.get("description") or "")]
     for c in node.get("children") or []:
         if isinstance(c, dict):
             parts.append(_collect_node_text(c))
     return " ".join(p for p in parts if p)
+
+
+def _collect_all_titles(chapters: list[dict[str, Any]]) -> list[str]:
+    """收集大纲全部层级（一级与二三级）的标题，用于覆盖度校验。"""
+    titles: list[str] = []
+    for ch in chapters or []:
+        if not isinstance(ch, dict):
+            continue
+        t = str(ch.get("title") or "").strip()
+        if t:
+            titles.append(t)
+        children = ch.get("children")
+        if isinstance(children, list) and children:
+            titles.extend(_collect_all_titles(children))
+    return titles
 
 
 def _enrich_and_compute_coverage(
@@ -491,7 +1451,11 @@ def _enrich_and_compute_coverage(
     for ch in chapters:
         if not isinstance(ch, dict):
             continue
-        ch["chapter_type"] = classify_chapter_type(ch.get("title", ""), ch)
+        existing_ctype = str(ch.get("chapter_type") or "").strip().lower()
+        if ch.get("format_locked") and existing_ctype in _VALID_CHAPTER_TYPES:
+            ch["chapter_type"] = existing_ctype
+        else:
+            ch["chapter_type"] = classify_chapter_type(ch.get("title", ""), ch)
         if not ch.get("target_words"):
             ch["target_words"] = estimate_chapter_target_words(ch.get("title", ""), ch, ch["chapter_type"])
 
@@ -589,13 +1553,16 @@ def _enrich_and_compute_coverage(
     else:
         unmapped_req = [r["req_id"] for r in mandatory_reqs]
 
-    # 4) 检查法定必备组成骨架覆盖情况
+    # 4) 检查法定必备组成骨架覆盖情况（支持单层及分册嵌套子项）
+    all_titles = _collect_all_titles(chapters)
+    all_titles_norm = {_norm_core_title_for_match(t) for t in all_titles if t}
     format_missing: list[str] = []
     for req_title in required_chapters:
-        matched = any(
-            _keyword_bigram_score(req_title, ch.get("title", "")) >= 5.0
-            for ch in chapters
-            if isinstance(ch, dict)
+        req_norm = _norm_core_title_for_match(req_title)
+        matched = (
+            req_title in all_titles
+            or (bool(req_norm) and req_norm in all_titles_norm)
+            or any(_keyword_bigram_score(req_title, t) >= 5.0 for t in all_titles)
         )
         if not matched:
             format_missing.append(req_title)
@@ -660,6 +1627,9 @@ def _validate_outline(outline: dict) -> str | None:
     chapters = outline.get("chapters", [])
     if not chapters:
         return "大纲章节为空"
+    # 若已按招标文件给定格式锁定（如 2~3 分册结构或全量 12+ 表单附件结构），允许表单附件为叶子节点且不强凑 3 章
+    if outline.get("has_strict_format") or any(isinstance(c, dict) and c.get("format_locked") for c in chapters):
+        return None
     if len(chapters) < 3:
         return f"一级目录数量过少({len(chapters)}个)，至少需要3个"
     chapters_with_children = sum(1 for c in chapters if c.get("children"))
@@ -832,6 +1802,52 @@ def _format_single_chapter_suboutline(chapter: dict[str, Any], max_chars: int = 
 # Prompt 模板（保留 "一级目录" / "二三级子目录" 关键子串以兼容测试桩）
 # ─────────────────────────────────────────────
 
+def _build_strict_format_constraint_block(outline_ctx: dict[str, Any], *, top_only: bool = False) -> str:
+    """构建最高优先级招标文件给定格式硬约束提示块（完整保留全部分册与12+附件原名）。"""
+    format_tree = outline_ctx.get("format_tree") or []
+    required_chapters = outline_ctx.get("required_chapters") or []
+    has_strict_format = bool(outline_ctx.get("has_strict_format"))
+
+    if has_strict_format and format_tree:
+        if top_only:
+            top_lines = []
+            for idx, node in enumerate(format_tree, start=1):
+                title = str(node.get("title") or "").strip()
+                if not title:
+                    continue
+                tags: list[str] = []
+                if node.get("is_volume"):
+                    tags.append("独立分册 is_volume=true")
+                if node.get("chapter_type") == "form":
+                    tags.append("表单附件 chapter_type=form")
+                tag_str = f" [{' | '.join(tags)}]" if tags else ""
+                top_lines.append(f"  {idx}. {title}{tag_str}")
+            body = "\n".join(top_lines)
+        else:
+            body = _format_locked_tree_text(format_tree)
+
+        return (
+            "【最高优先级硬约束——招标文件给定目录与附件格式严格锁定】\n"
+            "招标文件已明确规定投标/响应文件的分册层级、章节顺序及标准附件清单，必须 100% 严格遵循：\n"
+            "1. 必须逐字保留下方给定的分册名称、章节名称及全部附件编号与完整原名，严禁擅自改名、缩写或删减括号/冒号后缀；\n"
+            "2. 必须严格按照下方给定顺序输出，严禁打乱、重排、合并或遗漏任何章节与附件；\n"
+            "3. 严禁在锁定目录之外擅自增设招标文件未要求的无关一级章节；\n"
+            "4. 所有锁定节点必须标记 \"format_locked\": true；表单/函件/承诺书/报价表/资格证明等标准附件节点必须标记 \"chapter_type\": \"form\"；\n"
+            "5. 若给定了顶层分册结构（如资格文件/商务技术文件/价格文件），顶层一级目录必须严格按分册组织并标记 \"is_volume\": true；\n"
+            "6. 请将评分项（score_mapping）与 ★/▲ 实质性条款（req_mapping）挂载到对应的锁定章节上，不得为此篡改目录名称或顺序。\n\n"
+            f"【招标文件锁定目录与附件清单（共 {len(format_tree)} 个顶层项，全部完整列出）】\n"
+            f"{body}\n\n"
+        )
+
+    if required_chapters:
+        return (
+            "【硬约束】招标文件已明确规定投标文件必备组成顺序，一级目录必须完整保留以下章节名称与顺序，不得遗漏：\n"
+            + "\n".join(f"  {i}. {t}" for i, t in enumerate(required_chapters, 1))
+            + "\n\n"
+        )
+    return ""
+
+
 def _build_step1_messages(
     outline_ctx: dict[str, Any],
     mode: str,
@@ -839,19 +1855,24 @@ def _build_step1_messages(
     current_outline_summary: str = "",
 ) -> list[dict]:
     """构建 Step1 一级目录生成的消息列表（系统提示词保留 '一级目录'）。"""
-    required_chapters = outline_ctx.get("required_chapters") or []
+    has_strict_format = bool(outline_ctx.get("has_strict_format"))
     scoring_text = outline_ctx.get("scoring_text") or ""
     mandatory_text = outline_ctx.get("mandatory_text") or ""
     format_section = outline_ctx.get("format_section") or ""
     clean_feedback = (feedback or "").strip()
     clean_existing = (current_outline_summary or "").strip()
 
-    skeleton_rule = ""
-    if required_chapters:
+    strict_active = has_strict_format and not clean_feedback
+    if strict_active:
+        skeleton_rule = _build_strict_format_constraint_block(outline_ctx, top_only=False)
+    else:
+        required_chapters = outline_ctx.get("required_chapters") or []
         skeleton_rule = (
-            "【硬约束】招标文件已明确规定投标文件必备组成顺序，一级目录必须完整保留以下章节名称与顺序，不得遗漏：\n"
+            "【参考】招标文件规定的必备组成目录（按用户修改意见调整时请兼顾完整性）：\n"
             + "\n".join(f"  {i}. {t}" for i, t in enumerate(required_chapters, 1))
             + "\n\n"
+            if required_chapters
+            else ""
         )
 
     feedback_rule = ""
@@ -865,6 +1886,25 @@ def _build_step1_messages(
             "4. 若用户明确指定章节数量或结构精简要求，优先遵从用户意见；仍严格按上述 JSON 格式输出完整一级目录。"
         )
 
+    if strict_active:
+        generic_count_rules = (
+            "4. 严格按上述招标文件锁定清单的数量、名称和顺序输出一级目录，为每章标注 chapter_type（business|tech|impl|service|deviation|form）与 format_locked=true。\n"
+            "5. 严禁擅自增删无关章节或更改标准附件原名。\n"
+        )
+        json_schema_hint = (
+            '{"chapters": [{"title": "严格沿用招标文件原名", "chapter_type": "form", "format_locked": true, '
+            '"is_volume": false, "description": "本章内容概述", "score_mapping": ["SP-001"], "req_mapping": ["TP-001"]}]}'
+        )
+    else:
+        generic_count_rules = (
+            "4. 一般包含8-15个一级章节，为每章标注 chapter_type（business|tech|impl|service|deviation|form）。\n"
+            "5. 必须包含：投标函、资格审查、技术方案、商务报价等基本章节。\n"
+        )
+        json_schema_hint = (
+            '{"chapters": [{"title": "章节标题", "chapter_type": "tech", "description": "本章内容概述", '
+            '"score_mapping": ["SP-001"], "req_mapping": ["TP-001"]}]}'
+        )
+
     if mode == "aligned" and scoring_text:
         system_msg = (
             "你是一个专业的标书编写专家。根据提供的招标文件三路召回上下文和评分标准，"
@@ -872,18 +1912,16 @@ def _build_step1_messages(
             + skeleton_rule
             + "要求：\n"
             "1. 一级目录名称要专业、准确，符合投标文件规范。\n"
-            "2. 一级目录名称要尽量与招标文件必备组成和评分标准中的章节名称一致。\n"
+            "2. 一级目录名称要严格与招标文件必备组成和评分标准中的章节名称一致。\n"
             "3. 一级目录必须覆盖所有评分项（在每章 score_mapping 中填入对应 sp_id 数组）和全部 ★/▲ 实质性条款（在 req_mapping 中填入对应 req_id 数组）。\n"
-            "4. 一般包含8-15个一级章节，为每章标注 chapter_type（business|tech|impl|service|deviation|form）。\n"
-            "5. 必须包含：投标函、资格审查、技术方案、商务报价等基本章节。\n"
-            "6. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
+            + generic_count_rules
+            + "6. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
             "JSON 格式要求：\n"
-            '{"chapters": [{"title": "章节标题", "chapter_type": "tech", "description": "本章内容概述", '
-            '"score_mapping": ["SP-001"], "req_mapping": ["TP-001"]}]}'
+            + json_schema_hint
             + feedback_rule
         )
         user_msgs = [
-            {"role": "user", "content": f"招标文件组成与格式核心原文：\n{format_section[:6000]}"},
+            {"role": "user", "content": f"招标文件组成与格式核心原文：\n{format_section[:8000]}"},
             {"role": "user", "content": f"全量评分标准（含 sp_id）：\n{scoring_text[:5000]}"},
         ]
         if mandatory_text:
@@ -905,21 +1943,33 @@ def _build_step1_messages(
         else:
             user_msgs.append({"role": "user", "content": "请根据以上招标文件、评分标准与实质性要求，生成投标文件的一级目录结构。"})
     else:
+        if strict_active:
+            free_rules = (
+                "1. 严格按上述招标文件锁定清单的数量、名称和顺序输出一级目录，严禁改名、重排、合并或增删无关章节。\n"
+                "2. 为每章标注 chapter_type（business|tech|impl|service|deviation|form）与 format_locked=true。\n"
+                "3. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
+                "JSON 格式要求：\n"
+                '{"chapters": [{"title": "严格沿用招标文件原名", "chapter_type": "form", "format_locked": true, "description": "本章内容概述"}]}'
+            )
+        else:
+            free_rules = (
+                "1. 一级目录名称要专业、准确，符合投标文件规范。\n"
+                "2. 一般包含8-15个一级章节，为每章标注 chapter_type（business|tech|impl|service|deviation|form）。\n"
+                "3. 必须包含：投标函、资格审查、技术方案、商务报价等基本章节。\n"
+                "4. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
+                "JSON 格式要求：\n"
+                '{"chapters": [{"title": "章节标题", "chapter_type": "tech", "description": "本章内容概述"}]}'
+            )
         system_msg = (
             "你是一个专业的标书编写专家。根据提供的招标文件内容，"
             "生成投标文件的一级目录结构。\n\n"
             + skeleton_rule
             + "要求：\n"
-            "1. 一级目录名称要专业、准确，符合投标文件规范。\n"
-            "2. 一般包含8-15个一级章节，为每章标注 chapter_type（business|tech|impl|service|deviation|form）。\n"
-            "3. 必须包含：投标函、资格审查、技术方案、商务报价等基本章节。\n"
-            "4. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
-            "JSON 格式要求：\n"
-            '{"chapters": [{"title": "章节标题", "chapter_type": "tech", "description": "本章内容概述"}]}'
+            + free_rules
             + feedback_rule
         )
         user_msgs = [
-            {"role": "user", "content": f"招标文件核心上下文：\n{outline_ctx.get('summary_text', '')[:8000]}"},
+            {"role": "user", "content": f"招标文件核心上下文：\n{outline_ctx.get('summary_text', '')[:10000]}"},
         ]
         if clean_feedback:
             if clean_existing:
@@ -1016,10 +2066,28 @@ def _build_step2_messages(
     chapter_context: str,
     feedback: str = "",
     existing_suboutline: str = "",
+    locked_children: list[dict[str, Any]] | None = None,
 ) -> list[dict]:
     """构建 Step2 二三级子目录生成的消息列表（系统提示词保留 '二三级子目录'）。"""
     clean_feedback = (feedback or "").strip()
     clean_existing_sub = (existing_suboutline or "").strip()
+
+    locked_rule = ""
+    if locked_children and not clean_feedback:
+        locked_lines = []
+        for idx, lc in enumerate(locked_children, start=1):
+            lt = str(lc.get("title") or "").strip()
+            lct = str(lc.get("chapter_type") or "")
+            if lt:
+                suffix = " [表单附件，children 必须为空 []]" if lct in _LOCKED_NON_NARRATIVE_TYPES else " [可补充2-3个三级子节]"
+                locked_lines.append(f"  {idx}. {lt}{suffix}")
+        locked_rule = (
+            "\n\n【最高优先级硬约束——本章二级子目录已由招标文件锁定】\n"
+            "1. 二级目录必须 100% 严格按下方顺序与完整原名输出，严禁改名、重排、合并、遗漏或增设无关二级节：\n"
+            + "\n".join(locked_lines)
+            + "\n2. 标注为表单附件的二级节点，其 children 必须为空数组 []，严禁虚构三级子目录；"
+            "仅在技术方案/实施方案/售后方案等叙事类二级节下补充 2-3 个三级子目录。"
+        )
 
     feedback_rule = ""
     if clean_feedback:
@@ -1031,17 +2099,26 @@ def _build_step2_messages(
             "- 对用户未要求改动的原有合理子节可适当保留延续性，同时确保覆盖本章关联的评分点与★要求。"
         )
 
-    system_msg = (
-        "你是专业的标书目录规划专家。为指定一级章节生成二三级子目录。\n\n"
-        "【严格规则】\n"
-        "1. 只生成3-5个二级目录，每个二级下2-3个三级目录，确保覆盖本章关联的评分点与★要求\n"
-        "2. 每个目录节点只有title字段，不要添加description等其他字段\n"
-        "3. 不要生成超过3级的目录\n"
-        "4. 只返回JSON，不要输出任何解释\n\n"
-        "【输出格式】\n"
-        '{"children": [{"title": "二级标题", "children": [{"title": "三级标题"}]}]}'
-        + feedback_rule
-    )
+    if locked_rule:
+        system_msg = (
+            "你是专业的标书目录规划专家。为指定一级章节生成二三级子目录。\n"
+            + locked_rule
+            + "\n\n【输出格式】\n"
+            "每个目录节点包含 title 与 children 字段，不要超过3级，只返回JSON，不要输出任何解释：\n"
+            '{"children": [{"title": "严格沿用锁定二级标题", "children": []}]}'
+        )
+    else:
+        system_msg = (
+            "你是专业的标书目录规划专家。为指定一级章节生成二三级子目录。\n\n"
+            "【严格规则】\n"
+            "1. 只生成3-5个二级目录，每个二级下2-3个三级目录，确保覆盖本章关联的评分点与★要求\n"
+            "2. 每个目录节点只有title字段，不要添加description等其他字段\n"
+            "3. 不要生成超过3级的目录\n"
+            "4. 只返回JSON，不要输出任何解释\n\n"
+            "【输出格式】\n"
+            '{"children": [{"title": "二级标题", "children": [{"title": "三级标题"}]}]}'
+            + feedback_rule
+        )
 
     user_content = f"一级章节：{chapter_title}"
     if chapter_desc:
@@ -1076,6 +2153,9 @@ def _build_one_shot_messages(
     """构建一次性生成完整大纲的消息列表（保留 '一级目录' 关键词）。"""
     clean_feedback = (feedback or "").strip()
     clean_existing = (current_outline_summary or "").strip()
+    has_strict_format = bool(outline_ctx.get("has_strict_format"))
+    strict_active = has_strict_format and not clean_feedback
+    strict_block = _build_strict_format_constraint_block(outline_ctx, top_only=False) if strict_active else ""
 
     feedback_rule = ""
     if clean_feedback:
@@ -1088,24 +2168,38 @@ def _build_one_shot_messages(
             "4. 在满足用户修改意见的同时，不得丢失招标文件的实质性响应、评分项（score_mapping）与 ★/▲ 条款（req_mapping）覆盖。"
         )
 
-    system_msg = (
-        "你是具有十年经验的资深投标文件目录规划专家。"
-        "请根据招标文件内容生成完整的三级目录大纲。\n\n"
-        "要求：\n"
-        "1. 目录结构要全面覆盖投标文件的所有必要章节。\n"
-        "2. 章节名称要专业、准确，符合投标文件规范。\n"
-        "3. 一级目录8-15个，每个一级目录下3-5个二级节，每个二级节下2-3个三级小节。\n"
-        "4. 必须包含：投标函、资格审查、技术方案、商务报价等基本章节。\n"
-        "5. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
-        "JSON 格式要求：\n"
-        '{"chapters": [{"id": "1", "title": "章节标题", "level": 1, "chapter_type": "tech", '
-        '"score_mapping": ["SP-001"], "req_mapping": ["TP-001"], '
-        '"children": [{"id": "1.1", "title": "子标题", "level": 2, '
-        '"children": [{"id": "1.1.1", "title": "小节标题", "level": 3, "children": []}]}]}]}'
-        + feedback_rule
-    )
+    if strict_active:
+        system_msg = (
+            "你是具有十年经验的资深投标文件目录规划专家。"
+            "请根据招标文件内容生成完整的一级目录与子目录大纲。\n\n"
+            + strict_block
+            + "要求：\n"
+            "1. 严格遵循上述招标文件锁定的分册层级、章节顺序与全部标准附件原名，严禁擅自改名、重排、合并或增删无关章节。\n"
+            "2. 表单附件节点标记 \"chapter_type\": \"form\" 且 \"format_locked\": true，children 置为空数组 []；仅对技术/实施/售后等叙事方案章节补充二三级子目录。\n"
+            "3. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
+            "JSON 格式要求：\n"
+            '{"chapters": [{"id": "1", "title": "严格沿用招标文件原名", "level": 1, "chapter_type": "form", '
+            '"format_locked": true, "score_mapping": ["SP-001"], "req_mapping": ["TP-001"], "children": []}]}'
+        )
+    else:
+        system_msg = (
+            "你是具有十年经验的资深投标文件目录规划专家。"
+            "请根据招标文件内容生成完整的三级目录大纲。\n\n"
+            "要求：\n"
+            "1. 目录结构要全面覆盖投标文件的所有必要章节。\n"
+            "2. 章节名称要专业、准确，符合投标文件规范。\n"
+            "3. 一级目录8-15个，每个一级目录下3-5个二级节，每个二级节下2-3个三级小节。\n"
+            "4. 必须包含：投标函、资格审查、技术方案、商务报价等基本章节。\n"
+            "5. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
+            "JSON 格式要求：\n"
+            '{"chapters": [{"id": "1", "title": "章节标题", "level": 1, "chapter_type": "tech", '
+            '"score_mapping": ["SP-001"], "req_mapping": ["TP-001"], '
+            '"children": [{"id": "1.1", "title": "子标题", "level": 2, '
+            '"children": [{"id": "1.1.1", "title": "小节标题", "level": 3, "children": []}]}]}]}'
+            + feedback_rule
+        )
 
-    user_msgs = [{"role": "user", "content": f"招标文件三路召回上下文：\n{outline_ctx.get('summary_text', '')[:12000]}"}]
+    user_msgs = [{"role": "user", "content": f"招标文件三路召回上下文：\n{outline_ctx.get('summary_text', '')[:14000]}"}]
     if clean_feedback:
         if clean_existing:
             user_msgs.append({
@@ -1121,9 +2215,9 @@ def _build_one_shot_messages(
         else:
             user_msgs.append({"role": "user", "content": "请结合招标文件内容、当前已有目录与用户修改意见，输出修订后的完整目录大纲（JSON）。"})
     elif mode == "aligned":
-        user_msgs.append({"role": "user", "content": "请生成完整的三级目录大纲，确保覆盖所有评分要点与★条款。"})
+        user_msgs.append({"role": "user", "content": "请生成完整的目录大纲，严格遵循招标文件给定格式并确保覆盖所有评分要点与★条款。"})
     else:
-        user_msgs.append({"role": "user", "content": "请生成完整的三级目录大纲。"})
+        user_msgs.append({"role": "user", "content": "请生成完整的目录大纲。"})
 
     return [{"role": "system", "content": system_msg}] + user_msgs
 
@@ -1134,9 +2228,9 @@ def _build_one_shot_messages(
 
 class OutlineGenSkill(Skill):
     name = "outline_gen"
-    description = "大纲生成(三路召回+分步模式+按意见重写+映射校验与覆盖度计算)"
+    description = "大纲生成(三路召回+招标格式强约束锁定+分步模式+按意见重写+映射校验与覆盖度计算)"
     category = "generate"
-    version = "6.1.0"
+    version = "7.0.0"
     triggers = ["大纲", "目录", "提纲"]
 
     STEP2_MAX_TOKENS = 2048
@@ -1195,9 +2289,12 @@ class OutlineGenSkill(Skill):
 
         logger.info(
             f"[OutlineGenSkill] mode={mode}, 文档长度={len(document_text)}字符, "
+            f"has_strict_format={outline_ctx['has_strict_format']}, "
+            f"volumes={len(outline_ctx['volumes'])}, "
+            f"required_attachments={len(outline_ctx['required_attachments'])}, "
+            f"required_chapters={len(outline_ctx['required_chapters'])}, "
             f"scoring_points={len(outline_ctx['scoring_points'])}, "
             f"mandatory_reqs={len(outline_ctx['mandatory_reqs'])}, "
-            f"required_chapters={len(outline_ctx['required_chapters'])}, "
             f"has_feedback={bool(feedback)}, baseline_chapters={len(existing_chapters)}"
         )
 
@@ -1242,9 +2339,10 @@ class OutlineGenSkill(Skill):
         feedback: str = "",
         existing_chapters: list[dict[str, Any]] | None = None,
     ) -> SkillResult:
-        """分步生成大纲：先一级目录 → 再逐个二三级子目录 → 校验并计算覆盖度。"""
+        """分步生成大纲：先一级目录 → 格式锁定对齐 → 再按需生成二三级子目录 → 确定性校验补齐并计算覆盖度。"""
         t0 = time.monotonic()
         clean_feedback = (feedback or "").strip()
+        strict_active = bool(outline_ctx.get("has_strict_format")) and not clean_feedback
         baseline_chapters = list(existing_chapters or []) if clean_feedback else []
         current_outline_summary = (
             _format_outline_summary(baseline_chapters) if clean_feedback and baseline_chapters else ""
@@ -1258,7 +2356,7 @@ class OutlineGenSkill(Skill):
             current_outline_summary=current_outline_summary,
         )
         logger.info(
-            f"[OutlineGenSkill] Step1: 生成一级目录, mode={mode}, has_feedback={bool(clean_feedback)}"
+            f"[OutlineGenSkill] Step1: 生成一级目录, mode={mode}, strict={strict_active}, has_feedback={bool(clean_feedback)}"
         )
 
         llm_temp = _resolve_outline_temperature(ctx.llm, ctx.parameters.get("temperature"))
@@ -1271,47 +2369,67 @@ class OutlineGenSkill(Skill):
             logger.warning("[OutlineGenSkill] Step1: 一级目录为空")
             raise ValueError("一级目录生成结果为空")
 
+        if strict_active:
+            top_chapters = _align_top_chapters_to_format(top_chapters, outline_ctx)
+
         logger.info(
             f"[OutlineGenSkill] Step1完成: {len(top_chapters)}个一级目录, 耗时={time.monotonic()-t0:.1f}s"
         )
 
-        # ── Step 2: 逐个一级目录生成二三级子目录 ──
+        # ── Step 2: 逐个一级目录按需生成二三级子目录 ──
         full_chapters: list[dict[str, Any]] = []
         for i, chapter in enumerate(top_chapters):
             if not isinstance(chapter, dict):
                 continue
             chapter_title = str(chapter.get("title") or f"章节{i + 1}").strip()
             chapter_desc = str(chapter.get("description") or "").strip()
-            ch_step2_ctx = _select_chapter_step2_context(chapter, outline_ctx)
-
-            existing_suboutline = ""
-            if clean_feedback and baseline_chapters:
-                matched_old = _find_matching_existing_chapter(chapter_title, baseline_chapters)
-                if matched_old is not None:
-                    existing_suboutline = _format_single_chapter_suboutline(matched_old)
-
-            child_messages = _build_step2_messages(
-                chapter_title,
-                chapter_desc,
-                ch_step2_ctx,
-                feedback=clean_feedback,
-                existing_suboutline=existing_suboutline,
+            spec_children = list(chapter.get("_spec_children") or [])
+            is_locked_leaf_form = (
+                strict_active
+                and bool(chapter.get("format_locked"))
+                and not spec_children
+                and not chapter.get("is_volume")
+                and str(chapter.get("chapter_type") or "").lower() in _LOCKED_NON_NARRATIVE_TYPES
+            )
+            is_pure_form_volume = (
+                strict_active
+                and bool(spec_children)
+                and all(str(sc.get("chapter_type") or "").lower() in _LOCKED_NON_NARRATIVE_TYPES for sc in spec_children)
             )
 
-            try:
-                step2_kwargs: dict[str, Any] = {
-                    "messages": child_messages,
-                    "max_tokens": self.STEP2_MAX_TOKENS,
-                }
-                if llm_temp is not None:
-                    step2_kwargs["temperature"] = llm_temp
-                child_result = await ctx.llm.collect_json(**step2_kwargs)
-                children = child_result.get("children", []) if isinstance(child_result, dict) else []
-                if not isinstance(children, list):
+            children: list[Any] = []
+            if not is_locked_leaf_form and not is_pure_form_volume:
+                ch_step2_ctx = _select_chapter_step2_context(chapter, outline_ctx)
+
+                existing_suboutline = ""
+                if clean_feedback and baseline_chapters:
+                    matched_old = _find_matching_existing_chapter(chapter_title, baseline_chapters)
+                    if matched_old is not None:
+                        existing_suboutline = _format_single_chapter_suboutline(matched_old)
+
+                child_messages = _build_step2_messages(
+                    chapter_title,
+                    chapter_desc,
+                    ch_step2_ctx,
+                    feedback=clean_feedback,
+                    existing_suboutline=existing_suboutline,
+                    locked_children=spec_children if (strict_active and spec_children) else None,
+                )
+
+                try:
+                    step2_kwargs: dict[str, Any] = {
+                        "messages": child_messages,
+                        "max_tokens": self.STEP2_MAX_TOKENS,
+                    }
+                    if llm_temp is not None:
+                        step2_kwargs["temperature"] = llm_temp
+                    child_result = await ctx.llm.collect_json(**step2_kwargs)
+                    raw_children = child_result.get("children", []) if isinstance(child_result, dict) else []
+                    if isinstance(raw_children, list):
+                        children = raw_children
+                except Exception as e:
+                    logger.warning(f"[OutlineGenSkill] Step2: '{chapter_title}' 子目录生成失败: {e}")
                     children = []
-            except Exception as e:
-                logger.warning(f"[OutlineGenSkill] Step2: '{chapter_title}' 子目录生成失败: {e}")
-                children = []
 
             fixed_children = []
             for j, child in enumerate(children):
@@ -1337,14 +2455,19 @@ class OutlineGenSkill(Skill):
                                 "children": [],
                             })
 
-                fixed_children.append({
+                child_entry: dict[str, Any] = {
                     "id": child_id,
                     "title": child_title,
                     "level": 2,
                     "children": fixed_sub,
-                })
+                }
+                if child.get("chapter_type"):
+                    child_entry["chapter_type"] = child["chapter_type"]
+                if child.get("format_locked"):
+                    child_entry["format_locked"] = True
+                fixed_children.append(child_entry)
 
-            raw_node = {
+            raw_node: dict[str, Any] = {
                 "id": str(i + 1),
                 "title": chapter_title,
                 "level": 1,
@@ -1355,9 +2478,16 @@ class OutlineGenSkill(Skill):
                 "target_words": chapter.get("target_words"),
                 "children": fixed_children,
             }
+            if chapter.get("format_locked"):
+                raw_node["format_locked"] = True
+            if chapter.get("is_volume"):
+                raw_node["is_volume"] = True
+            if chapter.get("attachment_code"):
+                raw_node["attachment_code"] = chapter["attachment_code"]
             full_chapters.append(_fix_outline_node(raw_node, "", i + 1, 1))
 
-        outline = _enrich_and_compute_coverage({"chapters": full_chapters}, outline_ctx, mode)
+        aligned = _align_and_lock_outline({"chapters": full_chapters}, outline_ctx, feedback=clean_feedback)
+        outline = _enrich_and_compute_coverage(aligned, outline_ctx, mode)
         return SkillResult(
             success=True,
             data={"outline": outline, "mode": mode, "rewritten": bool(clean_feedback)},
@@ -1372,13 +2502,16 @@ class OutlineGenSkill(Skill):
         feedback: str = "",
         existing_chapters: list[dict[str, Any]] | None = None,
     ) -> SkillResult:
-        """一次性生成完整大纲（降级方案）。"""
+        """一次性生成完整大纲（降级方案，同样执行招标格式确定性对齐锁定）。"""
         clean_feedback = (feedback or "").strip()
         baseline_chapters = list(existing_chapters or []) if clean_feedback else []
         current_outline_summary = (
             _format_outline_summary(baseline_chapters) if clean_feedback and baseline_chapters else ""
         )
-        logger.info(f"[OutlineGenSkill] 使用一次性生成模式, has_feedback={bool(clean_feedback)}")
+        logger.info(
+            f"[OutlineGenSkill] 使用一次性生成模式, strict={outline_ctx.get('has_strict_format')}, "
+            f"has_feedback={bool(clean_feedback)}"
+        )
         messages = _build_one_shot_messages(
             outline_ctx,
             mode,
@@ -1391,7 +2524,8 @@ class OutlineGenSkill(Skill):
             os_kwargs["temperature"] = llm_temp
         result = await ctx.llm.collect_json(**os_kwargs)
         fixed = _fix_outline(result)
-        enriched = _enrich_and_compute_coverage(fixed, outline_ctx, mode)
+        aligned = _align_and_lock_outline(fixed, outline_ctx, feedback=clean_feedback)
+        enriched = _enrich_and_compute_coverage(aligned, outline_ctx, mode)
         return SkillResult(
             success=True,
             data={"outline": enriched, "mode": mode, "rewritten": bool(clean_feedback)},

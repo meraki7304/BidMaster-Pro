@@ -91,6 +91,27 @@ class ProjectFormatCheckPayload(BaseModel):
     copy_type: str | None = None
 
 
+class ExportVolumesPayload(BaseModel):
+    template: str = "通用标准标书"
+    include_pdf: bool = False
+    copy_type: str | None = None
+    company_profile_id: str | None = None
+    enable_watermark: bool | None = None
+    watermark_text: str | None = None
+    allow_expired_certs: bool = False
+
+
+class PackageProjectPayload(BaseModel):
+    template: str | None = None
+    include_pdf: bool | None = None
+    split_volumes: bool | None = None
+    copy_type: str | None = None
+    company_profile_id: str | None = None
+    enable_watermark: bool | None = None
+    watermark_text: str | None = None
+    allow_expired_certs: bool | None = None
+
+
 def _get_upload_dir(*, ensure: bool = False) -> Path:
     """动态解析排版上传目录，避免在模块导入期向只读安装目录执行 mkdir。"""
     upload_dir = (get_settings().get_uploads_dir() / "formatted").resolve()
@@ -932,6 +953,9 @@ async def list_templates():
         {"name": "技术标暗标", "description": "全篇黑体+宋体+固定28磅+无页码+自动脱敏去封面去页眉，盲评防废标专用"},
         {"name": "信息化现代标书", "description": "全套微软雅黑+Arial+11pt正文22磅行距+10pt紧凑表，软件/算力电子标规范"},
     ]
+    known_extra_descriptions = {
+        "部队采购标书": "部队采购三部分制式（资格/商务技术/价格）标准版式，安全公文字体+紧凑表格",
+    }
     skip_names = set(BUILTIN_TEMPLATE_NAMES) | set(LEGACY_TEMPLATE_ALIASES.keys())
 
     for tpl_dir in (_get_builtin_template_dir(), _get_custom_template_dir()):
@@ -942,7 +966,10 @@ async def list_templates():
             if name in skip_names:
                 continue
             if not any(t["name"] == name for t in templates):
-                templates.append({"name": name, "description": "自定义排版样式模板"})
+                templates.append({
+                    "name": name,
+                    "description": known_extra_descriptions.get(name, "自定义排版样式模板"),
+                })
 
     return {"templates": templates}
 
@@ -1293,3 +1320,146 @@ async def compare_docx_revisions(
         return {"success": True, "data": data}
 
     return {"success": False, "error": res.error or "修订对比文档生成失败"}
+
+
+@router.post("/export-volumes/{project_id}")
+async def export_project_volumes_route(
+    project_id: str,
+    payload: ExportVolumesPayload | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """按项目顶层章节（如资格文件/商务技术文件/价格文件）拆分为多个独立 .docx 分册并打包为 .zip。
+
+    所有生成的单册文件与总包 .zip 均保存在 exports/{project_id}/ 目录，支持直接通过 GET /api/format/download 下载。
+    """
+    from services.format.skills.bid_docx_export_skill import (
+        export_project_volumes,
+        normalize_export_template,
+    )
+
+    project = await load_project_with_access(db, project_id, current_user)
+    req = payload or ExportVolumesPayload()
+
+    raw_template = (req.template or "").strip()
+    if not raw_template and isinstance(project.config, dict) and project.config.get("export_template"):
+        raw_template = str(project.config.get("export_template"))
+    effective_template = normalize_export_template(raw_template or "通用标准标书")
+
+    try:
+        res = await export_project_volumes(
+            project_id=str(project.id),
+            db=db,
+            template=effective_template,
+            include_pdf=bool(req.include_pdf),
+            copy_type=req.copy_type,
+            company_profile_id=req.company_profile_id,
+            enable_watermark=req.enable_watermark,
+            watermark_text=req.watermark_text,
+            allow_expired_certs=bool(req.allow_expired_certs),
+            llm=get_llm_gateway(),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"分册导出失败：{exc}")
+
+    return {
+        "project_id": res["project_id"],
+        "template": res["template"],
+        "zip_path": res["zip_path"],
+        "zip_filename": res["zip_filename"],
+        "volumes": res["volumes"],
+    }
+
+
+@router.post("/package/{project_id}")
+async def package_project_route(
+    project_id: str,
+    payload: PackageProjectPayload | None = None,
+    template: str | None = Query(None, description="排版模板"),
+    include_pdf: bool = Query(True, description="是否同时转换并打包PDF"),
+    split_volumes: bool = Query(False, description="是否按顶层分册拆分为多个独立Word打包"),
+    copy_type: str = Query("正本", description="正本/副本标识"),
+    allow_expired_certs: bool = Query(False, description="是否允许引用已过期证照导出草稿"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """打包项目投标文件为 .zip（支持 split_volumes=True 按顶层目录拆分为多册独立 Word 打包）。"""
+    from services.format.skills.bid_docx_export_skill import normalize_export_template
+    from services.format.skills.bid_package_skill import BidPackageSkill
+
+    project = await load_project_with_access(db, project_id, current_user)
+
+    req_tpl = template or (payload.template if payload else None)
+    if not req_tpl and isinstance(project.config, dict) and project.config.get("export_template"):
+        req_tpl = str(project.config.get("export_template"))
+    effective_template = normalize_export_template(req_tpl or "通用标准标书")
+
+    effective_include_pdf = (
+        bool(payload.include_pdf) if (payload is not None and payload.include_pdf is not None) else bool(include_pdf)
+    )
+    effective_split_volumes = (
+        bool(payload.split_volumes)
+        if (payload is not None and payload.split_volumes is not None)
+        else bool(split_volumes)
+    )
+    effective_copy_type = (
+        payload.copy_type if (payload is not None and payload.copy_type) else copy_type
+    )
+    effective_allow_expired = (
+        bool(payload.allow_expired_certs)
+        if (payload is not None and payload.allow_expired_certs is not None)
+        else bool(allow_expired_certs)
+    )
+
+    pkg_params: dict = {
+        "project_id": str(project.id),
+        "template": effective_template,
+        "copy_type": effective_copy_type,
+        "include_pdf": effective_include_pdf,
+        "split_volumes": effective_split_volumes,
+        "fresh_export": True,
+        "allow_expired_certs": effective_allow_expired,
+    }
+    if payload is not None:
+        if payload.company_profile_id is not None:
+            pkg_params["company_profile_id"] = payload.company_profile_id
+        if payload.enable_watermark is not None:
+            pkg_params["enable_watermark"] = payload.enable_watermark
+        if payload.watermark_text is not None:
+            pkg_params["watermark_text"] = payload.watermark_text
+
+    pkg_res = await BidPackageSkill().safe_execute(
+        SkillContext(
+            project_id=str(project.id),
+            db=db,
+            llm=get_llm_gateway(),
+            parameters=pkg_params,
+        )
+    )
+    if not pkg_res.success:
+        err = pkg_res.error or "打包导出失败"
+        if "项目不存在" in err:
+            raise HTTPException(status_code=404, detail=err)
+        if "没有已生成正文" in err or "导出已拦截" in err:
+            raise HTTPException(status_code=400, detail=err)
+        raise HTTPException(status_code=500, detail=err)
+
+    data = pkg_res.data or {}
+    return {
+        "project_id": str(project.id),
+        "template": data.get("template") or effective_template,
+        "split_volumes": bool(data.get("split_volumes", effective_split_volumes)),
+        "output_path": data.get("output_path"),
+        "zip_path": data.get("zip_path") or data.get("output_path"),
+        "filename": data.get("filename"),
+        "zip_filename": data.get("zip_filename") or data.get("filename"),
+        "volumes": data.get("volumes") or [],
+        "files": data.get("files") or [],
+        "total_size": data.get("total_size", 0),
+        "generated_chapters": data.get("generated_chapters", ""),
+        "warnings": pkg_res.warnings or [],
+    }

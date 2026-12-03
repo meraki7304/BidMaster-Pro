@@ -186,6 +186,12 @@ const STRUCTURE_TEMPLATES = [
     desc: '质保与运维保障框架',
     examples: '含：质保承诺、故障响应时效、客户培训计划、应急备品备件方案等',
   },
+  {
+    key: 'military',
+    label: '部队采购标书（三册）',
+    desc: '资格文件 / 商务技术文件 / 价格文件三部分制式',
+    examples: '含：资格文件、商务技术文件、价格文件三册标准结构，导出页支持按分册拆分为独立 Word',
+  },
 ];
 
 const GEN_MODE_SHORT_LABELS: Record<string, string> = {
@@ -253,6 +259,8 @@ function serializeOutlineForRewrite(nodes: OutlineNode[]): Array<Record<string, 
       children: Array.isArray(node.children) ? serializeOutlineForRewrite(node.children) : [],
     };
     if (node.chapter_type) item.chapter_type = node.chapter_type;
+    if (node.is_volume) item.is_volume = true;
+    if (node.format_locked) item.format_locked = true;
     if (Array.isArray(node.score_mapping) && node.score_mapping.length > 0) {
       item.score_mapping = node.score_mapping;
     }
@@ -365,6 +373,19 @@ interface BatchActiveChapterItem {
   title: string;
   chars: number;
   phase: 'content' | 'illustration' | string;
+  subProgress?: string;
+}
+
+function extractSubProgressLabel(obj: Record<string, unknown>): string | undefined {
+  const direct = String(obj.sub_progress || obj.progress_message || '').trim();
+  if (direct) return direct;
+  const subIdx = Number(obj.subsection_index ?? obj.sub_index ?? 0);
+  const subTotal = Number(obj.subsection_total ?? obj.sub_total ?? 0);
+  const subTitle = String(obj.current_subsection || obj.subsection_title || '').trim();
+  if (subTotal > 0 && subIdx > 0) {
+    return subTitle ? `子节 ${subIdx}/${subTotal} · ${subTitle}` : `子节 ${subIdx}/${subTotal}`;
+  }
+  return subTitle || undefined;
 }
 
 function extractBatchActiveChapters(meta?: Record<string, unknown> | null): BatchActiveChapterItem[] {
@@ -382,6 +403,7 @@ function extractBatchActiveChapters(meta?: Record<string, unknown> | null): Batc
         title: String(obj.title || ''),
         chars: Math.max(0, Number(obj.chars || 0)),
         phase: String(obj.phase || 'content'),
+        subProgress: extractSubProgressLabel(obj),
       });
     }
     return items;
@@ -394,6 +416,7 @@ function extractBatchActiveChapters(meta?: Record<string, unknown> | null): Batc
         title: String(meta.current_chapter_title || ''),
         chars: 0,
         phase: 'content',
+        subProgress: extractSubProgressLabel(meta),
       },
     ];
   }
@@ -1546,6 +1569,8 @@ export default function GeneratePage() {
   const activeChapterTasksRef = useRef<Record<string, string>>({});
   const [activeSseChapterId, setActiveSseChapterId] = useState<string | null>(null);
   const activeSseChapterIdRef = useRef<string | null>(null);
+  const [streamProgressMessage, setStreamProgressMessage] = useState<string>('');
+  const globalActiveTasks = useTaskStore((s) => s.activeTasks);
   const selectedProjectIdRef = useRef(selectedProjectId);
   selectedProjectIdRef.current = selectedProjectId;
   const selectedChapterIdRef = useRef(selectedChapterId);
@@ -1610,6 +1635,27 @@ export default function GeneratePage() {
     selectedChapterId &&
       (selectedChapterId in activeChapterTasks || activeSseChapterId === selectedChapterId),
   );
+  const selectedChapterTaskProgressMsg = useMemo(() => {
+    if (!selectedChapterId || !isSelectedChapterStreaming) return '';
+    const directMsg = streamProgressMessage.trim();
+    const targetTaskId = activeChapterTasks[selectedChapterId];
+    const matchedTask = globalActiveTasks.find(
+      (t) =>
+        t.task_type === 'chapter_gen' &&
+        ((targetTaskId && t.task_id === targetTaskId) ||
+          String(t.meta?.chapter_id || '') === selectedChapterId),
+    );
+    const taskMsg = String(matchedTask?.progress_message || '').trim();
+    if (directMsg && directMsg !== '正在生成章节正文...') return directMsg;
+    if (taskMsg && taskMsg !== '正在生成章节正文...') return taskMsg;
+    return directMsg || taskMsg;
+  }, [
+    selectedChapterId,
+    isSelectedChapterStreaming,
+    streamProgressMessage,
+    activeChapterTasks,
+    globalActiveTasks,
+  ]);
   const selectedBatchActiveChapter = useMemo(
     () =>
       selectedChapterId && batchRunning
@@ -3480,6 +3526,7 @@ export default function GeneratePage() {
         [reqChapterId]: prev[reqChapterId] || '__pending__',
       }));
       setStreamContent('');
+      setStreamProgressMessage('');
       setContentDirty(false);
       setManualEditMode(false);
       setActiveToolDrawer((prev) => (prev === 'versions' ? 'none' : prev));
@@ -3574,6 +3621,13 @@ export default function GeneratePage() {
         onTaskId: (tid: string) => {
           if (controller.signal.aborted || isProjectStale()) return;
           bindChapterTaskId(tid);
+        },
+        onProgress: (info: { progress?: number; progress_message?: string }) => {
+          if (controller.signal.aborted || isChapterStale()) return;
+          const msg = String(info.progress_message || '').trim();
+          if (msg) {
+            setStreamProgressMessage(msg);
+          }
         },
         onChunk: (chunk: string) => {
           if (controller.signal.aborted || isChapterStale()) return;
@@ -4171,6 +4225,7 @@ export default function GeneratePage() {
     setSelectedChapterId('');
     setChapterLoading(false);
     setStreamContent('');
+    setStreamProgressMessage('');
     setChapterSupplement('');
     setChapterHints(null);
     setChapterHasIllustration(false);
@@ -4444,6 +4499,7 @@ export default function GeneratePage() {
       setSupplementSaving(false);
       setRevisionBusy(false);
       setStreamContent('');
+      setStreamProgressMessage('');
       setChapterSupplement('');
       setChapterHints(null);
       setChapterHasIllustration(false);
@@ -4514,6 +4570,7 @@ export default function GeneratePage() {
     expandSeqRef.current += 1;
     // 立即清空上一章内容，防止串章显示
     setStreamContent('');
+    setStreamProgressMessage('');
     setChapterSupplement('');
     setChapterHints(null);
     setChapterHasIllustration(false);
@@ -4815,29 +4872,49 @@ export default function GeneratePage() {
     [chapters],
   );
 
-  // 将标准目录库接口返回的 flatSections 转换为树形 OutlineNode[]
+  // 将标准目录库接口返回的 flatSections 转换为树形 OutlineNode[]（兼容扁平多级与嵌套 children）
   const parseStructureSectionsToNodes = (
     flatSections: Array<Record<string, unknown>>,
     structureType: string,
   ): OutlineNode[] => {
     const roots: OutlineNode[] = [];
     let lastLevel1: OutlineNode | null = null;
+    let lastLevel2: OutlineNode | null = null;
     const ts = Date.now();
-    flatSections.forEach((s, idx) => {
+    const toNode = (s: Record<string, unknown>, idx: number, fallbackLevel: number): OutlineNode => {
+      const level = Number(s.level ?? fallbackLevel);
+      const rawChildren = Array.isArray(s.children)
+        ? (s.children as Array<Record<string, unknown>>)
+        : [];
       const node: OutlineNode = {
-        id: `tpl_${structureType}_${ts}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        id:
+          typeof s.id === 'string' && s.id.trim()
+            ? `${s.id.trim()}_${ts}_${idx}`
+            : `tpl_${structureType}_${ts}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
         title: String(s.title ?? '').trim() || `标准章节 ${idx + 1}`,
-        level: Number(s.level ?? 1),
-        children: [],
+        level,
+        children: rawChildren.map((child, childIdx) => toNode(child, childIdx, level + 1)),
         status: 'pending',
+        chapter_type: typeof s.chapter_type === 'string' ? s.chapter_type : undefined,
+        is_volume: typeof s.is_volume === 'boolean' ? s.is_volume : undefined,
+        format_locked: typeof s.format_locked === 'boolean' ? s.format_locked : undefined,
         page_target: typeof s.page_target === 'number' ? s.page_target : undefined,
       };
+      return node;
+    };
+    flatSections.forEach((s, idx) => {
+      const node = toNode(s, idx, 1);
       if (node.level <= 1 || !lastLevel1) {
         node.level = 1;
         roots.push(node);
         lastLevel1 = node;
-      } else {
+        lastLevel2 = null;
+      } else if (node.level === 2 || !lastLevel2) {
+        node.level = 2;
         lastLevel1.children.push(node);
+        lastLevel2 = node;
+      } else {
+        lastLevel2.children.push(node);
       }
     });
     return roots;
@@ -6424,9 +6501,23 @@ export default function GeneratePage() {
                     </span>
                   </Tooltip>
 
-                  {(mergedScores.length > 0 || node.page_target) && (
+                  {(mergedScores.length > 0 || node.page_target || node.is_volume || node.format_locked) && (
                     // 手机端徽章换到标题下方单独一行，操作入口留在标题行末尾
                     <div className="flex min-w-0 max-w-full items-center gap-1.5 max-md:order-last max-md:basis-full max-md:flex-wrap max-md:pl-21 md:contents">
+                      {node.is_volume && (
+                        <Tooltip content="该顶层目录将作为独立分册，支持在导出页单独拆分为独立 Word 文件">
+                          <Badge variant="teal" className="h-5.5 shrink-0 text-2xs">
+                            独立分册
+                          </Badge>
+                        </Tooltip>
+                      )}
+                      {node.format_locked && (
+                        <Tooltip content="已按招标文件给定格式锁定原名称与顺序，生成正文时将严格遵循">
+                          <Badge variant="primary" className="h-5.5 shrink-0 text-2xs">
+                            格式锁定
+                          </Badge>
+                        </Tooltip>
+                      )}
                       {mergedScores.length > 0 && (
                         <Tooltip content={`关联评分项：${mergedScores.join('、')}`} wrapperClassName="min-w-0 max-w-full md:max-w-60">
                           <Badge variant="success" className="h-5.5 text-2xs">
@@ -8616,12 +8707,19 @@ export default function GeneratePage() {
                   <Alert variant="info">
                     <Spinner aria-hidden="true" />
                     <AlertDescription className="tabular-nums">
-                      正在批量生成正文 · 已完成 <strong>{batchProgress.completed} / {batchProgress.total}</strong> 章
-                      {batchActiveChapters.length === 0 && batchProgress.title ? (
-                        <>
-                          {' '}· 正在生成《<strong>{batchProgress.title}</strong>》
-                        </>
-                      ) : null}
+                      <div>
+                        正在批量生成正文 · 已完成 <strong>{batchProgress.completed} / {batchProgress.total}</strong> 章
+                        {batchActiveChapters.length === 0 && batchProgress.title ? (
+                          <>
+                            {' '}· 正在生成《<strong>{batchProgress.title}</strong>》
+                          </>
+                        ) : null}
+                      </div>
+                      {batchProgress.message && (
+                        <div className="mt-0.5 text-xs opacity-90">
+                          {batchProgress.message}
+                        </div>
+                      )}
                     </AlertDescription>
                     <AlertAction>
                       <Button
@@ -8644,7 +8742,14 @@ export default function GeneratePage() {
                     {batchActiveChapters.length > 0 && (
                       <div className="col-span-full mt-1 flex flex-wrap gap-1.5">
                         {batchActiveChapters.map((item) => (
-                          <Tooltip key={item.chapter_id} content={`点击查看《${item.title}》实时生成进度`}>
+                          <Tooltip
+                            key={item.chapter_id}
+                            content={
+                              item.subProgress
+                                ? `《${item.title}》：${item.subProgress}（点击查看实时进度）`
+                                : `点击查看《${item.title}》实时生成进度`
+                            }
+                          >
                             <Button
                               variant="ghost"
                               type="button"
@@ -8662,12 +8767,14 @@ export default function GeneratePage() {
                               >
                                 {item.title}
                               </span>
-                              <span className="opacity-80">
+                              <span className="max-w-44 truncate opacity-80">
                                 {item.phase === 'illustration'
                                   ? '配图中'
-                                  : item.chars > 0
-                                    ? `${item.chars.toLocaleString()} 字`
-                                    : '准备中'}
+                                  : item.subProgress
+                                    ? item.subProgress
+                                    : item.chars > 0
+                                      ? `${item.chars.toLocaleString()} 字`
+                                      : '准备中'}
                               </span>
                             </Button>
                           </Tooltip>
@@ -8776,10 +8883,14 @@ export default function GeneratePage() {
                         {isSelectedChapterStreaming && (
                           <Badge
                             variant="primary"
-                            className="tabular-nums"
+                            className="max-w-full tabular-nums"
                           >
                             <Spinner aria-hidden="true" className="size-3" />
-                            生成中（{streamContent.length.toLocaleString()} 字）
+                            <span className="truncate">
+                              {selectedChapterTaskProgressMsg
+                                ? `${selectedChapterTaskProgressMsg}（${streamContent.length.toLocaleString()} 字）`
+                                : `生成中（${streamContent.length.toLocaleString()} 字）`}
+                            </span>
                           </Badge>
                         )}
                         {!isSelectedChapterStreaming && isSelectedChapterBatchGenerating && !chapterSidebarVisible && (
@@ -10200,6 +10311,11 @@ export default function GeneratePage() {
                           ? `正在撰写本章 · 已产出 ${selectedBatchActiveChapter!.chars.toLocaleString()} 字`
                           : '正在撰写本章正文...'}
                       </EmptyTitle>
+                      {(selectedBatchActiveChapter?.subProgress || batchProgress?.message) && (
+                        <EmptyDescription className="max-w-120">
+                          {selectedBatchActiveChapter?.subProgress || batchProgress?.message}
+                        </EmptyDescription>
+                      )}
                     </Empty>
                   ) : chapterLoading && !isSelectedChapterStreaming ? (
                     <Empty className="gap-2.5 px-6 py-19">
@@ -10494,13 +10610,24 @@ export default function GeneratePage() {
                       />
                     </div>
                   ) : isSelectedChapterStreaming ? (
-                    <div
-                      className="min-h-70 max-h-[65dvh] overflow-y-auto px-3.5 py-4 text-base leading-relaxed tracking-wide whitespace-pre-wrap wrap-anywhere text-body md:min-h-110 md:max-h-170 md:px-8 md:py-6"
-                    >
-                      {streamContent}
-                      <span className="animate-pulse text-primary">
-                        ▊
-                      </span>
+                    <div className="flex flex-col">
+                      {selectedChapterTaskProgressMsg && (
+                        <div className="flex items-center gap-2 border-b border-b-primary-border/60 bg-primary-soft/50 px-3.5 py-2 text-xs font-medium text-primary-strong md:px-6">
+                          <Spinner aria-hidden="true" className="size-3.5 shrink-0" />
+                          <span className="min-w-0 flex-1 truncate">{selectedChapterTaskProgressMsg}</span>
+                          <span className="shrink-0 text-muted-foreground tabular-nums">
+                            已生成 {streamContent.length.toLocaleString()} 字
+                          </span>
+                        </div>
+                      )}
+                      <div
+                        className="min-h-70 max-h-[65dvh] overflow-y-auto px-3.5 py-4 text-base leading-relaxed tracking-wide whitespace-pre-wrap wrap-anywhere text-body md:min-h-110 md:max-h-170 md:px-8 md:py-6"
+                      >
+                        {streamContent}
+                        <span className="animate-pulse text-primary">
+                          ▊
+                        </span>
+                      </div>
                     </div>
                   ) : (
                     <div

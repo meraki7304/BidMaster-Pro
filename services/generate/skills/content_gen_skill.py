@@ -19,6 +19,23 @@ FORMAT_RULES = (
     "除上述表格线与必要的 **重点加粗** 外，禁止输出代码块反引号等其他 Markdown 标记。"
 )
 
+# 非技术/非实施类章节排版约束：严禁引导生成 [插图位置]
+FORMAT_RULES_NO_ILLUST = (
+    "不要在正文首行重复输出本章/本节标题（系统组装或导出时会自动生成标题）；"
+    "若本节内部需要细分层次，子标题使用中文序号（（一）、1.、（1））独占一行，不得包含句末句号或冒号，不要使用 # 号标题；"
+    "正文段落中的并列要点用①②③编号或完整句子表述，不得使用 - 或 * 无序列表符；"
+    "涉及表格、清单、报价表、索引表、声明/承诺表等结构化内容时，必须使用标准 Markdown 表格（| 列1 | 列2 |）呈现；"
+    "本节属于非技术/非实施类内容，严禁输出任何 [插图位置：...] 或 【插图】 占位符；"
+    "除上述表格线与必要的 **重点加粗** 外，禁止输出代码块反引号等其他 Markdown 标记。"
+)
+
+# 允许出现 [插图位置：...] 的章节类型（仅限技术方案与实施方案类）
+ILLUSTRATION_ALLOWED_TYPES: frozenset[str] = frozenset({"tech", "impl"})
+# 严守格式边界、禁止注入技术套话与无关指标的章节类型
+STRICT_NON_TECH_TYPES: frozenset[str] = frozenset({"cover", "index", "pricing", "form"})
+# 需要自动从招标文件提取原始附件/表格模板片段注入上下文的类型
+TEMPLATE_DRIVEN_TYPES: frozenset[str] = frozenset({"form", "pricing", "index", "deviation", "business"})
+
 # B模式(纯知识库)在没有任何知识库资料时的显式错误，不再静默降级为 A
 NO_KB_ERROR = (
     "当前没有可用的知识库资料，无法使用B模式(纯知识库)。"
@@ -80,8 +97,41 @@ DARK_BID_WRITING_RULES = (
     "3. 涉及主体或团队角色时一律统一表述为「投标人」「项目经理」「技术负责人」「实施团队」等中性称谓。"
 )
 
-# 五类专业标书骨架（含 form 复用商务/格式约束）
+# 专业标书章节类型骨架（涵盖封面/索引/报价/表单/商务/技术/实施/售后/偏离表）
 SECTION_SKELETONS: dict[str, dict[str, Any]] = {
+    "cover": {
+        "label": "分册封面类",
+        "base_words": 180,
+        "per_child_words": 0,
+        "prompt": (
+            "【章节类型骨架：分册封面类】\n"
+            "仅生成规范简洁的投标分册封面要素（项目名称、项目编号、标段/包号、分册名称、投标人全称 `{{company.name}}` 及盖章占位、"
+            "法定代表人或其授权代表签字占位、投标日期占位）；\n"
+            "严禁扩写长篇散文、企业简介、技术方案、商务响应或任何插图占位符。"
+        ),
+    },
+    "index": {
+        "label": "目录与索引表类",
+        "base_words": 600,
+        "per_child_words": 150,
+        "prompt": (
+            "【章节类型骨架：目录与索引表类】\n"
+            "仅围绕当前索引/目录主题输出清晰、可直接对标评审的 Markdown 对照表格（如 `| 序号 | 评审/审查项目 | 招标文件要求 | 我方响应情况 | 所在章节 | 页码 |`）；\n"
+            "页码暂填 `【待补：页码】`（导出时自动回填真实页码）；严禁撰写长篇正文、技术架构或企业宣传套话，严禁输出插图占位符。"
+        ),
+    },
+    "pricing": {
+        "label": "报价与价格文件类",
+        "base_words": 800,
+        "per_child_words": 350,
+        "prompt": (
+            "【章节类型骨架：报价与价格文件类】\n"
+            "严格围绕当前报价/价格主题（如价格一览表、价格构成表、分项报价表、报价说明或其他与价格有关的文件）撰写，优先采用标准 Markdown 表格呈现"
+            "（如 `| 序号 | 名称/费用项 | 规格型号/说明 | 单位 | 数量 | 单价(元) | 合价(元) | 备注 |`，若招标文件有原表头须严格沿用原表头列名与顺序）；\n"
+            "涉及具体单价、合价、总报价、税率、折扣等未提供真实数据时一律填「【待补：字段名】」，严禁编造金额；\n"
+            "严禁在报价/价格文件中塞入需求理解、总体架构、核心技术参数响应表、实施进度或通用企业宣传套话，严禁输出插图占位符。"
+        ),
+    },
     "business": {
         "label": "商务资信类",
         "base_words": 2000,
@@ -136,19 +186,48 @@ SECTION_SKELETONS: dict[str, dict[str, Any]] = {
             "【章节类型骨架：点对点偏离表类】\n"
             "本章以点对点应答偏离表为主体，必须完整列出招标文件全部 ★/▲ 实质性与重要条款（不设数量上限，严禁省略或合并），"
             "标准列为 `| 序号 | 条款号 | 招标要求 | 投标响应 | 偏离情况(正/无/负偏离) | 偏离说明及佐证 | 对应页码 |`；"
-            "对每一条 ★ 条款明确给出「无偏离」或「正偏离」响应及对应佐证材料，禁止出现未应答项。"
+            "对每一条 ★ 条款明确给出「无偏离」或「正偏离」响应及对应佐证材料，禁止出现未应答项；严禁输出插图占位符。"
         ),
     },
     "form": {
         "label": "格式表单与函件类",
-        "base_words": 1500,
-        "per_child_words": 300,
+        "base_words": 900,
+        "per_child_words": 250,
         "prompt": (
             "【章节类型骨架：格式表单与函件类】\n"
-            "严格遵循招标文件规定的投标函/报价表/授权书等法定格式与承诺语句，"
-            "涉及金额、工期、投标有效期、法定代表人、委托代理人、开户行等须填写准确或标注「【待补：X】」，严禁编造盖章签字信息。"
+            "严格遵循招标文件规定的投标函/授权书/法定代表人身份证明/承诺书/声明/资格证明附件等法定格式与表格结构；\n"
+            "企业基础与身份字段优先使用确定性占位符（如 `{{company.name}}`、`{{company.credit_code}}`、`{{legal_rep.name}}`），"
+            "未提供的数据或金额、日期、签字盖章位标注「【待补：具体项】」，严禁编造信息、严禁改写表格为散文、严禁塞入技术方案或宣传套话，严禁输出插图占位符。"
         ),
     },
+}
+
+# 叶子小节模式下的精简边界引导：避免把整章预设大表强塞进单个无关子小节
+LEAF_SUBSECTION_SKELETONS: dict[str, str] = {
+    "cover": SECTION_SKELETONS["cover"]["prompt"],
+    "index": SECTION_SKELETONS["index"]["prompt"],
+    "pricing": SECTION_SKELETONS["pricing"]["prompt"],
+    "form": SECTION_SKELETONS["form"]["prompt"],
+    "deviation": SECTION_SKELETONS["deviation"]["prompt"],
+    "business": (
+        "【子小节类型引导：商务资信小节】\n"
+        "仅围绕本小节标题自身主题撰写（例如业绩节只写业绩表与佐证、资质节只写资质清单、财务节只写财务数据），"
+        "严禁把与本小节标题无关的其他商务大表强行塞入本节；缺乏真实数据时写「【待补：具体材料名】」，严禁编造。"
+    ),
+    "tech": (
+        "【子小节类型引导：技术方案小节】\n"
+        "紧扣本小节标题对应的技术主题与关联 ★/▲ 指标做深度技术设计，给出可验证量化指标或国家/行业标准号；"
+        "仅在本小节直接涉及参数对比或设备清单时输出对应表格，严禁越界重复撰写其他同级小节的内容。"
+    ),
+    "impl": (
+        "【子小节类型引导：实施方案小节】\n"
+        "紧扣本小节标题对应的实施/交付/组织/质量/风控主题撰写，仅在标题与人员配置、进度计划或风险管控直接相关时输出对应标准表格，"
+        "严禁在单个子节中强行堆砌整章全部预设大表。"
+    ),
+    "service": (
+        "【子小节类型引导：售后运维与培训小节】\n"
+        "紧扣本小节标题对应的质保、SLA 响应、备品备件、应急或培训主题撰写，给出可验证时限与责任机制，严禁越界撰写其他同级小节内容。"
+    ),
 }
 
 _NUMBER_OR_STANDARD_RE = re.compile(
@@ -159,16 +238,114 @@ _PLACEHOLDER_RE = re.compile(r"【待补(?:[：:][^】]{0,60})?】")
 _SUBSECTION_HEADING_RE = re.compile(
     r"^(?:[一二三四五六七八九十]+[、.．]\s*\S|（[一二三四五六七八九十]+）\s*\S|\d+\.\d+\s*\S|#{2,3}\s+\S)"
 )
+_ATTACHMENT_PREFIX_RE = re.compile(
+    r"^(?:附件|格式|附表)\s*(?:\d+|[一二三四五六七八九十百零]+)"
+)
+_INDEX_DIR_SUFFIX_RE = re.compile(
+    r"(?:^|[\s、.．:：\-—])(?:投标文件|响应文件|资格文件|商务技术文件|价格文件|报价文件|商务文件|技术文件|投标响应文件)?目录$"
+)
+_TECH_EXPLICIT_KEYWORDS: tuple[str, ...] = (
+    "技术方案", "技术设计", "总体技术", "总体架构", "系统架构", "技术路线", "建设方案",
+    "研发方案", "功能设计", "平台设计", "网络架构", "安全架构", "技术响应", "系统设计",
+    "核心技术", "软件设计", "硬件配置方案", "架构设计",
+)
+
+
+def _classify_strong_title_type(title: str) -> str | None:
+    """基于标题强规则识别封面/索引/偏离表/报价价格/法定表单附件类，杜绝被误判为 tech。"""
+    t = (title or "").strip()
+    if not t:
+        return None
+
+    # 1. 封面类（最高优先，避免“报价文件封面”被归入 pricing）
+    if any(k in t for k in ("封面", "封皮", "扉页")):
+        return "cover"
+
+    # 2. 目录与索引表类
+    if any(
+        k in t
+        for k in (
+            "索引表", "索引目录", "评审索引", "评标索引", "审查索引",
+            "响应索引", "内容索引", "目录索引", "评分索引", "对应索引",
+        )
+    ) or _INDEX_DIR_SUFFIX_RE.search(t):
+        return "index"
+
+    # 3. 点对点偏离表类
+    if any(
+        k in t
+        for k in (
+            "偏离表", "点对点", "参数响应表", "技术偏离", "商务偏离",
+            "规格偏离", "条款响应表", "响应偏离", "实质性响应表",
+        )
+    ):
+        return "deviation"
+
+    # 4. 报价与价格文件类（精准拦截《报价文件》《价格一览表》《价格构成表》《其他与价格有关的文件》）
+    if any(
+        k in t
+        for k in (
+            "报价文件", "价格文件", "价格一览表", "报价一览表", "开标一览表",
+            "报价表", "分项报价", "价格构成", "报价构成", "报价明细",
+            "报价说明", "投标报价", "价格清单", "费用清单", "费用明细",
+            "工程量清单", "与价格有关", "其他价格", "价格相关", "报价汇总",
+            "报价函", "报价单", "投标总价", "投标总报价", "单价分析",
+            "价格表", "报价清单", "价格响应",
+        )
+    ):
+        return "pricing"
+    if "一览表" in t and not any(
+        ex in t for ex in ("业绩", "人员", "团队", "资质", "证书", "设备", "仪器", "股东", "案例", "偏离")
+    ):
+        return "pricing"
+    if "构成表" in t and not any(
+        ex in t for ex in ("人员", "团队", "股权", "股东", "组织", "架构")
+    ):
+        return "pricing"
+    if any(k in t for k in ("报价", "价格")) and not any(tk in t for tk in _TECH_EXPLICIT_KEYWORDS):
+        return "pricing"
+
+    # 5. 法定函件、承诺书、声明、资格证明附件类（保留“商务资信”归属 business）
+    if "商务资信" in t:
+        return None
+    if any(
+        k in t
+        for k in (
+            "投标函", "响应函", "法定代表人", "法人身份", "法人代表身份",
+            "授权书", "授权委托", "委托书", "承诺书", "声明书", "声明函",
+            "资格声明", "诚信承诺", "保密承诺", "廉洁承诺", "无重大违法",
+            "保证金", "中小企业声明", "残疾人福利", "监狱企业", "反商业贿赂",
+            "关联关系", "股东", "出资人", "营业执照", "开户许可", "完税",
+            "社保", "审计报告", "信用记录", "信用查询", "联合体协议",
+            "原厂授权", "制造商授权", "基本资格证明", "其他资格证明",
+            "资格文件", "资格证明", "资格审查", "其他与资格有关",
+            "其他材料", "其他文件", "补充证明", "补充材料", "其他商务技术文件",
+        )
+    ):
+        return "form"
+
+    return None
 
 
 def classify_chapter_type(title: str, node: dict | None = None) -> str:
-    """根据章节标题与大纲节点特征，归类为 business/tech/impl/service/deviation/form。"""
+    """根据章节标题与大纲节点特征，归类为 cover/index/pricing/form/deviation/business/impl/service/tech。"""
+    t = (title or "").strip()
+    strong = _classify_strong_title_type(t)
+
     if isinstance(node, dict):
         explicit = str(node.get("chapter_type") or "").strip().lower()
         if explicit in SECTION_SKELETONS:
+            # 历史旧大纲或兜底误标为 tech 时，允许被封面/索引/报价/偏离/表单强规则纠偏
+            if explicit == "tech" and strong is not None:
+                return strong
+            # 封面小节绝不应被父级 chapter_type 覆盖
+            if strong == "cover":
+                return "cover"
             return explicit
 
-    t = (title or "").strip()
+    if strong is not None:
+        return strong
+
     child_titles = ""
     if isinstance(node, dict) and isinstance(node.get("children"), list):
         child_titles = " ".join(
@@ -176,18 +353,30 @@ def classify_chapter_type(title: str, node: dict | None = None) -> str:
         )
     probe = f"{t} {child_titles}"
 
-    if any(k in t for k in ("偏离表", "点对点", "参数响应表", "技术偏离", "商务偏离", "规格偏离")):
-        return "deviation"
-    if any(k in t for k in ("投标函", "开标一览表", "报价表", "分项报价", "法定代表人", "授权委托书", "承诺书", "保证金", "资格声明")):
-        return "form"
-    if any(k in t for k in ("售后", "运维", "维保", "质保", "培训", "备品备件", "应急预案", "服务保障")):
+    if any(k in t for k in ("售后", "运维", "维保", "质保", "培训", "备品备件", "应急预案", "应急保障", "服务保障")):
         return "service"
-    if any(k in t for k in ("实施", "进度", "工期", "团队", "人员配置", "项目经理", "质量保障", "安全管理", "风险管控", "验收方案", "项目管理")):
+    if any(k in t for k in ("总体技术", "技术方案", "技术设计", "系统架构", "总体架构")):
+        return "tech"
+    if any(k in t for k in ("实施", "进度", "工期", "团队", "人员配置", "项目经理", "质量保障", "安全管理", "风险管控", "验收方案", "项目管理", "供货方案", "交付方案", "组织机构")):
         return "impl"
+    if "商务技术" in t:
+        return "tech"
     if any(k in t for k in ("商务", "资信", "资质", "资格", "业绩", "财务", "信誉", "企业概况", "公司简介")):
         return "business"
+
+    # 通用“附件N/格式N/附表N”前缀若未命中技术/实施/售后/商务，默认归入 form
+    if _ATTACHMENT_PREFIX_RE.match(t) and not any(tk in t for tk in _TECH_EXPLICIT_KEYWORDS):
+        return "form"
+
+    # 子目录特征联合推断（仅当标题本身为中性容器名时）
+    if any(k in probe for k in ("价格一览表", "报价一览表", "价格构成", "分项报价", "报价文件", "价格文件")) and not any(
+        tk in t for tk in _TECH_EXPLICIT_KEYWORDS
+    ):
+        return "pricing"
     if any(k in probe for k in ("偏离表", "点对点")):
         return "deviation"
+    if any(k in probe for k in ("投标函", "授权委托书", "承诺书", "营业执照", "法定代表人")) and "技术" not in t:
+        return "form"
     if any(k in probe for k in ("售后", "质保", "培训", "SLA")):
         return "service"
     if any(k in probe for k in ("实施计划", "里程碑", "进度计划", "项目团队")):
@@ -203,13 +392,866 @@ def estimate_chapter_target_words(
     chapter_type: str | None = None,
 ) -> int:
     """按章节类型 × 二级子节点数动态计算目标字数。"""
-    ctype = chapter_type or classify_chapter_type(title, node)
+    ctype = chapter_type if chapter_type in SECTION_SKELETONS else classify_chapter_type(title, node)
     spec = SECTION_SKELETONS.get(ctype, SECTION_SKELETONS["tech"])
     children_cnt = 0
     if isinstance(node, dict) and isinstance(node.get("children"), list):
         children_cnt = len([c for c in node["children"] if isinstance(c, dict)])
     estimated = int(spec["base_words"]) + children_cnt * int(spec["per_child_words"])
+    if ctype == "cover":
+        return max(150, min(400, estimated))
+    if ctype == "index":
+        return max(400, min(2000, estimated))
+    if ctype in ("pricing", "form"):
+        return max(500, min(8000, estimated))
     return max(1200, min(12000, estimated))
+
+
+def estimate_leaf_target_words(
+    leaf_title: str,
+    leaf_node: dict | None,
+    leaf_type: str,
+    *,
+    default_per_section: int = 1200,
+) -> int:
+    """为单个叶子小节计算合理的目标字数，避免封面/表单小节被强行灌水。"""
+    if isinstance(leaf_node, dict):
+        raw_tw = leaf_node.get("target_words")
+        if isinstance(raw_tw, (int, float)) and int(raw_tw) >= 120:
+            return int(raw_tw)
+    if leaf_type == "cover":
+        return 180
+    if leaf_type == "index":
+        return 500
+    if leaf_type in ("pricing", "form"):
+        return 750
+    if leaf_type == "deviation":
+        return 1200
+    if leaf_type in ("business", "service"):
+        return max(800, min(1600, int(default_per_section or 1200)))
+    return max(1000, min(2200, int(default_per_section or 1400)))
+
+
+# ─────────────────────────────────────────────
+# 叶子小节拆分、标题防重编号与完整性校验
+# ─────────────────────────────────────────────
+
+_CN_DIGITS = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九")
+
+
+def _int_to_cn(num: int) -> str:
+    """将正整数（1~99）转为规范中文序号，超过 99 回退阿拉伯数字。"""
+    if num <= 0 or num >= 100:
+        return str(num)
+    if num < 10:
+        return _CN_DIGITS[num]
+    tens, ones = divmod(num, 10)
+    if tens == 1:
+        return "十" if ones == 0 else f"十{_CN_DIGITS[ones]}"
+    return f"{_CN_DIGITS[tens]}十" if ones == 0 else f"{_CN_DIGITS[tens]}十{_CN_DIGITS[ones]}"
+
+
+_ALREADY_NUMBERED_HEADING_RE = re.compile(
+    r"^(?:"
+    r"(?:附件|格式|附表)\s*(?:\d+|[一二三四五六七八九十百零]+)"
+    r"|第[一二三四五六七八九十百零\d]+[章节部分篇款条项]"
+    r"|[一二三四五六七八九十百零]+\s*[、.．]"
+    r"|[（(][一二三四五六七八九十百零\d]+[）)]"
+    r"|\d+(?:\.\d+)+(?:\s|$|[^\d.])"
+    r"|\d+\s*[、.．)]\s*\S"
+    r")"
+)
+_HEADING_PREFIX_STRIP_RE = re.compile(
+    r"^(?:#{1,6}\s*|"
+    r"(?:附件|格式|附表)\s*(?:\d+|[一二三四五六七八九十百零]+)\s*[:：、.．\-—]?\s*|"
+    r"第[一二三四五六七八九十百零\d]+[章节部分篇款条项]\s*|"
+    r"[一二三四五六七八九十百零]+\s*[、.．]\s*|"
+    r"[（(][一二三四五六七八九十百零\d]+[）)]\s*|"
+    r"\d+(?:\.\d+)*\s*[、.．)]?\s*)"
+)
+
+
+def format_section_heading(title: str, index: int, *, depth: int = 2) -> str:
+    """按规范生成子小节标题：原名已带序号/附件号时原样保留，否则补齐中文序号，绝不双重编号。"""
+    clean = re.sub(r"^#+\s*", "", (title or "").strip()).strip()
+    if not clean:
+        clean = f"小节{index + 1}"
+    if _ALREADY_NUMBERED_HEADING_RE.match(clean):
+        return clean
+    cn = _int_to_cn(index + 1)
+    if depth <= 2:
+        return f"{cn}、{clean}"
+    return f"（{cn}）{clean}"
+
+
+def _norm_heading_cmp(text: str) -> str:
+    s = re.sub(r"^[#*\s]+", "", (text or "").strip()).rstrip("*#:： ")
+    s_stripped = _HEADING_PREFIX_STRIP_RE.sub("", s).strip()
+    return re.sub(r"[\s:：、.．\-—()（）【】\[\]]+", "", s_stripped or s).lower()
+
+
+def strip_duplicate_section_heading(
+    body: str,
+    raw_title: str,
+    formatted_heading: str = "",
+    *,
+    chapter_title: str = "",
+) -> str:
+    """若 LLM 正文首行重复输出了小节标题或章标题，剥离首行避免双重标题。"""
+    if not body:
+        return ""
+    lines = body.splitlines()
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    if start >= len(lines):
+        return ""
+
+    first = lines[start].strip()
+    first_clean = re.sub(r"^[#*\s]+", "", first).rstrip("*# ").strip()
+    candidates = [t for t in (raw_title, formatted_heading, chapter_title) if t]
+    if chapter_title and raw_title:
+        candidates.append(f"{chapter_title} - {raw_title}")
+        candidates.append(f"{chapter_title}-{raw_title}")
+
+    first_norm = _norm_heading_cmp(first_clean)
+    is_dup = False
+    for cand in candidates:
+        c_clean = re.sub(r"^[#*\s]+", "", cand).rstrip("*# ").strip()
+        if first_clean == c_clean:
+            is_dup = True
+            break
+        c_norm = _norm_heading_cmp(c_clean)
+        if first_norm and c_norm and first_norm == c_norm and len(first_clean) <= len(c_clean) + 12:
+            is_dup = True
+            break
+
+    if is_dup:
+        return "\n".join(lines[start + 1 :]).strip()
+    return "\n".join(lines[start:]).strip()
+
+
+def collect_generation_units(
+    outline_node: dict | None,
+    *,
+    parent_format_locked: bool = False,
+) -> list[dict[str, Any]]:
+    """从一级章节大纲节点提取逐节生成单元列表（支持二/三级叶子展开）。
+
+    - 直接子节点本身不含 >=2 个三级子节时，以直接子节点为单元（depth=2）；
+    - 若某直接子节点包含 >=2 个三级子节点，自动展开为三级叶子单元（depth=3），
+      并在该组首个叶子前附带 `emit_group_heading` 保证层级结构完整。
+    """
+    if not isinstance(outline_node, dict):
+        return []
+    raw_children = outline_node.get("children")
+    if not isinstance(raw_children, list):
+        return []
+    direct_children = [c for c in raw_children if isinstance(c, dict)]
+    if not direct_children:
+        return []
+
+    root_locked = bool(parent_format_locked or outline_node.get("format_locked"))
+    units: list[dict[str, Any]] = []
+    for p_idx, child in enumerate(direct_children):
+        child_title = str(child.get("title") or f"小节{p_idx + 1}").strip()
+        child_locked = bool(root_locked or child.get("format_locked"))
+        child_heading = format_section_heading(child_title, p_idx, depth=2)
+        sub_children = [
+            gc for gc in (child.get("children") or []) if isinstance(gc, dict)
+        ]
+        if len(sub_children) >= 2:
+            for gc_idx, gc in enumerate(sub_children):
+                gc_title = str(gc.get("title") or f"子项{gc_idx + 1}").strip()
+                gc_locked = bool(child_locked or gc.get("format_locked"))
+                units.append({
+                    "index": len(units),
+                    "title": gc_title,
+                    "node": gc,
+                    "parent_group_title": child_title,
+                    "emit_group_heading": child_heading if gc_idx == 0 else None,
+                    "formatted_heading": format_section_heading(gc_title, gc_idx, depth=3),
+                    "depth": 3,
+                    "sibling_index": gc_idx,
+                    "chapter_type": classify_chapter_type(gc_title, gc),
+                    "format_locked": gc_locked,
+                })
+        else:
+            units.append({
+                "index": len(units),
+                "title": child_title,
+                "node": child,
+                "parent_group_title": None,
+                "emit_group_heading": None,
+                "formatted_heading": child_heading,
+                "depth": 2,
+                "sibling_index": p_idx,
+                "chapter_type": classify_chapter_type(child_title, child),
+                "format_locked": child_locked,
+            })
+    return units
+
+
+def is_valid_leaf_body(body: str | None, leaf_type: str = "form") -> bool:
+    """判断单个叶子小节生成正文是否有效非空（剔除纯空白或极短残片）。"""
+    cleaned = re.sub(r"\s+", "", str(body or ""))
+    min_chars = 8 if leaf_type == "cover" else 12
+    return len(cleaned) >= min_chars
+
+
+# ─────────────────────────────────────────────
+# 标准附件模板定位提取（问题4生成侧）
+# ─────────────────────────────────────────────
+
+_TOC_DOT_LINE_RE = re.compile(r"(?:[.·…\-_]{4,}|\s{4,})\s*\d+\s*$")
+_TENDER_MAJOR_BOUNDARY_RE = re.compile(
+    r"^(?:#{1,2}\s+\S|第[一二三四五六七八九十百零\d]+[章部分篇]\s*\S)"
+)
+_TENDER_ATTACH_HEADING_RE = re.compile(
+    r"^(?:#{1,4}\s*)?(附件|格式|附表)\s*(\d+|[一二三四五六七八九十百零]+)(?:\s*[:：、.．\-—\s]|$)"
+)
+_FORMAT_SECTION_CUE_RE = re.compile(
+    r"(?:投标文件(?:的)?格式|响应文件(?:的)?格式|投标文件组成|附件格式|格式附件|标书格式)"
+)
+_CN_NUM_MAP: dict[str, int] = {
+    "零": 0, "一": 1, "二": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+
+def _parse_cn_or_int(raw: str) -> int | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if s in _CN_NUM_MAP:
+        return _CN_NUM_MAP[s]
+    if "十" in s:
+        parts = s.split("十", 1)
+        tens = 1 if not parts[0] else _CN_NUM_MAP.get(parts[0], 0)
+        ones = 0 if not parts[1] else _CN_NUM_MAP.get(parts[1], 0)
+        val = tens * 10 + ones
+        return val if val > 0 else None
+    return None
+
+
+def _extract_attach_num(title: str) -> tuple[str, int] | None:
+    m = _TENDER_ATTACH_HEADING_RE.match((title or "").strip())
+    if not m:
+        return None
+    n = _parse_cn_or_int(m.group(2))
+    if n is None:
+        return None
+    return (m.group(1), n)
+
+
+def extract_tender_attachment_template(
+    tender_text: str,
+    section_title: str,
+    *,
+    sibling_titles: list[str] | None = None,
+    max_chars: int = 3500,
+) -> str:
+    """从招标文件原文精准定位并提取指定附件/表格的原始片段，用于保留原表头列名与字段顺序。"""
+    if not tender_text or not section_title:
+        return ""
+    if "[[P:" in tender_text:
+        from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+
+        clean_text = strip_page_anchors(tender_text)
+    else:
+        clean_text = tender_text
+
+    lines = clean_text.splitlines()
+    n = len(lines)
+    if n == 0:
+        return ""
+
+    target_att = _extract_attach_num(section_title)
+    target_core = _norm_heading_cmp(section_title)
+    if not target_core and target_att is None:
+        return ""
+
+    # 1. 找到正文中的“投标文件格式/响应文件格式”起始位置（跳过前部目录）
+    format_section_start = -1
+    for idx, ln in enumerate(lines):
+        st = ln.strip()
+        if not st or len(st) > 80 or _TOC_DOT_LINE_RE.search(st):
+            continue
+        if _FORMAT_SECTION_CUE_RE.search(st):
+            format_section_start = idx
+            break
+
+    # 2. 对所有非目录候选标题行打分，找到最匹配的附件/表格起始行
+    best_idx = -1
+    best_score = 0
+    for idx, ln in enumerate(lines):
+        st = ln.strip()
+        if not st or len(st) > 100 or _TOC_DOT_LINE_RE.search(st):
+            continue
+        line_att = _extract_attach_num(st)
+        line_core = _norm_heading_cmp(st)
+        score = 0
+
+        if target_att is not None and line_att is not None:
+            if line_att[1] == target_att[1]:
+                score += 70
+                if target_core and line_core:
+                    if target_core == line_core or target_core in line_core or line_core in target_core:
+                        score += 45
+                    else:
+                        # 编号一致但标题明显冲突时降低误匹配分
+                        overlap = sum(1 for ch in set(target_core) if ch in line_core)
+                        if overlap < min(2, len(target_core)):
+                            score -= 35
+            else:
+                # 不同编号的附件标题直接跳过
+                continue
+        elif target_core and line_core:
+            if line_core == target_core and len(st) <= 60:
+                score += 90
+            elif len(target_core) >= 3 and target_core in line_core and len(st) <= 60:
+                score += 62
+            elif len(line_core) >= 3 and line_core in target_core and len(st) <= 50:
+                score += 50
+
+        if score <= 0:
+            continue
+
+        # 格式章内部或文档后半段加权
+        if format_section_start >= 0 and idx >= format_section_start:
+            score += 25
+        elif idx >= n // 3:
+            score += 10
+
+        # 向后扫描 25 行，若出现表格线、填空位或法定函件特征加权
+        window = "\n".join(lines[idx + 1 : min(n, idx + 26)])
+        if any(
+            cue in window
+            for cue in ("|", "____", "___", "致：", "投标人", "盖章", "签字", "单价", "合价", "年  月  日", "承诺", "声明", "法定代表人", "委托代理人", "表")
+        ):
+            score += 20
+
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    if best_idx < 0 or best_score < 60:
+        return ""
+
+    # 3. 切片直到下一个同级附件/大章标题或兄弟小节标题或长度上限
+    sibling_norms = {
+        _norm_heading_cmp(s)
+        for s in (sibling_titles or [])
+        if s and _norm_heading_cmp(s) and _norm_heading_cmp(s) != target_core
+    }
+    collected: list[str] = [lines[best_idx]]
+    total_len = len(lines[best_idx]) + 1
+    for j in range(best_idx + 1, n):
+        raw_ln = lines[j]
+        st = raw_ln.strip()
+        if st and j > best_idx + 1:
+            if _TENDER_MAJOR_BOUNDARY_RE.match(st):
+                break
+            nxt_att = _extract_attach_num(st)
+            if nxt_att is not None:
+                if target_att is None or nxt_att[1] != target_att[1]:
+                    break
+            nxt_core = _norm_heading_cmp(st)
+            if len(st) <= 60 and nxt_core and nxt_core in sibling_norms:
+                break
+        if total_len + len(raw_ln) + 1 > max_chars:
+            break
+        collected.append(raw_ln)
+        total_len += len(raw_ln) + 1
+
+    return "\n".join(collected).strip()
+
+
+# ─────────────────────────────────────────────
+# 跨章节分册作用域、证照主挂载规划与去重 + 插图防护（问题7生成侧）
+# ─────────────────────────────────────────────
+
+_VOLUME_TITLE_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十百零\d]+(?:部分|分册|卷)\s*)?"
+    r"(?:资格(?:审查|证明)?文件|商务技术文件|商务(?:标)?文件|技术(?:标)?文件|"
+    r"价格文件|报价文件|开标一览表分册|响应文件[（(][^）)]+[）)]|.+分册)$"
+)
+
+# 单实例证照槽位：同一分册内严禁重复贴图
+SINGLE_INSTANCE_CERT_SLOTS: frozenset[str] = frozenset({
+    "business_license",
+    "bank_permit",
+    "legal_rep_id_front",
+    "legal_rep_id_back",
+    "legal_rep_id_card",
+    "authorized_rep_id_front",
+    "authorized_rep_id_back",
+    "authorized_rep_id_card",
+    "iso_9001",
+    "iso_14001",
+    "iso_45001",
+    "iso_27001",
+    "iso_20000",
+    "cmmi",
+})
+
+# 证照槽位 -> 小节语义亲和词（用于在同一分册内确定性分配唯一主挂载小节）
+CERT_SLOT_AFFINITY_KEYWORDS: dict[str, tuple[tuple[str, int], ...]] = {
+    "business_license": (
+        ("营业执照", 100), ("基本资格", 85), ("主体资格", 80), ("工商", 70),
+        ("三证合一", 70), ("法人证书", 60), ("资格证明", 45), ("企业概况", 30), ("企业资质", 25),
+    ),
+    "bank_permit": (
+        ("开户许可", 100), ("基本存款账户", 100), ("基本户", 90), ("银行账户", 80),
+        ("退还保证金", 65), ("开户银行", 65), ("财务", 25),
+    ),
+    "legal_rep_id_front": (
+        ("法定代表人身份证明", 100), ("法人身份证明", 100), ("法定代表人资格", 95),
+        ("法定代表人", 75), ("法人代表", 70), ("授权书", 30), ("授权委托书", 30),
+    ),
+    "legal_rep_id_back": (
+        ("法定代表人身份证明", 100), ("法人身份证明", 100), ("法定代表人资格", 95),
+        ("法定代表人", 75), ("法人代表", 70), ("授权书", 30), ("授权委托书", 30),
+    ),
+    "authorized_rep_id_front": (
+        ("法定代表人授权书", 100), ("授权委托书", 100), ("授权书", 90),
+        ("委托代理人", 85), ("授权代表", 85),
+    ),
+    "authorized_rep_id_back": (
+        ("法定代表人授权书", 100), ("授权委托书", 100), ("授权书", 90),
+        ("委托代理人", 85), ("授权代表", 85),
+    ),
+    "shareholder_id": (
+        ("股东", 100), ("出资人", 95), ("股权", 90), ("关联关系", 65), ("控股", 65),
+    ),
+    "iso_9001": (
+        ("iso9001", 100), ("iso 9001", 100), ("质量管理体系", 95), ("体系认证", 60),
+        ("资质证书", 45), ("企业资质", 40),
+    ),
+    "iso_14001": (
+        ("iso14001", 100), ("iso 14001", 100), ("环境管理体系", 95), ("体系认证", 55),
+        ("资质证书", 40), ("企业资质", 35),
+    ),
+    "iso_45001": (
+        ("iso45001", 100), ("iso 45001", 100), ("职业健康", 95), ("体系认证", 55),
+        ("资质证书", 40), ("企业资质", 35),
+    ),
+    "iso_27001": (
+        ("iso27001", 100), ("iso 27001", 100), ("信息安全管理体系", 95), ("信息安全认证", 80),
+        ("体系认证", 55), ("资质证书", 40), ("企业资质", 35),
+    ),
+    "iso_20000": (
+        ("iso20000", 100), ("iso 20000", 100), ("it服务管理", 95), ("信息技术服务管理", 95),
+        ("体系认证", 55), ("资质证书", 40), ("企业资质", 35),
+    ),
+    "cmmi": (
+        ("cmmi", 100), ("成熟度", 90), ("软件能力", 80), ("资质证书", 40), ("企业资质", 35),
+    ),
+    "audit_report": (
+        ("审计报告", 100), ("财务审计", 100), ("财务状况", 85), ("财务报告", 85),
+        ("财务报表", 80), ("财务", 55),
+    ),
+    "tax_social_proof": (
+        ("完税", 100), ("税收", 95), ("社保", 100), ("社会保障", 95),
+        ("依法缴纳", 90), ("纳税", 90),
+    ),
+    "credit_report": (
+        ("信用记录", 100), ("信用中国", 100), ("无重大违法", 95), ("政府采购网", 90),
+        ("信用查询", 95), ("失信", 85), ("诚信", 55), ("信誉", 50),
+    ),
+    "qualification_cert": (
+        ("行业资质", 100), ("资质证书", 95), ("企业资质", 90), ("资质证明", 85),
+        ("高新技术", 80), ("软著", 75), ("资质", 60),
+    ),
+}
+
+
+def _extract_top_chapters_from_outline(outline_tree: dict | list | None) -> list[dict[str, Any]]:
+    if isinstance(outline_tree, dict):
+        raw = outline_tree.get("chapters") or []
+    elif isinstance(outline_tree, list):
+        raw = outline_tree
+    else:
+        raw = []
+    return [n for n in raw if isinstance(n, dict)]
+
+
+def is_independent_volume_node(node: dict[str, Any]) -> bool:
+    """判断顶层大纲节点是否代表独立分册（如《资格文件》《商务技术文件》《价格文件》）。"""
+    if not isinstance(node, dict):
+        return False
+    if node.get("is_volume") is True:
+        return True
+    title = str(node.get("title") or "").strip()
+    if not title:
+        return False
+    return bool(_VOLUME_TITLE_RE.match(title))
+
+
+def resolve_volume_scopes(
+    outline_tree: dict | list | None,
+) -> tuple[bool, dict[str, str]]:
+    """识别大纲是否采用独立分册结构，并返回 `(is_multi_volume, chapter_title -> scope_id)`。
+
+    - 若存在 `is_volume=True` 节点或 >=2 个顶层节点符合独立分册命名（如《资格文件》《商务技术文件》《价格文件》），
+      按顶层分册完全隔离证照去重作用域，跨独立分册互不误删；
+    - 否则所有顶层章节共享同一合并标书作用域 `__single_book__`，在全书范围内去重。
+    """
+    top_chapters = _extract_top_chapters_from_outline(outline_tree)
+    if not top_chapters:
+        return False, {}
+
+    has_explicit_volume = any(ch.get("is_volume") is True for ch in top_chapters)
+    volume_like_cnt = sum(1 for ch in top_chapters if is_independent_volume_node(ch))
+    is_multi_volume = bool(has_explicit_volume or volume_like_cnt >= 2)
+
+    scope_map: dict[str, str] = {}
+    for idx, ch in enumerate(top_chapters):
+        title = str(ch.get("title") or f"章节{idx + 1}").strip()
+        if is_multi_volume:
+            scope_map[title] = f"vol_{idx}:{title}"
+        else:
+            scope_map[title] = "__single_book__"
+    return is_multi_volume, scope_map
+
+
+def plan_cert_ownership(
+    outline_tree: dict | list | None,
+    *,
+    available_slots: list[str] | None = None,
+) -> dict[str, Any]:
+    """在每个分册作用域内，为各单实例/标准证照槽位确定性规划唯一主挂载小节。"""
+    top_chapters = _extract_top_chapters_from_outline(outline_tree)
+    is_multi_volume, chapter_scope_map = resolve_volume_scopes(top_chapters)
+
+    # 按作用域聚合所有候选小节（保留大纲先后顺序）
+    scope_candidates: dict[str, list[dict[str, Any]]] = {}
+    for idx, ch in enumerate(top_chapters):
+        ch_title = str(ch.get("title") or f"章节{idx + 1}").strip()
+        scope_id = chapter_scope_map.get(ch_title, "__single_book__")
+        bucket = scope_candidates.setdefault(scope_id, [])
+
+        units = collect_generation_units(ch)
+        if units:
+            for u in units:
+                bucket.append({
+                    "chapter_title": ch_title,
+                    "section_title": u["title"],
+                    "chapter_type": u["chapter_type"],
+                    "is_leaf": True,
+                    "display_ref": u["title"],
+                })
+        else:
+            ctype = classify_chapter_type(ch_title, ch)
+            bucket.append({
+                "chapter_title": ch_title,
+                "section_title": ch_title,
+                "chapter_type": ctype,
+                "is_leaf": False,
+                "display_ref": ch_title,
+            })
+
+    target_slots = list(CERT_SLOT_AFFINITY_KEYWORDS.keys())
+    if available_slots:
+        for sk in available_slots:
+            sk_norm = str(sk or "").strip().lower()
+            if sk_norm and sk_norm not in target_slots and sk_norm in CERT_SLOT_AFFINITY_KEYWORDS:
+                target_slots.append(sk_norm)
+
+    scopes_result: dict[str, dict[str, Any]] = {}
+    for scope_id, candidates in scope_candidates.items():
+        slot_to_owner: dict[str, dict[str, Any]] = {}
+        eligible = [
+            c for c in candidates if c["chapter_type"] not in ("cover", "index", "pricing", "deviation")
+        ]
+        for slot_key in target_slots:
+            kw_rules = CERT_SLOT_AFFINITY_KEYWORDS.get(slot_key) or ()
+            best_cand: dict[str, Any] | None = None
+            best_score = 0
+            for cand in eligible:
+                sec_t = cand["section_title"].lower()
+                ch_t = cand["chapter_title"].lower()
+                score = 0
+                for kw, weight in kw_rules:
+                    kl = kw.lower()
+                    if kl in sec_t:
+                        score = max(score, weight)
+                    elif kl in ch_t and not cand["is_leaf"]:
+                        score = max(score, int(weight * 0.7))
+                if score > 0 and cand["is_leaf"]:
+                    score += 5
+                if score > best_score:
+                    best_score = score
+                    best_cand = cand
+            if best_cand is not None and best_score > 0:
+                slot_to_owner[slot_key] = {
+                    "chapter_title": best_cand["chapter_title"],
+                    "section_title": best_cand["section_title"],
+                    "display_ref": best_cand["display_ref"],
+                    "score": best_score,
+                }
+
+        # 复合别名与正反面槽位对齐同一主挂载节
+        if "legal_rep_id_front" in slot_to_owner:
+            slot_to_owner["legal_rep_id_card"] = dict(slot_to_owner["legal_rep_id_front"])
+        if "authorized_rep_id_front" in slot_to_owner:
+            slot_to_owner["authorized_rep_id_card"] = dict(slot_to_owner["authorized_rep_id_front"])
+
+        scopes_result[scope_id] = {
+            "slot_to_owner": slot_to_owner,
+        }
+
+    return {
+        "is_multi_volume": is_multi_volume,
+        "chapter_scope_map": chapter_scope_map,
+        "scopes": scopes_result,
+    }
+
+
+def get_section_cert_constraints(
+    cert_plan: dict[str, Any] | None,
+    chapter_title: str,
+    section_title: str | None = None,
+) -> tuple[list[str], dict[str, str], str]:
+    """查询某章节/子小节在其分册作用域内的证照挂载权限：
+    返回 `(allowed_slots, forbidden_slot_to_owner_ref, scope_id)`。
+    """
+    if not isinstance(cert_plan, dict):
+        return [], {}, "__single_book__"
+
+    ch_clean = (chapter_title or "").strip()
+    sec_clean = (section_title or ch_clean).strip()
+    chapter_scope_map = cert_plan.get("chapter_scope_map") or {}
+    scope_id = str(chapter_scope_map.get(ch_clean) or "__single_book__")
+    scope_data = (cert_plan.get("scopes") or {}).get(scope_id) or {}
+    slot_to_owner = scope_data.get("slot_to_owner") or {}
+
+    allowed: list[str] = []
+    forbidden: dict[str, str] = {}
+    for slot_key, owner in slot_to_owner.items():
+        if not isinstance(owner, dict):
+            continue
+        owner_ch = str(owner.get("chapter_title") or "").strip()
+        owner_sec = str(owner.get("section_title") or "").strip()
+        owner_ref = str(owner.get("display_ref") or owner_sec or owner_ch).strip()
+        if owner_ch == ch_clean and (owner_sec == sec_clean or not section_title):
+            allowed.append(slot_key)
+        else:
+            forbidden[slot_key] = owner_ref
+    return allowed, forbidden, scope_id
+
+
+def _cert_dedup_keys(slot_key: str, keyword: str = "") -> list[tuple[str, str]]:
+    from services.company_vault import expand_cert_slot_keys
+
+    expanded = expand_cert_slot_keys(slot_key)
+    kw_norm = (keyword or "").strip().lower()
+    keys: list[tuple[str, str]] = []
+    for sk in expanded:
+        if sk in SINGLE_INSTANCE_CERT_SLOTS:
+            keys.append((sk, ""))
+        else:
+            keys.append((sk, kw_norm))
+    return keys
+
+
+def deduplicate_cert_placeholders_in_text(
+    text: str,
+    *,
+    seen_keys: set[tuple[str, str]] | None = None,
+    forbidden_slot_to_owner: dict[str, str] | None = None,
+    current_section_title: str = "",
+    seen_owner_map: dict[tuple[str, str], str] | None = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """确定性后处理：将同分册内重复或非主挂载小节输出的 `[[证照:...]]` 替换为规范交叉引用文本。"""
+    if not text or "[[证照" not in text:
+        return str(text or ""), []
+
+    from services.company_vault import CERT_PLACEHOLDER_RE, get_slot_label, parse_cert_tag_match
+
+    active_seen = seen_keys if seen_keys is not None else set()
+    active_owners = seen_owner_map if seen_owner_map is not None else {}
+    forbidden = forbidden_slot_to_owner or {}
+    replacements: list[dict[str, str]] = []
+
+    def _repl(match: re.Match[str]) -> str:
+        info = parse_cert_tag_match(match)
+        slot_key = info["slot_key"]
+        keyword = info["keyword"]
+        keys = _cert_dedup_keys(slot_key, keyword)
+        if not keys:
+            return match.group(0)
+
+        # 检查是否由本分册其他主挂载小节独占
+        planned_owner = forbidden.get(slot_key)
+        if not planned_owner:
+            for sk, _ in keys:
+                if sk in forbidden:
+                    planned_owner = forbidden[sk]
+                    break
+
+        already_emitted = all(k in active_seen for k in keys)
+        if planned_owner or already_emitted:
+            owner_ref = planned_owner or next(
+                (active_owners[k] for k in keys if k in active_owners and active_owners[k]),
+                "",
+            )
+            label = get_slot_label(slot_key)
+            if owner_ref and owner_ref != current_section_title:
+                ref_text = f"（{label}原件扫描件详见本册《{owner_ref}》）"
+            else:
+                ref_text = f"（{label}原件扫描件详见本册对应资格附件）"
+            replacements.append({
+                "slot_key": slot_key,
+                "section": current_section_title,
+                "owner": owner_ref or "对应资格附件",
+                "replacement": ref_text,
+            })
+            return ref_text
+
+        for k in keys:
+            active_seen.add(k)
+            if current_section_title and k not in active_owners:
+                active_owners[k] = current_section_title
+        return match.group(0)
+
+    processed = CERT_PLACEHOLDER_RE.sub(_repl, text)
+
+    # 清理连续重复生成的同一交叉引用行（例如正反面身份证同时转引用到同一主小节）
+    if replacements:
+        dedup_lines: list[str] = []
+        prev_ref: str | None = None
+        for ln in processed.splitlines():
+            st = ln.strip()
+            is_ref_line = st.startswith("（") and st.endswith("）") and "原件扫描件详见本册" in st
+            if is_ref_line and st == prev_ref:
+                continue
+            dedup_lines.append(ln)
+            prev_ref = st if is_ref_line else None
+        processed = "\n".join(dedup_lines)
+
+    return processed, replacements
+
+
+def deduplicate_volume_chapters(
+    chapters: list[dict[str, Any]],
+    outline_tree: dict | list | None = None,
+) -> list[dict[str, Any]]:
+    """跨章节分册作用域确定性证照去重：
+
+    - 独立分册（如《资格文件》《商务技术文件》《价格文件》）互不干扰；
+    - 同一分册/单册内，若计划主挂载章已实际输出该证照，则主挂载章保留原 `[[证照:...]]`，
+      其他章的重复输出自动转为规范交叉引用；若计划主挂载章未输出，则首个输出章保留，后续章转引用。
+    """
+    if not chapters:
+        return []
+
+    from services.company_vault import CERT_PLACEHOLDER_RE, parse_cert_tag_match
+
+    effective_outline = outline_tree
+    if effective_outline is None:
+        effective_outline = {"chapters": [{"title": str(c.get("title") or "")} for c in chapters]}
+
+    cert_plan = plan_cert_ownership(effective_outline)
+    chapter_scope_map = cert_plan.get("chapter_scope_map") or {}
+
+    # 预扫描每个作用域内各章节实际包含的证照 key
+    scope_actual_chapters: dict[str, dict[tuple[str, str], list[str]]] = {}
+    for ch in chapters:
+        ctitle = str(ch.get("title") or "").strip()
+        content = str(ch.get("content") or "")
+        scope_id = str(chapter_scope_map.get(ctitle) or "__single_book__")
+        bucket = scope_actual_chapters.setdefault(scope_id, {})
+        for m in CERT_PLACEHOLDER_RE.finditer(content):
+            info = parse_cert_tag_match(m)
+            for k in _cert_dedup_keys(info["slot_key"], info["keyword"]):
+                ch_list = bucket.setdefault(k, [])
+                if ctitle not in ch_list:
+                    ch_list.append(ctitle)
+
+    # 按作用域分别维护 seen 状态
+    scope_seen: dict[str, set[tuple[str, str]]] = {}
+    scope_owners: dict[str, dict[tuple[str, str], str]] = {}
+    updated: list[dict[str, Any]] = []
+
+    for ch in chapters:
+        ctitle = str(ch.get("title") or "").strip()
+        content = str(ch.get("content") or "")
+        scope_id = str(chapter_scope_map.get(ctitle) or "__single_book__")
+        seen_set = scope_seen.setdefault(scope_id, set())
+        owner_map = scope_owners.setdefault(scope_id, {})
+
+        # 仅当计划主挂载章在本次集合中实际输出了该证照时，才强制将更早出现的非主章转为交叉引用
+        scope_plan = (cert_plan.get("scopes") or {}).get(scope_id) or {}
+        slot_to_owner = scope_plan.get("slot_to_owner") or {}
+        active_forbidden: dict[str, str] = {}
+        actual_map = scope_actual_chapters.get(scope_id) or {}
+        for sk, owner_info in slot_to_owner.items():
+            if not isinstance(owner_info, dict):
+                continue
+            owner_ch = str(owner_info.get("chapter_title") or "").strip()
+            owner_ref = str(owner_info.get("display_ref") or owner_ch).strip()
+            if owner_ch and owner_ch != ctitle:
+                owner_has_it = any(
+                    owner_ch in (actual_map.get(k) or [])
+                    for k in _cert_dedup_keys(sk)
+                )
+                if owner_has_it:
+                    active_forbidden[sk] = owner_ref
+
+        new_content, reps = deduplicate_cert_placeholders_in_text(
+            content,
+            seen_keys=seen_set,
+            forbidden_slot_to_owner=active_forbidden,
+            current_section_title=ctitle,
+            seen_owner_map=owner_map,
+        )
+        item = dict(ch)
+        item["content"] = new_content
+        if reps:
+            item["cert_dedup_replacements"] = reps
+        updated.append(item)
+
+    return updated
+
+
+_STANDALONE_ILLUST_LINE_RE = re.compile(
+    r"^\s*[\[【]\s*插图(?:位置)?(?:[：:][^\]】]{0,80})?\s*[\]】]\s*$"
+)
+_INLINE_ILLUST_TOKEN_RE = re.compile(
+    r"[\[【]\s*插图(?:位置)?(?:[：:][^\]】]{0,80})?\s*[\]】]"
+)
+_FIG_CAPTION_AFTER_ILLUST_RE = re.compile(
+    r"^\s*图\s*[\d一二三四五六七八九十]+(?:[\-—.．]\d+)*\s+\S"
+)
+
+
+def strip_disallowed_illustrations(text: str, chapter_type: str) -> str:
+    """限制 `[插图位置：...]` 仅允许出现在 `tech`/`impl` 类小节，非技术/实施小节确定性剥离。"""
+    if not text or chapter_type in ILLUSTRATION_ALLOWED_TYPES:
+        return str(text or "")
+    if "插图" not in text:
+        return text
+
+    out_lines: list[str] = []
+    just_removed_illust = False
+    for raw_ln in text.splitlines():
+        if _STANDALONE_ILLUST_LINE_RE.match(raw_ln):
+            just_removed_illust = True
+            continue
+        if just_removed_illust and _FIG_CAPTION_AFTER_ILLUST_RE.match(raw_ln):
+            just_removed_illust = False
+            continue
+        if raw_ln.strip():
+            just_removed_illust = False
+        cleaned_ln = _INLINE_ILLUST_TOKEN_RE.sub("", raw_ln)
+        out_lines.append(cleaned_ln)
+
+    result = "\n".join(out_lines)
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result.strip()
 
 
 def lint_bid_text(content: str) -> dict[str, Any]:
@@ -573,9 +1615,9 @@ def resolve_content_llm_params(
 
 class ContentGenSkill(Skill):
     name = "content_gen"
-    description = "正文生成(四模式：A知识库+大纲/B纯知识库/C纯大纲/D自由生成)，支持五类专业骨架、反空话质检、自检复核与超长章节分段生成"
+    description = "正文生成(四模式：A知识库+大纲/B纯知识库/C纯大纲/D自由生成)，支持严格目录边界、按叶子小节逐节生成与完整性补齐、标准附件原表保留及跨章节证照/插图去重"
     category = "generate"
-    version = "3.0.0"
+    version = "4.0.0"
     triggers = ["生成", "撰写", "写内容"]
 
     @classmethod
@@ -598,6 +1640,15 @@ class ContentGenSkill(Skill):
         include_selfcheck: bool = False,
         company_context: str = "",
         is_dark_bid: bool = False,
+        *,
+        strict_boundary: bool = False,
+        is_leaf_subsection: bool = False,
+        parent_title: str = "",
+        sibling_titles: list[str] | None = None,
+        tender_template_snippet: str = "",
+        allowed_cert_slots: list[str] | None = None,
+        forbidden_cert_slots: dict[str, str] | None = None,
+        allow_illustration_placeholder: bool | None = None,
     ) -> list[dict]:
         """按 UI 四模式语义构建对话消息（流式/非流式共用）。
 
@@ -608,14 +1659,13 @@ class ContentGenSkill(Skill):
         json_output=True 时要求模型返回 JSON（非流式 collect_json 路径）。
         """
         word = int(word_count or 3000)
-        illustration_rule = "在适当位置标注[插图位置]以便后续插入配图。"
 
         if tender_context and "[[P:" in tender_context:
             from core.doc_engine.parsers.pdf_parser import strip_page_anchors
 
             tender_context = strip_page_anchors(tender_context)
 
-        # 解析章节类型骨架
+        # 解析章节类型骨架（纠偏历史误判为 tech 的封面/索引/报价/表单类）
         outline_node: dict | None = None
         if isinstance(chapter_outline, str) and chapter_outline.strip().startswith("{"):
             try:
@@ -624,32 +1674,120 @@ class ContentGenSkill(Skill):
                     outline_node = parsed_node
             except Exception:
                 outline_node = None
-        resolved_type = chapter_type if chapter_type in SECTION_SKELETONS else classify_chapter_type(title, outline_node)
-        skeleton_prompt = SECTION_SKELETONS[resolved_type]["prompt"]
 
-        anti_fluff_rule = (
-            "【反空话与量化硬约束】严禁使用空洞套话（如："
-            + "、".join(BANNED_PHRASES[:8])
-            + "）；每个二级小节必须至少包含 1 处具体量化数字、时限指标、国家/行业标准号（如 GB/T、ISO）或明确责任岗位；"
-            "缺乏真实企业素材的数值、证书号、业绩信息一律填写「【待补：具体项】」，严禁编造。"
+        classify_title = title
+        if is_leaf_subsection and parent_title and title.startswith(f"{parent_title} - "):
+            classify_title = title[len(parent_title) + 3 :].strip() or title
+
+        strong_type = _classify_strong_title_type(classify_title)
+        if chapter_type and str(chapter_type).strip().lower() in SECTION_SKELETONS:
+            cand_type = str(chapter_type).strip().lower()
+            if strong_type == "cover":
+                resolved_type = "cover"
+            elif cand_type == "tech" and strong_type is not None:
+                resolved_type = strong_type
+            else:
+                resolved_type = cand_type
+        else:
+            resolved_type = classify_chapter_type(classify_title, outline_node)
+
+        has_children = bool(
+            isinstance(outline_node, dict)
+            and isinstance(outline_node.get("children"), list)
+            and any(isinstance(c, dict) for c in outline_node["children"])
+        )
+        is_format_locked = bool(
+            isinstance(outline_node, dict)
+            and (outline_node.get("format_locked") or outline_node.get("is_volume"))
+        )
+        is_strict_boundary = bool(
+            strict_boundary
+            or is_leaf_subsection
+            or is_format_locked
+            or has_children
+            or resolved_type in STRICT_NON_TECH_TYPES
         )
 
-        brief_items_block = _format_score_and_star_brief(score_items, star_items)
+        # 叶子小节或格式锁定节点使用精简边界骨架，绝不强行灌入无关的整章大表
+        if is_leaf_subsection or (is_format_locked and resolved_type not in STRICT_NON_TECH_TYPES):
+            skeleton_prompt = LEAF_SUBSECTION_SKELETONS.get(
+                resolved_type, SECTION_SKELETONS[resolved_type]["prompt"]
+            )
+        else:
+            skeleton_prompt = SECTION_SKELETONS[resolved_type]["prompt"]
+
+        # 插图占位控制：仅允许 tech/impl 类小节出现 [插图位置：...]
+        can_illustrate = (
+            bool(allow_illustration_placeholder)
+            if allow_illustration_placeholder is not None
+            else (resolved_type in ILLUSTRATION_ALLOWED_TYPES)
+        )
+        if can_illustrate:
+            illustration_rule = "在适当位置标注[插图位置]以便后续插入配图。"
+            active_format_rules = FORMAT_RULES
+        else:
+            illustration_rule = ""
+            active_format_rules = FORMAT_RULES_NO_ILLUST
+
+        if resolved_type in STRICT_NON_TECH_TYPES:
+            anti_fluff_rule = (
+                "【反空话与格式保真硬约束】严禁使用空洞套话（如："
+                + "、".join(BANNED_PHRASES[:8])
+                + "）；忠实遵循本节表格/函件/封面/报价结构，事实数据优先采用招标文件原文、企业档案占位符或知识库真实资料，"
+                "缺失字段一律填写「【待补：具体项】」，严禁编造金额、编号、日期或强行插入无关技术标准号。"
+            )
+        else:
+            anti_fluff_rule = (
+                "【反空话与量化硬约束】严禁使用空洞套话（如："
+                + "、".join(BANNED_PHRASES[:8])
+                + "）；每个二级小节必须至少包含 1 处具体量化数字、时限指标、国家/行业标准号（如 GB/T、ISO）或明确责任岗位；"
+                "缺乏真实企业素材的数值、证书号、业绩信息一律填写「【待补：具体项】」，严禁编造。"
+            )
+
+        strict_boundary_block = ""
+        if is_strict_boundary:
+            sibs_clean = [str(s).strip() for s in (sibling_titles or []) if str(s).strip()]
+            sib_note = (
+                f"\n同章节其余并列子目录为：{'、'.join(sibs_clean[:16])}（由各自小节独立撰写，本节严禁越界代写）。"
+                if sibs_clean
+                else ""
+            )
+            strict_boundary_block = (
+                "\n【严格目录边界硬约束（最高优先级）】\n"
+                f"1. 本次仅撰写「{classify_title}」自身主题内容，严格忠于目录边界；\n"
+                "2. 严禁擅自生成目录之外的新章节或无关大表，严禁在封面、目录索引、报价/价格、资格证明、承诺声明、标准附件中塞入技术方案、总体架构、需求理解、核心技术参数响应表或企业宣传套话；\n"
+                "3. 若当前小节为封面类，仅输出规范简洁的投标分册封面要素（项目名称、项目编号、分册名称、投标人占位符、日期），绝不扩写长篇散文。"
+                + sib_note
+            )
+
+        effective_score_items = [] if resolved_type in ("cover", "index") else (score_items or [])
+        effective_star_items = [] if resolved_type in ("cover", "index", "pricing") else (star_items or [])
+        brief_items_block = _format_score_and_star_brief(effective_score_items, effective_star_items)
 
         if mode == "A":
+            if resolved_type in STRICT_NON_TECH_TYPES:
+                lead = (
+                    f'你是标书撰写专家。请严格围绕"{title}"的主题与招标文件规定格式撰写本节内容，'
+                    f"精准填报必备要素或表格，不得偏题扩写无关技术方案或企业宣传套话，字数约{word}字。"
+                )
+            else:
+                lead = (
+                    f'你是标书撰写专家。请撰写"{title}"章节。'
+                    f"内容必须针对本项目，逐点回应招标要求上下文中的具体参数指标、★/▲ 强制性与重要条款及本章对应的评分细则得分点，"
+                    f"必要时主动使用标准 Markdown 表格列出技术参数响应表或评分要点对照表，确保不遗漏任何实质性条款与得分抓手；"
+                    f"不得使用空洞的通用模板套话，字数约{word}字。"
+                )
             system = (
-                f'你是标书撰写专家。请撰写"{title}"章节。'
-                f"内容必须针对本项目，逐点回应招标要求上下文中的具体参数指标、★/▲ 强制性与重要条款及本章对应的评分细则得分点，"
-                f"必要时主动使用标准 Markdown 表格列出技术参数响应表或评分要点对照表，确保不遗漏任何实质性条款与得分抓手；"
-                f"不得使用空洞的通用模板套话，字数约{word}字。"
+                lead
                 + ("有知识库参考资料时，优先引用其中的具体数据、案例与经验。" if kb_context else "")
                 + "\n"
                 + skeleton_prompt
+                + strict_boundary_block
                 + "\n"
                 + anti_fluff_rule
                 + "\n"
                 + illustration_rule
-                + FORMAT_RULES
+                + active_format_rules
             )
             user_parts = []
             if chapter_outline:
@@ -667,11 +1805,12 @@ class ContentGenSkill(Skill):
                 f"整合改写为适合本项目的表述，不得直接复制原文，字数约{word}字。"
                 + "\n"
                 + skeleton_prompt
+                + strict_boundary_block
                 + "\n"
                 + anti_fluff_rule
                 + "\n"
                 + illustration_rule
-                + FORMAT_RULES
+                + active_format_rules
             )
             user_parts = []
             if chapter_outline:
@@ -686,11 +1825,12 @@ class ContentGenSkill(Skill):
                 f"只对大纲条目做专业展开，不引入大纲之外的承诺或案例，同时确保完整回应本章关联的评分点与★条款，字数约{word}字。"
                 + "\n"
                 + skeleton_prompt
+                + strict_boundary_block
                 + "\n"
                 + anti_fluff_rule
                 + "\n"
                 + illustration_rule
-                + FORMAT_RULES
+                + active_format_rules
             )
             user_parts = [f"章节大纲：\n{chapter_outline}"]
             if brief_items_block:
@@ -704,11 +1844,12 @@ class ContentGenSkill(Skill):
                 f"突出专业性与说服力，并确保覆盖本章关联评分点与★条款，字数约{word}字。"
                 + "\n"
                 + skeleton_prompt
+                + strict_boundary_block
                 + "\n"
                 + anti_fluff_rule
                 + "\n"
                 + illustration_rule
-                + FORMAT_RULES
+                + active_format_rules
             )
             user_parts = [f"章节标题：{title}"]
             if brief_items_block:
@@ -718,6 +1859,25 @@ class ContentGenSkill(Skill):
             user = "\n\n".join(user_parts)
         else:
             raise ValueError(f"未知模式: {mode}（可选 A/B/C/D）")
+
+        # 标准附件内嵌表格模板保留与对位填空硬约束（问题4生成侧）
+        clean_tpl_snippet = (tender_template_snippet or "").strip()
+        if clean_tpl_snippet:
+            system += (
+                "\n【标准附件内嵌表格结构保留与对位填空硬约束】\n"
+                "1. 必须严格沿用下方「招标文件原始附件/表格模板片段」中的表头列名、列数、字段顺序与法定函件句式，输出标准 Markdown 表格或规范函件；\n"
+                "2. 严禁增删/合并/改名原始表头列，严禁将招标文件原始表格改写为大段散文；\n"
+                "3. 对位填空规则：企业基础与身份字段优先填确定性占位符（如 `{{company.name}}`、`{{company.credit_code}}`、`{{legal_rep.name}}`、`{{legal_rep.id_no}}`、`{{company.bank_name}}`、`{{company.bank_account}}`）；"
+                "项目事实/业绩/参数优先引用知识库参考资料精准填入；缺失且无依据的事实一律填「【待补：字段名】」，严禁编造数据。"
+            )
+            user = "\n\n".join(
+                p
+                for p in (
+                    user,
+                    f"【招标文件原始附件/表格模板片段（必须严格保留原表头列名与字段顺序）】\n{clean_tpl_snippet[:3500]}",
+                )
+                if p
+            )
 
         sup = (user_supplement or "").strip()
         rev = (revision_instruction or "").strip()
@@ -777,27 +1937,55 @@ class ContentGenSkill(Skill):
         if extra_user_parts:
             user = "\n\n".join(([user] if user else []) + extra_user_parts)
 
-        # 企业档案占位符规则与技术标暗标隔离（严格确保暗标绝不注入任何企业公开档案）
+        # 企业档案占位符规则、技术标暗标隔离与同册证照主挂载/去重约束
         if is_dark_bid:
             system += "\n" + DARK_BID_WRITING_RULES
         else:
             clean_company_ctx = (company_context or "").strip()
-            if resolved_type in ("business", "form") or clean_company_ctx:
+            if resolved_type in ("business", "form", "cover", "pricing", "index") or clean_company_ctx:
                 system += "\n" + PLACEHOLDER_WRITING_RULES
+            if resolved_type in ("cover", "pricing", "index"):
+                system += "\n注意：封面、索引表与价格报价小节严禁嵌入任何 `[[证照:...]]` 原件扫描件贴图占位符。"
+            else:
+                if allowed_cert_slots:
+                    allowed_tags = "、".join(f"`[[证照:{sk}]]`" for sk in allowed_cert_slots[:12])
+                    system += (
+                        f"\n【本小节主挂载证照原件】本小节为以下证照的本册唯一主挂载位置，可按需独占一行输出（每项仅一次）：{allowed_tags}。"
+                    )
+                if forbidden_cert_slots:
+                    forb_items = [
+                        f"`[[证照:{sk}]]`（已挂载于《{owner}》）"
+                        for sk, owner in list(forbidden_cert_slots.items())[:14]
+                    ]
+                    system += (
+                        "\n【跨章节证照去重硬约束】以下证照原件已分配给本册其他主小节，"
+                        "本小节严禁再次输出对应 `[[证照:...]]` 标签；如需提及，仅用文字交叉引用"
+                        "（如「（原件扫描件详见本册对应资格附件）」）："
+                        + "、".join(forb_items)
+                        + "。"
+                    )
             if clean_company_ctx:
                 user = "\n\n".join(
                     p for p in (user, clean_company_ctx[:3500]) if p
                 )
 
         if json_output:
-            system += (
-                ' 返回JSON: {"content": "章节正文内容", "word_count": 实际字数, '
-                '"illustration_suggestions": ["建议配图1描述", "建议配图2描述"], '
-                '"selfcheck": {"covered_score_items": [{"id": "SP-001", "section": "对应小节"}], '
-                '"missing_items": [], "star_responses": [{"id": "TP-001", "deviation": "无偏离"}], '
-                '"placeholders": []}}'
-            )
-        elif include_selfcheck and (score_items or star_items):
+            if can_illustrate:
+                system += (
+                    ' 返回JSON: {"content": "章节正文内容", "word_count": 实际字数, '
+                    '"illustration_suggestions": ["建议配图1描述", "建议配图2描述"], '
+                    '"selfcheck": {"covered_score_items": [{"id": "SP-001", "section": "对应小节"}], '
+                    '"missing_items": [], "star_responses": [{"id": "TP-001", "deviation": "无偏离"}], '
+                    '"placeholders": []}}'
+                )
+            else:
+                system += (
+                    ' 返回JSON: {"content": "章节正文内容", "word_count": 实际字数, '
+                    '"illustration_suggestions": [], '
+                    '"selfcheck": {"covered_score_items": [], "missing_items": [], '
+                    '"star_responses": [], "placeholders": []}}'
+                )
+        elif include_selfcheck and (effective_score_items or effective_star_items):
             system += (
                 f"\n正文全部撰写完成后，在最后另起一行追加自检标记 `{SELFCHECK_DELIMITER}` 并紧跟单行 JSON："
                 '{"covered_score_items":[{"id":"SP-001","section":"小节名"}],'
@@ -816,11 +2004,12 @@ class ContentGenSkill(Skill):
         items: list[dict] | None,
         *,
         max_items: int = 4,
+        allow_fallback: bool = True,
     ) -> list[dict]:
         """按子节标题与大纲关键词筛选该子节最相关的评分点或 ★ 条款，避免每节全量重复注入。"""
         if not items:
             return []
-        if len(items) <= 2:
+        if len(items) <= 2 and allow_fallback:
             return list(items)
         from services.check.skills._passage_matcher import extract_query_keywords
 
@@ -841,7 +2030,162 @@ class ContentGenSkill(Skill):
         matched.sort(key=lambda x: -x[0])
         if matched:
             return [x[1] for x in matched[:max_items]]
-        return list(items[: min(2, max_items)])
+        if allow_fallback:
+            return list(items[: min(2, max_items)])
+        return []
+
+    @classmethod
+    def prepare_leaf_context(
+        cls,
+        *,
+        mode: str,
+        chapter_title: str,
+        unit: dict[str, Any],
+        all_unit_titles: list[str],
+        tender_context: str = "",
+        tender_raw_text: str = "",
+        kb_context: str = "",
+        score_items: list[dict] | None = None,
+        star_items: list[dict] | None = None,
+        user_supplement: str = "",
+        written_summaries: list[str] | None = None,
+        revision_instruction: str = "",
+        revision_history: list[str] | None = None,
+        per_section_words: int = 1200,
+        company_context: str = "",
+        is_dark_bid: bool = False,
+        cert_plan: dict[str, Any] | None = None,
+        json_output: bool = True,
+        include_selfcheck: bool = False,
+        retry_hint: str = "",
+    ) -> dict[str, Any]:
+        """为单个叶子小节统一构建上下文、原始附件模板片段、证照挂载约束与 LLM 消息（流式/非流式/批量共用）。"""
+        sub_title = str(unit["title"])
+        leaf_node = unit["node"]
+        leaf_type = str(unit["chapter_type"])
+        sub_outline = json.dumps(leaf_node, ensure_ascii=False)
+        leaf_words = estimate_leaf_target_words(
+            sub_title, leaf_node, leaf_type, default_per_section=per_section_words
+        )
+        other_titles = [t for t in all_unit_titles if t != sub_title]
+
+        allow_item_fallback = leaf_type not in STRICT_NON_TECH_TYPES
+        sub_scores = (
+            []
+            if leaf_type in ("cover", "index")
+            else cls._select_subsection_items(
+                sub_title, sub_outline, score_items, max_items=4, allow_fallback=allow_item_fallback
+            )
+        )
+        sub_stars = (
+            []
+            if leaf_type in ("cover", "index", "pricing")
+            else cls._select_subsection_items(
+                sub_title, sub_outline, star_items, max_items=6, allow_fallback=allow_item_fallback
+            )
+        )
+
+        # 表单/报价/索引/偏离/商务类小节自动定位提取招标文件原始附件/表格模板
+        template_snippet = ""
+        if leaf_type in TEMPLATE_DRIVEN_TYPES or unit.get("format_locked"):
+            source_tender = tender_raw_text or tender_context
+            template_snippet = extract_tender_attachment_template(
+                source_tender,
+                sub_title,
+                sibling_titles=other_titles,
+                max_chars=3500,
+            )
+
+        # 封面类仅保留项目概况头部，避免技术要求污染封面
+        if leaf_type == "cover":
+            section_tender_ctx = (tender_context or "")[:1200]
+            leaf_kb_ctx = ""
+        elif leaf_type in ("pricing", "form", "index"):
+            section_tender_ctx = (tender_context or "")[:3200]
+            leaf_kb_ctx = kb_context
+        else:
+            section_tender_ctx = (tender_context or "")[:4500]
+            leaf_kb_ctx = kb_context
+
+        allowed_certs: list[str] = []
+        forbidden_certs: dict[str, str] = {}
+        if not is_dark_bid and cert_plan:
+            allowed_certs, forbidden_certs, _ = get_section_cert_constraints(
+                cert_plan, chapter_title, sub_title
+            )
+
+        prev_summary = (
+            "已撰写前序小节摘要（请保持衔接且严禁重复其他小节内容）：\n"
+            + "\n".join((written_summaries or [])[-4:])
+            if written_summaries
+            else ""
+        )
+        combined_sup = "\n\n".join(p for p in (user_supplement, prev_summary, retry_hint) if p)
+
+        messages = cls.build_messages(
+            mode=mode,
+            title=f"{chapter_title} - {sub_title}",
+            chapter_outline=sub_outline,
+            tender_context=section_tender_ctx,
+            kb_context=leaf_kb_ctx,
+            word_count=leaf_words,
+            json_output=json_output,
+            user_supplement=combined_sup,
+            revision_instruction=revision_instruction,
+            revision_history=revision_history,
+            chapter_type=leaf_type,
+            score_items=sub_scores,
+            star_items=sub_stars,
+            include_selfcheck=include_selfcheck,
+            company_context=company_context,
+            is_dark_bid=is_dark_bid,
+            strict_boundary=True,
+            is_leaf_subsection=True,
+            parent_title=chapter_title,
+            sibling_titles=other_titles,
+            tender_template_snippet=template_snippet,
+            allowed_cert_slots=allowed_certs,
+            forbidden_cert_slots=forbidden_certs,
+            allow_illustration_placeholder=(leaf_type in ILLUSTRATION_ALLOWED_TYPES),
+        )
+        return {
+            "messages": messages,
+            "leaf_type": leaf_type,
+            "leaf_words": leaf_words,
+            "template_snippet": template_snippet,
+            "allowed_certs": allowed_certs,
+            "forbidden_certs": forbidden_certs,
+            "sub_scores": sub_scores,
+            "sub_stars": sub_stars,
+        }
+
+    @staticmethod
+    async def _invoke_leaf_llm(
+        llm: Any,
+        messages: list[dict],
+        *,
+        temperature: float | None,
+        max_tokens: int,
+    ) -> str:
+        """兼容 collect_json 与 stream_chat 两种网关/测试桩调用方式，返回原始正文字符串。"""
+        call_kwargs: dict[str, Any] = {"messages": messages, "max_tokens": max_tokens}
+        if temperature is not None:
+            call_kwargs["temperature"] = temperature
+
+        if hasattr(llm, "collect_json"):
+            res = await llm.collect_json(**call_kwargs)
+            if isinstance(res, dict):
+                return str(res.get("content") or "").strip()
+            if isinstance(res, str):
+                return res.strip()
+            return ""
+        if hasattr(llm, "stream_chat"):
+            chunks: list[str] = []
+            async for ch in llm.stream_chat(**call_kwargs):
+                if ch:
+                    chunks.append(str(ch))
+            return "".join(chunks).strip()
+        raise RuntimeError("LLM 网关缺少 collect_json / stream_chat 方法")
 
     async def generate_by_sections(
         self,
@@ -858,68 +2202,215 @@ class ContentGenSkill(Skill):
         user_supplement: str = "",
         revision_instruction: str = "",
         revision_history: list[str] | None = None,
-        per_section_words: int = 1600,
+        per_section_words: int = 1200,
         company_context: str = "",
         is_dark_bid: bool = False,
+        outline_node: dict | None = None,
+        tender_raw_text: str = "",
+        outline_tree: dict | list | None = None,
+        cert_plan: dict[str, Any] | None = None,
+        max_leaf_retries: int = 2,
+        section_progress_callback: Any = None,
+        cancel_event: Any = None,
+        pre_seen_cert_keys: set[tuple[str, str]] | None = None,
+        pre_seen_cert_owners: dict[tuple[str, str], str] | None = None,
     ) -> dict[str, Any]:
-        """超长章节按二级子节点逐节分段生成，按子节相关性分配评分项并传入已写摘要。"""
-        cn_nums = ("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二")
-        section_texts: list[str] = []
-        written_summaries: list[str] = []
-        temperature, max_tokens = resolve_content_llm_params(
-            ctx.llm, mode, per_section_words, ctx.parameters.get("temperature")
-        )
-        section_tender_ctx = (tender_context or "")[:4000]
+        """按子目录/叶子小节逐节独立生成 + 完整性对账自动补齐（Completeness Guard）+ 证照/插图确定性去重。"""
+        import asyncio
+        from core.llm_gateway.gateway import is_fatal_llm_error
 
-        for idx, child in enumerate(children):
-            if not isinstance(child, dict):
-                continue
-            sub_title = str(child.get("title") or f"小节{idx + 1}").strip()
-            sub_outline = json.dumps(child, ensure_ascii=False)
-            sub_scores = self._select_subsection_items(sub_title, sub_outline, score_items, max_items=4)
-            sub_stars = self._select_subsection_items(sub_title, sub_outline, star_items, max_items=6)
-            prev_summary = (
-                "已撰写前序小节摘要（请保持衔接且不要重复）：\n" + "\n".join(written_summaries[-4:])
-                if written_summaries
-                else ""
+        effective_node = (
+            outline_node
+            if isinstance(outline_node, dict) and outline_node.get("children")
+            else {"title": chapter_title, "children": children}
+        )
+        units = collect_generation_units(
+            effective_node,
+            parent_format_locked=bool(isinstance(outline_node, dict) and outline_node.get("format_locked")),
+        )
+        if not units:
+            return {
+                "content": "",
+                "word_count": 0,
+                "sectioned": True,
+                "section_count": 0,
+                "expected_section_count": 0,
+                "completeness": {
+                    "expected_sections": 0,
+                    "completed_sections": 0,
+                    "retried_sections": [],
+                    "missing_sections": [],
+                    "complete": True,
+                },
+                "illustration_suggestions": [],
+            }
+
+        effective_cert_plan = cert_plan
+        if effective_cert_plan is None and not is_dark_bid:
+            effective_cert_plan = plan_cert_ownership(
+                outline_tree if outline_tree is not None else {"chapters": [effective_node]}
             )
-            combined_sup = "\n\n".join(p for p in (user_supplement, prev_summary) if p)
-            msgs = self.build_messages(
+
+        all_unit_titles = [str(u["title"]) for u in units]
+        total_units = len(units)
+        leaf_bodies: list[str | None] = [None] * total_units
+        leaf_meta: list[dict[str, Any]] = [{} for _ in range(total_units)]
+        written_summaries: list[str] = []
+        retried_sections: list[str] = []
+        explicit_temp = ctx.parameters.get("temperature")
+
+        async def _emit_sub_progress(idx_1based: int, sub_title: str, status: str) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
+            if section_progress_callback is not None:
+                try:
+                    await section_progress_callback(idx_1based, total_units, sub_title, status)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+        async def _generate_single_unit(idx: int, *, retry_hint: str = "") -> tuple[str, dict[str, Any]]:
+            unit = units[idx]
+            sub_title = str(unit["title"])
+            leaf_type = str(unit["chapter_type"])
+            prepared = self.prepare_leaf_context(
                 mode=mode,
-                title=f"{chapter_title} - {sub_title}",
-                chapter_outline=sub_outline,
-                tender_context=section_tender_ctx,
+                chapter_title=chapter_title,
+                unit=unit,
+                all_unit_titles=all_unit_titles,
+                tender_context=tender_context,
+                tender_raw_text=tender_raw_text,
                 kb_context=kb_context,
-                word_count=per_section_words,
-                json_output=True,
-                user_supplement=combined_sup,
+                score_items=score_items,
+                star_items=star_items,
+                user_supplement=user_supplement,
+                written_summaries=written_summaries,
                 revision_instruction=revision_instruction,
                 revision_history=revision_history,
-                chapter_type=chapter_type,
-                score_items=sub_scores,
-                star_items=sub_stars,
+                per_section_words=per_section_words,
                 company_context=company_context,
                 is_dark_bid=is_dark_bid,
+                cert_plan=effective_cert_plan,
+                json_output=hasattr(ctx.llm, "collect_json"),
+                include_selfcheck=False,
+                retry_hint=retry_hint,
             )
-            call_kwargs: dict[str, Any] = {"messages": msgs, "max_tokens": max_tokens}
-            if temperature is not None:
-                call_kwargs["temperature"] = temperature
-            res = await ctx.llm.collect_json(**call_kwargs)
-            body = ""
-            if isinstance(res, dict):
-                body = str(res.get("content") or "").strip()
-            elif isinstance(res, str):
-                body = res.strip()
-            body, _ = extract_selfcheck_block(body)
-            if not body:
+            temperature, max_tokens = resolve_content_llm_params(
+                ctx.llm, mode, prepared["leaf_words"], explicit_temp
+            )
+            raw_body = await self._invoke_leaf_llm(
+                ctx.llm,
+                prepared["messages"],
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            clean_body, _ = extract_selfcheck_block(raw_body)
+            clean_body = strip_duplicate_section_heading(
+                clean_body,
+                sub_title,
+                unit["formatted_heading"],
+                chapter_title=chapter_title,
+            )
+            clean_body = strip_disallowed_illustrations(clean_body, leaf_type)
+            return clean_body, prepared
+
+        # 第一轮：按大纲严格顺序逐小节独立生成
+        for idx, unit in enumerate(units):
+            sub_title = str(unit["title"])
+            leaf_type = str(unit["chapter_type"])
+            await _emit_sub_progress(idx + 1, sub_title, "generating")
+            try:
+                body, prepared = await _generate_single_unit(idx)
+                leaf_meta[idx] = prepared
+                if is_valid_leaf_body(body, leaf_type):
+                    leaf_bodies[idx] = body
+                    compact = re.sub(r"\s+", " ", body)[:140]
+                    written_summaries.append(f"- {sub_title}: {compact}")
+                    await _emit_sub_progress(idx + 1, sub_title, "done")
+                else:
+                    logger.warning(f"[逐节生成] 《{chapter_title}》子节 {idx + 1}/{total_units}「{sub_title}」首次产出为空或过短，待完整性对账重试")
+            except asyncio.CancelledError:
+                raise
+            except Exception as leaf_exc:
+                if is_fatal_llm_error(leaf_exc):
+                    raise
+                logger.warning(f"[逐节生成] 《{chapter_title}》子节 {idx + 1}/{total_units}「{sub_title}」首次生成异常，待完整性对账重试: {leaf_exc}")
+
+        # 第二轮：完整性对账与缺漏重试（Completeness Guard，每节最多重试 max_leaf_retries 次）
+        missing_indices = [
+            idx
+            for idx, unit in enumerate(units)
+            if not is_valid_leaf_body(leaf_bodies[idx], str(unit["chapter_type"]))
+        ]
+        for idx in missing_indices:
+            unit = units[idx]
+            sub_title = str(unit["title"])
+            leaf_type = str(unit["chapter_type"])
+            if sub_title not in retried_sections:
+                retried_sections.append(sub_title)
+            for attempt in range(1, max(0, int(max_leaf_retries)) + 1):
+                await _emit_sub_progress(idx + 1, sub_title, f"retrying_{attempt}")
+                retry_hint = (
+                    f"【缺漏小节自动补齐重试（第{attempt}次）】前次生成遗漏了「{sub_title}」，"
+                    f"请务必围绕「{sub_title}」完整输出符合招标格式要求的实质正文/表格，不得留空或仅重复标题。"
+                )
+                try:
+                    body, prepared = await _generate_single_unit(idx, retry_hint=retry_hint)
+                    leaf_meta[idx] = prepared
+                    if is_valid_leaf_body(body, leaf_type):
+                        leaf_bodies[idx] = body
+                        compact = re.sub(r"\s+", " ", body)[:140]
+                        written_summaries.append(f"- {sub_title}: {compact}")
+                        await _emit_sub_progress(idx + 1, sub_title, "done")
+                        break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as retry_exc:
+                    if is_fatal_llm_error(retry_exc):
+                        raise
+                    logger.warning(
+                        f"[完整性对账] 《{chapter_title}》子节「{sub_title}」第 {attempt} 次重试异常: {retry_exc}"
+                    )
+
+        # 第三轮：按大纲严格顺序拼装，并做确定性证照去重与插图防护
+        seen_cert_keys: set[tuple[str, str]] = (
+            set(pre_seen_cert_keys) if pre_seen_cert_keys is not None else set()
+        )
+        seen_cert_owners: dict[tuple[str, str], str] = (
+            dict(pre_seen_cert_owners) if pre_seen_cert_owners is not None else {}
+        )
+        section_texts: list[str] = []
+        still_missing: list[str] = []
+        all_cert_replacements: list[dict[str, str]] = []
+
+        for idx, unit in enumerate(units):
+            sub_title = str(unit["title"])
+            leaf_type = str(unit["chapter_type"])
+            body = leaf_bodies[idx]
+            if not is_valid_leaf_body(body, leaf_type):
+                still_missing.append(sub_title)
                 continue
-            prefix = cn_nums[idx] if idx < len(cn_nums) else str(idx + 1)
-            if not body.startswith(f"{prefix}、") and not body.startswith(sub_title):
-                section_texts.append(f"{prefix}、{sub_title}\n{body}")
-            else:
-                section_texts.append(body)
-            compact_summary = re.sub(r"\s+", " ", body)[:140]
-            written_summaries.append(f"- {sub_title}: {compact_summary}")
+            assert body is not None
+
+            if not is_dark_bid:
+                forbidden_certs = (leaf_meta[idx] or {}).get("forbidden_certs") or {}
+                body, reps = deduplicate_cert_placeholders_in_text(
+                    body,
+                    seen_keys=seen_cert_keys,
+                    forbidden_slot_to_owner=forbidden_certs,
+                    current_section_title=sub_title,
+                    seen_owner_map=seen_cert_owners,
+                )
+                if reps:
+                    all_cert_replacements.extend(reps)
+            body = strip_disallowed_illustrations(body, leaf_type)
+
+            parts_for_unit: list[str] = []
+            if unit.get("emit_group_heading"):
+                parts_for_unit.append(str(unit["emit_group_heading"]))
+            parts_for_unit.append(f"{unit['formatted_heading']}\n{body}")
+            section_texts.append("\n\n".join(parts_for_unit))
 
         full_content = "\n\n".join(section_texts)
         return {
@@ -927,6 +2418,15 @@ class ContentGenSkill(Skill):
             "word_count": len(full_content.strip()),
             "sectioned": True,
             "section_count": len(section_texts),
+            "expected_section_count": total_units,
+            "completeness": {
+                "expected_sections": total_units,
+                "completed_sections": len(section_texts),
+                "retried_sections": retried_sections,
+                "missing_sections": still_missing,
+                "complete": len(still_missing) == 0,
+            },
+            "cert_dedup_replacements": all_cert_replacements,
             "illustration_suggestions": [],
         }
 
@@ -935,6 +2435,9 @@ class ContentGenSkill(Skill):
         chapter_title = ctx.parameters.get("chapter_title", "")
         chapter_outline = ctx.parameters.get("chapter_outline", "")
         tender_context = ctx.parameters.get("tender_context", "")
+        tender_raw_text = str(ctx.parameters.get("tender_raw_text") or "")
+        outline_tree = ctx.parameters.get("outline_tree")
+        cert_plan = ctx.parameters.get("cert_plan")
         chapter_type_param = ctx.parameters.get("chapter_type")
         score_items = ctx.parameters.get("score_items")
         star_items = ctx.parameters.get("star_items") or ctx.parameters.get("mandatory_requirements")
@@ -956,11 +2459,18 @@ class ContentGenSkill(Skill):
             except Exception:
                 outline_node = None
 
-        resolved_type = (
-            str(chapter_type_param).strip().lower()
-            if chapter_type_param and str(chapter_type_param).strip().lower() in SECTION_SKELETONS
-            else classify_chapter_type(chapter_title, outline_node)
-        )
+        strong_type = _classify_strong_title_type(chapter_title)
+        if chapter_type_param and str(chapter_type_param).strip().lower() in SECTION_SKELETONS:
+            cand_type = str(chapter_type_param).strip().lower()
+            if strong_type == "cover":
+                resolved_type = "cover"
+            elif cand_type == "tech" and strong_type is not None:
+                resolved_type = strong_type
+            else:
+                resolved_type = cand_type
+        else:
+            resolved_type = classify_chapter_type(chapter_title, outline_node)
+
         raw_wc = ctx.parameters.get("word_count")
         word_count_target = (
             int(raw_wc)
@@ -989,6 +2499,9 @@ class ContentGenSkill(Skill):
         remove_watermark = bool(ctx.parameters.get("remove_watermark", True))
         company_context = str(ctx.parameters.get("company_context") or "")
         is_dark_bid = bool(ctx.parameters.get("is_dark_bid", False))
+        section_progress_cb = ctx.parameters.get("section_progress_callback")
+        cancel_event = ctx.parameters.get("cancel_event")
+        max_leaf_retries = int(ctx.parameters.get("max_leaf_retries", 2) or 2)
 
         # 偏离表章节：若有全量 star_items 且未传修改重写指令，可确定性生成完整点对点偏离表（无 12 条上限）
         if (
@@ -1028,19 +2541,27 @@ class ContentGenSkill(Skill):
         if mode == "B" and not kb_context:
             return SkillResult(success=False, error=NO_KB_ERROR)
 
-        # 超长章节（目标字数 > 5500 且存在 >=3 个二级子节点且非重写模式）自动分段生成
+        # 只要存在 >=2 个子目录/叶子节点且非定向改写已有正文，统一改为按叶子小节逐节生成 + 完整性补齐
+        units = collect_generation_units(outline_node)
         children = (
             [c for c in (outline_node.get("children") or []) if isinstance(c, dict)]
             if isinstance(outline_node, dict)
             else []
         )
+        is_targeted_rewrite = bool(revision_instruction.strip() and existing_content.strip())
+        used_sectioned = False
+        chapter_allows_illust = resolved_type in ILLUSTRATION_ALLOWED_TYPES
+
         if (
-            word_count_target > 5500
-            and len(children) >= 3
-            and not revision_instruction.strip()
+            len(units) >= 2
+            and not is_targeted_rewrite
             and ctx.parameters.get("allow_sectioned", True)
         ):
-            per_sec = max(1200, word_count_target // len(children))
+            used_sectioned = True
+            chapter_allows_illust = any(
+                u["chapter_type"] in ILLUSTRATION_ALLOWED_TYPES for u in units
+            )
+            per_sec = max(600, word_count_target // max(len(units), 1))
             result = await self.generate_by_sections(
                 ctx,
                 mode=mode,
@@ -1057,8 +2578,36 @@ class ContentGenSkill(Skill):
                 per_section_words=per_sec,
                 company_context=company_context,
                 is_dark_bid=is_dark_bid,
+                outline_node=outline_node,
+                tender_raw_text=tender_raw_text,
+                outline_tree=outline_tree,
+                cert_plan=cert_plan,
+                max_leaf_retries=max_leaf_retries,
+                section_progress_callback=section_progress_cb,
+                cancel_event=cancel_event,
             )
         else:
+            # 单节生成路径：自动提取招标附件原表模板 + 注入同册证照去重约束
+            template_snippet = ""
+            if resolved_type in TEMPLATE_DRIVEN_TYPES or (
+                isinstance(outline_node, dict) and outline_node.get("format_locked")
+            ):
+                template_snippet = extract_tender_attachment_template(
+                    tender_raw_text or tender_context,
+                    chapter_title,
+                    max_chars=3500,
+                )
+
+            effective_cert_plan = cert_plan
+            if effective_cert_plan is None and outline_tree is not None and not is_dark_bid:
+                effective_cert_plan = plan_cert_ownership(outline_tree)
+            allowed_certs: list[str] = []
+            forbidden_certs: dict[str, str] = {}
+            if not is_dark_bid and effective_cert_plan:
+                allowed_certs, forbidden_certs, _ = get_section_cert_constraints(
+                    effective_cert_plan, chapter_title
+                )
+
             try:
                 messages = self.build_messages(
                     mode,
@@ -1077,6 +2626,10 @@ class ContentGenSkill(Skill):
                     star_items=star_items,
                     company_context=company_context,
                     is_dark_bid=is_dark_bid,
+                    tender_template_snippet=template_snippet,
+                    allowed_cert_slots=allowed_certs,
+                    forbidden_cert_slots=forbidden_certs,
+                    allow_illustration_placeholder=(resolved_type in ILLUSTRATION_ALLOWED_TYPES),
                 )
             except ValueError as e:
                 return SkillResult(success=False, error=str(e))
@@ -1089,11 +2642,31 @@ class ContentGenSkill(Skill):
                 call_kwargs["temperature"] = temperature
             result = await ctx.llm.collect_json(**call_kwargs)
 
+            if isinstance(result, dict):
+                raw_single = str(result.get("content") or "")
+                single_clean, single_sc = extract_selfcheck_block(raw_single)
+                single_clean = strip_disallowed_illustrations(single_clean, resolved_type)
+                if not is_dark_bid and forbidden_certs:
+                    single_clean, reps = deduplicate_cert_placeholders_in_text(
+                        single_clean,
+                        forbidden_slot_to_owner=forbidden_certs,
+                        current_section_title=chapter_title,
+                    )
+                    if reps:
+                        result = dict(result)
+                        result["cert_dedup_replacements"] = reps
+                result = dict(result)
+                result["content"] = single_clean
+                if single_sc and not isinstance(result.get("selfcheck"), dict):
+                    result["selfcheck"] = single_sc
+
         if not isinstance(result, dict):
             return SkillResult(success=False, error=f"模型返回格式异常: {result!r:.200}")
 
         raw_body = str(result.get("content") or "")
         clean_body, inline_sc = extract_selfcheck_block(raw_body)
+        if not used_sectioned:
+            clean_body = strip_disallowed_illustrations(clean_body, resolved_type)
         model_sc = result.get("selfcheck") if isinstance(result.get("selfcheck"), dict) else inline_sc
 
         result = dict(result)
@@ -1109,7 +2682,7 @@ class ContentGenSkill(Skill):
                 model_selfcheck=model_sc,
             )
 
-        if enable_illustration and chapter_title:
+        if enable_illustration and chapter_title and chapter_allows_illust:
             return await self._add_illustration(
                 SkillResult(success=True, data=result), ctx, chapter_title,
                 illustration_provider, illustration_size,

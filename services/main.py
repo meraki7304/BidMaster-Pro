@@ -35,7 +35,7 @@ from services.database import init_db, close_db, get_db, is_db_ready
 from services.llm_factory import AgentDisabledError
 from services.middleware.rbac_middleware import get_current_user, has_permission
 from services.models import User
-from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime, company, assistant
+from services.routers import projects, interpret, generate, check, format_doc, skills, llm_config, news, knowledge, rbac, ai_image, auth, agent_runtime, company, assistant, template_filler
 from services.routers.admin import admin_router
 
 
@@ -238,6 +238,7 @@ app.include_router(interpret.router, prefix="/api/interpret", tags=["招标解�
 app.include_router(generate.router, prefix="/api/generate", tags=["投标生成"])
 app.include_router(check.router, prefix="/api/check", tags=["投标检查"])
 app.include_router(format_doc.router, prefix="/api/format", tags=["文档输出"])
+app.include_router(template_filler.router, prefix="/api/template-filler", tags=["需求书与模板填充"])
 app.include_router(skills.router, prefix="/api/skills", tags=["Skill管理"])
 app.include_router(llm_config.router, prefix="/api/llm", tags=["LLM配置"])
 app.include_router(news.router, prefix="/api/news", tags=["资讯中心"])

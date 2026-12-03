@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  computeTemplateFillDirtyUpdates,
+  filterTemplateFillFields,
+  getSectionTypeLabel,
+  getSourceBadgeMeta,
+  shouldUseMultilineFieldInput,
+} from '../renderer/src/utils/templateFiller';
+import type { TemplateFillField } from '../renderer/src/services/api';
+
+const SAMPLE_FIELDS: TemplateFillField[] = [
+  {
+    field_id: 'f_001',
+    location: '表格1 · 第1行第2列',
+    section_type: 'table_kv',
+    label: '供应商全称',
+    filled_value: '星辰科技有限公司',
+    status: 'filled',
+    source: '企业档案',
+    evidence: '企业基础档案 - 企业全称',
+  },
+  {
+    field_id: 'f_002',
+    location: '表格2 · 第3行第4列',
+    section_type: 'table_row',
+    label: '售后响应时效承诺',
+    filled_value: '7×24小时响应，2小时内到场处置，重大故障4小时内恢复运行',
+    status: 'filled',
+    source: '知识库',
+    evidence: '售后服务标准手册.docx',
+  },
+  {
+    field_id: 'f_003',
+    location: '正文第8段',
+    section_type: 'paragraph_blank',
+    label: '项目专用联系人电话',
+    filled_value: '',
+    status: 'unfilled',
+    source: '未匹配',
+  },
+];
+
+describe('需求书填充工具纯逻辑（脏值计算、筛选、元数据映射）', () => {
+  it('computeTemplateFillDirtyUpdates 仅提取相对服务端发生真实变化的字段', () => {
+    const updates = computeTemplateFillDirtyUpdates(SAMPLE_FIELDS, {
+      f_001: '星辰科技有限公司', // 与服务端一致，忽略
+      f_002: '7×24小时响应，1小时内到场',
+      f_003: '13800138000',
+      f_ghost: '不存在的字段',
+    });
+    assert.deepStrictEqual(updates, {
+      f_002: '7×24小时响应，1小时内到场',
+      f_003: '13800138000',
+    });
+  });
+
+  it('filterTemplateFillFields 支持按状态与关键词筛选（含中文类型与本地编辑值）', () => {
+    assert.strictEqual(filterTemplateFillFields(SAMPLE_FIELDS, 'all', '').length, 3);
+    assert.strictEqual(filterTemplateFillFields(SAMPLE_FIELDS, 'filled', '').length, 2);
+    assert.strictEqual(filterTemplateFillFields(SAMPLE_FIELDS, 'unfilled', '').length, 1);
+
+    // 搜索位置、来源依据、类型中文名与本地新填入值
+    assert.deepStrictEqual(
+      filterTemplateFillFields(SAMPLE_FIELDS, 'all', '表单键值').map((f) => f.field_id),
+      ['f_001'],
+    );
+    assert.deepStrictEqual(
+      filterTemplateFillFields(SAMPLE_FIELDS, 'all', '手册').map((f) => f.field_id),
+      ['f_002'],
+    );
+    assert.deepStrictEqual(
+      filterTemplateFillFields(SAMPLE_FIELDS, 'unfilled', '13800', { f_003: '13800138000' }).map(
+        (f) => f.field_id,
+      ),
+      ['f_003'],
+    );
+  });
+
+  it('getSectionTypeLabel / getSourceBadgeMeta / shouldUseMultilineFieldInput 准确映射', () => {
+    assert.strictEqual(getSectionTypeLabel('table_kv'), '表单键值');
+    assert.strictEqual(getSectionTypeLabel('table_row'), '表格行项');
+    assert.strictEqual(getSectionTypeLabel('paragraph_blank'), '段落填空');
+    assert.strictEqual(getSectionTypeLabel('inline_placeholder'), '行内占位');
+
+    assert.strictEqual(getSourceBadgeMeta('企业档案').variant, 'primary');
+    assert.strictEqual(getSourceBadgeMeta('知识库').variant, 'teal');
+    assert.strictEqual(getSourceBadgeMeta('人工补充').variant, 'violet');
+    assert.strictEqual(getSourceBadgeMeta('未匹配').variant, 'neutral');
+
+    assert.strictEqual(shouldUseMultilineFieldInput(SAMPLE_FIELDS[0], '星辰科技有限公司'), false);
+    assert.strictEqual(
+      shouldUseMultilineFieldInput(SAMPLE_FIELDS[1], SAMPLE_FIELDS[1].filled_value),
+      true,
+    );
+    assert.strictEqual(shouldUseMultilineFieldInput(SAMPLE_FIELDS[0], '第一行\n第二行'), true);
+  });
+});
+
+describe('需求书填充、分册导出与部队采购标书 UI/API 契约静态检查', () => {
+  const rendererSrc = path.resolve(process.cwd(), 'renderer/src');
+  const read = (relPath: string) => fs.readFileSync(path.join(rendererSrc, relPath), 'utf8');
+
+  it('api.ts 严格封装 /template-filler/* 与 /format/export-volumes/* 契约路径', () => {
+    const apiSrc = read('services/api.ts');
+    assert.ok(apiSrc.includes("'/template-filler/analyze-and-fill'"));
+    assert.ok(apiSrc.includes("'/template-filler/apply-edits'"));
+    assert.ok(apiSrc.includes('/template-filler/download?session_id='));
+    assert.ok(apiSrc.includes('/format/export-volumes/'));
+    assert.ok(apiSrc.includes('export interface TemplateFillField'));
+    assert.ok(apiSrc.includes('export interface TemplateFillResponse'));
+    assert.ok(apiSrc.includes('export interface ExportVolumeItem'));
+    assert.ok(apiSrc.includes('export interface ExportVolumesResponse'));
+  });
+
+  it('TemplateFillerPage 完整注册路由/侧栏/顶栏，并 100% 遵循 shadcn/ui 与设计令牌规范', () => {
+    const appSrc = read('App.tsx');
+    const sidebarSrc = read('components/layout/Sidebar.tsx');
+    const headerSrc = read('components/layout/Header.tsx');
+    const pageSrc = read('pages/TemplateFillerPage.tsx');
+
+    assert.ok(appSrc.includes('path="/template-filler"'));
+    assert.ok(sidebarSrc.includes("path: '/template-filler'"));
+    assert.ok(sidebarSrc.includes("label: '需求书填充'"));
+    assert.ok(headerSrc.includes("'/template-filler': { label: '需求书填充' }"));
+
+    // shadcn/ui + common 组件规范与禁止项
+    for (const required of [
+      'PageContainer',
+      'PageHeader',
+      'SectionHeader',
+      'KpiCard',
+      'ToggleGroup',
+      'variant="segmented"',
+      'InputGroupButton',
+      'focusRing',
+      'role="alert"',
+      'role="status"',
+      'confirmDialog',
+      "from 'sonner'",
+      'templateFillerApi.analyzeAndFill',
+      'templateFillerApi.applyEdits',
+      'templateFillerApi.download',
+    ]) {
+      assert.ok(pageSrc.includes(required), `TemplateFillerPage 应使用 ${required}`);
+    }
+    assert.strictEqual(/from '\.\.\//.test(pageSrc), false, '禁止相对路径 ../ 导入，统一使用 @/ 别名');
+    assert.strictEqual(/\bring-2\s+ring-/.test(pageSrc), false, '禁止淡色光环 ring-2 ring-*');
+    assert.strictEqual(/<button\b/.test(pageSrc), false, '禁止手写原生 <button>');
+    assert.strictEqual(/<select\b/.test(pageSrc), false, '禁止手写原生 <select>');
+    assert.strictEqual(/<textarea\b/.test(pageSrc), false, '禁止手写原生 <textarea>');
+    const rawInputMatches = pageSrc.match(/<input\b[^>]*>/g) || [];
+    for (const tag of rawInputMatches) {
+      assert.ok(
+        tag.includes('type="file"') && tag.includes('hidden'),
+        `仅允许隐藏的文件选择 <input type="file">，发现：${tag}`,
+      );
+    }
+    assert.strictEqual(pageSrc.includes('window.confirm'), false, '禁止使用 window.confirm');
+    assert.strictEqual(/\bbm-[a-z-]+/.test(pageSrc), false, '禁止使用废弃 .bm-* 类名');
+    assert.strictEqual(/style=\{\{/.test(pageSrc), false, '禁止内联 style={{}}');
+    assert.strictEqual(/#[0-9a-fA-F]{3,8}\b/.test(pageSrc), false, '禁止硬编码十六进制颜色');
+  });
+
+  it('ExportPage、StyleTemplateSettingsPanel 与 GeneratePage 完整支持分册独立导出、部队采购模板与小节进度', () => {
+    const exportSrc = read('pages/ExportPage.tsx');
+    const settingsPanelSrc = read('components/settings/StyleTemplateSettingsPanel.tsx');
+    const generateSrc = read('pages/GeneratePage.tsx');
+
+    assert.ok(exportSrc.includes('部队采购标书'));
+    assert.ok(exportSrc.includes('分册独立导出（拆分为多个 Word 文件）'));
+    assert.ok(exportSrc.includes('formatApi.exportVolumes'));
+    assert.ok(exportSrc.includes('formatApi.download('));
+
+    assert.ok(settingsPanelSrc.includes("'部队采购标书'"));
+
+    assert.ok(generateSrc.includes("key: 'military'"));
+    assert.ok(generateSrc.includes('部队采购标书（三册）'));
+    assert.ok(generateSrc.includes('selectedChapterTaskProgressMsg'));
+    assert.ok(generateSrc.includes('batchProgress.message'));
+  });
+});

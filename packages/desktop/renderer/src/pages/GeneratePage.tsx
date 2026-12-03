@@ -20,6 +20,7 @@ import {
   CheckCircle2,
   Info,
   ArrowRight,
+  ArrowLeft,
   Settings,
   Sparkles,
   Save,
@@ -35,6 +36,9 @@ import {
   Lock,
   ArrowUp,
   ArrowDown,
+  CornerDownRight,
+  CornerUpLeft,
+  Move,
   SlidersHorizontal,
   Building2,
   Stamp,
@@ -50,6 +54,9 @@ import {
   useSensors,
   type Announcements,
   type DragEndEvent,
+  type DragMoveEvent,
+  type DragOverEvent,
+  type DragStartEvent,
   type ScreenReaderInstructions,
   type UniqueIdentifier,
 } from '@dnd-kit/core';
@@ -93,6 +100,22 @@ import { usePreferencesStore } from '../stores/preferencesStore';
 import { useResponsive } from '../hooks/useResponsive';
 import { useCanHover } from '../hooks/useCanHover';
 import { hasPermission } from '../utils/permissions';
+import {
+  MAX_OUTLINE_LEVEL,
+  canDemoteOutlineNode,
+  canMoveOutlineNode,
+  canPromoteOutlineNode,
+  demoteOutlineNode,
+  flattenOutlineTree,
+  moveOutlineNode,
+  parseChapterSubsections,
+  promoteOutlineNode,
+  resolveDragDropIntent,
+  type FlatOutlineItem,
+  type OutlineDropIntent,
+  type OutlineMovePosition,
+  type ParsedSubsectionItem,
+} from '../utils/outlineAndSubsection';
 import StepHeader from '../components/common/StepHeader';
 import Tooltip from '../components/common/Tooltip';
 import { Button } from '@/components/ui/button';
@@ -268,8 +291,57 @@ function serializeOutlineForRewrite(nodes: OutlineNode[]): Array<Record<string, 
       item.req_mapping = node.req_mapping;
     }
     if (typeof node.target_words === 'number') item.target_words = node.target_words;
+    if (typeof node.page_target === 'number') item.page_target = node.page_target;
+    if (typeof (node as OutlineNode & { description?: string }).description === 'string') {
+      item.description = (node as OutlineNode & { description?: string }).description;
+    }
     return item;
   });
+}
+
+interface OutlineVersionItem {
+  version_id: string;
+  tree: { chapters?: OutlineNode[] };
+  mode?: string;
+  score_mapping?: Record<string, unknown>;
+  source: string;
+  note?: string;
+  chapters_count: number;
+  chapter_titles?: string[];
+  created_at?: string;
+}
+
+interface ChapterSubsectionSummary {
+  sub_node_id: string;
+  title: string;
+  level: number;
+  parent_id?: string | null;
+  parent_title?: string | null;
+  word_count: number;
+  has_content: boolean;
+  matched?: boolean;
+}
+
+type ChapterWithSubsections = ChapterInfo & {
+  node_id?: string;
+  subsections?: ChapterSubsectionSummary[];
+};
+
+function getOutlineVersionSourceMeta(source: string): { label: string; tone: Tone } {
+  switch (source) {
+    case 'ai_rewrite':
+      return { label: 'AI 按意见修改前', tone: 'primary' };
+    case 'ai_generate':
+      return { label: 'AI 重新生成前', tone: 'neutral' };
+    case 'manual_save':
+      return { label: '手动保存前', tone: 'warning' };
+    case 'template':
+      return { label: '套用模板前', tone: 'neutral' };
+    case 'restore_backup':
+      return { label: '回退前自动备份', tone: 'success' };
+    default:
+      return { label: source || '历史快照', tone: 'neutral' };
+  }
 }
 
 function extractOutlineChapterCount(result: unknown): number {
@@ -318,8 +390,10 @@ type PendingConfirmAction =
   | { type: 'replace_structure_async'; structureType: string; tplLabel: string }
   | { type: 'switch_section'; targetSection: 'outline' | 'generate' }
   | { type: 'switch_chapter'; chapterId: string }
+  | { type: 'switch_subsection'; chapterId: string; subNodeId: string | null }
   | { type: 'batch_force_regenerate' }
   | { type: 'restore_version'; versionId: string }
+  | { type: 'restore_outline_version'; versionId: string }
   | { type: 'apply_refine' }
   | { type: 'leave_page'; to: string }
   | { type: 'clear_suggestions' }
@@ -342,10 +416,14 @@ function getConfirmDialogCopy(action: PendingConfirmAction | null): {
       return { title: '目录有未保存修改', cancelLabel: '留在目录页', confirmLabel: '继续切换' };
     case 'switch_chapter':
       return { title: '当前章节有未保存修改', cancelLabel: '留在本章', confirmLabel: '放弃修改并切换' };
+    case 'switch_subsection':
+      return { title: '当前编辑内容有未保存修改', cancelLabel: '留在当前位置', confirmLabel: '放弃修改并切换' };
     case 'batch_force_regenerate':
       return { title: '确认批量重新生成全部章节', cancelLabel: '取消', confirmLabel: '确认重新生成全部章节' };
     case 'restore_version':
       return { title: '当前章节有未保存修改', cancelLabel: '留在本章', confirmLabel: '放弃修改并回退' };
+    case 'restore_outline_version':
+      return { title: '当前目录有未保存修改', cancelLabel: '留在当前目录', confirmLabel: '放弃修改并回退版本' };
     case 'apply_refine':
       return { title: '当前章节有未保存修改', cancelLabel: '取消', confirmLabel: '覆盖并应用精修' };
     case 'leave_page':
@@ -546,10 +624,14 @@ function moveOutlineNodeByOffset(
 function SortableOutlineItemWrapper({
   id,
   disabled,
+  dropIndicator,
+  indentDepth = 0,
   children,
 }: {
   id: string;
   disabled?: boolean;
+  dropIndicator?: OutlineMovePosition | null;
+  indentDepth?: number;
   children: (dragHandleProps: {
     attributes: ReturnType<typeof useSortable>['attributes'];
     listeners: ReturnType<typeof useSortable>['listeners'];
@@ -567,11 +649,32 @@ function SortableOutlineItemWrapper({
       ? `translate3d(${Math.round(transform.x)}px, ${Math.round(transform.y)}px, 0)`
       : undefined,
     transition,
+    paddingLeft: indentDepth > 0 ? `${indentDepth * 20}px` : undefined,
   };
 
   return (
-    <div ref={setNodeRef} style={style} className={cn('relative', isDragging && 'z-sticky opacity-65')}>
+    <div
+      ref={setNodeRef}
+      style={style}
+      className={cn(
+        'relative',
+        isDragging && 'z-sticky opacity-55',
+        dropIndicator === 'inside' && 'rounded-sm ring-2 ring-primary bg-primary-soft/40',
+      )}
+    >
+      {dropIndicator === 'before' && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 right-2 left-2 z-10 h-0.5 rounded-full bg-primary"
+        />
+      )}
       {children({ attributes, listeners, isDragging })}
+      {dropIndicator === 'after' && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute right-2 bottom-0 left-2 z-10 h-0.5 rounded-full bg-primary"
+        />
+      )}
     </div>
   );
 }
@@ -1534,6 +1637,18 @@ export default function GeneratePage() {
   const [showRegenBar, setShowRegenBar] = useState(false);
   const [outlineFeedback, setOutlineFeedback] = useState<string>('');
   const [outlineRewriteRunning, setOutlineRewriteRunning] = useState<boolean>(false);
+  // C1: 大纲跨章拖拽、快捷移动与多版本历史回退状态
+  const [draggingOutlineId, setDraggingOutlineId] = useState<string | null>(null);
+  const [outlineDropIntent, setOutlineDropIntent] = useState<OutlineDropIntent | null>(null);
+  const outlineDropIntentRef = useRef<OutlineDropIntent | null>(null);
+  const [moveMenuNodeId, setMoveMenuNodeId] = useState<string | null>(null);
+  const [moveTargetId, setMoveTargetId] = useState<string>('');
+  const [movePosition, setMovePosition] = useState<OutlineMovePosition>('after');
+  const [outlineVersions, setOutlineVersions] = useState<OutlineVersionItem[]>([]);
+  const [outlineVersionsLoading, setOutlineVersionsLoading] = useState(false);
+  const [showOutlineVersions, setShowOutlineVersions] = useState(false);
+  const [previewOutlineVersionId, setPreviewOutlineVersionId] = useState<string | null>(null);
+  const [restoringOutlineVersionId, setRestoringOutlineVersionId] = useState<string | null>(null);
   const outlineBottomAddRef = useRef<HTMLButtonElement | null>(null);
   const chapterNodeIdMapRef = useRef<Record<string, string>>({});
   const syntheticOutlineNodeIdsRef = useRef<Set<string>>(new Set());
@@ -1548,13 +1663,27 @@ export default function GeneratePage() {
   const coverageSeqRef = useRef(0);
 
   // Tab 2: Master-Detail Chapter Writing & Revision Workbench
-  const [chapters, setChapters] = useState<ChapterInfo[]>([]);
+  const [chapters, setChapters] = useState<ChapterWithSubsections[]>([]);
   const [chaptersLoading, setChaptersLoading] = useState(false);
   const [chaptersLoadedProjectId, setChaptersLoadedProjectId] = useState<string>('');
   const [chaptersError, setChaptersError] = useState<string>('');
   const chaptersReqSeqRef = useRef(0);
   const [selectedChapterId, setSelectedChapterId] = useState<string>('');
   const [contentLoadedChapterId, setContentLoadedChapterId] = useState<string>('');
+  // C3: 左侧章节展开到小章节（叶子节点）+ 单小节聚焦编辑/独立生成状态
+  const [expandedSidebarChapterIds, setExpandedSidebarChapterIds] = useState<Record<string, boolean>>({});
+  const [selectedSubsectionId, setSelectedSubsectionId] = useState<string | null>(null);
+  const selectedSubsectionIdRef = useRef<string | null>(null);
+  selectedSubsectionIdRef.current = selectedSubsectionId;
+  const pendingSubsectionIdRef = useRef<string | null>(null);
+  const [chapterSubsections, setChapterSubsections] = useState<ParsedSubsectionItem[]>([]);
+  const [subsectionContent, setSubsectionContent] = useState<string>('');
+  const [subsectionDirty, setSubsectionDirty] = useState(false);
+  const subsectionDirtyRef = useRef(false);
+  subsectionDirtyRef.current = subsectionDirty;
+  const [subsectionSaving, setSubsectionSaving] = useState(false);
+  const [subsectionGenerating, setSubsectionGenerating] = useState(false);
+  const [subsectionRevisionInstruction, setSubsectionRevisionInstruction] = useState<string>('');
   const [pendingHighlight, setPendingHighlight] = useState<{
     chapterId: string;
     marker: string;
@@ -1943,6 +2072,33 @@ export default function GeneratePage() {
   const selectedChapter = useMemo(
     () => chapters.find((c) => c.id === selectedChapterId) || null,
     [chapters, selectedChapterId],
+  );
+  const activeSubsection = useMemo(
+    () =>
+      selectedSubsectionId
+        ? chapterSubsections.find((s) => s.sub_node_id === selectedSubsectionId) || null
+        : null,
+    [selectedSubsectionId, chapterSubsections],
+  );
+  const getSidebarSubsectionsForChapter = useCallback(
+    (ch: ChapterWithSubsections): ChapterSubsectionSummary[] => {
+      if (ch.id === selectedChapterId && chapterSubsections.length > 0) {
+        return chapterSubsections;
+      }
+      if (Array.isArray(ch.subsections) && ch.subsections.length > 0) {
+        return ch.subsections;
+      }
+      const mappedNodeId = ch.node_id || chapterNodeIdMapRef.current[ch.id] || '';
+      const matchedOutline =
+        (mappedNodeId ? outlineNodes.find((n) => n.id === mappedNodeId) : undefined) ||
+        outlineNodes.find((n) => n.title.trim() === ch.title.trim());
+      if (matchedOutline && Array.isArray(matchedOutline.children) && matchedOutline.children.length > 0) {
+        const parsed = parseChapterSubsections('', matchedOutline);
+        return parsed.subsections;
+      }
+      return [];
+    },
+    [selectedChapterId, chapterSubsections, outlineNodes],
   );
 
   // Unmount cleanup（仅释放本地轮询与本地 SSE 读流，绝不取消后台任务）
@@ -2352,10 +2508,89 @@ export default function GeneratePage() {
     [loadChapters, evaluateCoverage],
   );
 
+  const loadOutlineVersions = useCallback(async (projectId: string) => {
+    if (!projectId) return;
+    const reqSeq = projectSeqRef.current;
+    setOutlineVersionsLoading(true);
+    try {
+      const res = await api.get<{ success?: boolean; versions?: OutlineVersionItem[] }>(
+        `/generate/${projectId}/outline/versions`,
+      );
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+      setOutlineVersions(Array.isArray(res.data?.versions) ? res.data.versions : []);
+    } catch {
+      // 静默忽略版本加载异常，不影响主目录编辑
+    } finally {
+      if (reqSeq === projectSeqRef.current && selectedProjectIdRef.current === projectId) {
+        setOutlineVersionsLoading(false);
+      }
+    }
+  }, []);
+
+  const loadChapterSubsections = useCallback(
+    async (
+      projectId: string,
+      chapterId: string,
+      expectedProjSeq?: number,
+      expectedChSeq?: number,
+      options?: { focusSubId?: string | null; preserveDirtySubContent?: boolean },
+    ) => {
+      if (!projectId || !chapterId) return;
+      const reqProjSeq = expectedProjSeq ?? projectSeqRef.current;
+      const reqChSeq = expectedChSeq ?? chapterLoadSeqRef.current;
+      try {
+        const res = await api.get<{
+          success?: boolean;
+          subsections?: ParsedSubsectionItem[];
+        }>(`/generate/${projectId}/content/${chapterId}/subsections`);
+        if (
+          reqProjSeq !== projectSeqRef.current ||
+          reqChSeq !== chapterLoadSeqRef.current ||
+          selectedProjectIdRef.current !== projectId ||
+          selectedChapterIdRef.current !== chapterId
+        ) {
+          return;
+        }
+        const subs = Array.isArray(res.data?.subsections) ? res.data.subsections : [];
+        setChapterSubsections(subs);
+        if (subs.length > 0) {
+          setExpandedSidebarChapterIds((prev) =>
+            prev[chapterId] === undefined ? { ...prev, [chapterId]: true } : prev,
+          );
+        }
+        const targetSubId =
+          options?.focusSubId !== undefined
+            ? options.focusSubId
+            : pendingSubsectionIdRef.current || selectedSubsectionIdRef.current;
+        if (pendingSubsectionIdRef.current) {
+          pendingSubsectionIdRef.current = null;
+        }
+        if (targetSubId) {
+          const matched = subs.find((s) => s.sub_node_id === targetSubId);
+          if (matched) {
+            setSelectedSubsectionId(matched.sub_node_id);
+            if (!(options?.preserveDirtySubContent && subsectionDirtyRef.current)) {
+              setSubsectionContent(matched.content || '');
+              setSubsectionDirty(false);
+            }
+          } else {
+            setSelectedSubsectionId(null);
+            setSubsectionContent('');
+            setSubsectionDirty(false);
+          }
+        }
+      } catch {
+        // 忽略小节列表加载失败，保持整章视图可用
+      }
+    },
+    [],
+  );
+
   const loadOutline = useCallback(
     async (projectId: string, notifyIfEmpty: boolean = false) => {
       if (!projectId) return;
       const reqSeq = projectSeqRef.current;
+      void loadOutlineVersions(projectId);
       try {
         const res = await generateApi.getOutline(projectId);
         if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
@@ -2409,7 +2644,7 @@ export default function GeneratePage() {
         }
       }
     },
-    [processOutlineResult, evaluateCoverage],
+    [processOutlineResult, evaluateCoverage, loadOutlineVersions],
   );
 
   const refreshSelectedChapterContent = useCallback(
@@ -2451,11 +2686,14 @@ export default function GeneratePage() {
         setRevisionHistory(Array.isArray(ch?.revision_history) ? ch.revision_history : []);
         setChapterVersions(Array.isArray(ch?.versions) ? ch.versions : []);
         setSupplementDirty(false);
+        void loadChapterSubsections(projectId, chapterId, reqProjSeq, reqSeq, {
+          preserveDirtySubContent: Boolean(options?.preserveDirtyContent),
+        });
       } catch {
         // 静默刷新失败不打断用户当前操作
       }
     },
-    [],
+    [loadChapterSubsections],
   );
 
   const pollOutlineTask = useCallback(
@@ -2542,6 +2780,7 @@ export default function GeneratePage() {
 
               processOutlineResult(projectId, result, true, reqSeq);
               void refreshChapterNodeIdMap(projectId, reqSeq);
+              void loadOutlineVersions(projectId);
               void loadPipelineGates(projectId);
               void refreshProjects().catch(() => undefined);
 
@@ -2604,7 +2843,7 @@ export default function GeneratePage() {
         }
       }
     },
-    [processOutlineResult, refreshChapterNodeIdMap, loadPipelineGates, refreshProjects],
+    [processOutlineResult, refreshChapterNodeIdMap, loadOutlineVersions, loadPipelineGates, refreshProjects],
   );
 
   const handleCancelOutlineTask = async () => {
@@ -4340,6 +4579,15 @@ export default function GeneratePage() {
     setShowRegenBar(false);
     setOutlineFeedback('');
     setOutlineRewriteRunning(false);
+    setDraggingOutlineId(null);
+    setOutlineDropIntent(null);
+    outlineDropIntentRef.current = null;
+    setMoveMenuNodeId(null);
+    setOutlineVersions([]);
+    setOutlineVersionsLoading(false);
+    setShowOutlineVersions(false);
+    setPreviewOutlineVersionId(null);
+    setRestoringOutlineVersionId(null);
     setEditingNode(null);
     setEditText('');
     setStructureLoadingKey(null);
@@ -4357,6 +4605,15 @@ export default function GeneratePage() {
     setChaptersError('');
     setSelectedChapterId('');
     setContentLoadedChapterId('');
+    setExpandedSidebarChapterIds({});
+    setSelectedSubsectionId(null);
+    pendingSubsectionIdRef.current = null;
+    setChapterSubsections([]);
+    setSubsectionContent('');
+    setSubsectionDirty(false);
+    setSubsectionSaving(false);
+    setSubsectionGenerating(false);
+    setSubsectionRevisionInstruction('');
     setPendingHighlight(null);
     pendingEditorSelectionRef.current = null;
     setChapterLoading(false);
@@ -4774,6 +5031,13 @@ export default function GeneratePage() {
     expandSeqRef.current += 1;
     // 立即清空上一章内容，防止串章显示
     setContentLoadedChapterId('');
+    setSelectedSubsectionId(null);
+    setChapterSubsections([]);
+    setSubsectionContent('');
+    setSubsectionDirty(false);
+    setSubsectionSaving(false);
+    setSubsectionGenerating(false);
+    setSubsectionRevisionInstruction('');
     setStreamContent('');
     setStreamProgressMessage('');
     setChapterSupplement('');
@@ -4828,6 +5092,7 @@ export default function GeneratePage() {
         setChapterVersions(Array.isArray(ch?.versions) ? ch.versions : []);
         setContentDirty(false);
         setSupplementDirty(false);
+        void loadChapterSubsections(reqProjectId, reqChapterId, reqProjSeq, reqSeq);
         // 若从快照或后台异步精修缓存恢复了当前章节的扩写预览，同步还原
         const cachedBgExpand = completedExpandByChapterRef.current[reqChapterId];
         if (cachedBgExpand) {
@@ -4920,11 +5185,11 @@ export default function GeneratePage() {
         setOverwriteMsg(
           isRewrite
             ? genCount > 0
-              ? `当前项目已有一版目录，其中 ${genCount} 个章节已生成正文/草稿。\n系统将基于当前目录按您的修改意见重写目录：\n「${feedbackPreview}」\n\n重写将覆盖现有目录；一级标题发生变化的章节，其已生成的正文会被清除。\n\n确定要按意见重写目录吗？`
-              : `系统将基于当前目录按您的修改意见重写目录：\n「${feedbackPreview}」\n\n重写后将覆盖现有目录结构，确定要继续吗？`
+              ? `当前项目已有一版目录，其中 ${genCount} 个章节已生成正文/草稿。\n系统将基于当前编辑器中的最新目录按您的修改意见做增量调整：\n「${feedbackPreview}」\n\n未涉及的章节、二三级子节及已生成正文将按稳定节点 ID 自动保留，且修改前会自动备份当前目录到「历史版本」。\n\n确定要按意见修改目录吗？`
+              : `系统将基于当前编辑器中的最新目录按您的修改意见做增量调整：\n「${feedbackPreview}」\n\n未涉及章节与子节将原样保留，且修改前会自动备份当前目录到「历史版本」，确定继续吗？`
             : genCount > 0
-              ? `当前项目已有一版目录，其中 ${genCount} 个章节已生成正文/草稿。\n重新生成将覆盖现有目录；标题发生变化的章节，其已生成的正文会被清除。\n\n确定要重新生成吗？`
-              : '当前项目已有一版目录，重新生成将覆盖它（不保留旧版）。\n\n确定要继续吗？',
+              ? `当前项目已有一版目录，其中 ${genCount} 个章节已生成正文/草稿。\n重新生成将覆盖现有目录（旧版会自动存入「历史版本」），标题发生变化的章节其正文可能被清除。\n\n确定要重新生成吗？`
+              : '当前项目已有一版目录，重新生成将覆盖它（旧版会自动备份至「历史版本」）。\n\n确定要继续吗？',
         );
         setShowOverwriteConfirm(true);
         return;
@@ -4957,11 +5222,12 @@ export default function GeneratePage() {
     setGeneratingProgress(isRewrite ? '提交按意见重写任务...' : '提交生成任务...');
 
     try {
+      const latestOutlineNodes = isRewrite ? flushInlineOutlineEdit() : outlineNodes;
       const payload = isRewrite
         ? {
             feedback: feedbackText,
-            ...(outlineNodes.length > 0
-              ? { current_outline: serializeOutlineForRewrite(outlineNodes) }
+            ...(latestOutlineNodes.length > 0
+              ? { current_outline: serializeOutlineForRewrite(latestOutlineNodes) }
               : {}),
           }
         : undefined;
@@ -4976,6 +5242,7 @@ export default function GeneratePage() {
         const chapterCount = extractOutlineChapterCount(submitRes.data);
         processOutlineResult(projectId, submitRes.data, true, reqSeq);
         void refreshChapterNodeIdMap(projectId, reqSeq);
+        void loadOutlineVersions(projectId);
         void loadPipelineGates(projectId);
         setOutlineRewriteRunning(false);
         if (effectiveRewrite) {
@@ -5173,6 +5440,7 @@ export default function GeneratePage() {
         syncPersistedNodes: hadSyntheticIds,
       });
       if (isStale()) return;
+      void loadOutlineVersions(projectId);
       void loadPipelineGates(projectId);
       await evaluateCoverage(projectId, persistedNodes ?? nextNodes, false, true);
       if (isStale()) return;
@@ -5308,6 +5576,7 @@ export default function GeneratePage() {
         syncPersistedNodes: hadSyntheticIds,
       });
       if (isStale()) return;
+      void loadOutlineVersions(projectId);
       void loadPipelineGates(projectId);
       await evaluateCoverage(projectId, persistedNodes ?? nextNodes, false, true);
       if (isStale()) return;
@@ -5540,6 +5809,7 @@ export default function GeneratePage() {
         syncPersistedNodes: hadSyntheticIds,
       });
       if (isStale()) return;
+      void loadOutlineVersions(projectId);
       void loadPipelineGates(projectId);
       await evaluateCoverage(projectId, persistedNodes ?? nodesToSave, false, true);
     } catch (e: unknown) {
@@ -5708,6 +5978,7 @@ export default function GeneratePage() {
         }
         setContentDirty(false);
         setSupplementDirty(false);
+        void loadChapterSubsections(projectId, reqChapterId, reqSeq, reqChapterSeq);
         setChapterSaveMsg({
           type: 'success',
           text: `正文修改已保存（共 ${contentLen} 字）`,
@@ -5851,7 +6122,9 @@ export default function GeneratePage() {
           }
         }
         setContentDirty(false);
+        setSubsectionDirty(false);
         setPreviewVersionId(null);
+        void loadChapterSubsections(projectId, reqChapterId, reqSeq, reqChapterSeq);
         setChapterSaveMsg({
           type: 'success',
           text: '已回退至所选历史版本（回退前的正文也已自动备份，可随时切回）',
@@ -6201,14 +6474,15 @@ export default function GeneratePage() {
   };
 
   const handleCopyContent = async () => {
-    if (!streamContent) return;
+    const textToCopy = selectedSubsectionId ? subsectionContent : streamContent;
+    if (!textToCopy) return;
     try {
-      await navigator.clipboard.writeText(streamContent);
+      await navigator.clipboard.writeText(textToCopy);
       setContentCopied(true);
       setTimeout(() => setContentCopied(false), 2000);
     } catch {
       const textarea = document.createElement('textarea');
-      textarea.value = streamContent;
+      textarea.value = textToCopy;
       document.body.appendChild(textarea);
       textarea.select();
       document.execCommand('copy');
@@ -6218,10 +6492,10 @@ export default function GeneratePage() {
     }
   };
 
-  // 页面内跳往其他页面的入口：正文、补充素材或目录有未保存修改时先确认，避免本地修改静默丢失
+  // 页面内跳往其他页面的入口：正文、小节、补充素材或目录有未保存修改时先确认，避免本地修改静默丢失
   const navigateWithUnsavedGuard = (to: string) => {
     const dirtyParts: string[] = [];
-    if (contentDirty && !isCurrentChapterStreaming) dirtyParts.push('章节正文');
+    if ((contentDirty || subsectionDirty) && !isCurrentChapterStreaming) dirtyParts.push('章节正文');
     if (supplementDirty) dirtyParts.push('补充素材');
     if (outlineDirty || editingNode) dirtyParts.push('目录');
     if (dirtyParts.length > 0) {
@@ -6252,21 +6526,302 @@ export default function GeneratePage() {
     if (isMobile && mobileChapterDrawerOpen) {
       setMobileChapterDrawerOpen(false);
     }
-    if (!chapterId || chapterId === selectedChapterId) return;
-    if (!isCurrentChapterStreaming && (contentDirty || supplementDirty)) {
+    if (!chapterId) return;
+    if (chapterId === selectedChapterId && !selectedSubsectionId) return;
+    if (!isCurrentChapterStreaming && (contentDirty || supplementDirty || subsectionDirty)) {
       const dirtyParts: string[] = [];
-      if (contentDirty) dirtyParts.push('章节正文');
+      if (subsectionDirty) dirtyParts.push('当前小节正文');
+      else if (contentDirty) dirtyParts.push('章节正文');
       if (supplementDirty) dirtyParts.push('章节补充说明');
-      setPendingConfirmAction({ type: 'switch_chapter', chapterId });
+      if (chapterId === selectedChapterId) {
+        setPendingConfirmAction({ type: 'switch_subsection', chapterId, subNodeId: null });
+      } else {
+        setPendingConfirmAction({ type: 'switch_chapter', chapterId });
+      }
       setOverwriteMsg(
-        `当前章节的${dirtyParts.join('与')}存在未保存修改，切换章节后这些修改将被丢弃。\n\n确定要放弃未保存修改并切换章节吗？`,
+        `当前${dirtyParts.join('与')}存在未保存修改，切换后这些修改将被丢弃。\n\n确定要放弃未保存修改并切换吗？`,
       );
       setShowOverwriteConfirm(true);
       return;
     }
     setPendingHighlight(null);
     pendingEditorSelectionRef.current = null;
-    setSelectedChapterId(chapterId);
+    pendingSubsectionIdRef.current = null;
+    setSelectedSubsectionId(null);
+    setSubsectionContent('');
+    setSubsectionDirty(false);
+    setSubsectionRevisionInstruction('');
+    if (chapterId !== selectedChapterId) {
+      setSelectedChapterId(chapterId);
+    }
+  };
+
+  const applySubsectionSelection = (chapterId: string, subNodeId: string | null) => {
+    if (isMobile && mobileChapterDrawerOpen) {
+      setMobileChapterDrawerOpen(false);
+    }
+    setSubsectionDirty(false);
+    setContentDirty(false);
+    setSubsectionRevisionInstruction('');
+    if (chapterId !== selectedChapterId) {
+      pendingSubsectionIdRef.current = subNodeId;
+      setSelectedSubsectionId(null);
+      setSubsectionContent('');
+      setPendingHighlight(null);
+      pendingEditorSelectionRef.current = null;
+      setExpandedSidebarChapterIds((prev) => ({ ...prev, [chapterId]: true }));
+      setSelectedChapterId(chapterId);
+      return;
+    }
+    if (!subNodeId) {
+      pendingSubsectionIdRef.current = null;
+      setSelectedSubsectionId(null);
+      setSubsectionContent('');
+      return;
+    }
+    setExpandedSidebarChapterIds((prev) => ({ ...prev, [chapterId]: true }));
+    const matched = chapterSubsections.find((s) => s.sub_node_id === subNodeId);
+    if (matched) {
+      setSelectedSubsectionId(matched.sub_node_id);
+      setSubsectionContent(matched.content || '');
+    } else if (selectedProjectId) {
+      pendingSubsectionIdRef.current = subNodeId;
+      void loadChapterSubsections(selectedProjectId, chapterId, projectSeqRef.current, chapterLoadSeqRef.current, {
+        focusSubId: subNodeId,
+      });
+    }
+  };
+
+  const requestSubsectionSelect = (chapterId: string, subNodeId: string | null) => {
+    if (chapterId === selectedChapterId && subNodeId === selectedSubsectionId) {
+      if (isMobile && mobileChapterDrawerOpen) setMobileChapterDrawerOpen(false);
+      return;
+    }
+    if (!isCurrentChapterStreaming && (subsectionDirty || contentDirty || supplementDirty)) {
+      const dirtyParts: string[] = [];
+      if (subsectionDirty) dirtyParts.push('当前小节正文');
+      else if (contentDirty) dirtyParts.push('章节正文');
+      if (supplementDirty) dirtyParts.push('章节补充说明');
+      openConfirmDialog(
+        { type: 'switch_subsection', chapterId, subNodeId },
+        `当前${dirtyParts.join('与')}存在未保存修改，切换后这些修改将被丢弃。\n\n确定要放弃修改并切换吗？`,
+      );
+      return;
+    }
+    applySubsectionSelection(chapterId, subNodeId);
+  };
+
+  const handleSaveSubsection = async () => {
+    if (!selectedProjectId || !selectedChapterId || !selectedSubsectionId || subsectionSaving) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSubId = selectedSubsectionId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const activeSub = chapterSubsections.find((s) => s.sub_node_id === reqSubId);
+    const subTitle = activeSub?.title || '本小节';
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      selectedProjectIdRef.current !== projectId ||
+      selectedChapterIdRef.current !== reqChapterId;
+
+    setSubsectionSaving(true);
+    setError('');
+    try {
+      const res = await api.put<{
+        success?: boolean;
+        chapter?: ChapterInfo & { content?: string; versions?: ChapterVersionItem[]; revision_history?: RevisionHistoryItem[] };
+        subsection?: ParsedSubsectionItem | null;
+        subsections?: ParsedSubsectionItem[];
+      }>(`/generate/${projectId}/content/${reqChapterId}/subsection/${encodeURIComponent(reqSubId)}`, {
+        content: subsectionContent,
+      });
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+      if (!isStale()) {
+        const savedCh = res.data?.chapter;
+        if (savedCh) {
+          setStreamContent(savedCh.content || '');
+          if (Array.isArray(savedCh.versions)) setChapterVersions(savedCh.versions);
+          if (Array.isArray(savedCh.revision_history)) setRevisionHistory(savedCh.revision_history);
+        }
+        if (Array.isArray(res.data?.subsections)) {
+          setChapterSubsections(res.data.subsections);
+        }
+        if (res.data?.subsection) {
+          setSubsectionContent(res.data.subsection.content || '');
+        }
+        setSubsectionDirty(false);
+        setContentDirty(false);
+        setChapterSaveMsg({
+          type: 'success',
+          text: `小节《${subTitle}》已保存（同章其余小节原样保留，已自动备份历史版本）`,
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+            setChapterSaveMsg(null);
+          }
+        }, 4000);
+      }
+      await loadChapters(projectId);
+    } catch (e: unknown) {
+      if (!isStale()) {
+        setChapterSaveMsg({ type: 'error', text: getApiErrorMessage(e, `保存小节《${subTitle}》失败`) });
+      }
+    } finally {
+      if (!isStale()) setSubsectionSaving(false);
+    }
+  };
+
+  const handleGenerateSubsection = async (options?: { revisionInstruction?: string }) => {
+    if (
+      !selectedProjectId ||
+      !selectedChapterId ||
+      !selectedSubsectionId ||
+      subsectionGenerating ||
+      isCurrentChapterStreaming ||
+      batchRunning
+    ) {
+      return;
+    }
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSubId = selectedSubsectionId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const activeSub = chapterSubsections.find((s) => s.sub_node_id === reqSubId);
+    const subTitle = activeSub?.title || '本小节';
+    const revText = (options?.revisionInstruction ?? subsectionRevisionInstruction).trim();
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      selectedProjectIdRef.current !== projectId ||
+      selectedChapterIdRef.current !== reqChapterId;
+
+    setSubsectionGenerating(true);
+    setError('');
+    setChapterSaveMsg(null);
+    try {
+      const res = await api.post<{
+        success?: boolean;
+        content?: string;
+        word_count?: number;
+        chapter?: ChapterInfo & { content?: string; versions?: ChapterVersionItem[]; revision_history?: RevisionHistoryItem[] };
+        subsection?: ParsedSubsectionItem | null;
+        subsections?: ParsedSubsectionItem[];
+      }>(
+        `/generate/${projectId}/content/${reqChapterId}/subsection/${encodeURIComponent(reqSubId)}/generate`,
+        {
+          mode: genModeRef.current,
+          revision_instruction: revText,
+          current_subsection_content: subsectionDirty ? subsectionContent : undefined,
+          apply_revision_history: applyRevisionHistory,
+          async_mode: false,
+        },
+        { timeout: 300000 },
+      );
+      if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
+      if (!isStale()) {
+        const savedCh = res.data?.chapter;
+        if (savedCh) {
+          setStreamContent(savedCh.content || '');
+          if (Array.isArray(savedCh.versions)) setChapterVersions(savedCh.versions);
+          if (Array.isArray(savedCh.revision_history)) setRevisionHistory(savedCh.revision_history);
+        }
+        if (Array.isArray(res.data?.subsections)) {
+          setChapterSubsections(res.data.subsections);
+        }
+        if (res.data?.subsection) {
+          setSubsectionContent(res.data.subsection.content || '');
+        } else if (typeof res.data?.content === 'string') {
+          setSubsectionContent(res.data.content);
+        }
+        setSubsectionDirty(false);
+        setContentDirty(false);
+        if (revText) setSubsectionRevisionInstruction('');
+        setChapterSaveMsg({
+          type: 'success',
+          text: revText
+            ? `已按意见重写小节《${subTitle}》（同章其他小节原样保留，原稿已备份至历史版本）`
+            : `已单独生成小节《${subTitle}》（同章其他小节原样保留）`,
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+            setChapterSaveMsg(null);
+          }
+        }, 5000);
+      }
+      await loadChapters(projectId);
+    } catch (e: unknown) {
+      if (!isStale()) {
+        setError(getApiErrorMessage(e, revText ? `重写小节《${subTitle}》失败` : `生成小节《${subTitle}》失败`));
+      }
+    } finally {
+      if (!isStale()) setSubsectionGenerating(false);
+    }
+  };
+
+  const handleRestoreOutlineVersion = async (versionId: string, skipDirtyCheck: boolean = false) => {
+    if (!selectedProjectId || restoringOutlineVersionId || loading) return;
+    if (!skipDirtyCheck && (outlineDirty || Boolean(editingNode))) {
+      openConfirmDialog(
+        { type: 'restore_outline_version', versionId },
+        '当前目录存在未保存修改，回退将放弃这些未保存修改，并把当前已保存目录备份至历史版本。\n\n确定要回退到此历史版本吗？',
+      );
+      return;
+    }
+    const projectId = selectedProjectId;
+    const reqSeq = projectSeqRef.current;
+    const isStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+
+    setRestoringOutlineVersionId(versionId);
+    setError('');
+    try {
+      const res = await api.post<{
+        success?: boolean;
+        outline?: Record<string, unknown>;
+        mode?: string;
+        versions?: OutlineVersionItem[];
+        chapters_synced?: number;
+      }>(`/generate/${projectId}/outline/versions/${encodeURIComponent(versionId)}/restore`);
+      if (isStale()) return;
+      if (res.data?.outline) {
+        processOutlineResult(
+          projectId,
+          { outline: res.data.outline, mode: res.data.mode || outlineModeRef.current },
+          true,
+          reqSeq,
+        );
+      }
+      if (Array.isArray(res.data?.versions)) {
+        setOutlineVersions(res.data.versions);
+      } else {
+        void loadOutlineVersions(projectId);
+      }
+      setOutlineDirty(false);
+      outlineDirtyRef.current = false;
+      setEditingNode(null);
+      setEditText('');
+      setPreviewOutlineVersionId(null);
+      setHasSavedOutline(true);
+      await refreshChapterNodeIdMap(projectId, reqSeq);
+      if (isStale()) return;
+      void loadPipelineGates(projectId);
+      setOutlineSaveMsg({
+        type: 'success',
+        text: `已一键回退至历史大纲版本（当前版已自动备份至历史记录，共 ${res.data?.chapters_synced ?? ''} 章已同步）`,
+      });
+      setTimeout(() => {
+        if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
+      }, 5000);
+    } catch (e: unknown) {
+      if (!isStale()) {
+        setError(getApiErrorMessage(e, '回退大纲历史版本失败'));
+      }
+    } finally {
+      if (!isStale()) setRestoringOutlineVersionId(null);
+    }
   };
 
   const getGateReadinessError = useCallback(
@@ -6478,36 +7033,52 @@ export default function GeneratePage() {
   };
 
   const handleInsertIllustrationPlaceholder = () => {
-    const marker = `\n[插图位置：${selectedChapter?.title || '核心架构'}示意图]\n`;
+    const activeSub = selectedSubsectionId
+      ? chapterSubsections.find((s) => s.sub_node_id === selectedSubsectionId)
+      : null;
+    const marker = `\n[插图位置：${activeSub?.title || selectedChapter?.title || '核心架构'}示意图]\n`;
     const textarea = manualEditorRef.current;
+    const baseText = selectedSubsectionId ? subsectionContent : streamContent;
+    const applyText = (val: string) => {
+      if (selectedSubsectionId) {
+        setSubsectionContent(val);
+        setSubsectionDirty(true);
+      } else {
+        setStreamContent(val);
+        setContentDirty(true);
+      }
+    };
     if (textarea) {
-      const start = textarea.selectionStart ?? streamContent.length;
-      const end = textarea.selectionEnd ?? streamContent.length;
-      const next = streamContent.slice(0, start) + marker + streamContent.slice(end);
-      setStreamContent(next);
-      setContentDirty(true);
+      const start = textarea.selectionStart ?? baseText.length;
+      const end = textarea.selectionEnd ?? baseText.length;
+      applyText(baseText.slice(0, start) + marker + baseText.slice(end));
       setTimeout(() => {
         textarea.focus();
         const cursorPos = start + marker.length;
         textarea.setSelectionRange(cursorPos, cursorPos);
       }, 0);
     } else {
-      setStreamContent((prev) => `${prev}${marker}`);
-      setContentDirty(true);
+      applyText(`${baseText}${marker}`);
     }
   };
 
   const handleInsertPlaceholderSnippet = (snippet: string, blockLine?: boolean) => {
     const textarea = manualEditorRef.current;
+    const baseText = selectedSubsectionId ? subsectionContent : streamContent;
     const { nextContent, cursorPos } = insertSnippetAtCursor(
-      streamContent,
+      baseText,
       snippet,
       textarea?.selectionStart,
       textarea?.selectionEnd,
       { blockLine },
     );
-    setStreamContent(nextContent);
-    setContentDirty(true);
+    if (selectedSubsectionId) {
+      setSubsectionContent(nextContent);
+      setSubsectionDirty(true);
+    } else {
+      setStreamContent(nextContent);
+      setContentDirty(true);
+    }
     setShowPlaceholderMenu(false);
     if (textarea) {
       setTimeout(() => {
@@ -6517,15 +7088,158 @@ export default function GeneratePage() {
     }
   };
 
+  // C1: 扁平化可见大纲投影列表（支持跨章节/跨层级拖拽 + 精确落点指示）
+  const flatVisibleOutlineItems = useMemo(
+    () => flattenOutlineTree(outlineNodes, collapsedOutlineIds, draggingOutlineId),
+    [outlineNodes, collapsedOutlineIds, draggingOutlineId],
+  );
+  const allFlatOutlineItems = useMemo(
+    () => flattenOutlineTree(outlineNodes),
+    [outlineNodes],
+  );
+
+  const computeDragIntentFromEvent = (
+    event: DragMoveEvent | DragOverEvent | DragEndEvent,
+  ): OutlineDropIntent | null => {
+    const { active, over, delta } = event;
+    if (!over || active.id === over.id) return null;
+    const activeId = String(active.id);
+    const overId = String(over.id);
+    const activeFlatIndex = flatVisibleOutlineItems.findIndex((item) => item.id === activeId);
+    const overFlatIndex = flatVisibleOutlineItems.findIndex((item) => item.id === overId);
+
+    let pointerYRatio: number | null = null;
+    const translated = active.rect.current.translated;
+    const overRect = over.rect;
+    if (translated && overRect && overRect.height > 0) {
+      const centerY = translated.top + translated.height / 2;
+      pointerYRatio = Math.max(0, Math.min(1, (centerY - overRect.top) / overRect.height));
+    }
+
+    return resolveDragDropIntent(outlineNodes, activeId, overId, {
+      deltaX: delta.x,
+      pointerYRatio,
+      activeFlatIndex,
+      overFlatIndex,
+      maxLevel: MAX_OUTLINE_LEVEL,
+    });
+  };
+
+  const handleOutlineDragStart = (event: DragStartEvent) => {
+    setDraggingOutlineId(String(event.active.id));
+    setOutlineDropIntent(null);
+    outlineDropIntentRef.current = null;
+  };
+
+  const handleOutlineDragMove = (event: DragMoveEvent) => {
+    const nextIntent = computeDragIntentFromEvent(event);
+    const prev = outlineDropIntentRef.current;
+    if (
+      prev?.targetId !== nextIntent?.targetId ||
+      prev?.position !== nextIntent?.position
+    ) {
+      outlineDropIntentRef.current = nextIntent;
+      setOutlineDropIntent(nextIntent);
+    }
+  };
+
+  const handleOutlineDragOver = (event: DragOverEvent) => {
+    const nextIntent = computeDragIntentFromEvent(event);
+    const prev = outlineDropIntentRef.current;
+    if (
+      prev?.targetId !== nextIntent?.targetId ||
+      prev?.position !== nextIntent?.position
+    ) {
+      outlineDropIntentRef.current = nextIntent;
+      setOutlineDropIntent(nextIntent);
+    }
+  };
+
+  const handleOutlineDragCancel = () => {
+    setDraggingOutlineId(null);
+    setOutlineDropIntent(null);
+    outlineDropIntentRef.current = null;
+  };
+
   const handleOutlineDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
+    const activeId = String(active.id);
+    const liveIntent = outlineDropIntentRef.current ?? computeDragIntentFromEvent(event);
+    setDraggingOutlineId(null);
+    setOutlineDropIntent(null);
+    outlineDropIntentRef.current = null;
+
     if (!over || active.id === over.id) return;
     const baseNodes = flushInlineOutlineEdit();
-    const next = reorderOutlineSiblings(baseNodes, String(active.id), String(over.id));
+    let next: OutlineNode[] | null = null;
+    if (liveIntent) {
+      next = moveOutlineNode(
+        baseNodes,
+        activeId,
+        liveIntent.targetId,
+        liveIntent.position,
+        MAX_OUTLINE_LEVEL,
+      );
+      if (next && liveIntent.position === 'inside') {
+        setCollapsedOutlineIds((prev) => ({ ...prev, [liveIntent.targetId]: false }));
+      }
+    }
+    if (!next) {
+      next = reorderOutlineSiblings(baseNodes, activeId, String(over.id));
+    }
     if (next) {
       setOutlineNodes(next);
       setOutlineDirty(true);
       setOutlineCoverageStale(true);
+    }
+  };
+
+  const handlePromoteOutlineNode = (nodeId: string) => {
+    const baseNodes = flushInlineOutlineEdit();
+    const next = promoteOutlineNode(baseNodes, nodeId, MAX_OUTLINE_LEVEL);
+    if (next) {
+      setOutlineNodes(next);
+      setOutlineDirty(true);
+      setOutlineCoverageStale(true);
+    }
+  };
+
+  const handleDemoteOutlineNode = (nodeId: string) => {
+    const baseNodes = flushInlineOutlineEdit();
+    const next = demoteOutlineNode(baseNodes, nodeId, MAX_OUTLINE_LEVEL);
+    if (next) {
+      // 确保降级后的新父节点展开可见
+      const loc = allFlatOutlineItems.find((i) => i.id === nodeId);
+      if (loc && loc.siblingIndex > 0) {
+        const parentPeers = loc.parentId
+          ? allFlatOutlineItems.filter((i) => i.parentId === loc.parentId)
+          : allFlatOutlineItems.filter((i) => i.parentId === null);
+        const prevSib = parentPeers[loc.siblingIndex - 1];
+        if (prevSib) {
+          setCollapsedOutlineIds((prev) => ({ ...prev, [prevSib.id]: false }));
+        }
+      }
+      setOutlineNodes(next);
+      setOutlineDirty(true);
+      setOutlineCoverageStale(true);
+    }
+  };
+
+  const handleMoveOutlineNodeTo = (
+    nodeId: string,
+    targetId: string,
+    position: OutlineMovePosition,
+  ) => {
+    const baseNodes = flushInlineOutlineEdit();
+    const next = moveOutlineNode(baseNodes, nodeId, targetId, position, MAX_OUTLINE_LEVEL);
+    if (next) {
+      if (position === 'inside') {
+        setCollapsedOutlineIds((prev) => ({ ...prev, [targetId]: false }));
+      }
+      setOutlineNodes(next);
+      setOutlineDirty(true);
+      setOutlineCoverageStale(true);
+      setMoveMenuNodeId(null);
     }
   };
 
@@ -6633,33 +7347,69 @@ export default function GeneratePage() {
     setOutlineDirty(true);
   };
 
-  const renderOutlineNode = (
-    node: OutlineNode,
-    depth: number = 0,
-    siblingIndex: number = 0,
-    siblingCount: number = 1,
-  ) => {
+  const renderOutlineNode = (item: FlatOutlineItem<OutlineNode>) => {
+    const { node, depth, level, siblingIndex, siblingCount, hasChildren } = item;
     const isEditing = editingNode === node.id;
-    const hasChildren = Boolean(node.children && node.children.length > 0);
     const isCollapsed = Boolean(collapsedOutlineIds[node.id]);
+    const canPromote = canPromoteOutlineNode(outlineNodes, node.id);
+    const canDemote = canDemoteOutlineNode(outlineNodes, node.id, MAX_OUTLINE_LEVEL);
+    const dropIndicator: OutlineMovePosition | null =
+      outlineDropIntent && outlineDropIntent.targetId === node.id ? outlineDropIntent.position : null;
+    const isMoveMenuOpen = moveMenuNodeId === node.id;
 
     // 合并节点自带 score_mapping（兼容 string 与 C4 {sp_id, score} 对象）与实时覆盖诊断返回的对应评分项名称
     const coverageMatched = sectionScoreMap.get(node.title.trim().toLowerCase()) || [];
     const nodeScoreLabels = (node.score_mapping || [])
-      .map((item) =>
-        typeof item === 'string'
-          ? item
-          : item && typeof item === 'object'
-            ? `${item.sp_id}${item.score !== undefined ? `(${item.score}分)` : ''}`
+      .map((entry) =>
+        typeof entry === 'string'
+          ? entry
+          : entry && typeof entry === 'object'
+            ? `${entry.sp_id}${entry.score !== undefined ? `(${entry.score}分)` : ''}`
             : '',
       )
       .filter(Boolean);
     const mergedScores = Array.from(new Set([...nodeScoreLabels, ...coverageMatched]));
 
+    const moveTargets = isMoveMenuOpen
+      ? allFlatOutlineItems.filter(
+          (cand) =>
+            cand.id !== node.id &&
+            (canMoveOutlineNode(outlineNodes, node.id, cand.id, 'before', MAX_OUTLINE_LEVEL) ||
+              canMoveOutlineNode(outlineNodes, node.id, cand.id, 'after', MAX_OUTLINE_LEVEL) ||
+              canMoveOutlineNode(outlineNodes, node.id, cand.id, 'inside', MAX_OUTLINE_LEVEL)),
+        )
+      : [];
+    const effectiveMoveTarget =
+      moveTargetId && moveTargets.some((t) => t.id === moveTargetId)
+        ? moveTargetId
+        : moveTargets[0]?.id || '';
+    const canMoveBefore = Boolean(
+      effectiveMoveTarget &&
+        canMoveOutlineNode(outlineNodes, node.id, effectiveMoveTarget, 'before', MAX_OUTLINE_LEVEL),
+    );
+    const canMoveAfter = Boolean(
+      effectiveMoveTarget &&
+        canMoveOutlineNode(outlineNodes, node.id, effectiveMoveTarget, 'after', MAX_OUTLINE_LEVEL),
+    );
+    const canMoveInside = Boolean(
+      effectiveMoveTarget &&
+        canMoveOutlineNode(outlineNodes, node.id, effectiveMoveTarget, 'inside', MAX_OUTLINE_LEVEL),
+    );
+
     return (
-      <SortableOutlineItemWrapper key={node.id} id={node.id} disabled={isEditing}>
+      <SortableOutlineItemWrapper
+        key={node.id}
+        id={node.id}
+        disabled={isEditing}
+        dropIndicator={dropIndicator}
+        indentDepth={depth}
+      >
         {({ attributes, listeners, isDragging }) => (
-          <div>
+          <div
+            className={cn(
+              depth > 0 && 'border-l border-l-border/80 pl-1.5',
+            )}
+          >
             <div
               className={cn(
                 'group/outline-row flex min-h-9 items-center gap-1.5 rounded-sm border border-transparent px-2 py-1.5 text-sm transition-colors max-md:flex-wrap md:gap-2 md:px-2.5',
@@ -6667,7 +7417,7 @@ export default function GeneratePage() {
                 isDragging && 'border-primary-border bg-primary-soft',
               )}
             >
-              <Tooltip content="按住上下拖动调整顺序" wrapperClassName="shrink-0">
+              <Tooltip content="按住拖动可跨章节重排（向右缩进可作为目标子节）" wrapperClassName="shrink-0">
                 <Button
                   variant="ghost"
                   size="icon-sm"
@@ -6750,7 +7500,11 @@ export default function GeneratePage() {
                 <>
                   <Tooltip content="点击修改章节名称" display="block" wrapperClassName="w-auto min-w-0 flex-1">
                     <span
-                      className={cn('leading-normal cursor-text', depth === 0 ? 'font-semibold' : depth === 1 ? 'font-medium' : 'font-normal', depth === 0 ? 'text-foreground' : 'text-body')}
+                      className={cn(
+                        'leading-normal cursor-text',
+                        depth === 0 ? 'font-semibold' : depth === 1 ? 'font-medium' : 'font-normal',
+                        depth === 0 ? 'text-foreground' : 'text-body',
+                      )}
                       onClick={() => {
                         flushInlineOutlineEdit();
                         setEditingNode(node.id);
@@ -6758,15 +7512,19 @@ export default function GeneratePage() {
                       }}
                     >
                       {node.title}
-                      {hasChildren && isCollapsed && (
-                        <span
-                          className="ml-1.5 text-2xs font-normal text-muted-foreground"
-                        >
-                          （已折叠 {node.children!.length} 节）
+                      {hasChildren && (isCollapsed || draggingOutlineId === node.id) && (
+                        <span className="ml-1.5 text-2xs font-normal text-muted-foreground">
+                          （{draggingOutlineId === node.id ? `含 ${node.children!.length} 节` : `已折叠 ${node.children!.length} 节`}）
                         </span>
                       )}
                     </span>
                   </Tooltip>
+
+                  {dropIndicator === 'inside' && (
+                    <Badge variant="primary" className="h-5 shrink-0 text-2xs">
+                      放为子节
+                    </Badge>
+                  )}
 
                   {(mergedScores.length > 0 || node.page_target || node.is_volume || node.format_locked) && (
                     // 手机端徽章换到标题下方单独一行，操作入口留在标题行末尾
@@ -6798,10 +7556,7 @@ export default function GeneratePage() {
                       )}
 
                       {node.page_target && (
-                        <Badge
-                          variant="neutral"
-                          className="h-5.5 shrink-0 text-2xs tabular-nums"
-                        >
+                        <Badge variant="neutral" className="h-5.5 shrink-0 text-2xs tabular-nums">
                           ~{node.page_target}页
                         </Badge>
                       )}
@@ -6848,6 +7603,31 @@ export default function GeneratePage() {
                           下移
                         </DropdownMenuItem>
                         <DropdownMenuItem
+                          disabled={!canPromote}
+                          onSelect={() => handlePromoteOutlineNode(node.id)}
+                        >
+                          <CornerUpLeft />
+                          升级（提升一级）
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={!canDemote}
+                          onSelect={() => handleDemoteOutlineNode(node.id)}
+                        >
+                          <CornerDownRight />
+                          降级（归入上一节）
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          onSelect={() => {
+                            setMoveTargetId('');
+                            setMovePosition('after');
+                            setMoveMenuNodeId(node.id);
+                          }}
+                        >
+                          <Move />
+                          移动到...
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
                           onSelect={() => {
                             outlineMenuFocusEditRef.current = true;
                             startRenameOutlineNode(node);
@@ -6856,15 +7636,17 @@ export default function GeneratePage() {
                           <Edit3 />
                           重命名章节
                         </DropdownMenuItem>
-                        <DropdownMenuItem
-                          onSelect={() => {
-                            outlineMenuFocusEditRef.current = true;
-                            addOutlineChildNode(node);
-                          }}
-                        >
-                          <Plus />
-                          添加子章节
-                        </DropdownMenuItem>
+                        {level < MAX_OUTLINE_LEVEL && (
+                          <DropdownMenuItem
+                            onSelect={() => {
+                              outlineMenuFocusEditRef.current = true;
+                              addOutlineChildNode(node);
+                            }}
+                          >
+                            <Plus />
+                            添加子章节
+                          </DropdownMenuItem>
+                        )}
                         <DropdownMenuSeparator />
                         <DropdownMenuItem variant="danger" onSelect={() => deleteOutlineNode(node)}>
                           <Trash2 />
@@ -6874,7 +7656,12 @@ export default function GeneratePage() {
                     </DropdownMenu>
                   ) : (
                     // 平时半透明，悬停整行或键盘聚焦到行内时完全显示；触屏设备始终完全显示
-                    <div className="inline-flex shrink-0 items-center gap-0.5 opacity-40 transition-opacity group-hover/outline-row:opacity-100 group-focus-within/outline-row:opacity-100 pointer-coarse:opacity-100">
+                    <div
+                      className={cn(
+                        'inline-flex shrink-0 items-center gap-0.5 transition-opacity group-hover/outline-row:opacity-100 group-focus-within/outline-row:opacity-100 pointer-coarse:opacity-100',
+                        isMoveMenuOpen ? 'opacity-100' : 'opacity-40',
+                      )}
+                    >
                       <Tooltip content="上移">
                         <Button
                           variant="ghost"
@@ -6901,6 +7688,171 @@ export default function GeneratePage() {
                           <ArrowDown />
                         </Button>
                       </Tooltip>
+                      <Tooltip content={canPromote ? '升级（提升一级）' : '已是一级章，无法继续升级'}>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          type="button"
+                          aria-label="升级"
+                          disabled={!canPromote}
+                          onClick={() => handlePromoteOutlineNode(node.id)}
+                          className="size-6"
+                        >
+                          <CornerUpLeft />
+                        </Button>
+                      </Tooltip>
+                      <Tooltip content={canDemote ? '降级（成为上一节的子节）' : '无法降级（无前置同级或将超出 3 级）'}>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          type="button"
+                          aria-label="降级"
+                          disabled={!canDemote}
+                          onClick={() => handleDemoteOutlineNode(node.id)}
+                          className="size-6"
+                        >
+                          <CornerDownRight />
+                        </Button>
+                      </Tooltip>
+                      <Popover
+                        open={isMoveMenuOpen}
+                        onOpenChange={(open) => {
+                          if (open) {
+                            setMoveTargetId('');
+                            setMovePosition('after');
+                            setMoveMenuNodeId(node.id);
+                          } else if (moveMenuNodeId === node.id) {
+                            setMoveMenuNodeId(null);
+                          }
+                        }}
+                      >
+                        <PopoverTrigger asChild>
+                          <Button
+                            variant={isMoveMenuOpen ? 'soft' : 'ghost'}
+                            size="icon-sm"
+                            type="button"
+                            aria-label={`移动章节 ${node.title}`}
+                            title="移动到其他章节上方 / 下方 / 子节"
+                            className="size-6"
+                          >
+                            <Move />
+                          </Button>
+                        </PopoverTrigger>
+                        <PopoverContent align="end" className="flex w-76 flex-col gap-2.5 p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-foreground">
+                              移动「{node.title}」
+                            </span>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              type="button"
+                              onClick={() => setMoveMenuNodeId(null)}
+                              aria-label="关闭移动弹窗"
+                              className="size-5.5"
+                            >
+                              <X />
+                            </Button>
+                          </div>
+                          {moveTargets.length === 0 ? (
+                            <div className="text-xs text-muted-foreground">暂无可移动的目标章节</div>
+                          ) : (
+                            <>
+                              <div className="flex flex-col gap-1">
+                                <Label className="text-2xs text-muted-foreground">目标章节</Label>
+                                <Select
+                                  value={effectiveMoveTarget}
+                                  onValueChange={(val) => {
+                                    setMoveTargetId(val);
+                                    if (!canMoveOutlineNode(outlineNodes, node.id, val, movePosition, MAX_OUTLINE_LEVEL)) {
+                                      if (canMoveOutlineNode(outlineNodes, node.id, val, 'after', MAX_OUTLINE_LEVEL)) {
+                                        setMovePosition('after');
+                                      } else if (canMoveOutlineNode(outlineNodes, node.id, val, 'before', MAX_OUTLINE_LEVEL)) {
+                                        setMovePosition('before');
+                                      } else {
+                                        setMovePosition('inside');
+                                      }
+                                    }
+                                  }}
+                                >
+                                  <SelectTrigger size="sm" aria-label="选择目标章节">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent className="max-h-60">
+                                    {moveTargets.map((target) => (
+                                      <SelectItem key={target.id} value={target.id}>
+                                        {'　'.repeat(target.depth)}
+                                        {target.node.title}
+                                      </SelectItem>
+                                    ))}
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                              <div className="flex flex-col gap-1">
+                                <Label className="text-2xs text-muted-foreground">放置位置</Label>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  <Button
+                                    variant={movePosition === 'before' ? 'soft' : 'secondary'}
+                                    size="sm"
+                                    type="button"
+                                    disabled={!canMoveBefore}
+                                    onClick={() => setMovePosition('before')}
+                                    className="h-7 px-2 text-2xs"
+                                  >
+                                    上方
+                                  </Button>
+                                  <Button
+                                    variant={movePosition === 'after' ? 'soft' : 'secondary'}
+                                    size="sm"
+                                    type="button"
+                                    disabled={!canMoveAfter}
+                                    onClick={() => setMovePosition('after')}
+                                    className="h-7 px-2 text-2xs"
+                                  >
+                                    下方
+                                  </Button>
+                                  <Button
+                                    variant={movePosition === 'inside' ? 'soft' : 'secondary'}
+                                    size="sm"
+                                    type="button"
+                                    disabled={!canMoveInside}
+                                    onClick={() => setMovePosition('inside')}
+                                    className="h-7 px-2 text-2xs"
+                                  >
+                                    作为子节
+                                  </Button>
+                                </div>
+                              </div>
+                              <div className="flex justify-end gap-1.5 pt-0.5">
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() => setMoveMenuNodeId(null)}
+                                  className="h-7 px-2.5 text-xs"
+                                >
+                                  取消
+                                </Button>
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  type="button"
+                                  disabled={
+                                    !effectiveMoveTarget ||
+                                    !canMoveOutlineNode(outlineNodes, node.id, effectiveMoveTarget, movePosition, MAX_OUTLINE_LEVEL)
+                                  }
+                                  onClick={() =>
+                                    handleMoveOutlineNodeTo(node.id, effectiveMoveTarget, movePosition)
+                                  }
+                                  className="h-7 px-2.5 text-xs"
+                                >
+                                  <Check /> 确认移动
+                                </Button>
+                              </div>
+                            </>
+                          )}
+                        </PopoverContent>
+                      </Popover>
                       <Tooltip content="重命名章节">
                         <Button
                           variant="ghost"
@@ -6913,12 +7865,13 @@ export default function GeneratePage() {
                           <Edit3 />
                         </Button>
                       </Tooltip>
-                      <Tooltip content="添加子章节">
+                      <Tooltip content={level < MAX_OUTLINE_LEVEL ? '添加子章节' : '已达最大层级（3级）'}>
                         <Button
                           variant="ghost"
                           size="icon-sm"
                           type="button"
                           aria-label="添加子章节"
+                          disabled={level >= MAX_OUTLINE_LEVEL}
                           onClick={() => addOutlineChildNode(node)}
                           className="size-6.5"
                         >
@@ -6942,19 +7895,70 @@ export default function GeneratePage() {
                 </>
               )}
             </div>
-
-            {hasChildren && !isCollapsed && (
-              <div
-                className="ml-2.5 mt-0.5 mb-1 border-l border-l-border pl-2 md:ml-5 md:pl-3"
-              >
-                <SortableContext
-                  items={node.children!.map((c) => c.id)}
-                  strategy={verticalListSortingStrategy}
+            {/* 移动端点击「移动到...」时内联展开移动选择器 */}
+            {isMobile && isMoveMenuOpen && moveTargets.length > 0 && (
+              <div className="mx-2 mb-1.5 flex flex-col gap-2 rounded-md border bg-muted/50 p-2.5">
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                  <span>移动「{node.title}」到：</span>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    type="button"
+                    onClick={() => setMoveMenuNodeId(null)}
+                    aria-label="关闭移动"
+                    className="size-6"
+                  >
+                    <X />
+                  </Button>
+                </div>
+                <Select
+                  value={effectiveMoveTarget}
+                  onValueChange={(val) => setMoveTargetId(val)}
                 >
-                  {node.children!.map((child, cIdx) =>
-                    renderOutlineNode(child, depth + 1, cIdx, node.children!.length),
-                  )}
-                </SortableContext>
+                  <SelectTrigger size="sm" aria-label="选择目标章节">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="max-h-60">
+                    {moveTargets.map((target) => (
+                      <SelectItem key={target.id} value={target.id}>
+                        {'　'.repeat(target.depth)}
+                        {target.node.title}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    disabled={!canMoveBefore}
+                    onClick={() => handleMoveOutlineNodeTo(node.id, effectiveMoveTarget, 'before')}
+                    className="h-7 flex-1 text-xs"
+                  >
+                    移到上方
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    disabled={!canMoveAfter}
+                    onClick={() => handleMoveOutlineNodeTo(node.id, effectiveMoveTarget, 'after')}
+                    className="h-7 flex-1 text-xs"
+                  >
+                    移到下方
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    disabled={!canMoveInside}
+                    onClick={() => handleMoveOutlineNodeTo(node.id, effectiveMoveTarget, 'inside')}
+                    className="h-7 flex-1 text-xs"
+                  >
+                    作为子节
+                  </Button>
+                </div>
               </div>
             )}
           </div>
@@ -7849,41 +8853,40 @@ export default function GeneratePage() {
                         {loading ? '生成中...' : 'AI 生成目录'}
                       </Button>
                     </>
-                  ) : hasUnsavedOutline ? (
-                    <>
-                      {(hasSavedOutline || chapters.length > 0) && selectedProjectId && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          type="button"
-                          onClick={() =>
-                            openConfirmDialog(
-                              { type: 'discard_outline' },
-                              '将放弃对目录的全部未保存修改，恢复为上次保存的目录。\n\n确定要放弃修改吗？',
-                            )
-                          }
-                          disabled={outlineSaving || loading}
-                        >
-                          <RotateCcw />
-                          放弃修改
-                        </Button>
-                      )}
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        type="button"
-                        onClick={handleSaveOutline}
-                        disabled={outlineSaving || !selectedProjectId}
-                      >
-                        {outlineSaving ? <Spinner aria-hidden="true" className="size-3.5" /> : <Save />}
-                        {outlineSaving ? '保存中...' : '保存目录修改'}
-                      </Button>
-                    </>
                   ) : (
                     <>
+                      {selectedProjectId && (outlineVersions.length > 0 || hasSavedOutline) && (
+                        <Tooltip
+                          title="大纲历史版本"
+                          content="查看大纲历次修改自动备份快照（最多 20 版），支持结构预览与一键回退。"
+                        >
+                          <Button
+                            variant={showOutlineVersions ? 'soft' : 'secondary'}
+                            size="sm"
+                            type="button"
+                            aria-expanded={showOutlineVersions}
+                            onClick={() => {
+                              const nextOpen = !showOutlineVersions;
+                              setShowOutlineVersions(nextOpen);
+                              if (nextOpen && selectedProjectId) {
+                                void loadOutlineVersions(selectedProjectId);
+                              }
+                            }}
+                            disabled={loading || !selectedProjectId}
+                          >
+                            <History />
+                            <span>历史版本</span>
+                            {outlineVersions.length > 0 && (
+                              <TabsCount className={cn(showOutlineVersions && 'bg-primary-soft text-primary')}>
+                                {outlineVersions.length}
+                              </TabsCount>
+                            )}
+                          </Button>
+                        </Tooltip>
+                      )}
                       <Tooltip
-                        title="按意见重写 / 重新生成目录"
-                        content="输入修改意见，AI 将基于当前目录与招标要求定向重写目录；不填意见也可直接重新生成目录。"
+                        title="按意见修改 / 重新生成目录"
+                        content="输入修改意见，AI 将基于当前编辑器中的最新目录（含未保存修改）做增量修改，未涉及章节与子节原样保留。"
                       >
                         <Button
                           variant={showRegenBar ? 'soft' : 'secondary'}
@@ -7897,9 +8900,9 @@ export default function GeneratePage() {
                           <span>
                             {loading
                               ? outlineRewriteRunning
-                                ? '重写中...'
+                                ? '修改中...'
                                 : '生成中...'
-                              : '按意见重写 / 重生成'}
+                              : '按意见修改 / 重生成'}
                           </span>
                           {!loading && outlineFeedback.trim() && (
                             <span
@@ -7910,7 +8913,37 @@ export default function GeneratePage() {
                           {!loading && (showRegenBar ? <ChevronDown /> : <ChevronRight />)}
                         </Button>
                       </Tooltip>
-                      {chapters.length > 0 ? (
+                      {hasUnsavedOutline ? (
+                        <>
+                          {(hasSavedOutline || chapters.length > 0) && selectedProjectId && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              type="button"
+                              onClick={() =>
+                                openConfirmDialog(
+                                  { type: 'discard_outline' },
+                                  '将放弃对目录的全部未保存修改，恢复为上次保存的目录。\n\n确定要放弃修改吗？',
+                                )
+                              }
+                              disabled={outlineSaving || loading}
+                            >
+                              <RotateCcw />
+                              放弃修改
+                            </Button>
+                          )}
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            type="button"
+                            onClick={handleSaveOutline}
+                            disabled={outlineSaving || !selectedProjectId}
+                          >
+                            {outlineSaving ? <Spinner aria-hidden="true" className="size-3.5" /> : <Save />}
+                            {outlineSaving ? '保存中...' : '保存目录修改'}
+                          </Button>
+                        </>
+                      ) : chapters.length > 0 ? (
                         <Button
                           variant="primary"
                           size="sm"
@@ -7938,8 +8971,166 @@ export default function GeneratePage() {
 
             </div>
 
-            {/* 按需展开的「按意见重写大纲 / 重新生成目录」内联面板（参考正文侧按意见重写交互） */}
-            {showRegenBar && outlineNodes.length > 0 && !hasUnsavedOutline && (
+            {/* C1: 大纲历史版本快照与一键回退面板 */}
+            {showOutlineVersions && selectedProjectId && (
+              <div className="mb-3 flex flex-col gap-2.5 rounded-lg border bg-muted/50 px-4 py-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <History className="size-4 text-primary" />
+                    <span className="text-sm font-semibold text-foreground">大纲历史版本</span>
+                    <Badge variant="neutral" className="tabular-nums">
+                      共 {outlineVersions.length} 版
+                    </Badge>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      onClick={() => void loadOutlineVersions(selectedProjectId)}
+                      disabled={outlineVersionsLoading}
+                      className="h-6.5 px-2 text-xs"
+                    >
+                      {outlineVersionsLoading ? <Spinner aria-hidden="true" className="size-3" /> : <RefreshCw />}
+                      刷新
+                    </Button>
+                    <Tooltip content="收起历史版本面板">
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        type="button"
+                        onClick={() => {
+                          setShowOutlineVersions(false);
+                          setPreviewOutlineVersionId(null);
+                        }}
+                        aria-label="收起大纲历史版本面板"
+                      >
+                        <X />
+                      </Button>
+                    </Tooltip>
+                  </div>
+                </div>
+
+                {outlineVersionsLoading && outlineVersions.length === 0 ? (
+                  <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
+                    <Spinner aria-hidden="true" className="size-3.5" /> 正在加载大纲历史版本...
+                  </div>
+                ) : outlineVersions.length === 0 ? (
+                  <div className="text-xs text-muted-foreground">
+                    暂无历史版本快照。每次保存目录修改、AI 重写或套用模板覆盖既有大纲时，系统会自动留存旧版供一键回退（最多保留 20 版）。
+                  </div>
+                ) : (
+                  <div className="flex max-h-80 flex-col gap-2 overflow-y-auto pr-0.5">
+                    {outlineVersions.map((ver, idx) => {
+                      const srcMeta = getOutlineVersionSourceMeta(ver.source);
+                      const isPreviewing = previewOutlineVersionId === ver.version_id;
+                      const isRestoring = restoringOutlineVersionId === ver.version_id;
+                      const verChapters = Array.isArray(ver.tree?.chapters) ? ver.tree.chapters : [];
+                      const summaryTitles =
+                        Array.isArray(ver.chapter_titles) && ver.chapter_titles.length > 0
+                          ? ver.chapter_titles
+                          : verChapters.map((c) => c.title).filter(Boolean);
+                      return (
+                        <div
+                          key={ver.version_id}
+                          className="flex flex-col gap-2 rounded-md border bg-card px-3.5 py-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-[1_1_220px] flex-wrap items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  'text-xs font-bold tabular-nums',
+                                  idx === 0 ? 'text-primary' : 'text-foreground',
+                                )}
+                              >
+                                #{idx + 1}
+                                {idx === 0 ? ' 最新备份' : ''}
+                              </span>
+                              <Badge variant={srcMeta.tone}>{srcMeta.label}</Badge>
+                              {ver.note && (
+                                <span className="text-xs font-medium text-body">{ver.note}</span>
+                              )}
+                              {ver.created_at && (
+                                <span
+                                  className="text-2xs text-muted-foreground tabular-nums"
+                                  title={ver.created_at}
+                                >
+                                  {formatSnapshotTime(ver.created_at)}
+                                </span>
+                              )}
+                              <Badge variant="neutral" className="tabular-nums">
+                                {ver.chapters_count || verChapters.length} 章
+                              </Badge>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <Button
+                                variant={isPreviewing ? 'soft' : 'secondary'}
+                                size="sm"
+                                type="button"
+                                onClick={() =>
+                                  setPreviewOutlineVersionId((prev) =>
+                                    prev === ver.version_id ? null : ver.version_id,
+                                  )
+                                }
+                                className="h-6.5 px-2.5 py-0 text-xs"
+                              >
+                                <Eye />
+                                {isPreviewing ? '收起结构' : '预览结构'}
+                              </Button>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                type="button"
+                                disabled={loading || restoringOutlineVersionId !== null}
+                                onClick={() => void handleRestoreOutlineVersion(ver.version_id)}
+                                className="h-6.5 px-2.5 py-0 text-xs"
+                              >
+                                {isRestoring ? (
+                                  <Spinner aria-hidden="true" className="size-3" />
+                                ) : (
+                                  <RotateCcw />
+                                )}
+                                {isRestoring ? '回退中...' : '回退到此版本'}
+                              </Button>
+                            </div>
+                          </div>
+                          {summaryTitles.length > 0 && !isPreviewing && (
+                            <div className="line-clamp-1 text-xs text-muted-foreground">
+                              {summaryTitles.slice(0, 6).join(' / ')}
+                              {summaryTitles.length > 6 ? ` 等 ${summaryTitles.length} 章` : ''}
+                            </div>
+                          )}
+                          {isPreviewing && verChapters.length > 0 && (
+                            <div className="max-h-52 overflow-y-auto rounded-sm border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-body">
+                              {verChapters.map((ch, cIdx) => (
+                                <div key={ch.id || cIdx} className="mb-1 last:mb-0">
+                                  <div className="font-semibold text-foreground">{ch.title}</div>
+                                  {Array.isArray(ch.children) && ch.children.length > 0 && (
+                                    <div className="pl-4 text-muted-foreground">
+                                      {ch.children.map((sub, sIdx) => (
+                                        <div key={sub.id || sIdx}>
+                                          · {sub.title}
+                                          {Array.isArray(sub.children) && sub.children.length > 0
+                                            ? `（${sub.children.map((gc) => gc.title).join(' / ')}）`
+                                            : ''}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 按需展开的「按意见修改大纲 / 重新生成目录」内联面板（支持基于当前内存未保存目录直接增量修改） */}
+            {showRegenBar && outlineNodes.length > 0 && (
               <div
                 className="mb-3 flex flex-col gap-2.5 rounded-lg border bg-muted/50 px-4 py-3.5"
               >
@@ -8335,16 +9526,18 @@ export default function GeneratePage() {
                   <DndContext
                     sensors={outlineSensors}
                     collisionDetection={closestCenter}
+                    onDragStart={handleOutlineDragStart}
+                    onDragMove={handleOutlineDragMove}
+                    onDragOver={handleOutlineDragOver}
+                    onDragCancel={handleOutlineDragCancel}
                     onDragEnd={handleOutlineDragEnd}
                     accessibility={outlineDndAccessibility}
                   >
                     <SortableContext
-                      items={outlineNodes.map((n) => n.id)}
+                      items={flatVisibleOutlineItems.map((item) => item.id)}
                       strategy={verticalListSortingStrategy}
                     >
-                      {outlineNodes.map((node, idx) =>
-                        renderOutlineNode(node, 0, idx, outlineNodes.length),
-                      )}
+                      {flatVisibleOutlineItems.map((item) => renderOutlineNode(item))}
                     </SortableContext>
                   </DndContext>
 
@@ -8830,116 +10023,257 @@ export default function GeneratePage() {
                       Boolean((ch as ChapterInfo & { has_illustration?: boolean }).has_illustration) ||
                       (isActive && (chapterHasIllustration || Boolean(chapterIllustrationUrl)));
                     const dotClass = isGenerated ? 'bg-success' : isPartial ? 'bg-warning' : 'bg-input';
+                    const chSubs = getSidebarSubsectionsForChapter(ch);
+                    const hasChSubs = chSubs.length > 0;
+                    const isChExpanded = Boolean(expandedSidebarChapterIds[ch.id]);
+                    const completedSubCount = chSubs.filter((s) => s.has_content).length;
+                    const isWholeChapterActive = isActive && !selectedSubsectionId;
+
+                    // 将三级叶子按二级父组归类展示，保持清晰的 2/3 级树形导航
+                    const groupedSubNodes: Array<
+                      | { kind: 'leaf'; sub: ChapterSubsectionSummary }
+                      | { kind: 'group'; parentId: string; parentTitle: string; leaves: ChapterSubsectionSummary[] }
+                    > = [];
+                    if (hasChSubs && isChExpanded) {
+                      for (const sub of chSubs) {
+                        if (sub.parent_id && sub.parent_title) {
+                          const last = groupedSubNodes[groupedSubNodes.length - 1];
+                          if (last && last.kind === 'group' && last.parentId === sub.parent_id) {
+                            last.leaves.push(sub);
+                          } else {
+                            groupedSubNodes.push({
+                              kind: 'group',
+                              parentId: sub.parent_id,
+                              parentTitle: sub.parent_title,
+                              leaves: [sub],
+                            });
+                          }
+                        } else {
+                          groupedSubNodes.push({ kind: 'leaf', sub });
+                        }
+                      }
+                    }
 
                     return (
-                      <Tooltip
-                        key={ch.id}
-                        display="block"
-                        placement="right"
-                        content={
-                          isChGenerating
-                            ? `${ch.title}（${chGeneratingLabel}，点击可查看进度）`
-                            : isChIllustrating
-                              ? `${ch.title}（正文已可读，后台正在生成 AI 配图）`
-                              : ch.title
-                        }
-                      >
-                      <Button
-                        variant="ghost"
-                        type="button"
-                        onClick={() => requestChapterChange(ch.id)}
-                        aria-current={isActive ? 'true' : undefined}
-                        className={cn(
-                          'block h-auto w-full rounded-md px-3 py-2.5 text-left font-normal whitespace-normal text-body',
-                          isActive
-                            ? 'border-primary-border bg-primary-soft/50 shadow-[inset_3px_0_0_var(--primary)] hover:not-disabled:bg-primary-soft/50'
-                            : 'hover:not-disabled:border-border hover:not-disabled:bg-muted/50',
-                        )}
-                      >
-                        <div className="flex items-start gap-2">
-                          {isChGenerating ? (
-                            <Spinner
-                              aria-hidden="true"
-                              className="mt-1 size-3 text-primary"
-                            />
-                          ) : (
-                            <span
-                              className={cn('mt-1.5 size-1.75 shrink-0 rounded-full', dotClass)}
-                              aria-hidden="true"
-                            />
+                      <div key={ch.id} className="flex flex-col gap-0.5">
+                        <div className="flex items-stretch gap-0.5">
+                          {hasChSubs && (
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              type="button"
+                              aria-label={isChExpanded ? `收起 ${ch.title} 小节` : `展开 ${ch.title} 小节`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedSidebarChapterIds((prev) => ({
+                                  ...prev,
+                                  [ch.id]: !prev[ch.id],
+                                }));
+                              }}
+                              className="mt-2 size-6 shrink-0 p-0 text-muted-foreground hover:text-foreground"
+                            >
+                              {isChExpanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                            </Button>
                           )}
-                          <div className="min-w-0 flex-1">
-                            <div
-                              className={cn('text-sm leading-snug break-words', isActive ? 'font-semibold text-primary-strong' : 'font-medium text-foreground')}
-                            >
-                              <span
-                                className={cn('mr-1 tabular-nums', isActive ? 'text-primary' : 'text-muted-foreground')}
-                              >
-                                {idx + 1}.
-                              </span>
-                              {ch.title}
-                            </div>
-
-                            <div
-                              className="mt-1 flex flex-wrap items-center justify-between gap-1.5"
-                            >
-                              <span
-                                className={cn('text-2xs tabular-nums', isChGenerating ? 'text-primary' : isGenerated ? 'text-success-strong' : isPartial ? 'text-warning-strong' : 'text-muted-foreground', isChGenerating || isGenerated || isPartial ? 'font-medium' : 'font-normal')}
-                              >
-                                {isChGenerating
-                                  ? chGeneratingLabel
-                                  : isGenerated
-                                    ? `已生成 · ${(ch.word_count || 0).toLocaleString()} 字`
-                                    : isPartial
-                                      ? `未完成草稿 · ${(ch.word_count || 0).toLocaleString()} 字`
-                                      : '待生成'}
-                              </span>
-                              {(isChIllustrating || showSupplementTag || showIllustrationTag || (ch.revision_count || 0) > 0) && (
-                                <div className="inline-flex shrink-0 items-center gap-1">
-                                  {isChIllustrating && (
-                                    <Tooltip disabled={!canHover} content="后台正在为本章生成 AI 配图，正文可正常阅读与编辑">
-                                      <span
-                                        className="inline-flex items-center gap-0.5 rounded-full border border-primary-border bg-primary-soft px-1.5 py-0 text-2xs font-medium text-primary tabular-nums"
-                                      >
-                                        <Spinner aria-hidden="true" className="size-3" />
-                                        {chManualImageTask ? `${chManualImageTask.progress}%` : '配图'}
-                                      </span>
-                                    </Tooltip>
-                                  )}
-                                  {showIllustrationTag && !isChIllustrating && (
-                                    <Tooltip disabled={!canHover} content="本章已绑定 AI 配图">
-                                      <span
-                                        className="inline-flex items-center gap-0.5 rounded-full bg-success-soft px-1.5 py-0 text-2xs font-medium text-success-strong"
-                                      >
-                                        <ImageIcon className="size-3" /> 图
-                                      </span>
-                                    </Tooltip>
-                                  )}
-                                  {showSupplementTag && (
-                                    <Tooltip disabled={!canHover} content="本章已填写补充素材">
-                                      <span
-                                        className="rounded-full bg-primary-soft px-1.5 py-0 text-2xs font-medium text-primary"
-                                      >
-                                        素材
-                                      </span>
-                                    </Tooltip>
-                                  )}
-                                  {(ch.revision_count || 0) > 0 && (
-                                    <Tooltip disabled={!canHover} content={`本章已记录 ${ch.revision_count} 条历史修改建议`}>
-                                      <span
-                                        className="rounded-full bg-violet-soft px-1.5 py-0 text-2xs font-medium text-violet tabular-nums"
-                                      >
-                                        意见{ch.revision_count}
-                                      </span>
-                                    </Tooltip>
-                                  )}
-                                </div>
+                          <Tooltip
+                            display="block"
+                            placement="right"
+                            wrapperClassName="min-w-0 flex-1"
+                            content={
+                              isChGenerating
+                                ? `${ch.title}（${chGeneratingLabel}，点击可查看进度）`
+                                : isChIllustrating
+                                  ? `${ch.title}（正文已可读，后台正在生成 AI 配图）`
+                                  : hasChSubs
+                                    ? `${ch.title}（含 ${chSubs.length} 个小节，点击查看完整大章）`
+                                    : ch.title
+                            }
+                          >
+                            <Button
+                              variant="ghost"
+                              type="button"
+                              onClick={() => requestChapterChange(ch.id)}
+                              aria-current={isWholeChapterActive ? 'true' : undefined}
+                              className={cn(
+                                'block h-auto w-full rounded-md px-2.5 py-2 text-left font-normal whitespace-normal text-body',
+                                isWholeChapterActive
+                                  ? 'border-primary-border bg-primary-soft/50 shadow-[inset_3px_0_0_var(--primary)] hover:not-disabled:bg-primary-soft/50'
+                                  : isActive
+                                    ? 'bg-muted/60 hover:not-disabled:bg-muted/80'
+                                    : 'hover:not-disabled:border-border hover:not-disabled:bg-muted/50',
                               )}
-                            </div>
-                          </div>
+                            >
+                              <div className="flex items-start gap-2">
+                                {isChGenerating ? (
+                                  <Spinner
+                                    aria-hidden="true"
+                                    className="mt-1 size-3 text-primary"
+                                  />
+                                ) : (
+                                  <span
+                                    className={cn('mt-1.5 size-1.75 shrink-0 rounded-full', dotClass)}
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div
+                                    className={cn(
+                                      'text-sm leading-snug break-words',
+                                      isActive ? 'font-semibold text-primary-strong' : 'font-medium text-foreground',
+                                    )}
+                                  >
+                                    <span
+                                      className={cn('mr-1 tabular-nums', isActive ? 'text-primary' : 'text-muted-foreground')}
+                                    >
+                                      {idx + 1}.
+                                    </span>
+                                    {ch.title}
+                                  </div>
+
+                                  <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5">
+                                    <span
+                                      className={cn(
+                                        'text-2xs tabular-nums',
+                                        isChGenerating
+                                          ? 'text-primary'
+                                          : isGenerated
+                                            ? 'text-success-strong'
+                                            : isPartial
+                                              ? 'text-warning-strong'
+                                              : 'text-muted-foreground',
+                                        isChGenerating || isGenerated || isPartial ? 'font-medium' : 'font-normal',
+                                      )}
+                                    >
+                                      {isChGenerating
+                                        ? chGeneratingLabel
+                                        : isGenerated
+                                          ? `已生成 · ${(ch.word_count || 0).toLocaleString()} 字`
+                                          : isPartial
+                                            ? `未完成草稿 · ${(ch.word_count || 0).toLocaleString()} 字`
+                                            : '待生成'}
+                                      {hasChSubs ? ` · ${completedSubCount}/${chSubs.length} 节` : ''}
+                                    </span>
+                                    {(isChIllustrating || showSupplementTag || showIllustrationTag || (ch.revision_count || 0) > 0) && (
+                                      <div className="inline-flex shrink-0 items-center gap-1">
+                                        {isChIllustrating && (
+                                          <Tooltip disabled={!canHover} content="后台正在为本章生成 AI 配图，正文可正常阅读与编辑">
+                                            <span className="inline-flex items-center gap-0.5 rounded-full border border-primary-border bg-primary-soft px-1.5 py-0 text-2xs font-medium text-primary tabular-nums">
+                                              <Spinner aria-hidden="true" className="size-3" />
+                                              {chManualImageTask ? `${chManualImageTask.progress}%` : '配图'}
+                                            </span>
+                                          </Tooltip>
+                                        )}
+                                        {showIllustrationTag && !isChIllustrating && (
+                                          <Tooltip disabled={!canHover} content="本章已绑定 AI 配图">
+                                            <span className="inline-flex items-center gap-0.5 rounded-full bg-success-soft px-1.5 py-0 text-2xs font-medium text-success-strong">
+                                              <ImageIcon className="size-3" /> 图
+                                            </span>
+                                          </Tooltip>
+                                        )}
+                                        {showSupplementTag && (
+                                          <Tooltip disabled={!canHover} content="本章已填写补充素材">
+                                            <span className="rounded-full bg-primary-soft px-1.5 py-0 text-2xs font-medium text-primary">
+                                              素材
+                                            </span>
+                                          </Tooltip>
+                                        )}
+                                        {(ch.revision_count || 0) > 0 && (
+                                          <Tooltip disabled={!canHover} content={`本章已记录 ${ch.revision_count} 条历史修改建议`}>
+                                            <span className="rounded-full bg-violet-soft px-1.5 py-0 text-2xs font-medium text-violet tabular-nums">
+                                              意见{ch.revision_count}
+                                            </span>
+                                          </Tooltip>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            </Button>
+                          </Tooltip>
                         </div>
-                      </Button>
-                      </Tooltip>
+
+                        {hasChSubs && isChExpanded && (
+                          <div className="ml-4 flex flex-col gap-0.5 border-l border-l-border pl-2 pb-1">
+                            {groupedSubNodes.map((entry) => {
+                              if (entry.kind === 'leaf') {
+                                const sub = entry.sub;
+                                const isSubActive = isActive && selectedSubsectionId === sub.sub_node_id;
+                                return (
+                                  <Button
+                                    key={sub.sub_node_id}
+                                    variant="ghost"
+                                    type="button"
+                                    onClick={() => requestSubsectionSelect(ch.id, sub.sub_node_id)}
+                                    aria-current={isSubActive ? 'true' : undefined}
+                                    className={cn(
+                                      'flex h-auto w-full items-center justify-between gap-1.5 rounded-sm px-2 py-1.5 text-left text-xs font-normal whitespace-normal',
+                                      isSubActive
+                                        ? 'bg-primary-soft font-semibold text-primary-strong shadow-[inset_2px_0_0_var(--primary)] hover:not-disabled:bg-primary-soft'
+                                        : 'text-body hover:not-disabled:bg-muted/60',
+                                    )}
+                                  >
+                                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                      <span
+                                        className={cn(
+                                          'size-1.5 shrink-0 rounded-full',
+                                          sub.has_content ? 'bg-success' : 'bg-input',
+                                        )}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="truncate">{sub.title}</span>
+                                    </span>
+                                    <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+                                      {sub.has_content ? `${sub.word_count.toLocaleString()}字` : '待写'}
+                                    </span>
+                                  </Button>
+                                );
+                              }
+                              return (
+                                <div key={entry.parentId} className="flex flex-col gap-0.5 pt-0.5">
+                                  <div className="px-2 py-0.5 text-2xs font-semibold text-muted-foreground">
+                                    {entry.parentTitle}
+                                  </div>
+                                  <div className="ml-2 flex flex-col gap-0.5 border-l border-l-border/70 pl-1.5">
+                                    {entry.leaves.map((sub) => {
+                                      const isSubActive = isActive && selectedSubsectionId === sub.sub_node_id;
+                                      return (
+                                        <Button
+                                          key={sub.sub_node_id}
+                                          variant="ghost"
+                                          type="button"
+                                          onClick={() => requestSubsectionSelect(ch.id, sub.sub_node_id)}
+                                          aria-current={isSubActive ? 'true' : undefined}
+                                          className={cn(
+                                            'flex h-auto w-full items-center justify-between gap-1.5 rounded-sm px-2 py-1 text-left text-xs font-normal whitespace-normal',
+                                            isSubActive
+                                              ? 'bg-primary-soft font-semibold text-primary-strong shadow-[inset_2px_0_0_var(--primary)] hover:not-disabled:bg-primary-soft'
+                                              : 'text-body hover:not-disabled:bg-muted/60',
+                                          )}
+                                        >
+                                          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                            <span
+                                              className={cn(
+                                                'size-1.5 shrink-0 rounded-full',
+                                                sub.has_content ? 'bg-success' : 'bg-input',
+                                              )}
+                                              aria-hidden="true"
+                                            />
+                                            <span className="truncate">{sub.title}</span>
+                                          </span>
+                                          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+                                            {sub.has_content ? `${sub.word_count.toLocaleString()}字` : '待写'}
+                                          </span>
+                                        </Button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
@@ -9095,16 +10429,48 @@ export default function GeneratePage() {
                             </Select>
                           </div>
                         )}
-                        {/* 侧栏收起后由快速切换下拉框显示章节标题，不再重复 h3 */}
-                        {chapterSidebarVisible && (
+                        {/* 侧栏收起后由快速切换下拉框显示章节标题，不再重复 h3；单小节模式下显示面包屑导航 */}
+                        {activeSubsection ? (
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              onClick={() => requestSubsectionSelect(selectedChapterId, null)}
+                              className="h-6.5 px-2 text-xs text-primary hover:text-primary-strong"
+                            >
+                              <ArrowLeft className="size-3.5" />
+                              <span>查看完整大章</span>
+                            </Button>
+                            <span className="text-xs text-muted-foreground">/</span>
+                            <span className="text-xs font-medium text-muted-foreground">
+                              {selectedChapter?.title}
+                            </span>
+                            {activeSubsection.parent_title && (
+                              <>
+                                <ChevronRight className="size-3 text-muted-foreground" />
+                                <span className="text-xs font-medium text-muted-foreground">
+                                  {activeSubsection.parent_title}
+                                </span>
+                              </>
+                            )}
+                            <ChevronRight className="size-3 text-muted-foreground" />
+                            <h3 className="m-0 text-base leading-snug font-bold text-foreground">
+                              {activeSubsection.title}
+                            </h3>
+                            <Badge variant="primary" className="text-2xs">
+                              单小节聚焦
+                            </Badge>
+                          </div>
+                        ) : chapterSidebarVisible ? (
                           <h3
                             className="m-0 text-lg leading-snug font-bold text-foreground"
                           >
                             {selectedChapter ? selectedChapter.title : '请选择章节'}
                           </h3>
-                        )}
+                        ) : null}
                         {/* 章节状态在侧栏已显示，仅在侧栏不可见时于标题栏回显 */}
-                        {selectedChapter && !chapterSidebarVisible && (
+                        {!activeSubsection && selectedChapter && !chapterSidebarVisible && (
                           <Badge
                             variant={isChapterCompleted(selectedChapter.status) ? 'success' : selectedChapter.status === 'partial' ? 'warning' : 'neutral'}
                             className="tabular-nums"
@@ -9117,10 +10483,11 @@ export default function GeneratePage() {
                           </Badge>
                         )}
                         {!isSelectedChapterStreaming && (() => {
-                          const pendingCount = (streamContent.match(/【待补[^】]*】/g) || []).length;
+                          const inspectedText = activeSubsection ? subsectionContent : streamContent;
+                          const pendingCount = (inspectedText.match(/【待补[^】]*】/g) || []).length;
                           if (pendingCount === 0) return null;
                           return (
-                            <Tooltip content="本章含未填写的【待补】占位项，点击切换至编辑并直接定位">
+                            <Tooltip content="当前正文含未填写的【待补】占位项，点击切换至编辑并直接定位">
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -9144,7 +10511,7 @@ export default function GeneratePage() {
                             </Tooltip>
                           );
                         })()}
-                        {contentDirty && !isCurrentChapterStreaming && (
+                        {(activeSubsection ? subsectionDirty : contentDirty) && !isCurrentChapterStreaming && (
                           <Badge variant="warning">有未保存修改</Badge>
                         )}
                         {isSelectedChapterStreaming && (
@@ -9183,59 +10550,170 @@ export default function GeneratePage() {
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
-                      {!isCurrentChapterStreaming && (streamContent || manualEditMode || contentDirty) && (
-                        <Button
-                          variant={contentDirty ? 'soft' : 'secondary'}
-                          size="sm"
-                          type="button"
-                          onClick={() => void handleSaveChapterContent()}
-                          disabled={chapterSaving || !selectedChapterId}
-                        >
-                          {chapterSaving ? (
-                            <Spinner aria-hidden="true" className="size-3.5" />
-                          ) : (
-                            <Save />
+                      {activeSubsection ? (
+                        <>
+                          {!subsectionGenerating && !isCurrentChapterStreaming && (
+                            <Button
+                              variant={subsectionDirty ? 'soft' : 'secondary'}
+                              size="sm"
+                              type="button"
+                              onClick={() => void handleSaveSubsection()}
+                              disabled={subsectionSaving || !selectedChapterId}
+                            >
+                              {subsectionSaving ? (
+                                <Spinner aria-hidden="true" className="size-3.5" />
+                              ) : (
+                                <Save />
+                              )}
+                              {subsectionSaving ? '保存中...' : '保存小节'}
+                            </Button>
                           )}
-                          {chapterSaving ? '保存中...' : '保存修改'}
-                        </Button>
-                      )}
-
-                      {isSelectedChapterStreaming ? (
-                        <Button
-                          variant="danger"
-                          size="sm"
-                          type="button"
-                          onClick={() => void handleStopChapterStream(selectedChapterId)}
-                        >
-                          <Square /> 停止生成
-                        </Button>
-                      ) : isSelectedChapterBatchGenerating ? (
-                        <Button variant="secondary" size="sm" type="button" disabled>
-                          <Spinner aria-hidden="true" className="size-3" /> 后台生成中
-                        </Button>
-                      ) : (
-                        <Tooltip
-                          title={streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
-                          content="结合招标要点与补充素材生成本章正文，重生成前自动备份旧稿。"
-                        >
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            type="button"
-                            disabled={batchRunning || !selectedChapterId}
-                            onClick={() =>
-                              void handleStreamGenerate(selectedChapterId, {
-                                useExistingContent: false,
-                              })
-                            }
+                          <Tooltip
+                            title={subsectionContent.trim() ? 'AI 重写本小节' : 'AI 生成本小节'}
+                            content="仅生成或重写当前聚焦小节，同章其余小节逐字原样保留，修改前自动备份整章版本。"
                           >
-                            <Sparkles />
-                            {streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
-                          </Button>
-                        </Tooltip>
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              type="button"
+                              disabled={subsectionGenerating || isCurrentChapterStreaming || batchRunning || !selectedChapterId}
+                              onClick={() =>
+                                void handleGenerateSubsection({
+                                  revisionInstruction: subsectionRevisionInstruction.trim(),
+                                })
+                              }
+                            >
+                              {subsectionGenerating ? (
+                                <Spinner aria-hidden="true" className="size-3.5" />
+                              ) : (
+                                <Sparkles />
+                              )}
+                              {subsectionGenerating
+                                ? '生成中...'
+                                : subsectionContent.trim()
+                                  ? 'AI 重写本小节'
+                                  : 'AI 生成本小节'}
+                            </Button>
+                          </Tooltip>
+                        </>
+                      ) : (
+                        <>
+                          {!isCurrentChapterStreaming && (streamContent || manualEditMode || contentDirty) && (
+                            <Button
+                              variant={contentDirty ? 'soft' : 'secondary'}
+                              size="sm"
+                              type="button"
+                              onClick={() => void handleSaveChapterContent()}
+                              disabled={chapterSaving || !selectedChapterId}
+                            >
+                              {chapterSaving ? (
+                                <Spinner aria-hidden="true" className="size-3.5" />
+                              ) : (
+                                <Save />
+                              )}
+                              {chapterSaving ? '保存中...' : '保存修改'}
+                            </Button>
+                          )}
+
+                          {isSelectedChapterStreaming ? (
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              type="button"
+                              onClick={() => void handleStopChapterStream(selectedChapterId)}
+                            >
+                              <Square /> 停止生成
+                            </Button>
+                          ) : isSelectedChapterBatchGenerating ? (
+                            <Button variant="secondary" size="sm" type="button" disabled>
+                              <Spinner aria-hidden="true" className="size-3" /> 后台生成中
+                            </Button>
+                          ) : (
+                            <Tooltip
+                              title={streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
+                              content="结合招标要点与补充素材生成本章正文，重生成前自动备份旧稿。"
+                            >
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                type="button"
+                                disabled={batchRunning || !selectedChapterId}
+                                onClick={() =>
+                                  void handleStreamGenerate(selectedChapterId, {
+                                    useExistingContent: false,
+                                  })
+                                }
+                              >
+                                <Sparkles />
+                                {streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
+                              </Button>
+                            </Tooltip>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
+
+                  {/* C3 单小节聚焦模式下的专属按意见改写/生成条（绝不影响同章其余小节） */}
+                  {activeSubsection && !isSelectedChapterStreaming && (
+                    <div className="flex flex-col gap-2 border-b border-b-border bg-primary-soft/25 px-3.5 py-2.5 md:px-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-foreground">
+                          单小节独立改写 / 生成（仅更新「{activeSubsection.title}」，同章其他小节一字不改）
+                        </span>
+                        <span className="text-2xs text-muted-foreground tabular-nums">
+                          本小节当前 {subsectionContent.trim().length.toLocaleString()} 字
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Input
+                          size="sm"
+                          value={subsectionRevisionInstruction}
+                          disabled={subsectionGenerating || batchRunning}
+                          onChange={(e) => setSubsectionRevisionInstruction(e.target.value)}
+                          placeholder="输入本小节修改意见（留空则按大纲直接生成/重写本小节，如：补充高可用切换 SLA 指标与架构表）..."
+                          className="min-w-0 flex-[1_1_220px]"
+                        />
+                        {subsectionRevisionInstruction.trim() && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            disabled={subsectionGenerating}
+                            onClick={() => setSubsectionRevisionInstruction('')}
+                            className="h-7 px-2 text-xs"
+                          >
+                            清空
+                          </Button>
+                        )}
+                        <Button
+                          variant="soft"
+                          size="sm"
+                          type="button"
+                          disabled={subsectionGenerating || batchRunning || !selectedChapterId}
+                          onClick={() =>
+                            void handleGenerateSubsection({
+                              revisionInstruction: subsectionRevisionInstruction.trim(),
+                            })
+                          }
+                          className="h-7 shrink-0 px-2.5 text-xs"
+                        >
+                          {subsectionGenerating ? (
+                            <Spinner aria-hidden="true" className="size-3" />
+                          ) : (
+                            <RefreshCw className="size-3" />
+                          )}
+                          <span>
+                            {subsectionRevisionInstruction.trim()
+                              ? '按意见重写本小节'
+                              : subsectionContent.trim()
+                                ? '单独重生成本小节'
+                                : '单独生成本小节'}
+                          </span>
+                        </Button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* 2. 二级任务工具条：渐进式披露辅助能力 + 右侧预览/编辑视图切换 */}
                   <div
@@ -9398,7 +10876,10 @@ export default function GeneratePage() {
                       )}
                     </div>
 
-                    {!isCurrentChapterStreaming && (streamContent || manualEditMode || contentDirty) && (
+                    {!isCurrentChapterStreaming &&
+                      (activeSubsection
+                        ? Boolean(subsectionContent || manualEditMode || subsectionDirty)
+                        : Boolean(streamContent || manualEditMode || contentDirty)) && (
                       <div
                         className="flex w-full flex-wrap items-center justify-between gap-2 px-0 py-1.5 max-md:border-t max-md:border-t-border md:w-auto md:justify-start"
                       >
@@ -9428,7 +10909,7 @@ export default function GeneratePage() {
                           </ToggleGroupItem>
                         </ToggleGroup>
 
-                        {streamContent && (
+                        {(activeSubsection ? subsectionContent : streamContent) && (
                           <Button
                             variant="ghost"
                             size="sm"
@@ -10570,7 +12051,19 @@ export default function GeneratePage() {
                     )}
 
                   {/* 5. 正文阅读与编辑主体区 */}
-                  {isSelectedChapterBatchGenerating && !isSelectedChapterStreaming ? (
+                  {subsectionGenerating && activeSubsection ? (
+                    <Empty className="gap-3 px-6 py-19">
+                      <Spinner aria-hidden="true" className="size-6 text-primary" />
+                      <EmptyTitle>
+                        {subsectionRevisionInstruction.trim()
+                          ? `正在按意见重写小节《${activeSubsection.title}》...`
+                          : `正在单独生成小节《${activeSubsection.title}》...`}
+                      </EmptyTitle>
+                      <EmptyDescription className="max-w-120">
+                        仅更新本小节，同章其他小节内容一字不改，完成后自动备份整章版本历史。
+                      </EmptyDescription>
+                    </Empty>
+                  ) : isSelectedChapterBatchGenerating && !isSelectedChapterStreaming ? (
                     <Empty className="gap-3 px-6 py-19">
                       <Spinner aria-hidden="true" className="size-6 text-primary" />
                       <EmptyTitle>
@@ -10589,7 +12082,43 @@ export default function GeneratePage() {
                       <Spinner aria-hidden="true" className="size-6 text-primary" />
                       <p className="text-sm text-muted-foreground">正在加载本章正文...</p>
                     </Empty>
-                  ) : !isSelectedChapterStreaming && !streamContent && !manualEditMode ? (
+                  ) : activeSubsection && !isSelectedChapterStreaming && !subsectionContent && !manualEditMode ? (
+                    <Empty className="gap-5 px-6 py-18">
+                      <EmptyHeader>
+                        <EmptyMedia>
+                          <PenTool className="size-8 text-muted-foreground/70" />
+                        </EmptyMedia>
+                        <EmptyTitle>小节《{activeSubsection.title}》尚未撰写</EmptyTitle>
+                        <EmptyDescription className="max-w-115">
+                          可单独生成本小节并按大纲顺序精准插入本章，同章其他已写小节不受任何影响。
+                        </EmptyDescription>
+                      </EmptyHeader>
+                      <EmptyContent className="max-w-none">
+                        <Button
+                          variant="primary"
+                          type="button"
+                          disabled={subsectionGenerating || batchRunning || !selectedChapterId}
+                          onClick={() =>
+                            void handleGenerateSubsection({
+                              revisionInstruction: subsectionRevisionInstruction.trim(),
+                            })
+                          }
+                        >
+                          <Sparkles /> AI 单独生成本小节
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          type="button"
+                          onClick={() => {
+                            setManualEditMode(true);
+                            setTimeout(() => manualEditorRef.current?.focus(), 0);
+                          }}
+                        >
+                          <Edit3 /> 直接手动编写本小节
+                        </Button>
+                      </EmptyContent>
+                    </Empty>
+                  ) : !activeSubsection && !isSelectedChapterStreaming && !streamContent && !manualEditMode ? (
                     <Empty className="gap-5 px-6 py-18">
                       <EmptyHeader>
                         <EmptyMedia>
@@ -10867,12 +12396,21 @@ export default function GeneratePage() {
                       </div>
                       <Textarea
                         ref={manualEditorRef}
-                        value={streamContent}
+                        value={activeSubsection ? subsectionContent : streamContent}
                         onChange={(e) => {
-                          setStreamContent(e.target.value);
-                          setContentDirty(true);
+                          if (activeSubsection) {
+                            setSubsectionContent(e.target.value);
+                            setSubsectionDirty(true);
+                          } else {
+                            setStreamContent(e.target.value);
+                            setContentDirty(true);
+                          }
                         }}
-                        placeholder="在此直接输入、补充修改或粘贴本章正文内容，完成后点击「保存修改」..."
+                        placeholder={
+                          activeSubsection
+                            ? `在此直接输入或修改小节《${activeSubsection.title}》正文，完成后点击「保存小节」...`
+                            : '在此直接输入、补充修改或粘贴本章正文内容，完成后点击「保存修改」...'
+                        }
                         className="min-h-[52dvh] border-border px-3.5 py-3 leading-relaxed text-foreground md:min-h-125 md:px-5 md:py-4 md:text-base"
                       />
                     </div>
@@ -10901,8 +12439,8 @@ export default function GeneratePage() {
                       className="min-h-65 max-h-none overflow-y-visible px-4 py-3.5 tracking-wide wrap-anywhere text-body md:min-h-110 md:max-h-180 md:overflow-y-auto md:px-8 md:py-6"
                     >
                       <ChapterRichPreview
-                        content={streamContent}
-                        chapterTitle={selectedChapter?.title || ''}
+                        content={activeSubsection ? subsectionContent : streamContent}
+                        chapterTitle={activeSubsection ? activeSubsection.title : (selectedChapter?.title || '')}
                         illustrationUrl={chapterIllustrationUrl}
                         aiImageLoading={aiImageLoading}
                         canWriteCompany={canWriteCompany}
@@ -10971,11 +12509,19 @@ export default function GeneratePage() {
                 } else if (action?.type === 'switch_chapter') {
                   setPendingHighlight(null);
                   pendingEditorSelectionRef.current = null;
+                  pendingSubsectionIdRef.current = null;
+                  setSelectedSubsectionId(null);
+                  setSubsectionContent('');
+                  setSubsectionDirty(false);
                   setSelectedChapterId(action.chapterId);
+                } else if (action?.type === 'switch_subsection') {
+                  applySubsectionSelection(action.chapterId, action.subNodeId);
                 } else if (action?.type === 'batch_force_regenerate') {
                   void handleBatchGenerate(true);
                 } else if (action?.type === 'restore_version') {
                   void handleRestoreVersion(action.versionId, true);
+                } else if (action?.type === 'restore_outline_version') {
+                  void handleRestoreOutlineVersion(action.versionId, true);
                 } else if (action?.type === 'apply_refine') {
                   void handleApplyExpandPreview(true);
                 } else if (action?.type === 'leave_page') {

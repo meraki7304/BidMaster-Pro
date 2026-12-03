@@ -1493,3 +1493,334 @@ async def match_template_slots(
 
     # 严格按原槽位顺序返回
     return [filled_map[s.field_id] for s in slots]
+
+
+# ── 定向单字段 / 勾选多字段 AI 优化重填（其余字段 100% 锁定） ────────────
+
+def _build_queries_for_refill(
+    slots: list[TemplateSlot],
+    instruction: str,
+) -> list[str]:
+    """为定向重填字段构造 RAG 检索词：结合槽位语义与用户定向优化指令。"""
+    queries = _build_queries_for_slots(slots)
+    clean_instr = _norm_text_keep_space(instruction)
+    if clean_instr:
+        seen = set(queries)
+        instr_q = clean_instr[:120]
+        if instr_q and instr_q not in seen:
+            queries.append(instr_q)
+            seen.add(instr_q)
+        for slot in slots[:6]:
+            combo = _norm_text_keep_space(f"{slot.label} {clean_instr}")[:120]
+            if combo and combo not in seen:
+                queries.append(combo)
+                seen.add(combo)
+    return queries
+
+
+def _apply_local_instruction_fallback(
+    existing_value: str,
+    instruction: str,
+) -> tuple[str, str] | None:
+    """无 LLM 时的确定性定向改写降级（字数精简 / 要点化整理），绝不编造新事实。"""
+    val = (existing_value or "").strip()
+    instr = (instruction or "").strip()
+    if not val or not instr:
+        return None
+
+    # 1. 字数上限约束（如 "精简至80字以内" / "控制在50字内"）
+    m_len = re.search(r"(\d{1,4})\s*字(?:以内|以下|内|左右)?", instr)
+    if m_len:
+        limit = int(m_len.group(1))
+        if 8 <= limit < len(val):
+            candidate = val[:limit]
+            # 优先在句末/分号/逗号边界截断，保持语意完整
+            min_cut = max(4, int(limit * 0.6))
+            cut_pos = -1
+            for sep in ("。", "；", ";", "，", ",", "、", " "):
+                pos = candidate.rfind(sep)
+                if pos >= min_cut:
+                    cut_pos = max(cut_pos, pos + (1 if sep == "。" else 0))
+            trimmed = (candidate[:cut_pos] if cut_pos > 0 else candidate).rstrip("，,、；; ")
+            if trimmed and trimmed != val:
+                return trimmed, f"本地规则精简（≤{limit}字）"
+
+    # 2. 要点化 / 分条 / 表格化要点表述
+    if any(k in instr for k in ("要点", "分条", "分点", "清单", "条目", "列表", "表格化")):
+        parts = [p.strip() for p in re.split(r"[；;。\n]+", val) if p.strip()]
+        if len(parts) >= 2:
+            formatted = "\n".join(f"{idx}. {part}" for idx, part in enumerate(parts, start=1))
+            if formatted != val:
+                return formatted, "本地规则要点化整理"
+
+    return None
+
+
+async def _refill_with_llm(
+    target_fields: list[FilledField],
+    *,
+    locked_context_fields: list[FilledField],
+    local_vault_hints: dict[str, tuple[str, str, str]],
+    kb_snippets: list[dict[str, Any]],
+    safe_company_context: str,
+    instruction: str,
+    sensitive_secrets: list[str],
+) -> dict[str, tuple[str, str, str]] | None:
+    """调用 LLM 仅针对 `target_fields` 执行带优化指令的定向重填/改写。
+
+    返回 `None` 表示 LLM 未配置或调用异常，触发本地规则回退。
+    """
+    try:
+        gateway = get_llm_gateway()
+    except Exception as exc:
+        logger.info("定向重填获取 LLMGateway 失败，回退至本地规则: %s", exc)
+        return None
+
+    has_creds_fn = getattr(gateway, "has_valid_credentials", None)
+    if callable(has_creds_fn) and not has_creds_fn():
+        logger.info("LLM 未配置有效 API Key，定向重填回退至本地知识库与规则")
+        return None
+
+    kb_text = _sanitize_text_for_llm(_format_snippets_for_prompt(kb_snippets), sensitive_secrets)
+    company_text = _sanitize_text_for_llm(safe_company_context, sensitive_secrets)
+    clean_instr = _sanitize_text_for_llm((instruction or "").strip(), sensitive_secrets)
+    has_existing = any(bool((f.filled_value or "").strip()) for f in target_fields)
+
+    if not kb_text and not company_text and not clean_instr and not has_existing:
+        return {}
+
+    # 仅摘取少量非敏感已锁定字段作为只读上下文，帮助理解当前标书/需求书背景
+    locked_ctx_lines: list[str] = []
+    for lf in locked_context_fields:
+        if len(locked_ctx_lines) >= 12:
+            break
+        val = (lf.filled_value or "").strip()
+        if not val or _is_sensitive_slot(lf.to_slot()):
+            continue
+        safe_lbl = _sanitize_text_for_llm(lf.label or lf.field_id, sensitive_secrets)
+        safe_val = _sanitize_text_for_llm(val[:160], sensitive_secrets)
+        locked_ctx_lines.append(f"- {safe_lbl}：{safe_val}")
+    locked_ctx_text = "\n".join(locked_ctx_lines)
+
+    system_prompt = (
+        "你是严谨的企业需求书与标书模板定向字段优化专家，必须严格遵守以下铁律：\n"
+        "1. 只允许针对【待定向优化字段列表（JSON）】中的字段生成新值，绝不输出或修改任何其他字段。\n"
+        "2. 严格按【用户定向优化指令】改写、精简、结构化或补充字段内容，同时 100% 立足于给定的"
+        "【知识库参考资料】、【企业公开档案摘要】、【当前模板已锁定背景字段】及各字段的 current_filled_value。\n"
+        "3. 零幻觉红线：严禁编造任何未出现在资料中的技术参数、金额、日期、客户业绩、人员信息或证书编号；"
+        "若某空字段在资料中无任何真实依据，必须将 found 设为 false、value 设为空字符串 \"\"。\n"
+        "4. 返回的 value 必须简洁规范、可直接写入 Word 表格单元格或段落填空处，不要输出 Markdown 代码块或额外解释。\n"
+        "5. 严格输出 JSON 对象，格式为：\n"
+        '{"results": [{"field_id": "f_001", "found": true, "value": "优化后的真实值", "source": "AI定向优化", "evidence": "依据文档或优化说明"}]}'
+    )
+
+    effective_instr = (
+        clean_instr
+        if clean_instr
+        else "请结合最新知识库参考资料与企业公开档案，重新核对并优化目标字段的填充表述，使其更准确规范。"
+    )
+
+    extracted: dict[str, tuple[str, str, str]] = {}
+    for start in range(0, len(target_fields), _LLM_BATCH_SIZE):
+        batch = target_fields[start : start + _LLM_BATCH_SIZE]
+        fields_payload: list[dict[str, Any]] = []
+        for fld in batch:
+            item: dict[str, Any] = {
+                "field_id": fld.field_id,
+                "label": _sanitize_text_for_llm(fld.label, sensitive_secrets),
+                "section_type": fld.section_type,
+                "location": fld.location,
+                "context": _sanitize_text_for_llm(fld.context_hint, sensitive_secrets),
+                "current_filled_value": _sanitize_text_for_llm(
+                    (fld.filled_value or "").strip(), sensitive_secrets
+                ),
+                "current_source": _sanitize_text_for_llm(
+                    (fld.source or "").strip(), sensitive_secrets
+                ),
+            }
+            hint = local_vault_hints.get(fld.field_id)
+            if hint is not None:
+                item["company_vault_reference"] = _sanitize_text_for_llm(
+                    hint[0], sensitive_secrets
+                )
+            fields_payload.append(item)
+
+        user_parts: list[str] = []
+        if company_text:
+            user_parts.append(f"【企业公开档案摘要】\n{company_text}")
+        if kb_text:
+            user_parts.append(f"【知识库参考资料】\n{kb_text}")
+        if locked_ctx_text:
+            user_parts.append(
+                f"【当前模板已锁定背景字段（仅供上下文参考，严禁修改）】\n{locked_ctx_text}"
+            )
+        user_parts.append(f"【用户定向优化指令】\n{effective_instr}")
+        user_parts.append(
+            "【待定向优化字段列表（JSON）】\n"
+            + json.dumps(fields_payload, ensure_ascii=False, indent=2)
+        )
+        user_parts.append(
+            "请仅针对上述待定向优化字段逐项返回优化后的真实 value；无依据的空字段一律返回 found=false, value=\"\"。"
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ]
+
+        try:
+            resp = await gateway.collect_json(messages=messages, temperature=0.2)
+        except Exception as exc:
+            logger.warning("LLM 模板定向优化失败，回退至本地规则: %s", exc)
+            return None
+
+        items = resp.get("results") if isinstance(resp, dict) else None
+        if not isinstance(items, list):
+            continue
+
+        valid_ids = {f.field_id for f in batch}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            fid = str(item.get("field_id") or "").strip()
+            if fid not in valid_ids:
+                continue
+            found = bool(item.get("found"))
+            val = str(item.get("value") or "").strip()
+            if not found or not _is_clean_extracted_value(val):
+                continue
+            if any(sec in val for sec in sensitive_secrets):
+                continue
+            src = str(item.get("source") or "AI定向优化").strip() or "AI定向优化"
+            ev = str(item.get("evidence") or "").strip()
+            if not ev:
+                ev = f"AI 定向优化（{clean_instr[:40]}）" if clean_instr else "AI 定向优化"
+            extracted[fid] = (val, src, ev)
+
+    return extracted
+
+
+async def refill_template_slots(
+    target_fields: list[FilledField],
+    *,
+    locked_fields: list[FilledField] | None = None,
+    db: AsyncSession | None,
+    kb_names: list[str] | None = None,
+    instruction: str = "",
+    allow_sensitive: bool = True,
+) -> dict[str, tuple[str, str, str]]:
+    """仅对指定 `target_fields` 执行定向 AI 优化/重填，返回 `field_id -> (value, source, evidence)`。
+
+    安全与锁定保证：
+    1. 敏感字段绝不外发 LLM 或 RAG；仅在 `allow_sensitive=True` 时走本地企业档案/证照库确定性匹配。
+    2. 返回结果键集合严格受限于 `target_fields`，其余锁定字段绝对不会被修改。
+    """
+    if not target_fields:
+        return {}
+
+    profile, assets = await load_default_company_vault(db)
+    sensitive_secrets = _collect_sensitive_secrets(profile, assets)
+    clean_instr = (instruction or "").strip()
+
+    results: dict[str, tuple[str, str, str]] = {}
+    non_sensitive_targets: list[FilledField] = []
+    non_sensitive_slots: list[TemplateSlot] = []
+    local_vault_hints: dict[str, tuple[str, str, str]] = {}
+
+    for fld in target_fields:
+        slot = fld.to_slot()
+        if _is_sensitive_slot(slot):
+            # 敏感字段严格本地直填，永不进入 RAG 或外部 LLM
+            if allow_sensitive:
+                hit = _match_company_profile_slot(
+                    slot,
+                    profile,
+                    assets,
+                    allow_sensitive=True,
+                )
+                if hit is not None:
+                    results[fld.field_id] = hit
+            continue
+
+        non_sensitive_targets.append(fld)
+        non_sensitive_slots.append(slot)
+        safe_hit = _match_company_profile_slot(
+            slot,
+            profile,
+            assets,
+            allow_sensitive=False,
+        )
+        if safe_hit is not None:
+            local_vault_hints[fld.field_id] = safe_hit
+
+    if not non_sensitive_targets:
+        return results
+
+    queries = _build_queries_for_refill(non_sensitive_slots, clean_instr)
+    kb_snippets = await retrieve_knowledge_snippets(
+        db,
+        queries,
+        kb_names=kb_names,
+        top_k=14,
+    )
+    safe_company_ctx = build_llm_safe_company_context(profile, assets)
+
+    llm_out = await _refill_with_llm(
+        non_sensitive_targets,
+        locked_context_fields=list(locked_fields or []),
+        local_vault_hints=local_vault_hints,
+        kb_snippets=kb_snippets,
+        safe_company_context=safe_company_ctx,
+        instruction=clean_instr,
+        sensitive_secrets=sensitive_secrets,
+    )
+
+    if llm_out is not None:
+        for fld in non_sensitive_targets:
+            fid = fld.field_id
+            if fid in llm_out:
+                results[fid] = llm_out[fid]
+            elif not (fld.filled_value or "").strip() and not clean_instr and fid in local_vault_hints:
+                results[fid] = local_vault_hints[fid]
+    else:
+        # LLM 未配置或异常：优雅降级至本地知识库关键词/表格抽取 + 确定性格式指令规则
+        heuristic_hits = _heuristic_extract_from_snippets(
+            non_sensitive_slots,
+            kb_snippets=kb_snippets,
+            extra_instruction=clean_instr,
+        )
+        for fld in non_sensitive_targets:
+            fid = fld.field_id
+            existing_val = (fld.filled_value or "").strip()
+            candidate_val = ""
+            candidate_src = ""
+            candidate_ev = ""
+            if fid in heuristic_hits:
+                candidate_val, candidate_src, candidate_ev = heuristic_hits[fid]
+            elif existing_val:
+                candidate_val = existing_val
+                candidate_src = fld.source or "本地规则"
+                candidate_ev = fld.evidence or ""
+            elif fid in local_vault_hints:
+                candidate_val, candidate_src, candidate_ev = local_vault_hints[fid]
+
+            if not candidate_val:
+                continue
+
+            base_for_rule = (
+                candidate_val
+                if (fid in heuristic_hits and candidate_src == "补充说明")
+                else (existing_val or candidate_val)
+            )
+            if clean_instr:
+                local_rewritten = _apply_local_instruction_fallback(base_for_rule, clean_instr)
+                if local_rewritten is not None:
+                    new_val, note = local_rewritten
+                    ev = f"{candidate_ev} · {note}" if candidate_ev else note
+                    results[fid] = (new_val, "AI定向优化（本地规则）", ev)
+                    continue
+
+            if fid in heuristic_hits or (not existing_val and fid in local_vault_hints):
+                results[fid] = (candidate_val, candidate_src, candidate_ev)
+
+    target_id_set = {f.field_id for f in target_fields}
+    return {fid: val for fid, val in results.items() if fid in target_id_set}

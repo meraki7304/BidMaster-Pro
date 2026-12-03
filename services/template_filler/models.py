@@ -13,6 +13,7 @@ SectionType = Literal[
     "inline_placeholder",
 ]
 FieldStatus = Literal["filled", "unfilled"]
+VersionSource = Literal["initial", "manual_edit", "ai_refill"]
 
 
 @dataclass
@@ -74,6 +75,17 @@ class FilledField:
             "anchor": self.anchor,
         }
 
+    def to_slot(self) -> TemplateSlot:
+        return TemplateSlot(
+            field_id=self.field_id,
+            location=self.location,
+            section_type=self.section_type,
+            label=self.label,
+            current_value=self.current_value,
+            context_hint=self.context_hint,
+            anchor=dict(self.anchor or {}),
+        )
+
     @classmethod
     def from_storage_dict(cls, data: dict[str, Any]) -> "FilledField":
         val = str(data.get("filled_value") or "")
@@ -111,14 +123,53 @@ class TemplateFillFieldModel(BaseModel):
     evidence: str = ""
 
 
+class TemplateFillVersionModel(BaseModel):
+    version_id: str
+    version_no: int
+    source: VersionSource = "initial"
+    note: str = ""
+    changed_field_ids: list[str] = Field(default_factory=list)
+    changed_field_labels: list[str] = Field(default_factory=list)
+    values_snapshot: dict[str, str] = Field(default_factory=dict)
+    filled_count: int = 0
+    total_fields: int = 0
+    created_at: str = ""
+
+
 class TemplateFillResponseModel(BaseModel):
     session_id: str
     original_filename: str
     output_filename: str
     summary: FillResultSummary
     fields: list[TemplateFillFieldModel] = Field(default_factory=list)
+    current_version_id: str = ""
+    current_version_no: int = 1
+    version_count: int = 1
+    versions: list[TemplateFillVersionModel] = Field(default_factory=list)
+    refilled_field_ids: list[str] = Field(default_factory=list)
+    locked_field_count: int = 0
 
 
 class ApplyEditsRequest(BaseModel):
     session_id: str
     updates: dict[str, str] = Field(default_factory=dict)
+
+
+class RefillFieldsRequest(BaseModel):
+    session_id: str
+    field_ids: list[str] = Field(default_factory=list)
+    instruction: str = ""
+    kb_names: list[str] | None = None
+    current_values: dict[str, str] | None = None
+
+
+class RestoreVersionRequest(BaseModel):
+    current_values: dict[str, str] | None = None
+
+
+class TemplateFillVersionsResponseModel(BaseModel):
+    session_id: str
+    current_version_id: str = ""
+    current_version_no: int = 1
+    version_count: int = 0
+    versions: list[TemplateFillVersionModel] = Field(default_factory=list)

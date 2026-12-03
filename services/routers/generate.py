@@ -29,6 +29,7 @@ from services.models import Project, Document, Analysis, Outline, Chapter, Proje
 from services.llm_factory import get_agent_llm, get_llm_gateway
 from services.generate.persistence import (
     get_chapter_versions as _get_chapter_versions,
+    get_outline_versions as _get_outline_versions,
     push_chapter_version as _push_chapter_version,
     reconcile_project_status_after_chapter_change as _reconcile_project_status,
     save_chapter_content as _persist_chapter_content,
@@ -312,14 +313,47 @@ def _read_chapter_illustration_data_url(project_id: str, chapter_id: str) -> str
         return None
 
 
-def _extract_chapter_outline(outline, chapter_title: str) -> str:
+def _resolve_chapter_outline_node(
+    outline: Outline | None,
+    chapter_id: str | None,
+    chapter_title: str,
+) -> dict[str, Any] | None:
+    """优先按 Outline.score_mapping['chapters'][chapter_id]['node_id'] 精确定位一级章节点，回退按标题匹配。"""
+    if not outline or not isinstance(outline.tree, dict):
+        return None
+    chapters = outline.tree.get("chapters") or []
+    if not isinstance(chapters, list):
+        return None
+
+    target_node_id = ""
+    if chapter_id and isinstance(outline.score_mapping, dict):
+        ch_map = outline.score_mapping.get("chapters")
+        if isinstance(ch_map, dict):
+            meta = ch_map.get(str(chapter_id))
+            if isinstance(meta, dict):
+                target_node_id = str(meta.get("node_id") or "").strip()
+
+    if target_node_id:
+        for node in chapters:
+            if isinstance(node, dict) and str(node.get("id") or "").strip() == target_node_id:
+                return node
+
+    clean_title = (chapter_title or "").strip()
+    if clean_title:
+        for node in chapters:
+            if isinstance(node, dict) and (node.get("title") or "").strip() == clean_title:
+                return node
+    return None
+
+
+def _extract_chapter_outline(outline, chapter_title: str, chapter_id: str | None = None) -> str:
     """从大纲树提取当前章节的子树 JSON，流式与非流式生成共用。"""
     if not outline or not outline.tree:
         return ""
     if isinstance(outline.tree, dict):
-        for node in outline.tree.get("chapters", []) or []:
-            if isinstance(node, dict) and (node.get("title") or "").strip() == (chapter_title or "").strip():
-                return json.dumps(node, ensure_ascii=False)
+        matched = _resolve_chapter_outline_node(outline, chapter_id, chapter_title)
+        if matched is not None:
+            return json.dumps(matched, ensure_ascii=False)
         return json.dumps(outline.tree.get("chapters", []), ensure_ascii=False)
     return json.dumps(outline.tree, ensure_ascii=False)
 
@@ -520,8 +554,6 @@ async def _do_generate_outline(
                 select(Analysis).where(Analysis.project_id == project.id)
             )
             analysis = analysis_result.scalar_one_or_none()
-            if not tender_text.strip() and not (analysis and has_valid_interpret_analysis(analysis.dimensions)):
-                return {"success": False, "error": "请先解析招标文件"}
 
             resolved_current_outline = current_outline
             if is_rewrite and not resolved_current_outline:
@@ -530,6 +562,17 @@ async def _do_generate_outline(
                 ).scalar_one_or_none()
                 if existing_outline_row and existing_outline_row.tree:
                     resolved_current_outline = existing_outline_row.tree
+
+            has_baseline_outline = bool(
+                (isinstance(resolved_current_outline, list) and len(resolved_current_outline) > 0)
+                or (
+                    isinstance(resolved_current_outline, dict)
+                    and isinstance(resolved_current_outline.get("chapters"), list)
+                    and len(resolved_current_outline["chapters"]) > 0
+                )
+            )
+            if not tender_text.strip() and not (analysis and has_valid_interpret_analysis(analysis.dimensions)) and not (is_rewrite and has_baseline_outline):
+                return {"success": False, "error": "请先解析招标文件"}
 
             logger.info(
                 f"[{action_label}] DB查询完成 耗时={time.monotonic()-t0:.2f}s, "
@@ -623,6 +666,13 @@ async def _do_generate_outline(
                     outline_data,
                     mode=mode,
                     score_mapping=score_mapping if isinstance(score_mapping, dict) else {},
+                    match_by_node_id=bool(is_rewrite and has_baseline_outline),
+                    version_source="ai_rewrite" if is_rewrite else "ai_generate",
+                    version_note=(
+                        f"AI按意见修改前备份（{clean_feedback[:40]}）"
+                        if is_rewrite
+                        else "AI重新生成大纲前备份"
+                    ),
                 )
                 await db.commit()
                 if task is not None:
@@ -655,14 +705,21 @@ async def get_outline(
     current_user: User = Depends(get_current_user),
 ):
     """获取已保存的大纲（大纲生成后持久化在 outlines 表，切页/重开不丢）。"""
-    await load_project_with_access(db, project_id, current_user)
+    project = await load_project_with_access(db, project_id, current_user)
 
     outline_result = await db.execute(
         select(Outline).where(Outline.project_id == project_id)
     )
     outline = outline_result.scalar_one_or_none()
+    version_count = len(_get_outline_versions(project))
     if not outline or not outline.tree:
-        return {"success": True, "has_outline": False, "outline": None, "mode": None}
+        return {
+            "success": True,
+            "has_outline": False,
+            "outline": None,
+            "mode": None,
+            "version_count": version_count,
+        }
 
     return {
         "success": True,
@@ -671,7 +728,70 @@ async def get_outline(
         "mode": outline.mode,
         "score_mapping": outline.score_mapping,
         "reviewed": outline.reviewed,
+        "version_count": version_count,
         "updated_at": outline.updated_at.isoformat() if outline.updated_at else None,
+    }
+
+
+@router.get("/{project_id}/outline/versions")
+async def list_outline_versions(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """获取大纲历史版本快照列表（最新在前，最多保留 20 版）。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    versions = _get_outline_versions(project)
+    return {
+        "success": True,
+        "versions": versions,
+        "total": len(versions),
+    }
+
+
+@router.post("/{project_id}/outline/versions/{version_id}/restore")
+async def restore_outline_version(
+    project_id: str,
+    version_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """一键回退大纲至指定历史版本（恢复前自动备份当前大纲，并按稳定 node_id 同步章节表）。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    versions = _get_outline_versions(project)
+    target = next((v for v in versions if v.get("version_id") == version_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="大纲历史版本不存在")
+
+    target_tree = target.get("tree")
+    if not isinstance(target_tree, dict) or not isinstance(target_tree.get("chapters"), list):
+        raise HTTPException(status_code=400, detail="目标大纲版本数据无效")
+
+    target_mode = str(target.get("mode") or "aligned")
+    target_sm = target.get("score_mapping") if isinstance(target.get("score_mapping"), dict) else {}
+
+    outline = await upsert_outline(
+        db,
+        project_id,
+        target_tree,
+        mode=target_mode,
+        score_mapping=target_sm,
+        match_by_node_id=True,
+        version_source="restore_backup",
+        version_note="回退历史大纲前自动备份",
+    )
+    await db.commit()
+
+    updated_versions = _get_outline_versions(project)
+    return {
+        "success": True,
+        "restored_version_id": version_id,
+        "outline": outline.tree,
+        "mode": outline.mode,
+        "score_mapping": outline.score_mapping,
+        "chapters_synced": len(outline.tree.get("chapters", [])) if isinstance(outline.tree, dict) else 0,
+        "versions": updated_versions,
+        "version_count": len(updated_versions),
     }
 
 
@@ -769,6 +889,8 @@ async def save_outline(
         mode=str(body.get("mode") or (existing_outline.mode if existing_outline else "free")),
         score_mapping=existing_outline.score_mapping if existing_outline else {},
         match_by_node_id=True,
+        version_source="manual_save",
+        version_note="手动保存目录前备份",
     )
     await db.commit()
 
@@ -776,6 +898,7 @@ async def save_outline(
         "success": True,
         "chapters_synced": len(outline.tree.get("chapters", [])),
         "coverage": tree_data.get("coverage"),
+        "version_count": len(_get_outline_versions(project)),
     }
 
 
@@ -793,7 +916,13 @@ async def generate_outline(
     # 前置校验 outline Agent 启用状态（若已停用立即返回 409）
     await get_agent_llm("outline", db, fallback_gateway=get_llm_gateway())
 
-    # 前置产物校验：要求项目存在非空白已解析招标文档或有效招标解读结果
+    feedback = (body.feedback or "").strip() if body else ""
+    current_outline = body.current_outline if body else None
+    effective_mode = ((body.mode or "").strip() if body and body.mode else "") or mode
+    is_rewrite = bool(feedback)
+
+    # 前置产物校验：全新生成要求存在非空白已解析招标文档或有效招标解读结果；
+    # 增量按意见改写若已有大纲基线（前端传入或库内已有）则直接放行
     from services.interpret.persistence import has_valid_interpret_analysis
     from services.routers.interpret import get_project_tender_text
 
@@ -802,7 +931,22 @@ async def generate_outline(
         await db.execute(select(Analysis).where(Analysis.project_id == project.id))
     ).scalar_one_or_none()
     has_valid_analysis = bool(ana_row and has_valid_interpret_analysis(ana_row.dimensions))
-    if not tender_text.strip() and not has_valid_analysis:
+    has_rewrite_baseline = False
+    if is_rewrite:
+        if (isinstance(current_outline, list) and len(current_outline) > 0) or (
+            isinstance(current_outline, dict)
+            and isinstance(current_outline.get("chapters"), list)
+            and len(current_outline["chapters"]) > 0
+        ):
+            has_rewrite_baseline = True
+        else:
+            existing_ol = (
+                await db.execute(select(Outline).where(Outline.project_id == project.id))
+            ).scalar_one_or_none()
+            if existing_ol and isinstance(existing_ol.tree, dict) and existing_ol.tree.get("chapters"):
+                has_rewrite_baseline = True
+
+    if not tender_text.strip() and not has_valid_analysis and not has_rewrite_baseline:
         raise HTTPException(
             status_code=400,
             detail="请先解析招标文件或完成招标解读后再生成大纲",
@@ -817,11 +961,6 @@ async def generate_outline(
             "already_running": True,
             "rewritten": bool((running.meta or {}).get("rewritten")),
         }
-
-    feedback = (body.feedback or "").strip() if body else ""
-    current_outline = body.current_outline if body else None
-    effective_mode = ((body.mode or "").strip() if body and body.mode else "") or mode
-    is_rewrite = bool(feedback)
 
     task_meta: dict[str, Any] = {
         "mode": effective_mode,
@@ -1060,6 +1199,8 @@ async def _do_generate_structure(
                     mode=existing_outline.mode if existing_outline else "free",
                     score_mapping=existing_outline.score_mapping if existing_outline else {},
                     match_by_node_id=True,
+                    version_source="template",
+                    version_note=f"套用模板「{tpl_label}」前备份",
                 )
                 await bg_db.commit()
 
@@ -1241,6 +1382,8 @@ async def _evaluate_score_coverage_impl(
                 mode=existing_outline.mode if existing_outline else "free",
                 score_mapping=existing_outline.score_mapping if existing_outline else {},
                 match_by_node_id=True,
+                version_source="manual_save",
+                version_note="补齐评分章节前备份",
             )
             await db.commit()
             saved_outline = True
@@ -1338,12 +1481,13 @@ async def list_chapters(
     )
     chapters = chapter_result.scalars().all()
 
+    outline_result = await db.execute(
+        select(Outline).where(Outline.project_id == project_id)
+    )
+    outline = outline_result.scalar_one_or_none()
+
     # 兼容历史项目：章节表为空但已存在大纲时，自动从大纲补建章节（无需重新生成大纲）
     if not chapters:
-        outline_result = await db.execute(
-            select(Outline).where(Outline.project_id == project_id)
-        )
-        outline = outline_result.scalar_one_or_none()
         if outline and isinstance(outline.tree, dict) and outline.tree.get("chapters"):
             await _sync_chapters_from_outline(db, project_id, outline, outline.tree)
             await db.commit()
@@ -1355,26 +1499,49 @@ async def list_chapters(
             chapters = chapter_result.scalars().all()
 
     from services.company_vault import evaluate_chapters_export_readiness
+    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+    from services.generate.subsection_ops import parse_chapter_subsections
 
     chapter_readiness = evaluate_chapters_export_readiness(chapters)
 
+    chapter_items: list[dict[str, Any]] = []
+    for ch in chapters:
+        outline_node = _resolve_chapter_outline_node(outline, str(ch.id), ch.title)
+        parsed_subs = (
+            parse_chapter_subsections(strip_leaked_selfcheck(ch.content or ""), outline_node)["subsections"]
+            if outline_node is not None
+            else []
+        )
+        chapter_items.append({
+            "id": ch.id,
+            "node_id": str(outline_node.get("id") or "") if isinstance(outline_node, dict) else "",
+            "title": ch.title,
+            "status": ch.status,
+            "mode": ch.mode,
+            "word_count": ch.word_count,
+            "sort_order": ch.sort_order,
+            "has_supplement": bool(_get_chapter_supplement(project, ch.id).strip()),
+            "has_illustration": _chapter_illustration_path(project_id, ch.id).exists(),
+            "revision_count": len(_get_chapter_revisions(project, ch.id)),
+            "version_count": len(_get_chapter_versions(project, ch.id)),
+            "subsections": [
+                {
+                    "sub_node_id": s["sub_node_id"],
+                    "title": s["title"],
+                    "level": s["level"],
+                    "parent_id": s["parent_id"],
+                    "parent_title": s["parent_title"],
+                    "word_count": s["word_count"],
+                    "has_content": s["has_content"],
+                    "matched": s["matched"],
+                }
+                for s in parsed_subs
+            ],
+        })
+
     return {
         "success": True,
-        "chapters": [
-            {
-                "id": ch.id,
-                "title": ch.title,
-                "status": ch.status,
-                "mode": ch.mode,
-                "word_count": ch.word_count,
-                "sort_order": ch.sort_order,
-                "has_supplement": bool(_get_chapter_supplement(project, ch.id).strip()),
-                "has_illustration": _chapter_illustration_path(project_id, ch.id).exists(),
-                "revision_count": len(_get_chapter_revisions(project, ch.id)),
-                "version_count": len(_get_chapter_versions(project, ch.id)),
-            }
-            for ch in chapters
-        ],
+        "chapters": chapter_items,
         "completed_chapters": chapter_readiness["completed_chapters"],
         "total_chapters": chapter_readiness["total_chapters"],
         "progress_ratio": chapter_readiness["progress_ratio"],
@@ -1405,7 +1572,7 @@ async def get_chapter_content(
         select(Outline).where(Outline.project_id == project_id)
     )
     outline = outline_result.scalar_one_or_none()
-    chapter_outline_text = _extract_chapter_outline(outline, chapter.title)
+    chapter_outline_text = _extract_chapter_outline(outline, chapter.title, chapter_id=str(chapter.id))
 
     analysis_result = await db.execute(
         select(Analysis).where(Analysis.project_id == project_id)
@@ -1639,6 +1806,609 @@ async def save_chapter_illustration(
     if not saved:
         raise HTTPException(status_code=400, detail="无效的配图数据")
     return {"success": True, "chapter_id": chapter_id, "saved": True}
+
+
+# ─────────────────────────────────────────────
+# C3：单小节切片读取、独立保存与独立 AI 生成/按意见修改
+# ─────────────────────────────────────────────
+
+
+class SubsectionSaveRequest(BaseModel):
+    content: str = Field(default="", description="单小节正文 Markdown 内容")
+    heading_line: str = Field(default="", description="可选自定义标题行（留空自动沿用原标题或章节风格）")
+
+
+class SubsectionGenerateRequest(BaseModel):
+    mode: str = Field(default="A", description="写作模式 A/B/C/D")
+    revision_instruction: str = Field(default="", description="单小节修改意见（为空则按大纲独立生成本小节）")
+    supplement: str | None = Field(default=None, description="可选章节补充素材")
+    current_subsection_content: str | None = Field(
+        default=None,
+        description="可选前端内存中该小节的最新正文（改写时作为基线）",
+    )
+    apply_revision_history: bool = Field(default=True, description="是否携带章节历史修改建议约束")
+    async_mode: bool = Field(default=False, description="是否以异步后台任务模式执行")
+
+
+def _serialize_chapter_payload(project: Project, project_id: str, chapter: Chapter) -> dict[str, Any]:
+    return {
+        "id": chapter.id,
+        "title": chapter.title,
+        "content": chapter.content or "",
+        "status": chapter.status,
+        "mode": chapter.mode,
+        "word_count": chapter.word_count,
+        "sort_order": chapter.sort_order,
+        "supplement": _get_chapter_supplement(project, chapter.id),
+        "has_illustration": _chapter_illustration_path(project_id, chapter.id).exists(),
+        "revision_history": _get_chapter_revisions(project, chapter.id),
+        "versions": _get_chapter_versions(project, chapter.id),
+    }
+
+
+@router.get("/{project_id}/content/{chapter_id}/subsections")
+async def get_chapter_subsections(
+    project_id: str,
+    chapter_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """返回指定一级章的大纲小节清单及每小节在当前正文中的匹配片段、字数与就绪状态。"""
+    await load_project_with_access(db, project_id, current_user)
+    chapter = (
+        await db.execute(
+            select(Chapter).where(Chapter.id == chapter_id, Chapter.project_id == project_id)
+        )
+    ).scalar_one_or_none()
+    if not chapter:
+        raise HTTPException(status_code=404, detail="章节不存在")
+
+    outline = (
+        await db.execute(select(Outline).where(Outline.project_id == project_id))
+    ).scalar_one_or_none()
+    outline_node = _resolve_chapter_outline_node(outline, str(chapter.id), chapter.title)
+
+    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+    from services.generate.subsection_ops import parse_chapter_subsections
+
+    clean_text = strip_leaked_selfcheck(chapter.content or "")
+    parsed = parse_chapter_subsections(clean_text, outline_node)
+    subs = parsed["subsections"]
+
+    return {
+        "success": True,
+        "chapter_id": chapter.id,
+        "chapter_title": chapter.title,
+        "chapter_status": chapter.status,
+        "word_count": len(clean_text.strip()),
+        "preamble": parsed["preamble"],
+        "subsections": subs,
+        "total_subsections": len(subs),
+        "completed_subsections": sum(1 for s in subs if s["has_content"]),
+    }
+
+
+@router.put("/{project_id}/content/{chapter_id}/subsection/{sub_node_id}")
+async def save_chapter_subsection(
+    project_id: str,
+    chapter_id: str,
+    sub_node_id: str,
+    body: SubsectionSaveRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """手动编辑并仅保存单个小节正文：无损回拼进 Chapter.content，并自动压入 chapter_versions 备份。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    chapter = (
+        await db.execute(
+            select(Chapter).where(Chapter.id == chapter_id, Chapter.project_id == project_id)
+        )
+    ).scalar_one_or_none()
+    if not chapter:
+        raise HTTPException(status_code=404, detail="章节不存在")
+
+    outline = (
+        await db.execute(select(Outline).where(Outline.project_id == project_id))
+    ).scalar_one_or_none()
+    outline_node = _resolve_chapter_outline_node(outline, str(chapter.id), chapter.title)
+    if outline_node is None:
+        raise HTTPException(status_code=404, detail="未找到该章节对应的大纲结构")
+
+    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+    from services.generate.subsection_ops import (
+        collect_subsection_units,
+        evaluate_chapter_status_from_subsections,
+        parse_chapter_subsections,
+        replace_or_insert_subsection,
+    )
+
+    units = collect_subsection_units(outline_node)
+    target_unit = next((u for u in units if u["sub_node_id"] == sub_node_id), None)
+    if target_unit is None:
+        raise HTTPException(status_code=404, detail=f"未找到小节节点: {sub_node_id}")
+
+    old_content = strip_leaked_selfcheck(chapter.content or "")
+    incoming_sub = strip_leaked_selfcheck(str(body.content or ""))
+    splice_res = replace_or_insert_subsection(
+        old_content,
+        outline_node,
+        sub_node_id,
+        incoming_sub,
+        heading_line=body.heading_line,
+        chapter_title=chapter.title,
+    )
+    merged_content = splice_res["content"]
+    sub_title = str(target_unit["title"])
+
+    if old_content.strip() and merged_content.strip() != old_content.strip():
+        _push_chapter_version(
+            project,
+            chapter.id,
+            old_content,
+            source="manual_edit",
+            note=f"小节修改：《{sub_title}》",
+        )
+
+    chapter.content = merged_content
+    chapter.word_count = len(merged_content.strip())
+    chapter.status = evaluate_chapter_status_from_subsections(
+        merged_content,
+        outline_node,
+        current_status=chapter.status or "pending",
+    )
+
+    if merged_content.strip() and chapter.status != "partial" and project.status in (
+        ProjectStatus.CREATED.value,
+        ProjectStatus.INTERPRETING.value,
+        ProjectStatus.ANALYZING.value,
+        ProjectStatus.OUTLINING.value,
+    ):
+        project.status = ProjectStatus.GENERATING.value
+    elif not merged_content.strip() or chapter.status in ("pending", "partial"):
+        await db.flush()
+        await _reconcile_project_status(db, project)
+
+    await db.commit()
+
+    reparsed = parse_chapter_subsections(merged_content, outline_node)
+    updated_sub = next((s for s in reparsed["subsections"] if s["sub_node_id"] == sub_node_id), None)
+    return {
+        "success": True,
+        "action": splice_res["action"],
+        "chapter": _serialize_chapter_payload(project, project_id, chapter),
+        "subsection": updated_sub,
+        "subsections": reparsed["subsections"],
+    }
+
+
+async def _execute_generate_subsection(
+    db: AsyncSession,
+    project: Project,
+    chapter: Chapter,
+    outline: Outline | None,
+    outline_node: dict[str, Any],
+    units: list[dict[str, Any]],
+    target_unit: dict[str, Any],
+    *,
+    mode: str = "A",
+    revision_instruction: str = "",
+    supplement: str | None = None,
+    current_subsection_content: str | None = None,
+    apply_revision_history: bool = True,
+    gateway: Any = None,
+    task: Any = None,
+) -> dict[str, Any]:
+    """执行单小节独立 AI 生成或按意见定向重写，无损回拼进 Chapter.content 并记入 chapter_versions。"""
+    from services.company_vault import CERT_PLACEHOLDER_RE, parse_cert_tag_match
+    from services.generate.skills.content_gen_skill import (
+        NO_KB_ERROR,
+        ContentGenSkill,
+        _cert_dedup_keys,
+        deduplicate_cert_placeholders_in_text,
+        extract_selfcheck_block,
+        is_valid_leaf_body,
+        normalize_generated_placeholders,
+        plan_cert_ownership,
+        resolve_content_llm_params,
+        strip_disallowed_illustrations,
+        strip_duplicate_section_heading,
+        strip_leaked_selfcheck,
+    )
+    from services.generate.subsection_ops import (
+        evaluate_chapter_status_from_subsections,
+        parse_chapter_subsections,
+        replace_or_insert_subsection,
+    )
+
+    project_id = str(project.id)
+    sub_node_id = str(target_unit["sub_node_id"])
+    sub_title = str(target_unit["title"])
+    leaf_type = str(target_unit["chapter_type"])
+    eff_mode = (mode or "A").strip().upper() or "A"
+    if eff_mode not in ("A", "B", "C", "D"):
+        return {"success": False, "error": f"未知模式: {eff_mode}（可选 A/B/C/D）", "status_code": 400}
+
+    if task is not None:
+        task.progress = 0.15
+        task.progress_message = f"正在准备小节《{sub_title}》上下文与招标要求..."
+
+    if supplement is not None and supplement.strip():
+        effective_supplement = supplement
+        _set_chapter_supplement(project, chapter.id, effective_supplement)
+        await db.flush()
+    else:
+        effective_supplement = _get_chapter_supplement(project, chapter.id)
+
+    chapter_outline_text = _extract_chapter_outline(outline, chapter.title, chapter_id=str(chapter.id))
+    ctx_bundle = await _build_chapter_tender_context_bundle(
+        db,
+        project,
+        chapter.title,
+        chapter_outline_text,
+        chapter_id=chapter.id,
+        outline=outline,
+        budget=10000,
+    )
+    tender_context = ctx_bundle["text"]
+    tender_raw_text = ctx_bundle.get("tender_raw_text", "")
+    outline_manifest = ctx_bundle.get("outline_manifest", "")
+    project_info = ctx_bundle.get("project_info")
+    score_items = ctx_bundle["score_items"]
+    star_items = ctx_bundle["star_items"]
+    target_words = ctx_bundle["target_words"]
+    company_context, is_dark_bid = await _resolve_generation_company_context(db, project)
+
+    kb_context = ""
+    if eff_mode in ("A", "B"):
+        from services.generate.skills.knowledge_assist_skill import (
+            format_kb_context,
+            search_all_knowledge,
+        )
+
+        query = f"{chapter.title} {sub_title}".strip()
+        kb_context = format_kb_context(await search_all_knowledge(query, top_k=5))
+    if eff_mode == "B" and not kb_context:
+        return {"success": False, "error": NO_KB_ERROR, "status_code": 400}
+
+    old_chapter_content = strip_leaked_selfcheck(chapter.content or "")
+    parsed_before = parse_chapter_subsections(old_chapter_content, outline_node)
+    target_before = next(
+        (s for s in parsed_before["subsections"] if s["sub_node_id"] == sub_node_id),
+        None,
+    )
+    existing_sub_text = (
+        strip_leaked_selfcheck(current_subsection_content)
+        if current_subsection_content is not None
+        else (target_before["content"] if target_before else "")
+    )
+
+    # 收集同章其余已写小节摘要（防重复）与其余小节已出现的证照占位符（防重复挂载）
+    other_summaries: list[str] = []
+    other_sub_cert_keys: set[tuple[str, str]] = set()
+    other_sub_cert_owners: dict[tuple[str, str], str] = {}
+    for s in parsed_before["subsections"]:
+        if s["sub_node_id"] == sub_node_id:
+            continue
+        if s["has_content"]:
+            compact = re.sub(r"\s+", " ", s["content"]).strip()[:140]
+            other_summaries.append(f"- {s['title']}: {compact}")
+            if not is_dark_bid and "[[证照" in s["content"]:
+                for m in CERT_PLACEHOLDER_RE.finditer(s["content"]):
+                    info = parse_cert_tag_match(m)
+                    for k in _cert_dedup_keys(info["slot_key"], info["keyword"]):
+                        other_sub_cert_keys.add(k)
+                        other_sub_cert_owners.setdefault(k, s["title"])
+
+    outline_tree = outline.tree if outline and outline.tree else {"chapters": [outline_node]}
+    cert_plan = plan_cert_ownership(outline_tree) if not is_dark_bid else None
+    pre_seen_keys: set[tuple[str, str]] = set(other_sub_cert_keys)
+    pre_seen_owners: dict[tuple[str, str], str] = dict(other_sub_cert_owners)
+    if not is_dark_bid and outline_tree:
+        scope_keys, scope_owners = await _collect_same_scope_seen_certs(
+            db, project_id, str(chapter.id), chapter.title, outline_tree
+        )
+        pre_seen_keys.update(scope_keys)
+        for k, v in scope_owners.items():
+            pre_seen_owners.setdefault(k, v)
+
+    rev_text = (revision_instruction or "").strip()
+    prior_instructions = (
+        [r["instruction"] for r in _get_chapter_revisions(project, chapter.id)]
+        if apply_revision_history
+        else []
+    )
+    all_unit_titles = [str(u["title"]) for u in units]
+    per_sec = max(600, target_words // max(len(units), 1))
+
+    if gateway is None:
+        gateway = await get_agent_llm("content", db, fallback_gateway=get_llm_gateway())
+
+    use_stream = hasattr(gateway, "stream_chat")
+    leaf_prepared = ContentGenSkill.prepare_leaf_context(
+        mode=eff_mode,
+        chapter_title=chapter.title,
+        unit=target_unit,
+        all_unit_titles=all_unit_titles,
+        tender_context=tender_context,
+        tender_raw_text=tender_raw_text,
+        kb_context=kb_context,
+        score_items=score_items,
+        star_items=star_items,
+        user_supplement=effective_supplement,
+        written_summaries=other_summaries,
+        revision_instruction=rev_text,
+        existing_content=existing_sub_text if (rev_text and existing_sub_text.strip()) else "",
+        revision_history=prior_instructions,
+        per_section_words=per_sec,
+        company_context=company_context,
+        is_dark_bid=is_dark_bid,
+        cert_plan=cert_plan,
+        json_output=not use_stream,
+        include_selfcheck=False,
+        outline_tree=outline_tree,
+        outline_manifest=outline_manifest,
+        project_info=project_info,
+    )
+
+    leaf_temp, leaf_max_tokens = resolve_content_llm_params(gateway, eff_mode, leaf_prepared["leaf_words"])
+    if task is not None:
+        task.progress = 0.45
+        task.progress_message = (
+            f"正在按意见重写小节《{sub_title}》..."
+            if rev_text
+            else f"正在撰写小节《{sub_title}》..."
+        )
+
+    if use_stream:
+        stream_kwargs: dict[str, object] = {
+            "messages": leaf_prepared["messages"],
+            "max_tokens": leaf_max_tokens,
+        }
+        if leaf_temp is not None:
+            stream_kwargs["temperature"] = leaf_temp
+        chunks: list[str] = []
+        async for chunk in gateway.stream_chat(**stream_kwargs):
+            if task is not None and task.cancel_event.is_set():
+                return {"success": False, "error": "任务已取消", "status_code": 499}
+            if chunk:
+                chunks.append(str(chunk))
+        raw_leaf = "".join(chunks)
+    else:
+        raw_leaf = await ContentGenSkill._invoke_leaf_llm(
+            gateway,
+            leaf_prepared["messages"],
+            temperature=leaf_temp,
+            max_tokens=leaf_max_tokens,
+        )
+
+    cleaned_leaf, _ = extract_selfcheck_block(raw_leaf)
+    cleaned_leaf = strip_duplicate_section_heading(
+        cleaned_leaf,
+        sub_title,
+        target_unit["formatted_heading"],
+        chapter_title=chapter.title,
+    )
+    cleaned_leaf = strip_disallowed_illustrations(cleaned_leaf, leaf_type)
+    cleaned_leaf = normalize_generated_placeholders(cleaned_leaf, is_dark_bid=is_dark_bid)
+    if not is_dark_bid:
+        cleaned_leaf, _ = deduplicate_cert_placeholders_in_text(
+            cleaned_leaf,
+            seen_keys=set(pre_seen_keys),
+            forbidden_slot_to_owner=leaf_prepared.get("forbidden_certs") or {},
+            current_section_title=sub_title,
+            seen_owner_map=dict(pre_seen_owners),
+        )
+    cleaned_leaf = strip_disallowed_illustrations(cleaned_leaf, leaf_type).strip()
+
+    if not is_valid_leaf_body(cleaned_leaf, leaf_type):
+        return {
+            "success": False,
+            "error": f"小节《{sub_title}》生成内容过短或为空，请重试",
+            "status_code": 502,
+        }
+
+    splice_res = replace_or_insert_subsection(
+        old_chapter_content,
+        outline_node,
+        sub_node_id,
+        cleaned_leaf,
+        chapter_title=chapter.title,
+    )
+    merged_content = splice_res["content"]
+
+    if old_chapter_content.strip() and merged_content.strip() != old_chapter_content.strip():
+        _push_chapter_version(
+            project,
+            chapter.id,
+            old_chapter_content,
+            source="ai_rewrite" if rev_text else "ai_generate",
+            note=f"小节修改：《{sub_title}》",
+        )
+
+    chapter.content = merged_content
+    chapter.mode = eff_mode
+    chapter.word_count = len(merged_content.strip())
+    chapter.status = evaluate_chapter_status_from_subsections(
+        merged_content,
+        outline_node,
+        current_status=chapter.status or "pending",
+    )
+
+    if merged_content.strip() and chapter.status != "partial" and project.status in (
+        ProjectStatus.CREATED.value,
+        ProjectStatus.INTERPRETING.value,
+        ProjectStatus.ANALYZING.value,
+        ProjectStatus.OUTLINING.value,
+    ):
+        project.status = ProjectStatus.GENERATING.value
+
+    await db.commit()
+
+    reparsed = parse_chapter_subsections(merged_content, outline_node)
+    updated_sub = next((s for s in reparsed["subsections"] if s["sub_node_id"] == sub_node_id), None)
+
+    if task is not None:
+        task.progress = 1.0
+        task.progress_message = f"小节《{sub_title}》已完成（{len(cleaned_leaf)} 字）"
+
+    return {
+        "success": True,
+        "action": splice_res["action"],
+        "content": cleaned_leaf,
+        "word_count": len(cleaned_leaf),
+        "chapter": _serialize_chapter_payload(project, project_id, chapter),
+        "subsection": updated_sub,
+        "subsections": reparsed["subsections"],
+    }
+
+
+async def _run_generate_subsection_task(
+    task,
+    project_id: str,
+    chapter_id: str,
+    sub_node_id: str,
+    req_dict: dict[str, Any],
+) -> dict[str, Any]:
+    from services.database import async_session
+    from services.generate.subsection_ops import collect_subsection_units
+
+    session_factory = async_session()
+    async with session_factory() as bg_db:
+        try:
+            project = (
+                await bg_db.execute(select(Project).where(Project.id == project_id))
+            ).scalar_one_or_none()
+            chapter = (
+                await bg_db.execute(
+                    select(Chapter).where(Chapter.id == chapter_id, Chapter.project_id == project_id)
+                )
+            ).scalar_one_or_none()
+            outline = (
+                await bg_db.execute(select(Outline).where(Outline.project_id == project_id))
+            ).scalar_one_or_none()
+            if not project or not chapter:
+                return {"success": False, "error": "项目或章节不存在"}
+            outline_node = _resolve_chapter_outline_node(outline, str(chapter.id), chapter.title)
+            if outline_node is None:
+                return {"success": False, "error": "未找到该章节对应的大纲结构"}
+            units = collect_subsection_units(outline_node)
+            target_unit = next((u for u in units if u["sub_node_id"] == sub_node_id), None)
+            if target_unit is None:
+                return {"success": False, "error": f"未找到小节节点: {sub_node_id}"}
+            gateway = await get_agent_llm("content", bg_db, fallback_gateway=get_llm_gateway())
+            return await _execute_generate_subsection(
+                bg_db,
+                project,
+                chapter,
+                outline,
+                outline_node,
+                units,
+                target_unit,
+                mode=str(req_dict.get("mode") or "A"),
+                revision_instruction=str(req_dict.get("revision_instruction") or ""),
+                supplement=req_dict.get("supplement"),
+                current_subsection_content=req_dict.get("current_subsection_content"),
+                apply_revision_history=bool(req_dict.get("apply_revision_history", True)),
+                gateway=gateway,
+                task=task,
+            )
+        except asyncio.CancelledError:
+            await bg_db.rollback()
+            raise
+        except Exception as e:
+            await bg_db.rollback()
+            logger.error(f"[单小节生成] 异常({project_id}/{chapter_id}/{sub_node_id}): {e}")
+            return {"success": False, "error": str(e)}
+
+
+@router.post("/{project_id}/content/{chapter_id}/subsection/{sub_node_id}/generate")
+async def generate_chapter_subsection(
+    project_id: str,
+    chapter_id: str,
+    sub_node_id: str,
+    body: SubsectionGenerateRequest | None = Body(default=None),
+    async_mode: bool = Query(default=False, description="是否以异步后台任务执行"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """单独生成空白小节或按修改意见定向重写指定小节，无损替换回 Chapter.content（同章其他小节一字不改）。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    chapter = (
+        await db.execute(
+            select(Chapter).where(Chapter.id == chapter_id, Chapter.project_id == project_id)
+        )
+    ).scalar_one_or_none()
+    if not chapter:
+        raise HTTPException(status_code=404, detail="章节不存在")
+
+    outline = (
+        await db.execute(select(Outline).where(Outline.project_id == project_id))
+    ).scalar_one_or_none()
+    outline_node = _resolve_chapter_outline_node(outline, str(chapter.id), chapter.title)
+    if outline_node is None:
+        raise HTTPException(status_code=404, detail="未找到该章节对应的大纲结构")
+
+    from services.generate.subsection_ops import collect_subsection_units
+
+    units = collect_subsection_units(outline_node)
+    target_unit = next((u for u in units if u["sub_node_id"] == sub_node_id), None)
+    if target_unit is None:
+        raise HTTPException(status_code=404, detail=f"未找到小节节点: {sub_node_id}")
+
+    req = body or SubsectionGenerateRequest()
+    use_async = bool(async_mode or req.async_mode)
+
+    # 前置校验 content Agent 启用状态（若已停用立即返回 409）
+    gateway = await get_agent_llm("content", db, fallback_gateway=get_llm_gateway())
+
+    if use_async:
+        tm = TaskManager.instance()
+        task = await tm.submit(
+            "subsection_gen",
+            _run_generate_subsection_task,
+            project_id,
+            chapter_id,
+            sub_node_id,
+            req.model_dump(),
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=str(project_id),
+            meta={
+                "chapter_id": str(chapter.id),
+                "chapter_title": chapter.title,
+                "sub_node_id": sub_node_id,
+                "sub_title": target_unit["title"],
+                "rewritten": bool((req.revision_instruction or "").strip()),
+            },
+        )
+        return {
+            "success": True,
+            "task_id": task.task_id,
+            "status": "pending",
+            "chapter_id": chapter.id,
+            "sub_node_id": sub_node_id,
+            "sub_title": target_unit["title"],
+        }
+
+    result = await _execute_generate_subsection(
+        db,
+        project,
+        chapter,
+        outline,
+        outline_node,
+        units,
+        target_unit,
+        mode=req.mode,
+        revision_instruction=req.revision_instruction,
+        supplement=req.supplement,
+        current_subsection_content=req.current_subsection_content,
+        apply_revision_history=req.apply_revision_history,
+        gateway=gateway,
+    )
+    if not result.get("success"):
+        status_code = int(result.get("status_code") or 500)
+        raise HTTPException(status_code=status_code, detail=str(result.get("error") or "小节生成失败"))
+    return result
 
 
 def _score_item_relevance(text_haystack: str, chapter_title: str, chapter_keywords: list[str]) -> int:

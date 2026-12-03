@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import json
 import re
 from collections import defaultdict
 from datetime import datetime
@@ -118,6 +120,186 @@ def push_chapter_version(
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
     return set_chapter_versions(project, chapter_id, [snap] + versions[:4])
+
+
+MAX_OUTLINE_VERSIONS = 20
+_VALID_OUTLINE_VERSION_SOURCES = (
+    "manual_save",
+    "ai_generate",
+    "ai_rewrite",
+    "template",
+    "restore_backup",
+)
+
+
+def _canonicalize_outline_node_for_fp(node: Any) -> dict[str, Any] | None:
+    if not isinstance(node, dict):
+        return None
+    out: dict[str, Any] = {
+        "id": _normalize_node_id(node.get("id")),
+        "title": str(node.get("title") or "").strip(),
+        "level": int(node.get("level") or 1),
+    }
+    for key in (
+        "chapter_type",
+        "target_words",
+        "page_target",
+        "format_locked",
+        "is_volume",
+        "description",
+        "attachment_code",
+        "score_mapping",
+        "req_mapping",
+    ):
+        val = node.get(key)
+        if val is not None and val != "" and val != []:
+            out[key] = val
+    raw_children = node.get("children")
+    if isinstance(raw_children, list) and raw_children:
+        children = [
+            c for c in (_canonicalize_outline_node_for_fp(child) for child in raw_children) if c is not None
+        ]
+        if children:
+            out["children"] = children
+    return out
+
+
+def _outline_tree_fingerprint(tree: dict | None, mode: str = "") -> str:
+    """计算大纲树的结构内容指纹，用于判断两次大纲是否存在实质变化（忽略 coverage 等派生字段）。"""
+    if not isinstance(tree, dict):
+        return ""
+    raw_chapters = tree.get("chapters")
+    if not isinstance(raw_chapters, list) or not raw_chapters:
+        return ""
+    canon_chapters = [
+        c for c in (_canonicalize_outline_node_for_fp(ch) for ch in raw_chapters) if c is not None
+    ]
+    if not canon_chapters:
+        return ""
+    payload = {
+        "mode": str(mode or "").strip(),
+        "chapters": canon_chapters,
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _extract_outline_chapter_titles(tree: dict | None, limit: int = 12) -> list[str]:
+    if not isinstance(tree, dict):
+        return []
+    raw_chapters = tree.get("chapters")
+    if not isinstance(raw_chapters, list):
+        return []
+    titles: list[str] = []
+    for ch in raw_chapters[:limit]:
+        if isinstance(ch, dict):
+            title = str(ch.get("title") or "").strip()
+            if title:
+                titles.append(title)
+    return titles
+
+
+def get_outline_versions(project: Project | None) -> list[dict[str, Any]]:
+    """读取项目大纲历史版本快照（最新在前，最多保留 20 版）。"""
+    if not project or not isinstance(project.config, dict):
+        return []
+    raw_list = project.config.get("outline_versions")
+    if not isinstance(raw_list, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        tree = item.get("tree")
+        if not isinstance(tree, dict) or not isinstance(tree.get("chapters"), list) or not tree["chapters"]:
+            continue
+        vid = str(item.get("version_id") or item.get("id") or "").strip()
+        if not vid:
+            continue
+        chapters = [c for c in tree.get("chapters", []) if isinstance(c, dict)]
+        result.append({
+            "version_id": vid,
+            "tree": copy.deepcopy(tree),
+            "mode": str(item.get("mode") or "aligned"),
+            "score_mapping": copy.deepcopy(item.get("score_mapping")) if isinstance(item.get("score_mapping"), dict) else {},
+            "source": str(item.get("source") or "manual_save"),
+            "note": str(item.get("note") or ""),
+            "chapters_count": int(
+                item.get("chapters_count")
+                if item.get("chapters_count") is not None
+                else len(chapters)
+            ),
+            "chapter_titles": _extract_outline_chapter_titles(tree),
+            "created_at": str(item.get("created_at") or ""),
+        })
+    return result[:MAX_OUTLINE_VERSIONS]
+
+
+def set_outline_versions(project: Project, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """持久化大纲历史版本快照（上限 20 版），重新赋值 Project.config 触发 JSON 脏追踪。"""
+    cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
+    cleaned: list[dict[str, Any]] = []
+    for item in items[:MAX_OUTLINE_VERSIONS]:
+        if not isinstance(item, dict):
+            continue
+        tree = item.get("tree")
+        if not isinstance(tree, dict) or not isinstance(tree.get("chapters"), list) or not tree["chapters"]:
+            continue
+        entry = {
+            "version_id": str(item.get("version_id") or item.get("id") or f"olver_{uuid4().hex[:10]}"),
+            "tree": copy.deepcopy(tree),
+            "mode": str(item.get("mode") or "aligned"),
+            "score_mapping": copy.deepcopy(item.get("score_mapping")) if isinstance(item.get("score_mapping"), dict) else {},
+            "source": str(item.get("source") or "manual_save"),
+            "note": str(item.get("note") or ""),
+            "chapters_count": int(
+                item.get("chapters_count")
+                if item.get("chapters_count") is not None
+                else len([c for c in tree.get("chapters", []) if isinstance(c, dict)])
+            ),
+            "created_at": str(item.get("created_at") or datetime.now().isoformat(timespec="seconds")),
+        }
+        cleaned.append(entry)
+    cfg["outline_versions"] = cleaned
+    project.config = cfg
+    return get_outline_versions(project)
+
+
+def push_outline_version(
+    project: Project,
+    tree: dict | None,
+    *,
+    mode: str = "aligned",
+    score_mapping: dict | None = None,
+    source: str = "manual_save",
+    note: str = "",
+) -> list[dict[str, Any]]:
+    """压入一条新的大纲历史版本快照（头部插入，顶部同指纹去重，最多保留 20 版）。"""
+    if not isinstance(tree, dict) or not isinstance(tree.get("chapters"), list) or not tree["chapters"]:
+        return get_outline_versions(project)
+    new_fp = _outline_tree_fingerprint(tree, mode)
+    if not new_fp:
+        return get_outline_versions(project)
+
+    versions = get_outline_versions(project)
+    if versions:
+        top = versions[0]
+        top_fp = _outline_tree_fingerprint(top.get("tree"), str(top.get("mode") or ""))
+        if top_fp == new_fp:
+            return versions
+
+    clean_source = source if source in _VALID_OUTLINE_VERSION_SOURCES else "manual_save"
+    chapters = [c for c in tree.get("chapters", []) if isinstance(c, dict)]
+    snap = {
+        "version_id": f"olver_{uuid4().hex[:10]}",
+        "tree": copy.deepcopy(tree),
+        "mode": str(mode or "aligned"),
+        "score_mapping": copy.deepcopy(score_mapping) if isinstance(score_mapping, dict) else {},
+        "source": clean_source,
+        "note": str(note or ""),
+        "chapters_count": len(chapters),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    return set_outline_versions(project, [snap] + versions[: MAX_OUTLINE_VERSIONS - 1])
 
 
 _POSITIONAL_NODE_ID_RE = re.compile(r"^\d+(?:\.\d+)*$")
@@ -487,8 +669,14 @@ async def upsert_outline(
     mode: str = "aligned",
     score_mapping: dict | None = None,
     match_by_node_id: bool = False,
+    version_source: str = "manual_save",
+    version_note: str = "",
+    record_version: bool = True,
 ) -> Outline:
-    """创建或更新项目大纲并同步 chapters 表与文件系统闸门（只 flush 不 commit）。"""
+    """创建或更新项目大纲并同步 chapters 表与文件系统闸门（只 flush 不 commit）。
+
+    当覆盖已有非空大纲且内容存在实质变化时，自动将旧版大纲快照压入 project.config["outline_versions"]（最多 20 版）。
+    """
     tree_copy = dict(tree) if isinstance(tree, dict) else {"chapters": []}
     if score_mapping is not None:
         sm_copy = dict(score_mapping)
@@ -501,8 +689,21 @@ async def upsert_outline(
         await db.execute(select(Outline).where(Outline.project_id == pid))
     ).scalar_one_or_none()
 
-    # 覆写 existing.score_mapping 前先提取旧 chapter_id -> node_id 映射供稳定 ID 匹配
+    # 覆写前抓取旧大纲快照（用于历史版本压栈）及旧 chapter_id -> node_id 映射（用于稳定 ID 匹配）
     prev_chapter_node_ids = _extract_prev_chapter_node_ids(existing)
+    old_tree_snapshot: dict | None = None
+    old_mode_snapshot: str = "aligned"
+    old_sm_snapshot: dict = {}
+    if (
+        record_version
+        and existing is not None
+        and isinstance(existing.tree, dict)
+        and isinstance(existing.tree.get("chapters"), list)
+        and existing.tree["chapters"]
+    ):
+        old_tree_snapshot = copy.deepcopy(existing.tree)
+        old_mode_snapshot = str(existing.mode or "aligned")
+        old_sm_snapshot = copy.deepcopy(existing.score_mapping) if isinstance(existing.score_mapping, dict) else {}
 
     if existing:
         existing.mode = mode
@@ -541,6 +742,28 @@ async def upsert_outline(
     project = (
         await db.execute(select(Project).where(Project.id == pid))
     ).scalar_one_or_none()
+
+    if project is not None and old_tree_snapshot is not None:
+        old_fp = _outline_tree_fingerprint(old_tree_snapshot, old_mode_snapshot)
+        new_fp = _outline_tree_fingerprint(outline.tree if isinstance(outline.tree, dict) else None, str(outline.mode or ""))
+        if old_fp and old_fp != new_fp:
+            default_note = version_note or {
+                "manual_save": "手动保存目录前备份",
+                "ai_generate": "AI重新生成大纲前备份",
+                "ai_rewrite": "AI按意见修改大纲前备份",
+                "template": "套用目录模板前备份",
+                "restore_backup": "回退历史大纲前自动备份",
+            }.get(version_source, "大纲变更前备份")
+            push_outline_version(
+                project,
+                old_tree_snapshot,
+                mode=old_mode_snapshot,
+                score_mapping=old_sm_snapshot,
+                source=version_source,
+                note=default_note,
+            )
+            await db.flush()
+
     if project and project.status in (
         ProjectStatus.CREATED.value,
         ProjectStatus.INTERPRETING.value,

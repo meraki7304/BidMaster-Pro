@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import errno
 import hashlib
 import logging
@@ -8,29 +9,38 @@ import os
 import shutil
 import uuid
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from services.database import get_db, async_session
 from services.middleware.rbac_middleware import get_current_user, load_project_with_access
-from services.models import Project, Document, DocumentType, Analysis, ProjectStatus, User
+from services.models import Project, Document, DocumentType, Analysis, Outline, ProjectStatus, User
 from services.llm_factory import get_agent_llm, get_llm_gateway
 from services.interpret.persistence import (
+    HistorySnapshotNotFoundError,
+    HistoryVersionMismatchError,
     StaleTenderVersionError,
     _merge_clean_dimensions,
+    append_tender_qa_entry,
+    archive_current_analysis_snapshot,
+    clear_tender_qa_history,
     get_analysis_history,
     get_analysis_tender_version,
+    get_tender_qa_history,
     has_valid_clean_dimensions,
     has_valid_interpret_analysis,
     has_valid_key_points,
     is_analysis_current_for_version,
+    is_history_entry_restorable,
     load_project_fresh,
     load_project_tender_docs,
     record_tender_change_and_invalidate,
     resolve_current_tender_version,
+    restore_analysis_from_history,
     upsert_analysis,
     verify_tender_version,
 )
@@ -202,6 +212,7 @@ async def _stage_upload_file(
 INTERPRET_TASK_TYPES = {
     "tender_parse",
     "tender_interpret",
+    "interpret_refine",
     "interpret_key_points",
     "interpret_scoring_matrix",
     "interpret_risk_alert",
@@ -359,10 +370,14 @@ def _find_latest_interpret_task(project_id: str, *, current_tender_version: str 
 
 
 def _ensure_no_full_interpret_conflict(project_id: str) -> None:
-    if _running_task(project_id, "tender_parse") or _running_task(project_id, "tender_interpret"):
+    if (
+        _running_task(project_id, "tender_parse")
+        or _running_task(project_id, "tender_interpret")
+        or _running_task(project_id, "interpret_refine")
+    ):
         raise HTTPException(
             status_code=409,
-            detail="当前项目正在执行解析或全量解读，请稍后再试",
+            detail="当前项目正在执行解析、全量解读或定向补充解读，请稍后再试",
         )
 
 
@@ -708,17 +723,77 @@ async def get_analysis_history_endpoint(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """查询项目因删换招标附件而归档的历史解读与评分矩阵快照（只读，不参与当前生成/核验）。"""
+    """查询项目历史归档解读快照（同 tender_version 快照支持一键回退恢复，跨附件旧版本仅只读）。"""
     project = await load_project_with_access(db, project_id, current_user)
     tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
     current_version = resolve_current_tender_version(project, tender_docs)
+    has_docs = len(tender_docs) > 0
     history = get_analysis_history(project)
+    annotated = [
+        {
+            **item,
+            "restorable": is_history_entry_restorable(
+                item,
+                current_version,
+                has_documents=has_docs,
+            ),
+        }
+        for item in reversed(history)
+    ]
     return {
         "project_id": str(project.id),
         "tender_version": current_version,
         "current_tender_version": current_version,
-        "total": len(history),
-        "history": list(reversed(history)),
+        "total": len(annotated),
+        "history": annotated,
+    }
+
+
+@router.post("/history/{project_id}/{index_or_id}/restore")
+async def restore_analysis_history_endpoint(
+    project_id: str,
+    index_or_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """将与当前 tender_version 一致的历史解读快照一键恢复为当前结果（跨附件旧版本严禁恢复）。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    pid_str = str(project.id)
+    _ensure_no_full_interpret_conflict(pid_str)
+
+    tender_docs = await load_project_tender_docs(db, pid_str, populate_existing=True)
+    try:
+        restored_info = await restore_analysis_from_history(
+            db,
+            project,
+            tender_docs,
+            index_or_id,
+        )
+        await db.commit()
+    except HistorySnapshotNotFoundError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (HistoryVersionMismatchError, StaleTenderVersionError) as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception:
+        await db.rollback()
+        raise
+
+    analysis_obj = restored_info["analysis"]
+    clean_dims, key_points = _split_dimensions(analysis_obj.dimensions if analysis_obj else None)
+    return {
+        "success": True,
+        "restored_history_id": restored_info["restored_entry"].get("id"),
+        "backup_history_id": restored_info["backup_history_id"],
+        "tender_version": restored_info["tender_version"],
+        "data": {
+            "dimensions": clean_dims if has_valid_clean_dimensions(clean_dims) else None,
+            "key_points": key_points if has_valid_key_points(key_points) else None,
+            "scoring_matrix": analysis_obj.scoring_matrix if (analysis_obj and analysis_obj.scoring_matrix) else None,
+            "risk_flags": analysis_obj.risk_flags if (analysis_obj and analysis_obj.risk_flags) else None,
+            "sections": analysis_obj.sections if (analysis_obj and analysis_obj.sections) else [],
+        },
     }
 
 
@@ -963,10 +1038,10 @@ async def parse_tender_file(
     if not tender_docs:
         raise HTTPException(status_code=404, detail="招标文件未上传")
 
-    if _running_task(project_id, "tender_interpret"):
+    if _running_task(project_id, "tender_interpret") or _running_task(project_id, "interpret_refine"):
         raise HTTPException(
             status_code=409,
-            detail="当前项目正在执行 AI 解读，请等待完成或取消后再重新解析",
+            detail="当前项目正在执行 AI 解读或定向补充解读，请等待完成或取消后再重新解析",
         )
 
     running = _running_task(project_id, "tender_parse")
@@ -1423,10 +1498,10 @@ async def interpret_tender(
     # 前置校验 interpret Agent 启用状态（若已停用立刻抛 AgentDisabledError -> 409）
     await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
 
-    if _running_task(project_id, "tender_parse"):
+    if _running_task(project_id, "tender_parse") or _running_task(project_id, "interpret_refine"):
         raise HTTPException(
             status_code=409,
-            detail="当前项目正在解析招标文件，请等待解析完成或取消后再执行 AI 解读",
+            detail="当前项目正在解析或执行定向补充解读，请等待完成或取消后再执行全量 AI 解读",
         )
 
     running = _running_task(project_id, "tender_interpret")
@@ -2369,3 +2444,499 @@ async def export_interpret(
     content = skill_result.data.get("content", "")
     content_type = "text/markdown" if format == "markdown" else "text/html" if format == "html" else "application/json"
     return PlainTextResponse(content=content, media_type=content_type)
+
+
+class InterpretRefineRequest(BaseModel):
+    feedback: str = ""
+    instruction: str = ""
+    focus_dimensions: list[str] = Field(default_factory=list)
+    async_mode: bool | None = None
+
+
+class TenderQARequest(BaseModel):
+    question: str
+    history: list[dict[str, Any]] | None = None
+
+
+async def _execute_refine(
+    project_id: str,
+    *,
+    feedback: str,
+    focus_dimensions: list[str],
+    documents: list[dict[str, str]],
+    baseline_dims: dict,
+    baseline_kp: dict | None,
+    baseline_matrix: dict | None,
+    baseline_risks: dict | None,
+    gateway,
+    task=None,
+    expected_tender_version: str,
+    expected_doc_ids: list[str],
+) -> dict:
+    """执行按建议定向补充/修正，并在最终写事务中强校验 tender_version 后原子备份并落库。"""
+    import asyncio
+
+    from services.interpret.skills.tender_refine_skill import TenderRefineSkill
+
+    pid = str(project_id)
+    if task is not None:
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError("任务已取消")
+        task.progress = 0.12
+        task.progress_message = "正在按修改建议检索招标原文并执行定向补充/修正..."
+
+    params: dict[str, Any] = {
+        "feedback": feedback,
+        "focus_dimensions": focus_dimensions,
+        "documents": documents,
+        "baseline_dimensions": baseline_dims,
+        "baseline_key_points": baseline_kp,
+        "baseline_scoring_matrix": baseline_matrix,
+        "baseline_risk_flags": baseline_risks,
+    }
+    if task is not None:
+        params["cancel_event"] = task.cancel_event
+
+    skill = TenderRefineSkill()
+    ctx = SkillContext(
+        project_id=pid,
+        db=None,
+        llm=gateway,
+        parameters=params,
+    )
+    skill_result = await skill.safe_execute(ctx)
+
+    if task is not None and task.cancel_event.is_set():
+        raise asyncio.CancelledError("任务已取消")
+
+    if not skill_result.success or not isinstance(skill_result.data, dict):
+        return {
+            "success": False,
+            "data": None,
+            "error": skill_result.error or "按建议定向补充解读失败",
+            "warnings": list(skill_result.warnings),
+        }
+
+    refined = skill_result.data
+    refined_dims = refined.get("dimensions") if isinstance(refined.get("dimensions"), dict) else {}
+    refined_kp = refined.get("key_points") if isinstance(refined.get("key_points"), dict) else None
+    refined_matrix = refined.get("scoring_matrix") if isinstance(refined.get("scoring_matrix"), dict) else {}
+    refined_risks = refined.get("risk_flags") if isinstance(refined.get("risk_flags"), dict) else {}
+    resolved_focus = list(refined.get("focus_dimensions") or focus_dimensions)
+
+    if not has_valid_clean_dimensions(refined_dims) and not has_valid_key_points(refined_kp):
+        return {
+            "success": False,
+            "data": None,
+            "error": "定向修正未产出有效的维度或重点条款结果",
+            "warnings": list(skill_result.warnings),
+        }
+
+    if task is not None:
+        task.progress = 0.85
+        task.progress_message = "正在校验招标版本、归档修改前快照并保存更新..."
+
+    session_factory = async_session()
+    archived_entry: dict[str, Any] | None = None
+    async with session_factory() as write_db:
+        try:
+            fresh_project, fresh_docs, _ = await verify_tender_version(
+                write_db,
+                pid,
+                expected_tender_version,
+                expected_doc_ids=expected_doc_ids,
+                require_tender_docs=True,
+            )
+            fresh_analysis = (
+                await write_db.execute(
+                    select(Analysis)
+                    .where(Analysis.project_id == pid)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if not is_analysis_current_for_version(
+                fresh_analysis,
+                expected_tender_version,
+                has_documents=bool(fresh_docs),
+            ):
+                raise StaleTenderVersionError(
+                    expected_tender_version,
+                    resolve_current_tender_version(fresh_project, fresh_docs),
+                    has_documents=bool(fresh_docs),
+                    message="当前招标解读版本已失效或被替换，本次定向修正结果已丢弃",
+                )
+
+            # 1) 自动归档修改前的当前 Analysis 快照（同 tender_version，支持后续一键回退）
+            if fresh_project is not None:
+                archived_entry = await archive_current_analysis_snapshot(
+                    write_db,
+                    fresh_project,
+                    fresh_analysis,
+                    tender_version=expected_tender_version,
+                    tender_docs=fresh_docs,
+                    reason="refine_backup",
+                    feedback_summary=feedback,
+                    focus_dimensions=resolved_focus,
+                )
+
+            # 2) 保留未触及的内部键（如 _mandatory_extract）并写入定向修正后的 Analysis
+            packed_dims = _pack_dimensions(refined_dims, refined_kp)
+            if fresh_analysis is not None and isinstance(fresh_analysis.dimensions, dict):
+                for k, v in fresh_analysis.dimensions.items():
+                    if str(k).startswith("_") and k != "_key_points" and k not in packed_dims:
+                        packed_dims[k] = v
+
+            updated_analysis = await upsert_analysis(
+                write_db,
+                pid,
+                dimensions=packed_dims,
+                scoring_matrix=refined_matrix if _has_scoring_rows(refined_matrix) else None,
+                risk_flags=refined_risks if _has_risk_entries(refined_risks) else None,
+                merge=False,
+                expected_tender_version=expected_tender_version,
+                expected_doc_ids=expected_doc_ids,
+                require_tender_docs=True,
+            )
+
+            # 若评分矩阵发生更新，清理大纲缓存的旧 coverage 以免评分覆盖口径不一致
+            if "scoring_matrix" in (refined.get("changed_sections") or []):
+                outline = (
+                    await write_db.execute(
+                        select(Outline)
+                        .where(Outline.project_id == pid)
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalar_one_or_none()
+                if outline is not None and isinstance(outline.tree, dict) and "coverage" in outline.tree:
+                    next_tree = dict(outline.tree)
+                    next_tree.pop("coverage", None)
+                    outline.tree = next_tree
+
+            final_matrix = updated_analysis.scoring_matrix or None
+            final_risks = updated_analysis.risk_flags or None
+            await write_db.commit()
+        except StaleTenderVersionError as stale_exc:
+            await write_db.rollback()
+            if task is not None:
+                task.progress_message = "招标附件已变更，旧定向补充结果已丢弃"
+            return _stale_task_result(expected_tender_version, stale_exc.current_version, str(stale_exc))
+        except Exception:
+            await write_db.rollback()
+            raise
+
+    if task is not None:
+        task.progress = 1.0
+        task.progress_message = "定向补充/修正解读完成"
+
+    return {
+        "success": True,
+        "tender_version": expected_tender_version,
+        "archived_history_id": archived_entry["id"] if archived_entry else None,
+        "summary": refined.get("summary") or "已完成按建议定向补充/修正",
+        "updated_dimensions": list(refined.get("updated_dimensions") or []),
+        "focus_dimensions": resolved_focus,
+        "changed_sections": list(refined.get("changed_sections") or []),
+        "feedback": feedback,
+        "data": {
+            "dimensions": refined_dims,
+            "key_points": refined_kp,
+            "scoring_matrix": final_matrix,
+            "risk_flags": final_risks,
+        },
+        "warnings": list(skill_result.warnings),
+    }
+
+
+async def _do_refine_interpret(
+    task,
+    project_id: str,
+    feedback: str,
+    focus_dimensions: list[str],
+    expected_tender_version: str,
+    expected_doc_ids: list[str],
+) -> dict:
+    session_factory = async_session()
+    async with session_factory() as read_db:
+        project = await load_project_fresh(read_db, project_id)
+        if not project:
+            return {"success": False, "data": None, "error": "项目不存在", "warnings": []}
+
+        docs = await load_project_tender_docs(read_db, str(project.id), populate_existing=True)
+        live_version = resolve_current_tender_version(project, docs)
+        if not docs or live_version != expected_tender_version:
+            return _stale_task_result(expected_tender_version, live_version)
+
+        doc_payloads = [
+            {"doc_name": d.original_name or str(d.id), "content": d.parsed_content}
+            for d in docs
+            if (d.parsed_content or "").strip()
+        ]
+        if not doc_payloads:
+            return {"success": False, "data": None, "error": "请先解析招标文件", "warnings": []}
+
+        analysis = (
+            await read_db.execute(
+                select(Analysis)
+                .where(Analysis.project_id == project.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if not is_analysis_current_for_version(analysis, expected_tender_version, has_documents=True):
+            return {"success": False, "data": None, "error": "请先完成当前版本招标解读", "warnings": []}
+
+        baseline_dims, baseline_kp = _split_dimensions(analysis.dimensions if analysis else None)
+        baseline_matrix = analysis.scoring_matrix if analysis else None
+        baseline_risks = analysis.risk_flags if analysis else None
+        gateway = await get_agent_llm("interpret", read_db, fallback_gateway=get_llm_gateway())
+
+    return await _execute_refine(
+        project_id,
+        feedback=feedback,
+        focus_dimensions=focus_dimensions,
+        documents=doc_payloads,
+        baseline_dims=baseline_dims,
+        baseline_kp=baseline_kp,
+        baseline_matrix=baseline_matrix,
+        baseline_risks=baseline_risks,
+        gateway=gateway,
+        task=task,
+        expected_tender_version=expected_tender_version,
+        expected_doc_ids=expected_doc_ids,
+    )
+
+
+@router.post("/refine/{project_id}")
+async def refine_interpret(
+    project_id: str,
+    body: InterpretRefineRequest,
+    async_mode: bool = Query(False, description="是否以异步后台任务方式执行"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """按用户修改建议对当前解读结果执行定向补充/修正（先自动备份快照到历史，严守 tender_version 门禁）。"""
+    effective_feedback = (body.feedback or body.instruction or "").strip()
+    if not effective_feedback:
+        raise HTTPException(status_code=400, detail="请输入修改建议或补充解读要求")
+
+    project = await load_project_with_access(db, project_id, current_user)
+    pid_str = str(project.id)
+
+    docs = await load_project_tender_docs(db, pid_str, populate_existing=True)
+    if not docs:
+        raise HTTPException(status_code=400, detail="请先上传招标文件")
+
+    doc_payloads = [
+        {"doc_name": d.original_name or str(d.id), "content": d.parsed_content}
+        for d in docs
+        if (d.parsed_content or "").strip()
+    ]
+    if not doc_payloads:
+        raise HTTPException(status_code=400, detail="请先解析招标文件")
+
+    expected_version = resolve_current_tender_version(project, docs)
+    expected_doc_ids = [str(d.id) for d in docs]
+
+    analysis = (
+        await db.execute(
+            select(Analysis)
+            .where(Analysis.project_id == project.id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if not is_analysis_current_for_version(analysis, expected_version, has_documents=True) or not has_valid_interpret_analysis(
+        analysis.dimensions if analysis else None
+    ):
+        raise HTTPException(status_code=400, detail="请先完成当前版本招标解读，再按建议定向补充或修正")
+
+    gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
+    use_async = body.async_mode if body.async_mode is not None else async_mode
+
+    if use_async:
+        running = _running_task(pid_str, "interpret_refine")
+        if running:
+            return {
+                "task_id": running.task_id,
+                "task_type": running.task_type,
+                "status": running.status.value,
+                "already_running": True,
+                "tender_version": expected_version,
+            }
+        _ensure_no_full_interpret_conflict(pid_str)
+        tm = TaskManager.instance()
+        task = await tm.submit(
+            "interpret_refine",
+            _do_refine_interpret,
+            pid_str,
+            effective_feedback,
+            list(body.focus_dimensions or []),
+            expected_version,
+            expected_doc_ids,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=pid_str,
+            meta={"tender_version": expected_version},
+        )
+        _remember_task(pid_str, "interpret_refine", task.task_id)
+        return {
+            "task_id": task.task_id,
+            "task_type": "interpret_refine",
+            "status": "pending",
+            "already_running": False,
+            "tender_version": expected_version,
+        }
+
+    _ensure_no_full_interpret_conflict(pid_str)
+    baseline_dims, baseline_kp = _split_dimensions(analysis.dimensions if analysis else None)
+    return await _execute_refine(
+        pid_str,
+        feedback=effective_feedback,
+        focus_dimensions=list(body.focus_dimensions or []),
+        documents=doc_payloads,
+        baseline_dims=baseline_dims,
+        baseline_kp=baseline_kp,
+        baseline_matrix=analysis.scoring_matrix if analysis else None,
+        baseline_risks=analysis.risk_flags if analysis else None,
+        gateway=gateway,
+        task=None,
+        expected_tender_version=expected_version,
+        expected_doc_ids=expected_doc_ids,
+    )
+
+
+@router.post("/ask/{project_id}")
+async def ask_tender_question(
+    project_id: str,
+    body: TenderQARequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """基于当前版本招标文件原文执行即时追问问答（带关键词/分节召回、原文子串核验及版本绑定持久化）。"""
+    question = (body.question or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="请输入您要咨询的问题")
+
+    project = await load_project_with_access(db, project_id, current_user)
+    pid_str = str(project.id)
+
+    docs = await load_project_tender_docs(db, pid_str, populate_existing=True)
+    if not docs:
+        raise HTTPException(status_code=400, detail="请先上传招标文件")
+
+    doc_payloads = [
+        {"doc_name": d.original_name or str(d.id), "content": d.parsed_content}
+        for d in docs
+        if (d.parsed_content or "").strip()
+    ]
+    if not doc_payloads:
+        raise HTTPException(status_code=400, detail="请先解析招标文件")
+
+    expected_version = resolve_current_tender_version(project, docs)
+    expected_doc_ids = [str(d.id) for d in docs]
+    gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
+
+    if body.history is not None and len(body.history) > 0:
+        qa_context_history = list(body.history)[-12:]
+    else:
+        qa_context_history = get_tender_qa_history(
+            project,
+            expected_version,
+            has_documents=True,
+        )[-6:]
+
+    from services.interpret.skills.tender_qa_skill import TenderQASkill
+
+    skill = TenderQASkill()
+    ctx = SkillContext(
+        project_id=pid_str,
+        db=None,
+        llm=gateway,
+        parameters={
+            "question": question,
+            "documents": doc_payloads,
+            "history": qa_context_history,
+        },
+    )
+    skill_result = await skill.safe_execute(ctx)
+    if not skill_result.success or not isinstance(skill_result.data, dict):
+        raise HTTPException(status_code=500, detail=skill_result.error or "招标文件问答失败，请稍后重试")
+
+    qa_data = skill_result.data
+    qa_entry: dict[str, Any] = {
+        "id": f"qa_{uuid.uuid4().hex[:12]}",
+        "question": question,
+        "answer": str(qa_data.get("answer") or ""),
+        "citations": list(qa_data.get("citations") or []),
+        "not_mentioned": bool(qa_data.get("not_mentioned", False)),
+        "tender_version": expected_version,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+    # 独立短写事务中再次校验 tender_version，防止提问期间附件删换把旧附件回答写入新版本
+    async with async_session()() as write_db:
+        try:
+            fresh_project, _, _ = await verify_tender_version(
+                write_db,
+                pid_str,
+                expected_version,
+                expected_doc_ids=expected_doc_ids,
+                require_tender_docs=True,
+            )
+            if fresh_project is None:
+                raise HTTPException(status_code=404, detail="项目不存在")
+            saved = await append_tender_qa_entry(
+                write_db,
+                fresh_project,
+                qa_entry,
+                current_tender_version=expected_version,
+            )
+            await write_db.commit()
+        except StaleTenderVersionError as stale_exc:
+            await write_db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="招标附件已变更或删除，本次问答结果已过期，请基于最新招标文件重新提问",
+            ) from stale_exc
+        except HTTPException:
+            await write_db.rollback()
+            raise
+        except Exception:
+            await write_db.rollback()
+            raise
+
+    return saved
+
+
+@router.get("/qa-history/{project_id}")
+async def get_tender_qa_history_endpoint(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """获取当前版本招标文件的问答历史记录（严格按 tender_version 隔离）。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
+    current_version = resolve_current_tender_version(project, docs)
+    items = get_tender_qa_history(project, current_version, has_documents=len(docs) > 0)
+    return {
+        "project_id": str(project.id),
+        "tender_version": current_version,
+        "total": len(items),
+        "items": items,
+    }
+
+
+@router.delete("/qa-history/{project_id}")
+async def clear_tender_qa_history_endpoint(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """清空项目当前招标原文问答记录。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    cleared = await clear_tender_qa_history(db, project)
+    await db.commit()
+    return {
+        "success": True,
+        "project_id": str(project.id),
+        "cleared_count": cleared,
+    }

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from datetime import datetime, timezone
+import json
 import logging
 import os
 import re
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -23,6 +27,7 @@ from core.task_manager import AsyncTask, TaskManager, ensure_task_access
 from services.check.bid_source import (
     BidSourceError,
     bind_uploaded_bid_document,
+    compute_content_sha256,
     inspect_project_bid_source,
     make_ephemeral_upload_snapshot,
     normalize_bid_source_snapshot,
@@ -43,7 +48,10 @@ from services.check.check_registry import (
 )
 from services.check.evaluation import (
     EVAL_EVALUATED,
+    EVAL_NOT_APPLICABLE,
     EVAL_UNEVALUATED,
+    RISK_HIGH,
+    RISK_LOW,
     RISK_UNRATED,
     build_aggregate_check_verdict,
     infer_entry_evaluation_status,
@@ -55,6 +63,10 @@ from services.check.persistence import (
     load_latest_reports,
     normalize_check_type,
     save_check_report,
+)
+from services.check.revision_diff import (
+    compare_check_rounds,
+    extract_problem_route_keys,
 )
 from services.check.skills._passage_matcher import extract_analysis_context
 from services.check.skills.selfcheck_list_skill import REQUIRED_AUTO_CHECK_TYPES
@@ -91,8 +103,239 @@ _ALLOWED_CHECK_TASK_TYPES: set[str] = {
     "upload_full_check",
     "single_check",
     "upload_single_check",
+    "upload_recheck",
     "selfcheck_rerun",
 }
+
+# 外部上传模式受控复检会话表（按 owner_id 隔离，有界容量与 TTL 防内存膨胀）
+_UPLOAD_SESSION_MAX_COUNT = 200
+_UPLOAD_SESSION_TTL_SECONDS = 24 * 3600
+_UPLOAD_SESSION_MAX_ROUNDS = 20
+upload_check_sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+
+def reset_upload_check_sessions() -> None:
+    """清空外部上传复检会话表（供测试隔离或维护重置使用）。"""
+    upload_check_sessions.clear()
+
+
+def _prune_upload_check_sessions() -> None:
+    now = time.time()
+    expired = [
+        sid
+        for sid, rec in upload_check_sessions.items()
+        if float(rec.get("expires_at") or 0) <= now
+    ]
+    for sid in expired:
+        upload_check_sessions.pop(sid, None)
+    while len(upload_check_sessions) > _UPLOAD_SESSION_MAX_COUNT:
+        upload_check_sessions.popitem(last=False)
+
+
+def _create_upload_check_session(
+    *,
+    owner_id: str,
+    tender_text: str,
+    tender_filename: str | None,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    _prune_upload_check_sessions()
+    session_id = uuid.uuid4().hex
+    now_ts = time.time()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    clean_tender = tender_text or ""
+    record: dict[str, Any] = {
+        "session_id": session_id,
+        "owner_id": str(owner_id),
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "expires_at": now_ts + _UPLOAD_SESSION_TTL_SECONDS,
+        "tender_text": clean_tender,
+        "tender_filename": tender_filename or None,
+        "tender_sha256": compute_content_sha256(clean_tender) if clean_tender.strip() else "",
+        "project_id": project_id or None,
+        "rounds": [],
+    }
+    upload_check_sessions[session_id] = record
+    _prune_upload_check_sessions()
+    return record
+
+
+def _get_upload_check_session(session_id: str, current_user: User) -> dict[str, Any]:
+    """按 owner_id 严格隔离读取外部上传复检会话（不存在返回 404，跨用户返回 403）。"""
+    _prune_upload_check_sessions()
+    sid = (session_id or "").strip()
+    record = upload_check_sessions.get(sid)
+    if record is None:
+        raise HTTPException(
+            status_code=404,
+            detail="审查复检会话不存在或已过期，请重新上传招标与投标文件发起首轮审查",
+        )
+    if str(record.get("owner_id")) != str(current_user.id):
+        raise HTTPException(status_code=403, detail="无权访问他人的审查复检会话")
+    upload_check_sessions.move_to_end(sid)
+    record["expires_at"] = time.time() + _UPLOAD_SESSION_TTL_SECONDS
+    return record
+
+
+def _append_upload_session_round(
+    session_id: str | None,
+    *,
+    scope: str,
+    check_types: list[str],
+    bid_filename: str | None,
+    tender_filename: str | None,
+    bid_source: dict[str, Any] | None,
+    data: dict[str, Any],
+    verdict: dict[str, Any] | None = None,
+    selfcheck: dict[str, Any] | None = None,
+    risk_score: dict[str, Any] | None = None,
+    comparison: dict[str, Any] | None = None,
+    tender_reused: bool = False,
+) -> dict[str, Any] | None:
+    if not session_id:
+        return None
+    record = upload_check_sessions.get(session_id)
+    if record is None:
+        return None
+
+    rounds: list[dict[str, Any]] = record.setdefault("rounds", [])
+    round_no = (rounds[-1]["round_no"] + 1) if rounds else 1
+    now_iso = datetime.now(timezone.utc).isoformat()
+    v = verdict or {}
+    problem_checks = extract_problem_route_keys(data)
+    round_entry: dict[str, Any] = {
+        "round_no": round_no,
+        "created_at": now_iso,
+        "scope": scope,
+        "check_types": list(check_types),
+        "bid_filename": bid_filename,
+        "tender_filename": tender_filename,
+        "tender_reused": bool(tender_reused),
+        "bid_source": dict(bid_source) if isinstance(bid_source, dict) else None,
+        "data": dict(data) if isinstance(data, dict) else {},
+        "evaluation_status": v.get("evaluation_status", EVAL_UNEVALUATED),
+        "risk_level": v.get("risk_level", RISK_UNRATED),
+        "can_release": bool(v.get("can_release", False)),
+        "gate_passed": bool(v.get("gate_passed", False)),
+        "coverage_complete": bool(v.get("coverage_complete", False)),
+        "has_critical": bool(v.get("has_critical_issues", False)),
+        "conclusion": str(v.get("conclusion") or ""),
+        "selfcheck": selfcheck,
+        "risk_score": risk_score,
+        "comparison": comparison,
+        "problem_checks": problem_checks,
+    }
+    rounds.append(round_entry)
+    if len(rounds) > _UPLOAD_SESSION_MAX_ROUNDS:
+        del rounds[: len(rounds) - _UPLOAD_SESSION_MAX_ROUNDS]
+    record["updated_at"] = now_iso
+    record["expires_at"] = time.time() + _UPLOAD_SESSION_TTL_SECONDS
+    upload_check_sessions.move_to_end(session_id)
+    return round_entry
+
+
+def _serialize_upload_session(record: dict[str, Any]) -> dict[str, Any]:
+    rounds = record.get("rounds") or []
+    return {
+        "session_id": record["session_id"],
+        "created_at": record["created_at"],
+        "updated_at": record["updated_at"],
+        "tender_filename": record.get("tender_filename"),
+        "has_tender": bool(str(record.get("tender_text") or "").strip()),
+        "tender_text_length": len(str(record.get("tender_text") or "")),
+        "round_count": len(rounds),
+        "latest_round_no": rounds[-1]["round_no"] if rounds else 0,
+        "latest_problem_checks": list(rounds[-1].get("problem_checks") or []) if rounds else [],
+        "rounds": [
+            {
+                "round_no": r["round_no"],
+                "created_at": r["created_at"],
+                "scope": r["scope"],
+                "check_types": r["check_types"],
+                "bid_filename": r["bid_filename"],
+                "tender_filename": r["tender_filename"],
+                "tender_reused": r.get("tender_reused", False),
+                "bid_source": r.get("bid_source"),
+                "evaluation_status": r.get("evaluation_status"),
+                "risk_level": r.get("risk_level"),
+                "can_release": r.get("can_release", False),
+                "gate_passed": r.get("gate_passed", False),
+                "coverage_complete": r.get("coverage_complete", False),
+                "has_critical": r.get("has_critical", False),
+                "conclusion": r.get("conclusion", ""),
+                "problem_checks": r.get("problem_checks", []),
+                "comparison": r.get("comparison"),
+                "data": r.get("data", {}),
+                "selfcheck": r.get("selfcheck"),
+                "risk_score": r.get("risk_score"),
+            }
+            for r in rounds
+        ],
+    }
+
+
+def _parse_recheck_check_types(
+    raw_check_types: list[str] | None,
+    mode: str = "auto",
+) -> tuple[list[str], bool]:
+    """解析定向/全量复检子项参数，返回 (route_keys, is_full_recheck)。"""
+    mode_norm = (mode or "auto").strip().lower()
+    tokens: list[str] = []
+    for raw in raw_check_types or []:
+        if raw is None:
+            continue
+        s = str(raw).strip()
+        if not s:
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            try:
+                parsed = json.loads(s)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=400, detail=f"check_types JSON 格式无效: {exc}") from exc
+            if not isinstance(parsed, list):
+                raise HTTPException(status_code=400, detail="check_types 必须为字符串数组")
+            for item in parsed:
+                item_s = str(item or "").strip()
+                if item_s:
+                    tokens.append(item_s)
+        elif "," in s:
+            for part in s.split(","):
+                part_s = part.strip()
+                if part_s:
+                    tokens.append(part_s)
+        else:
+            tokens.append(s)
+
+    if (
+        mode_norm == "full"
+        or not tokens
+        or any(t.lower() in ("fullcheck", "full_check", "full", "all") for t in tokens)
+    ):
+        return list(FULL_CHECK_TYPES), True
+
+    resolved: list[str] = []
+    for tok in tokens:
+        if tok in CHECK_SKILL_MAP and tok != "riskScore":
+            route_key = tok
+        else:
+            try:
+                ct = normalize_check_type(tok)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"不支持的复检子项类型: {tok}") from exc
+            route_key = CHECK_TYPE_TO_ROUTE_KEY.get(ct.value)
+            if not route_key or route_key not in CHECK_SKILL_MAP:
+                raise HTTPException(status_code=400, detail=f"不支持定向复检该类型: {tok}")
+        if route_key not in resolved:
+            resolved.append(route_key)
+
+    if not resolved:
+        return list(FULL_CHECK_TYPES), True
+
+    if mode_norm == "targeted":
+        return resolved, False
+    is_full = set(resolved) >= set(FULL_CHECK_TYPES)
+    return resolved, is_full
 
 _CHECK_KEY_LABELS: dict[str, str] = {
     "fullCheck": "全面合规审查",
@@ -127,6 +370,8 @@ _CHECK_KEY_LABELS: dict[str, str] = {
     "ebid_submit": "电子投标提交",
     "pricing_logic": "报价逻辑闭环",
     "risk_score": "综合风险评分",
+    "targeted_recheck": "定向复检",
+    "upload_recheck": "修改稿复检",
 }
 
 
@@ -251,6 +496,328 @@ async def _advance_project_to_checking_if_ready(
     return advance_project_status(project, ProjectStatus.CHECKING.value)
 
 
+def _serialize_report_entry_for_diff(report: CheckReport) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    raw_type = report.type.value if isinstance(report.type, CheckType) else str(report.type)
+    try:
+        ct = normalize_check_type(raw_type)
+        key = ct.value
+    except ValueError:
+        ct = None
+        key = raw_type
+    results_dict = report.results if isinstance(report.results, dict) else {}
+    summary_dict = report.summary if isinstance(report.summary, dict) else {}
+    bid_src = normalize_bid_source_snapshot(
+        results_dict.get("bid_source") or summary_dict.get("bid_source")
+    )
+    entry = {
+        "id": str(report.id),
+        "results": results_dict,
+        "risk_level": derive_risk_level(results_dict, ct) if results_dict else (report.risk_level or RISK_UNRATED),
+        "evaluation_status": infer_entry_evaluation_status(results_dict),
+        "bid_source": bid_src,
+        "created_at": report.created_at.isoformat() if report.created_at else None,
+    }
+    return key, entry, bid_src
+
+
+def _report_version_key(bid_source: dict[str, Any] | None) -> str:
+    if not isinstance(bid_source, dict):
+        return "legacy"
+    ver = str(bid_source.get("version") or "").strip()
+    if ver:
+        return ver
+    sha = str(bid_source.get("content_sha256") or "").strip()
+    if sha:
+        return f"{bid_source.get('source', 'unknown')}:{sha[:12]}"
+    return "legacy"
+
+
+async def _load_previous_project_check_entry(
+    db: AsyncSession,
+    project_id: str,
+    check_key: str,
+    current_bid_source: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """查找项目某单项检查的上一轮基线报告（优先取上一版定稿，否则取同稿上一次检查）。"""
+    try:
+        norm_key = normalize_check_type(check_key).value
+    except ValueError:
+        norm_key = check_key
+
+    rows = (
+        await db.execute(
+            select(CheckReport)
+            .where(
+                CheckReport.project_id == project_id,
+                CheckReport.type == norm_key,
+            )
+            .order_by(CheckReport.created_at.desc())
+        )
+    ).scalars().all()
+    if not rows:
+        return None, None
+
+    curr_ver = _report_version_key(current_bid_source) if current_bid_source else None
+    fallback_entry: dict[str, Any] | None = None
+    fallback_meta: dict[str, Any] | None = None
+    for row in rows:
+        _, entry, src = _serialize_report_entry_for_diff(row)
+        ver = _report_version_key(src)
+        meta = {
+            "version": ver,
+            "bid_source": src,
+            "created_at": entry.get("created_at"),
+            "report_id": entry.get("id"),
+        }
+        if fallback_entry is None:
+            fallback_entry, fallback_meta = entry, meta
+        if curr_ver and ver != curr_ver:
+            return entry, meta
+    return fallback_entry, fallback_meta
+
+
+async def _load_previous_project_version_reports(
+    db: AsyncSession,
+    project_id: str,
+    current_bid_source: dict[str, Any] | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """加载项目上一版定稿（或同稿前一次运行）的最近检查报告映射，供全面检查输出消缺对比。"""
+    rows = (
+        await db.execute(
+            select(CheckReport)
+            .where(CheckReport.project_id == project_id)
+            .order_by(CheckReport.created_at.asc())
+        )
+    ).scalars().all()
+    if not rows:
+        return {}, None
+
+    curr_ver = _report_version_key(current_bid_source) if current_bid_source else None
+    groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    for row in rows:
+        key, entry, src = _serialize_report_entry_for_diff(row)
+        ver = _report_version_key(src)
+        grp = groups.get(ver)
+        if grp is None:
+            grp = {
+                "version": ver,
+                "bid_source": src,
+                "reports": {},
+                "last_checked_at": entry.get("created_at"),
+            }
+            groups[ver] = grp
+        else:
+            groups.move_to_end(ver)
+        grp["reports"][key] = entry
+        if src is not None:
+            grp["bid_source"] = src
+        grp["last_checked_at"] = entry.get("created_at")
+
+    other_versions = [g for v, g in groups.items() if not curr_ver or v != curr_ver]
+    if other_versions:
+        prev = other_versions[-1]
+        return prev["reports"], {
+            "version": prev["version"],
+            "bid_source": prev["bid_source"],
+            "created_at": prev["last_checked_at"],
+        }
+    if curr_ver and curr_ver in groups:
+        same = groups[curr_ver]
+        return same["reports"], {
+            "version": same["version"],
+            "bid_source": same["bid_source"],
+            "created_at": same["last_checked_at"],
+        }
+    return {}, None
+
+
+async def _build_project_revision_comparison(
+    db: AsyncSession,
+    project: Project,
+    *,
+    from_version: str | None = None,
+    to_version: str | None = None,
+) -> dict[str, Any]:
+    """构建项目模式前后定稿（或同稿前后轮）审查消缺对比。"""
+    rows = (
+        await db.execute(
+            select(CheckReport)
+            .where(CheckReport.project_id == project.id)
+            .order_by(CheckReport.created_at.asc())
+        )
+    ).scalars().all()
+
+    bid_source_info = await inspect_project_bid_source(db, project)
+    effective_src = bid_source_info.get("effective") if bid_source_info.get("status") == "valid" else None
+    effective_ver = _report_version_key(effective_src) if effective_src else None
+
+    groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    for row in rows:
+        key, entry, src = _serialize_report_entry_for_diff(row)
+        ver = _report_version_key(src)
+        grp = groups.get(ver)
+        if grp is None:
+            grp = {
+                "version": ver,
+                "bid_source": src,
+                "latest_by_type": {},
+                "history_by_type": {},
+                "report_count": 0,
+                "first_checked_at": entry.get("created_at"),
+                "last_checked_at": entry.get("created_at"),
+            }
+            groups[ver] = grp
+        else:
+            groups.move_to_end(ver)
+        grp["latest_by_type"][key] = entry
+        grp["history_by_type"].setdefault(key, []).append(entry)
+        grp["report_count"] += 1
+        if src is not None:
+            grp["bid_source"] = src
+        grp["last_checked_at"] = entry.get("created_at")
+
+    available_versions = [
+        {
+            "version": g["version"],
+            "source": (g["bid_source"] or {}).get("source"),
+            "filename": (g["bid_source"] or {}).get("filename"),
+            "content_sha256": (g["bid_source"] or {}).get("content_sha256"),
+            "report_count": g["report_count"],
+            "checked_types": list(g["latest_by_type"].keys()),
+            "first_checked_at": g["first_checked_at"],
+            "last_checked_at": g["last_checked_at"],
+        }
+        for g in groups.values()
+    ]
+
+    if from_version or to_version:
+        to_key = (to_version or "").strip() or (effective_ver if effective_ver in groups else (list(groups.keys())[-1] if groups else ""))
+        curr_grp = groups.get(to_key)
+        if curr_grp is None:
+            raise HTTPException(status_code=404, detail=f"未找到目标定稿版本 {to_key or to_version} 的审查报告")
+        if from_version:
+            from_key = from_version.strip()
+            prev_grp = groups.get(from_key)
+            if prev_grp is None:
+                raise HTTPException(status_code=404, detail=f"未找到基线定稿版本 {from_key} 的审查报告")
+        else:
+            prev_candidates = [g for v, g in groups.items() if v != curr_grp["version"]]
+            prev_grp = prev_candidates[-1] if prev_candidates else None
+
+        if prev_grp is None:
+            return {
+                "project_id": str(project.id),
+                "has_previous": False,
+                "comparison_mode": "none",
+                "from_version": None,
+                "to_version": curr_grp["version"],
+                "available_versions": available_versions,
+                "comparison": None,
+                "summary_text": "暂无可供对比的上一版定稿审查记录",
+            }
+        diff = compare_check_rounds(
+            prev_grp["latest_by_type"],
+            curr_grp["latest_by_type"],
+            scope="project_revision",
+            previous_meta={
+                "version": prev_grp["version"],
+                "bid_source": prev_grp["bid_source"],
+                "created_at": prev_grp["last_checked_at"],
+            },
+            current_meta={
+                "version": curr_grp["version"],
+                "bid_source": curr_grp["bid_source"],
+                "created_at": curr_grp["last_checked_at"],
+            },
+        )
+        return {
+            "project_id": str(project.id),
+            "comparison_mode": "cross_version",
+            "from_version": prev_grp["version"],
+            "to_version": curr_grp["version"],
+            "available_versions": available_versions,
+            "comparison": diff,
+            **diff,
+        }
+
+    # 自动选择最近两版定稿（优先以当前有效定稿为目标版本）
+    group_list = list(groups.values())
+    if len(group_list) >= 2:
+        curr_grp = groups[effective_ver] if (effective_ver and effective_ver in groups) else group_list[-1]
+        prev_candidates = [g for g in group_list if g["version"] != curr_grp["version"]]
+        prev_grp = prev_candidates[-1]
+        diff = compare_check_rounds(
+            prev_grp["latest_by_type"],
+            curr_grp["latest_by_type"],
+            scope="project_revision",
+            previous_meta={
+                "version": prev_grp["version"],
+                "bid_source": prev_grp["bid_source"],
+                "created_at": prev_grp["last_checked_at"],
+            },
+            current_meta={
+                "version": curr_grp["version"],
+                "bid_source": curr_grp["bid_source"],
+                "created_at": curr_grp["last_checked_at"],
+            },
+        )
+        return {
+            "project_id": str(project.id),
+            "comparison_mode": "cross_version",
+            "from_version": prev_grp["version"],
+            "to_version": curr_grp["version"],
+            "available_versions": available_versions,
+            "comparison": diff,
+            **diff,
+        }
+
+    # 同稿多次复检回退：仅 1 个版本但存在同类型多轮报告
+    if len(group_list) == 1:
+        only_grp = group_list[0]
+        prev_same: dict[str, dict[str, Any]] = {}
+        curr_same: dict[str, dict[str, Any]] = {}
+        for k, hist in only_grp["history_by_type"].items():
+            if len(hist) >= 2:
+                prev_same[k] = hist[-2]
+                curr_same[k] = hist[-1]
+        if prev_same and curr_same:
+            diff = compare_check_rounds(
+                prev_same,
+                curr_same,
+                scope="same_draft_recheck",
+                previous_meta={
+                    "version": only_grp["version"],
+                    "bid_source": only_grp["bid_source"],
+                    "label": "同稿上一轮",
+                },
+                current_meta={
+                    "version": only_grp["version"],
+                    "bid_source": only_grp["bid_source"],
+                    "label": "同稿最新一轮",
+                },
+            )
+            return {
+                "project_id": str(project.id),
+                "comparison_mode": "same_draft",
+                "from_version": only_grp["version"],
+                "to_version": only_grp["version"],
+                "available_versions": available_versions,
+                "comparison": diff,
+                **diff,
+            }
+
+    return {
+        "project_id": str(project.id),
+        "has_previous": False,
+        "comparison_mode": "none",
+        "from_version": None,
+        "to_version": group_list[-1]["version"] if group_list else None,
+        "available_versions": available_versions,
+        "comparison": None,
+        "summary_text": "暂无上一轮审查基线，上传修订稿并复检后将自动生成消缺对比",
+    }
+
+
 async def _run_single_check_background(
     task: AsyncTask,
     *,
@@ -274,6 +841,10 @@ async def _run_single_check_background(
     async with async_session()() as bg_db:
         if task.cancel_event.is_set():
             return {"cancelled": True, "success": False, "check_type": check_key}
+
+        prev_entry, prev_meta = await _load_previous_project_check_entry(
+            bg_db, project_id_arg, check_key, bid_source
+        )
 
         task.progress = 0.40
         task.progress_message = f"正在提取对应条款与评分细则（{label}）..."
@@ -316,6 +887,17 @@ async def _run_single_check_background(
             )
             saved = await save_check_report(bg_db, project_id_arg, check_key, failed_data, bid_source=bid_source)
             await bg_db.commit()
+            prev_diff = (
+                compare_check_rounds(
+                    {check_key: prev_entry},
+                    {check_key: {"success": False, "data": failed_data, "error": err_msg}},
+                    scope="single_check",
+                    previous_meta=prev_meta,
+                    current_meta={"version": _report_version_key(bid_source), "bid_source": bid_source},
+                )
+                if prev_entry is not None
+                else None
+            )
             return {
                 "success": False,
                 "data": failed_data,
@@ -328,6 +910,7 @@ async def _run_single_check_background(
                 "risk_level": RISK_UNRATED,
                 "can_release": False,
                 "gate_passed": False,
+                "previous_round_diff": prev_diff,
             }
 
         if task.cancel_event.is_set():
@@ -371,6 +954,18 @@ async def _run_single_check_background(
             can_release = False
             gate_passed = False
 
+    prev_diff = (
+        compare_check_rounds(
+            {check_key: prev_entry},
+            {check_key: {"success": skill_result.success, "data": resp_data, "error": skill_result.error}},
+            scope="single_check",
+            previous_meta=prev_meta,
+            current_meta={"version": _report_version_key(bid_source), "bid_source": bid_source, "report_id": report_id},
+        )
+        if prev_entry is not None
+        else None
+    )
+
     task.progress_message = f"【{label}】审查完成"
     return {
         "success": skill_result.success,
@@ -384,6 +979,7 @@ async def _run_single_check_background(
         "risk_level": risk_level,
         "can_release": can_release,
         "gate_passed": gate_passed,
+        "previous_round_diff": prev_diff,
     }
 
 
@@ -639,6 +1235,7 @@ async def _run_upload_single_check_background(
     tender_filename: str | None,
     pending_bid_doc_meta: tuple[Path, bytes] | None,
     bid_source: dict[str, Any] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """异步执行外部上传单项检查（含 riskScore / selfcheck 前置核心子集与其余 18 项）。"""
     label = _CHECK_KEY_LABELS.get(check_type, check_type)
@@ -799,8 +1396,48 @@ async def _run_upload_single_check_background(
     elif resp_data is not None:
         resp_data["bid_source"] = dict(effective_bid_source)
 
+    round_no: int | None = None
+    problem_checks: list[str] = []
+    if session_id and not project_id_arg:
+        round_data: dict[str, Any] = {}
+        if pending_sub_reports:
+            for sub_ct, sub_data in pending_sub_reports:
+                round_data[sub_ct] = {
+                    "success": not bool(sub_data.get("execution_failed")),
+                    "data": sub_data,
+                    "error": sub_data.get("error"),
+                }
+        else:
+            round_data[check_type] = {
+                "success": skill_result.success,
+                "data": resp_data,
+                "error": skill_result.error,
+            }
+        ev_st = infer_entry_evaluation_status(resp_data) if isinstance(resp_data, dict) else EVAL_UNEVALUATED
+        r_lvl = derive_risk_level(resp_data) if isinstance(resp_data, dict) else RISK_UNRATED
+        round_entry = _append_upload_session_round(
+            session_id,
+            scope="single_check",
+            check_types=list(round_data.keys()),
+            bid_filename=bid_filename,
+            tender_filename=tender_filename,
+            bid_source=effective_bid_source,
+            data=round_data,
+            verdict={
+                "evaluation_status": ev_st,
+                "risk_level": r_lvl,
+                "can_release": bool((resp_data or {}).get("can_release", False)),
+                "gate_passed": bool((resp_data or {}).get("gate_passed", False)),
+                "coverage_complete": False,
+                "has_critical_issues": r_lvl == RISK_HIGH,
+            },
+        )
+        if round_entry is not None:
+            round_no = round_entry["round_no"]
+            problem_checks = list(round_entry["problem_checks"])
+
     task.progress_message = f"【{label}】审查完成"
-    return {
+    out_payload: dict[str, Any] = {
         "success": skill_result.success,
         "data": resp_data,
         "error": skill_result.error,
@@ -812,6 +1449,14 @@ async def _run_upload_single_check_background(
         "check_type": check_type,
         "bid_source": effective_bid_source,
     }
+    if session_id and not project_id_arg:
+        out_payload.update({
+            "session_id": session_id,
+            "round_no": round_no or 1,
+            "scope": "single_check",
+            "problem_checks": problem_checks,
+        })
+    return out_payload
 
 
 async def _execute_and_persist_single_check(
@@ -885,6 +1530,9 @@ async def _execute_and_persist_single_check(
             "bid_source": bid_source,
         }
 
+    prev_entry, prev_meta = await _load_previous_project_check_entry(
+        db, project.id, check_key, bid_source
+    )
     analysis_ctx = await _load_analysis_context(db, project.id)
     params = build_skill_params(check_key, tender_text, bid_text, analysis_ctx)
     if extra_params:
@@ -908,6 +1556,17 @@ async def _execute_and_persist_single_check(
             bid_source=bid_source,
         )
         saved = await save_check_report(db, project.id, check_key, failed_data, bid_source=bid_source)
+        prev_diff = (
+            compare_check_rounds(
+                {check_key: prev_entry},
+                {check_key: {"success": False, "data": failed_data, "error": err_msg}},
+                scope="single_check",
+                previous_meta=prev_meta,
+                current_meta={"version": _report_version_key(bid_source), "bid_source": bid_source, "report_id": str(saved.id)},
+            )
+            if prev_entry is not None
+            else None
+        )
         return {
             "success": False,
             "data": dict(saved.results or failed_data),
@@ -919,6 +1578,7 @@ async def _execute_and_persist_single_check(
             "risk_level": RISK_UNRATED,
             "can_release": False,
             "gate_passed": False,
+            "previous_round_diff": prev_diff,
         }
 
     report_id: str | None = None
@@ -952,6 +1612,18 @@ async def _execute_and_persist_single_check(
         can_release = False
         gate_passed = False
 
+    prev_diff = (
+        compare_check_rounds(
+            {check_key: prev_entry},
+            {check_key: {"success": skill_result.success, "data": resp_data, "error": skill_result.error}},
+            scope="single_check",
+            previous_meta=prev_meta,
+            current_meta={"version": _report_version_key(bid_source), "bid_source": bid_source, "report_id": report_id},
+        )
+        if prev_entry is not None
+        else None
+    )
+
     return {
         "success": skill_result.success,
         "data": resp_data,
@@ -963,6 +1635,7 @@ async def _execute_and_persist_single_check(
         "risk_level": risk_level,
         "can_release": can_release,
         "gate_passed": gate_passed,
+        "previous_round_diff": prev_diff,
     }
 
 
@@ -981,6 +1654,7 @@ async def _run_full_check_background(
     bid_filename: str | None = None,
     tender_filename: str | None = None,
     bid_source: dict[str, Any] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """异步执行 15 项全面检查：仅消费本轮实际产出汇总自查/风评与放行门禁，严禁历史报告顶替本轮缺项。"""
     from core.llm_gateway.gateway import is_fatal_llm_error
@@ -997,6 +1671,8 @@ async def _run_full_check_background(
     all_results: dict[str, dict[str, Any]] = {}
     in_memory_reports: dict[str, dict[str, Any]] = {}
     historical_reports: dict[str, Any] = {}
+    prev_baseline_reports: dict[str, dict[str, Any]] = {}
+    prev_baseline_meta: dict[str, Any] | None = None
     skipped_types: list[str] = []
     total = len(FULL_CHECK_TYPES)
     attempted_count = 0
@@ -1008,6 +1684,9 @@ async def _run_full_check_background(
         if project_id:
             # 历史结果仅隔离放在 historical_reports 展示，绝不并入本轮计算或补缺！
             historical_reports = await load_latest_reports(bg_db, project_id)
+            prev_baseline_reports, prev_baseline_meta = await _load_previous_project_version_reports(
+                bg_db, project_id, effective_bid_source
+            )
 
         for idx, ct in enumerate(FULL_CHECK_TYPES, 1):
             if task.cancel_event.is_set():
@@ -1241,6 +1920,17 @@ async def _run_full_check_background(
 
             task.progress = 1.0
             task.progress_message = f"全面检查失败：{err_msg}"
+            fail_prev_diff = (
+                compare_check_rounds(
+                    prev_baseline_reports,
+                    all_results,
+                    scope="full_check",
+                    previous_meta=prev_baseline_meta,
+                    current_meta={"version": _report_version_key(effective_bid_source), "bid_source": effective_bid_source},
+                )
+                if prev_baseline_reports
+                else None
+            )
             fail_payload: dict[str, Any] = {
                 "success": False,
                 "error": err_msg,
@@ -1251,14 +1941,30 @@ async def _run_full_check_background(
                 "historical_reports": historical_reports,
                 "bid_source": effective_bid_source,
                 "report_id": summary_report_id,
+                "scope": "full_check",
+                "problem_checks": extract_problem_route_keys(all_results),
+                "previous_round_diff": fail_prev_diff,
                 **verdict,
             }
             if source == "upload":
+                round_entry = _append_upload_session_round(
+                    session_id,
+                    scope="full_check",
+                    check_types=list(FULL_CHECK_TYPES),
+                    bid_filename=bid_filename,
+                    tender_filename=tender_filename,
+                    bid_source=effective_bid_source,
+                    data=all_results,
+                    verdict=verdict,
+                    selfcheck=selfcheck_data,
+                    risk_score=risk_score_data,
+                )
                 fail_payload.update({
                     "source": "upload",
                     "project_id": project_id or None,
                     "bid_filename": bid_filename,
                     "tender_filename": tender_filename,
+                    **({"session_id": session_id, "round_no": round_entry["round_no"] if round_entry else 1} if session_id else {}),
                 })
             return fail_payload
 
@@ -1310,6 +2016,19 @@ async def _run_full_check_background(
 
             await bg_db.commit()
 
+    prev_diff = (
+        compare_check_rounds(
+            prev_baseline_reports,
+            all_results,
+            scope="full_check",
+            previous_meta=prev_baseline_meta,
+            current_meta={"version": _report_version_key(effective_bid_source), "bid_source": effective_bid_source},
+        )
+        if prev_baseline_reports
+        else None
+    )
+    problem_checks = extract_problem_route_keys(all_results)
+
     task.progress_message = "全面检查完成"
     payload: dict[str, Any] = {
         "success": True,
@@ -1320,16 +2039,445 @@ async def _run_full_check_background(
         "historical_reports": historical_reports,
         "bid_source": effective_bid_source,
         "report_id": summary_report_id,
+        "scope": "full_check",
+        "check_types": list(FULL_CHECK_TYPES),
+        "problem_checks": problem_checks,
+        "previous_round_diff": prev_diff,
         **verdict,
     }
     if source == "upload":
+        round_entry = _append_upload_session_round(
+            session_id,
+            scope="full_check",
+            check_types=list(FULL_CHECK_TYPES),
+            bid_filename=bid_filename,
+            tender_filename=tender_filename,
+            bid_source=effective_bid_source,
+            data=all_results,
+            verdict=verdict,
+            selfcheck=selfcheck_data,
+            risk_score=risk_score_data,
+        )
         payload.update({
             "source": "upload",
             "project_id": project_id or None,
             "bid_filename": bid_filename,
             "tender_filename": tender_filename,
+            **(
+                {
+                    "session_id": session_id,
+                    "round_no": round_entry["round_no"] if round_entry else 1,
+                }
+                if session_id
+                else {}
+            ),
         })
     return payload
+
+
+async def _execute_upload_recheck_core(
+    *,
+    session: dict[str, Any],
+    bid_text: str,
+    bid_filename: str | None,
+    tender_text: str,
+    tender_filename: str | None,
+    tender_reused: bool,
+    check_types: list[str],
+    is_full_recheck: bool,
+    gateway: Any,
+    task: AsyncTask | None = None,
+) -> dict[str, Any]:
+    """外部上传复检核心执行器（同步与异步共用，严守 A2 覆盖态/风险态分离铁律）。"""
+    from core.llm_gateway.gateway import is_fatal_llm_error
+    from services.check.skills.risk_score_skill import RiskScoreSkill
+    from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
+
+    session_id = session["session_id"]
+    scope = "full_check" if is_full_recheck else "targeted_recheck"
+    effective_bid_source = make_ephemeral_upload_snapshot(bid_text, filename=bid_filename)
+    analysis_ctx = extract_analysis_context(None)
+
+    prev_rounds = list(session.get("rounds") or [])
+    prev_round = prev_rounds[-1] if prev_rounds else None
+    next_round_no = (prev_round["round_no"] + 1) if prev_round else 1
+
+    all_results: dict[str, dict[str, Any]] = {}
+    in_memory_reports: dict[str, dict[str, Any]] = {}
+    skipped_types: list[str] = []
+    total = len(check_types)
+    attempted_count = 0
+    succeeded_count = 0
+    first_error: str | None = None
+    fatal_error: str | None = None
+
+    for idx, ct in enumerate(check_types, 1):
+        if task is not None and task.cancel_event.is_set():
+            return {"cancelled": True, "success": False, "session_id": session_id, "scope": scope, "data": all_results}
+        if task is not None:
+            denom = total + (2 if is_full_recheck else 1)
+            task.progress = round((idx - 1) / max(1, denom), 3)
+            task.progress_message = f"正在复检 ({idx}/{total})：{_CHECK_KEY_LABELS.get(ct, ct)}"
+
+        norm_key = normalize_check_type(ct).value
+        try:
+            skill = instantiate_check_skill(ct)
+            if skill is None:
+                continue
+            if not tender_text.strip() and ct not in ("consistency", "duplicate", "aiTextCheck"):
+                skipped_types.append(norm_key)
+                all_results[ct] = {
+                    "success": False,
+                    "skipped": True,
+                    "data": None,
+                    "error": "未提供招标文件，已跳过该比对项",
+                }
+                continue
+
+            attempted_count += 1
+            params = build_skill_params(ct, tender_text, bid_text, analysis_ctx)
+            ctx = SkillContext(
+                project_id="",
+                db=None,
+                llm=gateway,
+                parameters=params,
+            )
+            result = await skill.safe_execute(ctx)
+            if result.success and isinstance(result.data, dict):
+                succeeded_count += 1
+                data_copy = dict(result.data)
+                data_copy["bid_source"] = dict(effective_bid_source)
+                ev_st = infer_entry_evaluation_status(data_copy)
+                data_copy.setdefault("evaluation_status", ev_st)
+                r_lvl = derive_risk_level(data_copy, normalize_check_type(ct))
+                data_copy["risk_level"] = r_lvl
+                in_memory_reports[norm_key] = data_copy
+                all_results[ct] = {
+                    "success": True,
+                    "data": data_copy,
+                    "error": result.error,
+                    "evaluation_status": ev_st,
+                    "risk_level": r_lvl,
+                    "can_release": bool(data_copy.get("can_release", False)),
+                    "gate_passed": bool(data_copy.get("gate_passed", False)),
+                }
+            else:
+                err_str = str(result.error or "检查子项执行失败")
+                failed_data = make_unevaluated_result(
+                    f"{_CHECK_KEY_LABELS.get(ct, ct)}执行失败：{err_str}",
+                    execution_failed=True,
+                    error=err_str,
+                    bid_source=effective_bid_source,
+                )
+                all_results[ct] = {
+                    "success": False,
+                    "data": failed_data,
+                    "error": err_str,
+                    "evaluation_status": EVAL_UNEVALUATED,
+                    "risk_level": RISK_UNRATED,
+                    "can_release": False,
+                    "gate_passed": False,
+                }
+                in_memory_reports[norm_key] = failed_data
+                if first_error is None:
+                    first_error = err_str
+                if is_fatal_llm_error(err_str):
+                    fatal_error = err_str
+                    logger.warning("复检触发致命模型配置/鉴权错误，提前终止剩余子项: %s", err_str)
+                    break
+        except Exception as exc:
+            logger.warning("外部复检子项 %s 异常: %s", ct, exc)
+            err_str = "执行超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            failed_data = make_unevaluated_result(
+                f"{_CHECK_KEY_LABELS.get(ct, ct)}执行异常：{err_str}",
+                execution_failed=True,
+                error=err_str,
+                bid_source=effective_bid_source,
+            )
+            all_results[ct] = {
+                "success": False,
+                "data": failed_data,
+                "error": err_str,
+                "evaluation_status": EVAL_UNEVALUATED,
+                "risk_level": RISK_UNRATED,
+                "can_release": False,
+                "gate_passed": False,
+            }
+            in_memory_reports[norm_key] = failed_data
+            if first_error is None:
+                first_error = err_str
+            if is_fatal_llm_error(exc):
+                fatal_error = err_str
+                logger.warning("外部复检子项 %s 触发致命模型错误，提前终止剩余子项: %s", ct, err_str)
+                break
+
+    if task is not None and task.cancel_event.is_set():
+        return {"cancelled": True, "success": False, "session_id": session_id, "scope": scope, "data": all_results}
+
+    # 无论全量复检还是定向复检，均以全量必检集合作为覆盖完整度基准（A2 铁律：定向复检绝不可伪装为全量放行！）
+    full_mandatory_norm_types = (
+        [normalize_check_type(c).value for c in FULL_CHECK_TYPES]
+        if tender_text.strip()
+        else ["consistency", "duplicate", "ai_text"]
+    )
+
+    selfcheck_data: dict[str, Any] | None = None
+    risk_score_data: dict[str, Any] | None = None
+    targeted_summary: dict[str, Any] | None = None
+
+    if is_full_recheck:
+        if task is not None:
+            task.progress = round((total + 1) / (total + 2), 3)
+            task.progress_message = "正在汇总废标自查清单与综合风险评分..."
+        selfcheck_skill = SelfcheckListSkill()
+        sc_res = await selfcheck_skill.safe_execute(
+            SkillContext(
+                project_id="",
+                db=None,
+                llm=gateway,
+                parameters={
+                    "check_results": in_memory_reports,
+                    "manual_confirmed_ids": [],
+                    "mandatory_check_types": full_mandatory_norm_types,
+                },
+            )
+        )
+        selfcheck_data = dict(sc_res.data) if sc_res.success and isinstance(sc_res.data, dict) else {}
+
+        risk_skill = RiskScoreSkill()
+        rs_res = await risk_skill.safe_execute(
+            SkillContext(
+                project_id="",
+                db=None,
+                llm=gateway,
+                parameters={
+                    "check_results": in_memory_reports,
+                    "mandatory_check_types": full_mandatory_norm_types,
+                    "allow_empty_unevaluated": True,
+                },
+            )
+        )
+        risk_score_data = dict(rs_res.data) if rs_res.success and isinstance(rs_res.data, dict) else {}
+
+        verdict = build_aggregate_check_verdict(
+            check_entries=all_results,
+            mandatory_types=full_mandatory_norm_types,
+            selfcheck_data=selfcheck_data,
+            risk_score_data=risk_score_data,
+            skipped_types=skipped_types,
+        )
+        for target_summary in (selfcheck_data, risk_score_data):
+            if target_summary:
+                target_summary["bid_source"] = dict(effective_bid_source)
+                target_summary["coverage_complete"] = verdict["coverage_complete"]
+                target_summary["evaluated_count"] = verdict["evaluated_count"]
+                target_summary["unevaluated_count"] = verdict["unevaluated_count"]
+                target_summary["not_applicable_count"] = verdict["not_applicable_count"]
+                target_summary["failed_checks"] = list(verdict["failed_checks"])
+                target_summary["missing_mandatory_checks"] = list(verdict["missing_mandatory_checks"])
+                target_summary["can_release"] = verdict["can_release"]
+                target_summary["gate_passed"] = verdict["gate_passed"]
+                if not verdict["coverage_complete"] and target_summary.get("risk_level") == RISK_LOW:
+                    target_summary["risk_level"] = verdict["risk_level"]
+    else:
+        verdict = build_aggregate_check_verdict(
+            check_entries=all_results,
+            mandatory_types=full_mandatory_norm_types,
+            selfcheck_data=None,
+            risk_score_data=None,
+            skipped_types=skipped_types,
+        )
+        # 严格兜底 A2 铁律：定向复检绝不可标为覆盖完整、低风险或可放行！
+        verdict["coverage_complete"] = False
+        verdict["can_release"] = False
+        verdict["gate_passed"] = False
+        verdict["evaluation_status"] = EVAL_UNEVALUATED
+        if verdict.get("risk_level") == RISK_LOW:
+            verdict["risk_level"] = RISK_UNRATED
+        if isinstance(verdict.get("coverage"), dict):
+            verdict["coverage"]["coverage_complete"] = False
+            verdict["coverage"]["evaluation_status"] = EVAL_UNEVALUATED
+
+        targeted_passed = 0
+        targeted_problems = 0
+        targeted_unevaluated = 0
+        for ct in check_types:
+            entry = all_results.get(ct) or {}
+            if entry.get("skipped"):
+                targeted_unevaluated += 1
+                continue
+            ev = entry.get("evaluation_status")
+            rl = entry.get("risk_level")
+            if entry.get("success") is False or ev == EVAL_UNEVALUATED or rl == RISK_UNRATED:
+                targeted_unevaluated += 1
+            elif ev == EVAL_NOT_APPLICABLE or (ev == EVAL_EVALUATED and rl == RISK_LOW):
+                targeted_passed += 1
+            else:
+                targeted_problems += 1
+
+        all_targeted_passed = (
+            len(check_types) > 0
+            and targeted_problems == 0
+            and targeted_unevaluated == 0
+            and targeted_passed == len(check_types)
+        )
+        targeted_summary = {
+            "requested_checks": list(check_types),
+            "executed_count": len(check_types) - len(skipped_types),
+            "passed_count": targeted_passed,
+            "problem_count": targeted_problems,
+            "unevaluated_count": targeted_unevaluated,
+            "all_targeted_passed": all_targeted_passed,
+        }
+        missing_cnt = len(verdict.get("missing_mandatory_checks") or [])
+        if verdict["has_critical_issues"]:
+            verdict["conclusion"] = (
+                f"定向复检（{len(check_types)} 项）已完成，仍存在高风险项，"
+                f"且其余 {missing_cnt} 项必检项未对本修订稿复核，禁止放行"
+            )
+        elif all_targeted_passed:
+            verdict["conclusion"] = (
+                f"本轮定向复检的 {len(check_types)} 项已全部通过，但其余 {missing_cnt} 项必检项"
+                "尚未针对新修订稿复核，暂不可作为全量放行结论，请执行全量复检确认放行"
+            )
+        else:
+            verdict["conclusion"] = (
+                f"定向复检（{len(check_types)} 项）已完成，存在待继续优化或未评估项，"
+                f"且其余 {missing_cnt} 项必检项未对本修订稿复核，暂不可放行"
+            )
+
+    prev_meta = (
+        {
+            "round_no": prev_round["round_no"],
+            "scope": prev_round.get("scope"),
+            "bid_filename": prev_round.get("bid_filename"),
+            "bid_source": prev_round.get("bid_source"),
+            "created_at": prev_round.get("created_at"),
+        }
+        if prev_round
+        else None
+    )
+    curr_meta = {
+        "round_no": next_round_no,
+        "scope": scope,
+        "bid_filename": bid_filename,
+        "bid_source": effective_bid_source,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    comparison = compare_check_rounds(
+        prev_round["data"] if prev_round else None,
+        all_results,
+        scope=scope,
+        previous_meta=prev_meta,
+        current_meta=curr_meta,
+    )
+
+    baseline_comparison: dict[str, Any] | None = None
+    if is_full_recheck and len(prev_rounds) >= 2 and prev_round and prev_round.get("scope") == "targeted_recheck":
+        full_baselines = [r for r in prev_rounds if r.get("scope") == "full_check"]
+        if full_baselines:
+            base_r = full_baselines[-1]
+            baseline_comparison = compare_check_rounds(
+                base_r["data"],
+                all_results,
+                scope="full_check",
+                previous_meta={
+                    "round_no": base_r["round_no"],
+                    "scope": base_r.get("scope"),
+                    "bid_filename": base_r.get("bid_filename"),
+                    "bid_source": base_r.get("bid_source"),
+                    "created_at": base_r.get("created_at"),
+                },
+                current_meta=curr_meta,
+            )
+
+    all_failed = attempted_count > 0 and succeeded_count == 0
+    err_msg = (fatal_error or first_error or "复检子项全部执行失败，请检查模型配置后重试") if all_failed else None
+
+    round_entry = _append_upload_session_round(
+        session_id,
+        scope=scope,
+        check_types=check_types,
+        bid_filename=bid_filename,
+        tender_filename=tender_filename,
+        bid_source=effective_bid_source,
+        data=all_results,
+        verdict=verdict,
+        selfcheck=selfcheck_data,
+        risk_score=risk_score_data,
+        comparison=comparison,
+        tender_reused=tender_reused,
+    )
+    problem_checks = list(round_entry["problem_checks"]) if round_entry else extract_problem_route_keys(all_results)
+
+    if task is not None:
+        task.progress = 1.0
+        task.progress_message = (
+            f"复检失败：{err_msg}"
+            if all_failed
+            else ("全量复检完成" if is_full_recheck else f"定向复检完成（{len(check_types)} 项）")
+        )
+
+    return {
+        "success": not all_failed,
+        **({"error": err_msg} if err_msg else {}),
+        "source": "upload",
+        "project_id": None,
+        "session_id": session_id,
+        "round_no": round_entry["round_no"] if round_entry else next_round_no,
+        "scope": scope,
+        "check_types": list(check_types),
+        "tender_reused": tender_reused,
+        "bid_filename": bid_filename,
+        "tender_filename": tender_filename,
+        "bid_source": effective_bid_source,
+        "data": all_results,
+        "has_critical": verdict["has_critical_issues"],
+        "selfcheck": selfcheck_data,
+        "risk_score": risk_score_data,
+        "targeted_summary": targeted_summary,
+        "problem_checks": problem_checks,
+        "comparison": comparison,
+        "previous_round_diff": comparison,
+        "baseline_comparison": baseline_comparison,
+        "session_round_count": len(session.get("rounds") or []),
+        **verdict,
+    }
+
+
+async def _run_upload_recheck_background(
+    task: AsyncTask,
+    *,
+    session_id: str,
+    bid_text: str,
+    bid_filename: str | None,
+    tender_text: str,
+    tender_filename: str | None,
+    tender_reused: bool,
+    check_types: list[str],
+    is_full_recheck: bool,
+    gateway: Any,
+) -> dict[str, Any]:
+    session = upload_check_sessions.get(session_id)
+    if session is None:
+        return {
+            "success": False,
+            "error": "审查复检会话已过期，请重新发起首轮审查",
+            "session_id": session_id,
+            "scope": "full_check" if is_full_recheck else "targeted_recheck",
+        }
+    return await _execute_upload_recheck_core(
+        session=session,
+        bid_text=bid_text,
+        bid_filename=bid_filename,
+        tender_text=tender_text,
+        tender_filename=tender_filename,
+        tender_reused=tender_reused,
+        check_types=check_types,
+        is_full_recheck=is_full_recheck,
+        gateway=gateway,
+        task=task,
+    )
 
 
 # ── 静态路由（置于 /{project_id} 之前）────────────────────────────────────────
@@ -1393,6 +2541,147 @@ async def get_check_task_status(
     await ensure_task_access(task, db, current_user)
 
     return task.to_dict()
+
+
+@router.get("/upload-sessions/{session_id}")
+async def get_upload_check_session_detail(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    """查询外部上传复检会话元信息与历史轮次列表（按 owner_id 严格隔离）。"""
+    session = _get_upload_check_session(session_id, current_user)
+    return _serialize_upload_session(session)
+
+
+@router.post("/upload-recheck/{session_id}")
+async def upload_recheck_session(
+    session_id: str,
+    bid_file: UploadFile = File(..., description="修改后的新投标文件(.docx/.doc/.wps/.pdf/.txt/.md)"),
+    tender_file: UploadFile | None = File(
+        None,
+        description="可选：替换该会话的招标文件；留空则自动复用首轮已解析招标正文",
+    ),
+    check_types: list[str] | None = Form(
+        None,
+        description="定向复检子项列表（支持同名多字段、逗号分隔或 JSON 数组）；传 fullCheck 或留空表示全量复检",
+    ),
+    mode: str = Form("auto", description="复检模式：auto / targeted / full"),
+    async_mode: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """外部上传模式多轮修改稿复检（免重传招标书，支持定向多子项或全量复检并输出前后轮消缺对比）。"""
+    session = _get_upload_check_session(session_id, current_user)
+
+    bid_text = await _parse_uploaded_file(bid_file)
+    if not bid_text.strip():
+        raise HTTPException(status_code=400, detail="投标文件内容为空或无法解析")
+
+    if tender_file is not None:
+        tender_text = await _parse_uploaded_file(tender_file)
+        effective_tender_filename = tender_file.filename
+        session["tender_text"] = tender_text
+        session["tender_filename"] = effective_tender_filename
+        session["tender_sha256"] = compute_content_sha256(tender_text) if tender_text.strip() else ""
+        tender_reused = False
+    else:
+        tender_text = str(session.get("tender_text") or "")
+        effective_tender_filename = session.get("tender_filename")
+        tender_reused = bool(tender_text.strip())
+
+    resolved_types, is_full_recheck = _parse_recheck_check_types(check_types, mode)
+
+    if not tender_text.strip():
+        bid_only_set = {"consistency", "duplicate", "aiTextCheck"}
+        if not is_full_recheck and all(ct not in bid_only_set for ct in resolved_types):
+            raise HTTPException(
+                status_code=400,
+                detail="当前复检会话未缓存招标文件，请补充上传招标文件，或仅选择一致性校验/标书查重/文本质量检查",
+            )
+
+    gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+    scope = "full_check" if is_full_recheck else "targeted_recheck"
+    effective_bid_source = make_ephemeral_upload_snapshot(bid_text, filename=bid_file.filename)
+
+    if async_mode:
+        tm = TaskManager.instance()
+        running = tm.get_active_task(
+            owner_id=str(current_user.id),
+            task_types={"upload_recheck", "upload_full_check"},
+            projectless_only=True,
+        )
+        if running is not None and (running.meta or {}).get("session_id") == session_id:
+            running_meta = running.meta or {}
+            return {
+                "task_id": running.task_id,
+                "task_type": running.task_type,
+                "status": running.status.value,
+                "already_running": True,
+                "source": "upload",
+                "session_id": session_id,
+                "scope": running_meta.get("scope") or scope,
+                "check_types": running_meta.get("check_types") or resolved_types,
+                "tender_reused": tender_reused,
+                "bid_filename": running_meta.get("bid_filename") or bid_file.filename,
+                "tender_filename": running_meta.get("tender_filename") or effective_tender_filename,
+                "bid_source": effective_bid_source,
+            }
+
+        label = "全量复检" if is_full_recheck else f"定向复检（{len(resolved_types)} 项）"
+        task = await tm.submit(
+            "upload_recheck",
+            _run_upload_recheck_background,
+            pass_task=True,
+            owner_id=str(current_user.id),
+            project_id=None,
+            meta={
+                "mode": "upload",
+                "check_type": "fullCheck" if is_full_recheck else "targeted_recheck",
+                "label": label,
+                "session_id": session_id,
+                "scope": scope,
+                "check_types": list(resolved_types),
+                "bid_filename": bid_file.filename,
+                "tender_filename": effective_tender_filename,
+            },
+            session_id=session_id,
+            bid_text=bid_text,
+            bid_filename=bid_file.filename,
+            tender_text=tender_text,
+            tender_filename=effective_tender_filename,
+            tender_reused=tender_reused,
+            check_types=resolved_types,
+            is_full_recheck=is_full_recheck,
+            gateway=gateway,
+        )
+        _record_task_owner(task.task_id, str(current_user.id))
+        return {
+            "task_id": task.task_id,
+            "task_type": "upload_recheck",
+            "status": "pending",
+            "already_running": False,
+            "source": "upload",
+            "session_id": session_id,
+            "scope": scope,
+            "check_types": list(resolved_types),
+            "tender_reused": tender_reused,
+            "bid_filename": bid_file.filename,
+            "tender_filename": effective_tender_filename,
+            "bid_source": effective_bid_source,
+        }
+
+    return await _execute_upload_recheck_core(
+        session=session,
+        bid_text=bid_text,
+        bid_filename=bid_file.filename,
+        tender_text=tender_text,
+        tender_filename=effective_tender_filename,
+        tender_reused=tender_reused,
+        check_types=resolved_types,
+        is_full_recheck=is_full_recheck,
+        gateway=gateway,
+        task=None,
+    )
 
 
 # ── 项目级检查端点 ───────────────────────────────────────────────────────────
@@ -1808,6 +3097,24 @@ def _serialize_report_detail(report: CheckReport) -> dict[str, Any]:
         "results": results_payload,
         "created_at": report.created_at.isoformat() if report.created_at else None,
     }
+
+
+@router.get("/{project_id}/compare")
+async def compare_project_check_rounds(
+    project_id: str,
+    from_version: str | None = Query(None, description="基线定稿版本（bid_source.version），默认取上一版"),
+    to_version: str | None = Query(None, description="目标定稿版本（bid_source.version），默认取当前定稿版本"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """对比项目前后两版定稿（或同稿前后轮）的合规审查消缺差异。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    return await _build_project_revision_comparison(
+        db,
+        project,
+        from_version=from_version,
+        to_version=to_version,
+    )
 
 
 @router.get("/{project_id}/reports")
@@ -2281,6 +3588,10 @@ async def upload_and_check(
     bid_file: UploadFile = File(..., description="投标文件(.docx/.doc/.wps/.pdf/.txt/.md)"),
     tender_file: UploadFile | None = File(None, description="招标文件(可选，.docx/.doc/.wps/.pdf/.txt/.md)"),
     check_type: str = Form("fullCheck", description="检查类型: fullCheck/compliance/disqualification/..."),
+    check_types: list[str] | None = Form(
+        None,
+        description="可选：首轮直接指定多个检查子项（支持同名多字段、逗号分隔或 JSON 数组）",
+    ),
     project_id: str = Form("", description="项目ID(可选)：提供时投标文件入库、检查报告落库"),
     async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
@@ -2323,6 +3634,16 @@ async def upload_and_check(
         bid_text, filename=bid_file.filename
     )
 
+    # 外部独立上传模式：创建受控复检会话（按 owner_id 隔离，复用 tender_text 并维护多轮记录）
+    upload_session: dict[str, Any] | None = None
+    if linked_project is None:
+        upload_session = _create_upload_check_session(
+            owner_id=str(current_user.id),
+            tender_text=tender_text,
+            tender_filename=tender_file.filename if tender_file else None,
+        )
+    upload_session_id = upload_session["session_id"] if upload_session is not None else None
+
     async def _stage_bid_document() -> dict[str, Any]:
         nonlocal effective_bid_source
         if linked_project and pending_bid_doc_meta is not None:
@@ -2353,6 +3674,66 @@ async def upload_and_check(
         await save_check_report(db, linked_project.id, ct, check_data, bid_source=effective_bid_source)
         await _advance_project_to_checking_if_ready(db, linked_project)
 
+    # 0) 外部上传首轮显式指定多个 check_types 时（支持同步/异步定向或全量执行）
+    if check_types and linked_project is None and upload_session is not None:
+        resolved_types, is_full_recheck = _parse_recheck_check_types(check_types, "auto")
+        gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+        scope = "full_check" if is_full_recheck else "targeted_recheck"
+        if async_mode:
+            label = "全面体检" if is_full_recheck else f"定向审查（{len(resolved_types)} 项）"
+            task = await TaskManager.instance().submit(
+                "upload_recheck",
+                _run_upload_recheck_background,
+                pass_task=True,
+                owner_id=str(current_user.id),
+                project_id=None,
+                meta={
+                    "mode": "upload",
+                    "check_type": "fullCheck" if is_full_recheck else "targeted_recheck",
+                    "label": label,
+                    "session_id": upload_session_id,
+                    "scope": scope,
+                    "check_types": list(resolved_types),
+                    "bid_filename": bid_file.filename,
+                    "tender_filename": tender_file.filename if tender_file else None,
+                },
+                session_id=upload_session_id,
+                bid_text=bid_text,
+                bid_filename=bid_file.filename,
+                tender_text=tender_text,
+                tender_filename=tender_file.filename if tender_file else None,
+                tender_reused=False,
+                check_types=resolved_types,
+                is_full_recheck=is_full_recheck,
+                gateway=gateway,
+            )
+            _record_task_owner(task.task_id, str(current_user.id))
+            return {
+                "task_id": task.task_id,
+                "task_type": "upload_recheck",
+                "status": "pending",
+                "already_running": False,
+                "source": "upload",
+                "session_id": upload_session_id,
+                "scope": scope,
+                "check_types": list(resolved_types),
+                "bid_filename": bid_file.filename,
+                "tender_filename": tender_file.filename if tender_file else None,
+                "bid_source": effective_bid_source,
+            }
+        return await _execute_upload_recheck_core(
+            session=upload_session,
+            bid_text=bid_text,
+            bid_filename=bid_file.filename,
+            tender_text=tender_text,
+            tender_filename=tender_file.filename if tender_file else None,
+            tender_reused=False,
+            check_types=resolved_types,
+            is_full_recheck=is_full_recheck,
+            gateway=gateway,
+            task=None,
+        )
+
     # 1) fullCheck -> 异步 TaskManager 后台任务（按 C1 使用 check Agent 配置，支持同用户/同项目幂等复用）
     if check_type == "fullCheck":
         gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
@@ -2369,6 +3750,9 @@ async def upload_and_check(
             )
         if running is not None:
             running_meta = running.meta or {}
+            # 复用已有任务时丢弃刚创建的空白会话，避免僵尸会话
+            if upload_session_id and running_meta.get("session_id") != upload_session_id:
+                upload_check_sessions.pop(upload_session_id, None)
             return {
                 "task_id": running.task_id,
                 "status": running.status.value,
@@ -2378,6 +3762,7 @@ async def upload_and_check(
                 "bid_filename": running_meta.get("bid_filename") or bid_file.filename,
                 "tender_filename": running_meta.get("tender_filename")
                 or (tender_file.filename if tender_file else None),
+                **({"session_id": running_meta.get("session_id")} if running_meta.get("session_id") else {}),
             }
 
         if linked_project and pending_bid_doc_meta is not None:
@@ -2390,6 +3775,7 @@ async def upload_and_check(
             "check_type": "fullCheck",
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
+            **({"session_id": upload_session_id} if upload_session_id else {}),
         }
         task = await TaskManager.instance().submit(
             task_type_name,
@@ -2409,6 +3795,7 @@ async def upload_and_check(
             bid_filename=bid_file.filename,
             tender_filename=tender_file.filename if tender_file else None,
             bid_source=effective_bid_source,
+            session_id=upload_session_id,
         )
         _record_task_owner(task.task_id, str(current_user.id))
         return {
@@ -2420,14 +3807,19 @@ async def upload_and_check(
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
             "bid_source": effective_bid_source,
+            **({"session_id": upload_session_id} if upload_session_id else {}),
         }
 
     # 1.5) 其余检查项开启 async_mode=True 时，走 TaskManager 异步执行并分阶段回写进度
     if async_mode and check_type != "fullCheck":
         if check_type not in ("riskScore", "selfcheck"):
             if instantiate_check_skill(check_type) is None:
+                if upload_session_id:
+                    upload_check_sessions.pop(upload_session_id, None)
                 raise HTTPException(status_code=400, detail=f"不支持的检查类型: {check_type}")
             if check_type not in ("consistency", "duplicate", "aiTextCheck") and not tender_text.strip():
+                if upload_session_id:
+                    upload_check_sessions.pop(upload_session_id, None)
                 raise HTTPException(
                     status_code=400,
                     detail="该项检查需要提供招标文件（或关联已有招标文件的项目）",
@@ -2459,6 +3851,8 @@ async def upload_and_check(
         if running_list:
             running = running_list[0]
             running_meta = running.meta or {}
+            if upload_session_id and running_meta.get("session_id") != upload_session_id:
+                upload_check_sessions.pop(upload_session_id, None)
             return {
                 "task_id": running.task_id,
                 "task_type": running.task_type,
@@ -2470,6 +3864,7 @@ async def upload_and_check(
                 "bid_filename": running_meta.get("bid_filename") or bid_file.filename,
                 "tender_filename": running_meta.get("tender_filename")
                 or (tender_file.filename if tender_file else None),
+                **({"session_id": running_meta.get("session_id")} if running_meta.get("session_id") else {}),
             }
 
         label = _CHECK_KEY_LABELS.get(check_type, check_type)
@@ -2479,6 +3874,7 @@ async def upload_and_check(
             "label": label,
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
+            **({"session_id": upload_session_id} if upload_session_id else {}),
         }
         task = await tm.submit(
             "upload_single_check",
@@ -2498,6 +3894,7 @@ async def upload_and_check(
             tender_filename=tender_file.filename if tender_file else None,
             pending_bid_doc_meta=pending_bid_doc_meta,
             bid_source=effective_bid_source,
+            session_id=upload_session_id,
         )
         _record_task_owner(task.task_id, str(current_user.id))
         return {
@@ -2511,6 +3908,7 @@ async def upload_and_check(
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
             "bid_source": effective_bid_source,
+            **({"session_id": upload_session_id} if upload_session_id else {}),
         }
 
     # 2) riskScore / selfcheck：先跑完全部 LLM 子集，再集中写库（避免长事务占写锁）
@@ -2600,6 +3998,39 @@ async def upload_and_check(
         elif linked_project and pending_bid_doc_meta is not None:
             await db.flush()
 
+        round_no_meta: dict[str, Any] = {}
+        if upload_session_id:
+            round_data = {
+                sub_ct: {
+                    "success": not bool(sub_data.get("execution_failed")),
+                    "data": sub_data,
+                    "error": sub_data.get("error"),
+                }
+                for sub_ct, sub_data in pending_sub_reports
+            }
+            round_entry = _append_upload_session_round(
+                upload_session_id,
+                scope="single_check",
+                check_types=list(round_data.keys()),
+                bid_filename=bid_file.filename,
+                tender_filename=tender_file.filename if tender_file else None,
+                bid_source=effective_bid_source,
+                data=round_data,
+                verdict={
+                    "evaluation_status": infer_entry_evaluation_status(resp_data) if isinstance(resp_data, dict) else EVAL_UNEVALUATED,
+                    "risk_level": derive_risk_level(resp_data) if isinstance(resp_data, dict) else RISK_UNRATED,
+                    "can_release": bool((resp_data or {}).get("can_release", False)) if isinstance(resp_data, dict) else False,
+                    "gate_passed": bool((resp_data or {}).get("gate_passed", False)) if isinstance(resp_data, dict) else False,
+                    "coverage_complete": False,
+                },
+            )
+            round_no_meta = {
+                "session_id": upload_session_id,
+                "round_no": round_entry["round_no"] if round_entry else 1,
+                "scope": "single_check",
+                "problem_checks": list(round_entry["problem_checks"]) if round_entry else [],
+            }
+
         return {
             "success": skill_result.success,
             "data": resp_data,
@@ -2610,14 +4041,19 @@ async def upload_and_check(
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
             "bid_source": effective_bid_source,
+            **round_no_meta,
         }
 
     # 3) 其余单项上传检查：先调 LLM，结束后再集中写库
     skill = instantiate_check_skill(check_type)
     if skill is None:
+        if upload_session_id:
+            upload_check_sessions.pop(upload_session_id, None)
         raise HTTPException(status_code=400, detail=f"不支持的检查类型: {check_type}")
 
     if check_type not in ("consistency", "duplicate", "aiTextCheck") and not tender_text.strip():
+        if upload_session_id:
+            upload_check_sessions.pop(upload_session_id, None)
         raise HTTPException(status_code=400, detail="该项检查需要提供招标文件（或关联已有招标文件的项目）")
 
     gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
@@ -2633,6 +4069,38 @@ async def upload_and_check(
     elif linked_project and pending_bid_doc_meta is not None:
         await db.flush()
 
+    round_no_meta = {}
+    if upload_session_id:
+        round_data = {
+            check_type: {
+                "success": skill_result.success,
+                "data": resp_data,
+                "error": skill_result.error,
+            }
+        }
+        round_entry = _append_upload_session_round(
+            upload_session_id,
+            scope="single_check",
+            check_types=[check_type],
+            bid_filename=bid_file.filename,
+            tender_filename=tender_file.filename if tender_file else None,
+            bid_source=effective_bid_source,
+            data=round_data,
+            verdict={
+                "evaluation_status": infer_entry_evaluation_status(resp_data) if isinstance(resp_data, dict) else EVAL_UNEVALUATED,
+                "risk_level": derive_risk_level(resp_data) if isinstance(resp_data, dict) else RISK_UNRATED,
+                "can_release": bool((resp_data or {}).get("can_release", False)) if isinstance(resp_data, dict) else False,
+                "gate_passed": bool((resp_data or {}).get("gate_passed", False)) if isinstance(resp_data, dict) else False,
+                "coverage_complete": False,
+            },
+        )
+        round_no_meta = {
+            "session_id": upload_session_id,
+            "round_no": round_entry["round_no"] if round_entry else 1,
+            "scope": "single_check",
+            "problem_checks": list(round_entry["problem_checks"]) if round_entry else [],
+        }
+
     return {
         "success": skill_result.success,
         "data": resp_data,
@@ -2643,6 +4111,7 @@ async def upload_and_check(
         "bid_filename": bid_file.filename,
         "tender_filename": tender_file.filename if tender_file else None,
         "bid_source": effective_bid_source,
+        **round_no_meta,
     }
 
 

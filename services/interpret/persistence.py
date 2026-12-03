@@ -20,13 +20,19 @@ TENDER_VERSION_SEQ_CONFIG_KEY = "tender_version_seq"
 TENDER_DOCS_FP_CONFIG_KEY = "tender_docs_fingerprint"
 TENDER_UPDATED_AT_CONFIG_KEY = "tender_updated_at"
 ANALYSIS_HISTORY_CONFIG_KEY = "analysis_history"
+TENDER_QA_HISTORY_CONFIG_KEY = "tender_qa_history"
+TENDER_QA_ARCHIVE_CONFIG_KEY = "tender_qa_history_archive"
 MAX_ANALYSIS_HISTORY = 20
+MAX_TENDER_QA_HISTORY = 50
+MAX_TENDER_QA_ARCHIVE = 50
 
 _REASON_LABELS: dict[str, str] = {
     "deleted": "删除招标附件",
     "replaced": "替换同名招标附件",
     "uploaded": "新增招标附件",
     "stale_task_result": "过期后台任务结果",
+    "refine_backup": "按建议定向补充/重解前自动备份",
+    "restore_backup": "恢复历史快照前自动备份",
 }
 
 _KEY_POINT_CATEGORIES: tuple[str, ...] = (
@@ -59,6 +65,35 @@ class StaleTenderVersionError(RuntimeError):
             "招标附件已删除，当前结果已过期并丢弃"
             if not has_documents
             else f"招标附件版本已变更（期望 {expected_version}，当前 {current_version}），旧任务结果已过期并丢弃"
+        )
+        super().__init__(message or default_msg)
+
+
+class HistorySnapshotNotFoundError(LookupError):
+    """未找到指定的历史解读快照。"""
+
+
+class HistoryVersionMismatchError(RuntimeError):
+    """历史解读快照所属 tender_version 与当前附件版本不一致，严禁恢复为当前解读结果。"""
+
+    def __init__(
+        self,
+        entry_version: str | None,
+        current_version: str,
+        *,
+        has_documents: bool = True,
+        message: str | None = None,
+    ) -> None:
+        self.entry_version = entry_version
+        self.current_version = current_version
+        self.has_documents = has_documents
+        default_msg = (
+            "当前项目已无招标附件，历史快照仅支持只读查阅，不可恢复为当前结果"
+            if not has_documents
+            else (
+                f"该历史快照属于旧招标附件版本（{entry_version or 'unknown'}），"
+                f"与当前附件版本（{current_version}）不一致，仅支持只读查阅，禁止恢复为当前解读结果"
+            )
         )
         super().__init__(message or default_msg)
 
@@ -238,13 +273,97 @@ def is_analysis_current_for_version(
 
 
 def get_analysis_history(project: Project | None) -> list[dict[str, Any]]:
-    """读取归档在 project.config['analysis_history'] 中的只读历史快照列表（按归档时间正序）。"""
+    """读取归档在 project.config['analysis_history'] 中的历史快照列表（按归档时间正序）。"""
     if project is None or not isinstance(project.config, dict):
         return []
     raw_history = project.config.get(ANALYSIS_HISTORY_CONFIG_KEY)
     if not isinstance(raw_history, list):
         return []
     return [dict(item) for item in raw_history if isinstance(item, dict)]
+
+
+def is_history_entry_restorable(
+    entry: dict[str, Any] | None,
+    current_tender_version: str,
+    *,
+    has_documents: bool,
+) -> bool:
+    """判断历史快照是否属于当前 tender_version 且可安全恢复（跨附件版本一律返回 False）。"""
+    if not has_documents or not current_tender_version or not isinstance(entry, dict):
+        return False
+    entry_ver = entry.get("tender_version")
+    if not isinstance(entry_ver, str) or not entry_ver.strip():
+        return False
+    if entry_ver.strip() != current_tender_version:
+        return False
+    raw_analysis = entry.get("analysis")
+    return isinstance(raw_analysis, dict) and bool(
+        raw_analysis.get("dimensions")
+        or raw_analysis.get("key_points")
+        or raw_analysis.get("scoring_matrix")
+        or raw_analysis.get("risk_flags")
+    )
+
+
+def get_tender_qa_history(
+    project: Project | None,
+    current_tender_version: str | None = None,
+    *,
+    has_documents: bool = True,
+) -> list[dict[str, Any]]:
+    """读取当前 tender_version 对应的招标原文问答历史（按提问时间正序，严防旧附件问答混入）。"""
+    if project is None or not has_documents or not isinstance(project.config, dict):
+        return []
+    raw = project.config.get(TENDER_QA_HISTORY_CONFIG_KEY)
+    if not isinstance(raw, list):
+        return []
+    items = [dict(item) for item in raw if isinstance(item, dict)]
+    if current_tender_version is not None:
+        if not current_tender_version:
+            return []
+        items = [item for item in items if item.get("tender_version") == current_tender_version]
+    return items
+
+
+async def append_tender_qa_entry(
+    db: AsyncSession,
+    project: Project,
+    entry: dict[str, Any],
+    *,
+    current_tender_version: str,
+) -> dict[str, Any]:
+    """将单轮问答持久化至 project.config['tender_qa_history']（仅保留同 tender_version 记录；只 flush 不 commit）。"""
+    cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
+    existing = [
+        dict(item)
+        for item in (cfg.get(TENDER_QA_HISTORY_CONFIG_KEY) or [])
+        if isinstance(item, dict) and item.get("tender_version") == current_tender_version
+    ]
+    record = dict(entry)
+    record["tender_version"] = current_tender_version
+    if not record.get("id"):
+        record["id"] = f"qa_{uuid.uuid4().hex[:12]}"
+    if not record.get("created_at"):
+        record["created_at"] = datetime.now().isoformat(timespec="seconds")
+    existing.append(record)
+    cfg[TENDER_QA_HISTORY_CONFIG_KEY] = existing[-MAX_TENDER_QA_HISTORY:]
+    project.config = cfg
+    await db.flush()
+    return record
+
+
+async def clear_tender_qa_history(
+    db: AsyncSession,
+    project: Project,
+) -> int:
+    """清空项目当前招标问答记录（只 flush 不 commit），返回清除条数。"""
+    cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
+    old_items = cfg.get(TENDER_QA_HISTORY_CONFIG_KEY)
+    cleared = len(old_items) if isinstance(old_items, list) else 0
+    cfg[TENDER_QA_HISTORY_CONFIG_KEY] = []
+    project.config = cfg
+    await db.flush()
+    return cleared
 
 
 async def load_project_fresh(
@@ -418,6 +537,8 @@ def _build_history_entry(
     previous_tender_docs: Sequence[Document],
     reason: str,
     changed_files: Sequence[str] = (),
+    feedback_summary: str | None = None,
+    focus_dimensions: Sequence[str] = (),
 ) -> dict[str, Any]:
     raw_dims = analysis.dimensions if isinstance(analysis.dimensions, dict) else {}
     clean_dims = {k: v for k, v in raw_dims.items() if not str(k).startswith("_")}
@@ -444,7 +565,7 @@ def _build_history_entry(
     rows = scoring_matrix.get("rows") if isinstance(scoring_matrix.get("rows"), list) else []
     risks = risk_flags.get("risks") if isinstance(risk_flags.get("risks"), list) else []
 
-    return {
+    entry: dict[str, Any] = {
         "id": f"hist_{uuid.uuid4().hex[:12]}",
         "tender_version": tender_version,
         "archived_at": datetime.now().isoformat(timespec="seconds"),
@@ -468,6 +589,170 @@ def _build_history_entry(
             "risks_count": len(risks),
             "sections_count": len(sections),
         },
+    }
+    clean_feedback = (feedback_summary or "").strip()
+    if clean_feedback:
+        entry["feedback_summary"] = clean_feedback[:200]
+    clean_focus = [str(x).strip() for x in focus_dimensions if str(x).strip()]
+    if clean_focus:
+        entry["focus_dimensions"] = clean_focus
+    return entry
+
+
+async def archive_current_analysis_snapshot(
+    db: AsyncSession,
+    project: Project,
+    analysis: Analysis | None,
+    *,
+    tender_version: str,
+    tender_docs: Sequence[Document],
+    reason: str = "refine_backup",
+    feedback_summary: str | None = None,
+    focus_dimensions: Sequence[str] = (),
+    changed_files: Sequence[str] = (),
+) -> dict[str, Any] | None:
+    """将当前 Analysis 快照归档至 project.config['analysis_history']（只 flush 不 commit）。"""
+    if analysis is None or not has_any_analysis_content(analysis):
+        return None
+    recorded_version = get_analysis_tender_version(analysis) or tender_version
+    entry = _build_history_entry(
+        analysis,
+        tender_version=recorded_version,
+        previous_tender_docs=tender_docs,
+        reason=reason,
+        changed_files=changed_files,
+        feedback_summary=feedback_summary,
+        focus_dimensions=focus_dimensions,
+    )
+    cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
+    history = [
+        dict(item)
+        for item in (cfg.get(ANALYSIS_HISTORY_CONFIG_KEY) or [])
+        if isinstance(item, dict)
+    ]
+    history.append(entry)
+    cfg[ANALYSIS_HISTORY_CONFIG_KEY] = history[-MAX_ANALYSIS_HISTORY:]
+    project.config = cfg
+    await db.flush()
+    return entry
+
+
+async def restore_analysis_from_history(
+    db: AsyncSession,
+    project: Project,
+    tender_docs: Sequence[Document],
+    index_or_id: str,
+) -> dict[str, Any]:
+    """将同 tender_version 的历史快照恢复为当前 Analysis（跨附件版本严禁恢复，守住 A7 底线；只 flush 不 commit）。"""
+    history = get_analysis_history(project)
+    if not history:
+        raise HistorySnapshotNotFoundError("当前项目暂无历史解读快照")
+
+    target_key = str(index_or_id or "").strip()
+    matched: dict[str, Any] | None = None
+    for item in history:
+        if str(item.get("id") or "") == target_key:
+            matched = item
+            break
+
+    if matched is None and target_key.isdigit():
+        # 按 GET /api/interpret/history/{project_id} 的展示顺序（最新在前）解析下标
+        display_order = list(reversed(history))
+        idx = int(target_key)
+        if 0 <= idx < len(display_order):
+            matched = display_order[idx]
+
+    if matched is None:
+        raise HistorySnapshotNotFoundError(f"未找到指定的历史解读快照: {target_key}")
+
+    current_version = resolve_current_tender_version(project, tender_docs)
+    has_docs = len(tender_docs) > 0
+    entry_version = matched.get("tender_version")
+    if not has_docs or not isinstance(entry_version, str) or entry_version.strip() != current_version:
+        raise HistoryVersionMismatchError(
+            str(entry_version) if entry_version is not None else None,
+            current_version,
+            has_documents=has_docs,
+        )
+
+    snap_analysis = matched.get("analysis")
+    if not isinstance(snap_analysis, dict) or not (
+        snap_analysis.get("dimensions")
+        or snap_analysis.get("key_points")
+        or snap_analysis.get("scoring_matrix")
+        or snap_analysis.get("risk_flags")
+    ):
+        raise HistorySnapshotNotFoundError("该历史快照不包含可恢复的解读数据")
+
+    # 恢复前先将当前生效同版本 Analysis 自动备份到历史，支持随时回撤
+    existing_analysis = (
+        await db.execute(
+            select(Analysis)
+            .where(Analysis.project_id == project.id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    backup_entry: dict[str, Any] | None = None
+    if existing_analysis is not None and is_analysis_current_for_version(
+        existing_analysis,
+        current_version,
+        has_documents=has_docs,
+    ):
+        backup_entry = await archive_current_analysis_snapshot(
+            db,
+            project,
+            existing_analysis,
+            tender_version=current_version,
+            tender_docs=tender_docs,
+            reason="restore_backup",
+            feedback_summary=f"恢复快照 {matched.get('id', target_key)} 前自动备份",
+        )
+
+    clean_dims = _strip_internal_dict_keys(snap_analysis.get("dimensions"))
+    packed_dims: dict[str, Any] = dict(clean_dims)
+    snap_kp = snap_analysis.get("key_points")
+    if isinstance(snap_kp, dict) and has_valid_key_points(snap_kp):
+        packed_dims["_key_points"] = dict(snap_kp)
+    snap_mandatory = snap_analysis.get("mandatory_extract")
+    if isinstance(snap_mandatory, dict) and snap_mandatory:
+        packed_dims["_mandatory_extract"] = dict(snap_mandatory)
+
+    snap_matrix = _strip_internal_dict_keys(snap_analysis.get("scoring_matrix"))
+    snap_risks = _strip_internal_dict_keys(snap_analysis.get("risk_flags"))
+    snap_sections = list(snap_analysis.get("sections")) if isinstance(snap_analysis.get("sections"), list) else []
+
+    restored = await upsert_analysis(
+        db,
+        str(project.id),
+        dimensions=packed_dims,
+        scoring_matrix=snap_matrix,
+        risk_flags=snap_risks,
+        sections=snap_sections,
+        merge=False,
+        expected_tender_version=current_version,
+        expected_doc_ids=[str(d.id) for d in tender_docs],
+        require_tender_docs=True,
+    )
+
+    # 同步清理大纲中可能过期的 coverage 缓存，确保与恢复后的评分矩阵一致
+    outline = (
+        await db.execute(
+            select(Outline)
+            .where(Outline.project_id == project.id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if outline is not None and isinstance(outline.tree, dict) and "coverage" in outline.tree:
+        next_tree = dict(outline.tree)
+        next_tree.pop("coverage", None)
+        outline.tree = next_tree
+        await db.flush()
+
+    return {
+        "restored_entry": matched,
+        "backup_history_id": backup_entry["id"] if backup_entry else None,
+        "analysis": restored,
+        "tender_version": current_version,
     }
 
 
@@ -535,6 +820,31 @@ async def record_tender_change_and_invalidate(
         next_tree.pop("coverage", None)
         outline.tree = next_tree
 
+    # 附件变更时自动归档并清空旧版本的招标原文问答记录，防止旧附件回答混入新版本
+    old_qa_items = [
+        dict(item)
+        for item in (cfg.get(TENDER_QA_HISTORY_CONFIG_KEY) or [])
+        if isinstance(item, dict)
+    ]
+    qa_history_cleared = len(old_qa_items)
+    if old_qa_items:
+        archived_qa = [
+            dict(item)
+            for item in (cfg.get(TENDER_QA_ARCHIVE_CONFIG_KEY) or [])
+            if isinstance(item, dict)
+        ]
+        archived_at = datetime.now().isoformat(timespec="seconds")
+        for qa_item in old_qa_items:
+            qa_copy = dict(qa_item)
+            qa_copy.setdefault("tender_version", old_version)
+            qa_copy["archived_at"] = archived_at
+            qa_copy["archived_reason"] = reason
+            archived_qa.append(qa_copy)
+        cfg[TENDER_QA_ARCHIVE_CONFIG_KEY] = archived_qa[-MAX_TENDER_QA_ARCHIVE:]
+        cfg[TENDER_QA_HISTORY_CONFIG_KEY] = []
+    elif TENDER_QA_HISTORY_CONFIG_KEY in cfg:
+        cfg[TENDER_QA_HISTORY_CONFIG_KEY] = []
+
     # 推进单调递增 tender_version
     prev_seq = _safe_non_negative_int(cfg.get(TENDER_VERSION_SEQ_CONFIG_KEY), 0)
     next_seq = prev_seq + 1
@@ -554,6 +864,7 @@ async def record_tender_change_and_invalidate(
         "tender_version": next_version,
         "analysis_invalidated": analysis_invalidated,
         "archived_history_id": archived_entry["id"] if archived_entry else None,
+        "qa_history_cleared": qa_history_cleared,
     }
 
 

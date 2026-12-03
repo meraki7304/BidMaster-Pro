@@ -2769,13 +2769,23 @@ class ContentGenSkill(Skill):
 
         if rev:
             if existing:
-                system += (
-                    "本次为基于当前章节已有正文的定向改写与精修任务：请严格按照用户的修改/重写建议逐条落实每一项改动，"
-                    "同时保留原稿中真实有效的项目特定事实、关键参数与标准表格，输出完整、连贯、可直接入标的章节正文。"
-                )
-                extra_user_parts.append(
-                    f"当前章节已有正文（请在此基础上按修改意见重写完整章节）：\n{existing[:12000]}"
-                )
+                if is_leaf_subsection:
+                    system += (
+                        "本次为针对当前单个小节的定向改写与精修任务：请严格按照用户的修改意见逐条落实每一项改动，"
+                        "仅输出本小节自身正文（不要重复输出本小节标题，更严禁输出同章其他小节内容），"
+                        "同时保留本小节原稿中真实有效的项目特定事实、关键参数与标准表格。"
+                    )
+                    extra_user_parts.append(
+                        f"当前小节已有正文（请仅围绕本小节按修改意见重写本小节正文）：\n{existing[:10000]}"
+                    )
+                else:
+                    system += (
+                        "本次为基于当前章节已有正文的定向改写与精修任务：请严格按照用户的修改/重写建议逐条落实每一项改动，"
+                        "同时保留原稿中真实有效的项目特定事实、关键参数与标准表格，输出完整、连贯、可直接入标的章节正文。"
+                    )
+                    extra_user_parts.append(
+                        f"当前章节已有正文（请在此基础上按修改意见重写完整章节）：\n{existing[:12000]}"
+                    )
                 extra_user_parts.append(f"用户修改/重写建议（必须严格落实）：\n{rev[:4000]}")
             else:
                 system += "用户给出了明确的写作要求与建议，必须严格逐条落实并在正文中充分体现。"
@@ -2896,6 +2906,7 @@ class ContentGenSkill(Skill):
         user_supplement: str = "",
         written_summaries: list[str] | None = None,
         revision_instruction: str = "",
+        existing_content: str = "",
         revision_history: list[str] | None = None,
         per_section_words: int = 1200,
         company_context: str = "",
@@ -3015,6 +3026,7 @@ class ContentGenSkill(Skill):
             json_output=json_output,
             user_supplement=combined_sup,
             revision_instruction=revision_instruction,
+            existing_content=existing_content,
             revision_history=revision_history,
             chapter_type=leaf_type,
             score_items=sub_scores,

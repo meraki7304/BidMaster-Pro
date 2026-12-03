@@ -12,6 +12,8 @@ import {
   Download,
   FileCheck2,
   FileText,
+  History,
+  Lock,
   MapPin,
   RefreshCw,
   RotateCcw,
@@ -20,9 +22,10 @@ import {
   ShieldCheck,
   Sparkles,
   Upload,
+  Wand2,
   X,
 } from 'lucide-react';
-import {
+import api, {
   getApiErrorMessage,
   getBlobApiErrorMessage,
   knowledgeApi,
@@ -32,12 +35,27 @@ import {
 } from '@/services/api';
 import { useTaskStore } from '@/stores/taskStore';
 import {
+  REFILL_INSTRUCTION_PRESETS,
+  buildCurrentValuesForRefill,
   computeTemplateFillDirtyUpdates,
+  extractIterativeVersionState,
   filterTemplateFillFields,
+  formatVersionTimestamp,
+  getCurrentVersionMeta,
   getSectionTypeLabel,
   getSourceBadgeMeta,
+  getVersionSourceMeta,
+  pruneSelectedFieldIds,
+  reconcileEditedValuesAfterRefill,
+  resolveVersionChangedLabels,
+  selectVisibleFieldIds,
   shouldUseMultilineFieldInput,
+  sortVersionsNewestFirst,
+  toggleSelectedFieldId,
+  type TemplateFillIterativeResponse,
   type TemplateFillStatusFilter,
+  type TemplateFillVersion,
+  type TemplateFillVersionsResponse,
 } from '@/utils/templateFiller';
 import { confirmDialog } from '@/components/common/ConfirmDialog';
 import KpiCard from '@/components/common/KpiCard';
@@ -62,6 +80,15 @@ import {
   InputGroupInput,
 } from '@/components/ui/input-group';
 import { Label } from '@/components/ui/label';
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetHeaderActions,
+  SheetTitle,
+} from '@/components/ui/sheet';
 import { Spinner } from '@/components/ui/spinner';
 import { TabsCount } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
@@ -71,8 +98,11 @@ import { cn, focusRing } from '@/lib/utils';
 const TEMPLATE_FILLER_SNAPSHOT_KEY = 'template_filler:workspace';
 
 interface TemplateFillerSnapshot {
-  result?: TemplateFillResponse | null;
+  result?: TemplateFillIterativeResponse | null;
   editedValues?: Record<string, string>;
+  versions?: TemplateFillVersion[];
+  currentVersionId?: string;
+  currentVersionNo?: number;
   selectedKbNames?: string[];
   kbSelectionTouched?: boolean;
   extraInstruction?: string;
@@ -120,12 +150,35 @@ export default function TemplateFillerPage() {
   const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState('');
 
-  const [result, setResult] = useState<TemplateFillResponse | null>(
+  const [result, setResult] = useState<TemplateFillIterativeResponse | null>(
     () => initialSnapshot?.result ?? null,
   );
   const [editedValues, setEditedValues] = useState<Record<string, string>>(
     () => initialSnapshot?.editedValues ?? {},
   );
+  const [versions, setVersions] = useState<TemplateFillVersion[]>(
+    () => initialSnapshot?.versions ?? initialSnapshot?.result?.versions ?? [],
+  );
+  const [currentVersionId, setCurrentVersionId] = useState<string>(
+    () => initialSnapshot?.currentVersionId ?? initialSnapshot?.result?.current_version_id ?? '',
+  );
+  const [currentVersionNo, setCurrentVersionNo] = useState<number>(
+    () => initialSnapshot?.currentVersionNo ?? initialSnapshot?.result?.current_version_no ?? 1,
+  );
+
+  const [selectedFieldIds, setSelectedFieldIds] = useState<string[]>([]);
+  const [batchInstruction, setBatchInstruction] = useState<string>('');
+  const [inlineOptimizeFieldId, setInlineOptimizeFieldId] = useState<string>('');
+  const [inlineInstruction, setInlineInstruction] = useState<string>('');
+  const [refillingMode, setRefillingMode] = useState<'none' | 'single' | 'batch'>('none');
+  const [refillingFieldIds, setRefillingFieldIds] = useState<string[]>([]);
+  const [recentlyRefilledIds, setRecentlyRefilledIds] = useState<string[]>([]);
+
+  const [historyOpen, setHistoryOpen] = useState<boolean>(false);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(false);
+  const [historyError, setHistoryError] = useState<string>('');
+  const [restoringVersionId, setRestoringVersionId] = useState<string>('');
+
   const [statusFilter, setStatusFilter] = useState<TemplateFillStatusFilter>(
     () => initialSnapshot?.statusFilter ?? 'all',
   );
@@ -143,6 +196,7 @@ export default function TemplateFillerPage() {
   const mountedRef = useRef(true);
   const analyzeSeqRef = useRef(0);
   const highlightTimerRef = useRef<number | null>(null);
+  const refilledHighlightTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -150,6 +204,9 @@ export default function TemplateFillerPage() {
       mountedRef.current = false;
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
+      }
+      if (refilledHighlightTimerRef.current !== null) {
+        window.clearTimeout(refilledHighlightTimerRef.current);
       }
     };
   }, []);
@@ -253,6 +310,64 @@ export default function TemplateFillerPage() {
     patchSnapshot({ selectedKbNames: [], kbSelectionTouched: true });
   };
 
+  const syncVersionStateFromResponse = useCallback((data: TemplateFillIterativeResponse) => {
+    const nextState = extractIterativeVersionState(data);
+    setVersions(nextState.versions);
+    setCurrentVersionId(nextState.currentVersionId);
+    setCurrentVersionNo(nextState.currentVersionNo);
+    return nextState;
+  }, []);
+
+  const flashRecentlyRefilledFields = useCallback((fieldIds: string[]) => {
+    if (fieldIds.length === 0) return;
+    setRecentlyRefilledIds(fieldIds);
+    if (refilledHighlightTimerRef.current !== null) {
+      window.clearTimeout(refilledHighlightTimerRef.current);
+    }
+    refilledHighlightTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) {
+        setRecentlyRefilledIds([]);
+      }
+    }, 2600);
+  }, []);
+
+  const loadSessionVersions = useCallback(
+    async (sessionId: string) => {
+      setHistoryLoading(true);
+      setHistoryError('');
+      try {
+        const res = await api.get<TemplateFillVersionsResponse>(
+          `/template-filler/sessions/${encodeURIComponent(sessionId)}/versions`,
+          { timeout: 30000 },
+        );
+        if (!mountedRef.current) return;
+        const payload = res.data;
+        const list = Array.isArray(payload?.versions) ? payload.versions : [];
+        const meta = getCurrentVersionMeta(
+          list,
+          payload?.current_version_id,
+          payload?.current_version_no,
+        );
+        setVersions(list);
+        setCurrentVersionId(meta.versionId);
+        setCurrentVersionNo(meta.versionNo);
+        patchSnapshot({
+          versions: list,
+          currentVersionId: meta.versionId,
+          currentVersionNo: meta.versionNo,
+        });
+      } catch (err: unknown) {
+        if (!mountedRef.current) return;
+        setHistoryError(getApiErrorMessage(err, '加载编辑历史失败，请稍后重试'));
+      } finally {
+        if (mountedRef.current) {
+          setHistoryLoading(false);
+        }
+      }
+    },
+    [patchSnapshot],
+  );
+
   const handleAnalyzeAndFill = async () => {
     if (!file) {
       setError('请先上传需要填充的 .docx Word 模板文件');
@@ -276,15 +391,24 @@ export default function TemplateFillerPage() {
         ...(extraInstruction.trim() ? { extraInstruction: extraInstruction.trim() } : {}),
       });
       if (!mountedRef.current || analyzeSeqRef.current !== seq) return;
-      const data = res.data;
+      const data = res.data as TemplateFillIterativeResponse;
+      const verState = syncVersionStateFromResponse(data);
       setResult(data);
       setEditedValues({});
+      setSelectedFieldIds([]);
+      setBatchInstruction('');
+      setInlineOptimizeFieldId('');
+      setInlineInstruction('');
+      setRecentlyRefilledIds([]);
       setStatusFilter('all');
       setSearchQuery('');
       setUnfilledLocatorOpen(true);
       patchSnapshot({
         result: data,
         editedValues: {},
+        versions: verState.versions,
+        currentVersionId: verState.currentVersionId,
+        currentVersionNo: verState.currentVersionNo,
         statusFilter: 'all',
         searchQuery: '',
       });
@@ -390,7 +514,7 @@ export default function TemplateFillerPage() {
     patchSnapshot({ editedValues: {} });
   };
 
-  const syncEditsToServer = async (): Promise<TemplateFillResponse | null> => {
+  const syncEditsToServer = async (): Promise<TemplateFillIterativeResponse | null> => {
     if (!result) return null;
     if (!hasUnsavedEdits) return result;
     setApplying(true);
@@ -398,10 +522,17 @@ export default function TemplateFillerPage() {
     try {
       const res = await templateFillerApi.applyEdits(result.session_id, dirtyUpdates);
       if (!mountedRef.current) return null;
-      const updated = res.data;
+      const updated = res.data as TemplateFillIterativeResponse;
+      const verState = syncVersionStateFromResponse(updated);
       setResult(updated);
       setEditedValues({});
-      patchSnapshot({ result: updated, editedValues: {} });
+      patchSnapshot({
+        result: updated,
+        editedValues: {},
+        versions: verState.versions,
+        currentVersionId: verState.currentVersionId,
+        currentVersionNo: verState.currentVersionNo,
+      });
       return updated;
     } catch (err: unknown) {
       if (!mountedRef.current) return null;
@@ -419,14 +550,169 @@ export default function TemplateFillerPage() {
   const handleApplyEdits = async () => {
     const updated = await syncEditsToServer();
     if (updated) {
+      const roundNo = updated.current_version_no ?? currentVersionNo;
       toast.success(
-        `已应用修改并更新文档（已补充 ${updated.summary.filled_count}/${updated.summary.total_fields} 项）`,
+        `已应用修改并更新文档（第 ${roundNo} 轮 · 已补充 ${updated.summary.filled_count}/${updated.summary.total_fields} 项）`,
       );
     }
   };
 
+  const handleToggleSelectField = (fieldId: string, checked: boolean) => {
+    setSelectedFieldIds((prev) => toggleSelectedFieldId(prev, fieldId, checked));
+  };
+
+  const handleToggleInlineOptimize = (fieldId: string) => {
+    if (inlineOptimizeFieldId === fieldId) {
+      setInlineOptimizeFieldId('');
+      setInlineInstruction('');
+    } else {
+      setInlineOptimizeFieldId(fieldId);
+      setInlineInstruction('');
+    }
+  };
+
+  const handleRefillFields = async (
+    targetFieldIds: string[],
+    instructionText: string,
+    mode: 'single' | 'batch',
+  ) => {
+    if (!result || targetFieldIds.length === 0 || refillingMode !== 'none') return;
+    const uniqueTargets = Array.from(new Set(targetFieldIds));
+    const currentValues = buildCurrentValuesForRefill(result.fields, editedValues);
+
+    setRefillingMode(mode);
+    setRefillingFieldIds(uniqueTargets);
+    setError('');
+    try {
+      const res = await api.post<TemplateFillIterativeResponse>(
+        '/template-filler/refill-fields',
+        {
+          session_id: result.session_id,
+          field_ids: uniqueTargets,
+          instruction: instructionText.trim(),
+          ...(knowledgeBases.length > 0 ? { kb_names: selectedKbNames } : {}),
+          ...(Object.keys(currentValues).length > 0 ? { current_values: currentValues } : {}),
+        },
+        { timeout: 180000 },
+      );
+      if (!mountedRef.current) return;
+      const updated = res.data;
+      const verState = syncVersionStateFromResponse(updated);
+      const refilledIds = Array.isArray(updated.refilled_field_ids)
+        ? updated.refilled_field_ids
+        : [];
+      const lockedCount =
+        typeof updated.locked_field_count === 'number'
+          ? updated.locked_field_count
+          : Math.max(0, updated.fields.length - uniqueTargets.length);
+
+      setResult(updated);
+      setEditedValues((prev) => {
+        const reconciled = reconcileEditedValuesAfterRefill(
+          prev,
+          updated.fields,
+          refilledIds.length > 0 ? refilledIds : uniqueTargets,
+        );
+        patchSnapshot({
+          result: updated,
+          editedValues: reconciled,
+          versions: verState.versions,
+          currentVersionId: verState.currentVersionId,
+          currentVersionNo: verState.currentVersionNo,
+        });
+        return reconciled;
+      });
+      setSelectedFieldIds((prev) =>
+        mode === 'batch' ? [] : pruneSelectedFieldIds(prev, updated.fields),
+      );
+      if (mode === 'batch') {
+        setBatchInstruction('');
+      } else {
+        setInlineOptimizeFieldId('');
+        setInlineInstruction('');
+      }
+      if (refilledIds.length > 0) {
+        flashRecentlyRefilledFields(refilledIds);
+        toast.success(
+          `AI 已定向优化 ${refilledIds.length} 项，其余 ${lockedCount} 项已锁定不变（已保存为第 ${verState.currentVersionNo} 轮）`,
+        );
+      } else {
+        toast.info(
+          `所选 ${uniqueTargets.length} 项在当前知识库与档案中暂无新增可优化依据，已保持原状且其余 ${lockedCount} 项锁定不变`,
+        );
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      const msg = getApiErrorMessage(err, 'AI 定向优化重填失败，请稍后重试');
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      if (mountedRef.current) {
+        setRefillingMode('none');
+        setRefillingFieldIds([]);
+      }
+    }
+  };
+
+  const handleOpenHistoryDrawer = () => {
+    if (!result) return;
+    setHistoryOpen(true);
+    void loadSessionVersions(result.session_id);
+  };
+
+  const handleRestoreVersion = async (ver: TemplateFillVersion) => {
+    if (!result || restoringVersionId) return;
+    const ok = await confirmDialog({
+      title: `回退到第 ${ver.version_no} 轮？`,
+      description: hasUnsavedEdits
+        ? `系统会先将当前 ${dirtyCount} 处未保存修改自动存入历史版本保护，再将全部字段与 Word 文档恢复为第 ${ver.version_no} 轮（${ver.note || '历史快照'}）。`
+        : `将把全部字段与可下载 Word 文档恢复为第 ${ver.version_no} 轮（${ver.note || '历史快照'}），当前轮记录仍会保留在编辑历史中可随时切回。`,
+      confirmText: `确认回退至第 ${ver.version_no} 轮`,
+    });
+    if (!ok || !mountedRef.current) return;
+
+    const currentValues = buildCurrentValuesForRefill(result.fields, editedValues);
+    setRestoringVersionId(ver.version_id);
+    setHistoryError('');
+    setError('');
+    try {
+      const res = await api.post<TemplateFillIterativeResponse>(
+        `/template-filler/sessions/${encodeURIComponent(result.session_id)}/versions/${encodeURIComponent(ver.version_id)}/restore`,
+        Object.keys(currentValues).length > 0 ? { current_values: currentValues } : {},
+        { timeout: 120000 },
+      );
+      if (!mountedRef.current) return;
+      const restored = res.data;
+      const verState = syncVersionStateFromResponse(restored);
+      setResult(restored);
+      setEditedValues({});
+      setInlineOptimizeFieldId('');
+      setInlineInstruction('');
+      setSelectedFieldIds((prev) => pruneSelectedFieldIds(prev, restored.fields));
+      patchSnapshot({
+        result: restored,
+        editedValues: {},
+        versions: verState.versions,
+        currentVersionId: verState.currentVersionId,
+        currentVersionNo: verState.currentVersionNo,
+      });
+      toast.success(`已回退至第 ${verState.currentVersionNo} 轮，Word 文档已同步重生成可直接下载`);
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      const msg = getApiErrorMessage(err, '回退历史版本失败，请稍后重试');
+      setHistoryError(msg);
+      toast.error(msg);
+    } finally {
+      if (mountedRef.current) {
+        setRestoringVersionId('');
+      }
+    }
+  };
+
   const handleDownloadFilledDoc = async () => {
-    if (!result || downloading || applying) return;
+    if (!result || downloading || applying || refillingMode !== 'none' || Boolean(restoringVersionId)) {
+      return;
+    }
     let latestResult: TemplateFillResponse | null = result;
     if (hasUnsavedEdits) {
       latestResult = await syncEditsToServer();
@@ -459,8 +745,28 @@ export default function TemplateFillerPage() {
     return Math.round((result.summary.filled_count / result.summary.total_fields) * 100);
   }, [result]);
 
+  const sortedVersions = useMemo(() => sortVersionsNewestFirst(versions), [versions]);
+  const selectedFieldSet = useMemo(() => new Set(selectedFieldIds), [selectedFieldIds]);
+  const refillingFieldSet = useMemo(() => new Set(refillingFieldIds), [refillingFieldIds]);
+  const recentlyRefilledSet = useMemo(() => new Set(recentlyRefilledIds), [recentlyRefilledIds]);
+  const allFilteredSelected = useMemo(
+    () =>
+      filteredFields.length > 0 &&
+      filteredFields.every((field) => selectedFieldSet.has(field.field_id)),
+    [filteredFields, selectedFieldSet],
+  );
+  const lockedOtherCount = useMemo(
+    () => (result ? Math.max(0, result.fields.length - selectedFieldIds.length) : 0),
+    [result, selectedFieldIds.length],
+  );
+
   const isLeftCollapsed = leftPanelCollapsed && Boolean(result);
-  const busy = analyzing || applying || downloading;
+  const busy =
+    analyzing ||
+    applying ||
+    downloading ||
+    refillingMode !== 'none' ||
+    Boolean(restoringVersionId);
 
   return (
     <PageContainer>
@@ -795,6 +1101,19 @@ export default function TemplateFillerPage() {
 
               {result && (
                 <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    disabled={analyzing}
+                    onClick={handleOpenHistoryDrawer}
+                    aria-label={`查看编辑历史（当前第 ${currentVersionNo} 轮）`}
+                  >
+                    <History />
+                    <span className="tabular-nums">
+                      编辑历史（第 {currentVersionNo} 轮）
+                    </span>
+                  </Button>
                   {hasUnsavedEdits && (
                     <Tooltip content="撤销尚未应用的本地修改">
                       <Button
@@ -1114,6 +1433,164 @@ export default function TemplateFillerPage() {
                   </div>
                 </div>
 
+                {/* 批量勾选控制条 + AI 定向重填所选字段（锁定其余项） */}
+                {result.fields.length > 0 && (
+                  <div className="flex flex-col gap-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/35 px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          type="button"
+                          disabled={busy || filteredFields.length === 0}
+                          onClick={() =>
+                            setSelectedFieldIds((prev) =>
+                              selectVisibleFieldIds(
+                                prev,
+                                filteredFields,
+                                allFilteredSelected ? 'remove' : 'add',
+                              ),
+                            )
+                          }
+                          className="h-6 px-2 py-0 text-2xs"
+                        >
+                          {allFilteredSelected
+                            ? `取消当前勾选 (${filteredFields.length})`
+                            : `全选当前筛选 (${filteredFields.length})`}
+                        </Button>
+                        {unfilledFields.length > 0 && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              setSelectedFieldIds((prev) =>
+                                selectVisibleFieldIds(prev, unfilledFields, 'replace'),
+                              )
+                            }
+                            className="h-6 px-2 py-0 text-2xs text-warning-strong hover:not-disabled:text-warning-strong"
+                          >
+                            仅勾选待补充 ({unfilledFields.length})
+                          </Button>
+                        )}
+                        {selectedFieldIds.length > 0 && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setSelectedFieldIds([])}
+                            className="h-6 px-2 py-0 text-2xs text-muted-foreground"
+                          >
+                            清空已选
+                          </Button>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
+                        {selectedFieldIds.length > 0 ? (
+                          <Badge variant="violet" size="sm" className="tabular-nums">
+                            <Lock />
+                            <span>
+                              已选 {selectedFieldIds.length} 项待优化 · 其余 {lockedOtherCount} 项锁定不变
+                            </span>
+                          </Badge>
+                        ) : (
+                          <span>
+                            勾选多个字段可批量执行 AI 定向重填，或点卡片右侧「AI 单项优化」逐项微调
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {selectedFieldIds.length > 0 && (
+                      <div
+                        role="region"
+                        aria-label="批量 AI 定向重填所选字段"
+                        className="flex flex-col gap-2.5 rounded-lg border border-primary-border bg-primary-soft/35 p-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs font-semibold text-foreground">
+                            <Wand2 className="size-3.5 text-primary" />
+                            <span>AI 定向重填所选字段（锁定其余项）</span>
+                            <Badge variant="primary" size="sm" className="tabular-nums">
+                              已选 {selectedFieldIds.length} 项
+                            </Badge>
+                            <Badge variant="neutral" size="sm" className="tabular-nums">
+                              <Lock />
+                              <span>锁定其余 {lockedOtherCount} 项</span>
+                            </Badge>
+                          </div>
+                          {hasUnsavedEdits && (
+                            <span className="text-2xs text-primary-strong">
+                              执行前将自动同步并锁定当前 {dirtyCount} 处本地手改值
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                          <Input
+                            size="sm"
+                            type="text"
+                            aria-label="批量 AI 定向优化要求"
+                            disabled={busy}
+                            value={batchInstruction}
+                            onChange={(e) => setBatchInstruction(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !busy) {
+                                e.preventDefault();
+                                void handleRefillFields(selectedFieldIds, batchInstruction, 'batch');
+                              }
+                            }}
+                            placeholder="输入批量优化指令，例如：精简至80字以内、突出政企云安全资质、改为表格化要点表述..."
+                            className="flex-1 bg-card"
+                          />
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void handleRefillFields(selectedFieldIds, batchInstruction, 'batch')
+                            }
+                            className="shrink-0"
+                          >
+                            {refillingMode === 'batch' ? (
+                              <Spinner aria-hidden="true" />
+                            ) : (
+                              <Sparkles />
+                            )}
+                            <span>
+                              {refillingMode === 'batch'
+                                ? '正在定向重填所选字段...'
+                                : 'AI 定向重填所选字段（锁定其余项）'}
+                            </span>
+                          </Button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-2xs text-muted-foreground">快捷要求：</span>
+                          {REFILL_INSTRUCTION_PRESETS.map((preset) => (
+                            <Button
+                              key={preset}
+                              variant="chip"
+                              size="sm"
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                setBatchInstruction((prev) =>
+                                  prev.trim() ? `${prev.trim()}；${preset}` : preset,
+                                )
+                              }
+                              className="h-6 px-2 py-0 text-2xs"
+                            >
+                              {preset}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* 字段明细编辑列表 */}
                 {result.fields.length === 0 ? (
                   <Alert variant="info">
@@ -1145,8 +1622,13 @@ export default function TemplateFillerPage() {
                       const sourceMeta = getSourceBadgeMeta(field.source);
                       const useMultiline = shouldUseMultilineFieldInput(field, currentValue);
                       const inputId = `tf-field-${field.field_id}`;
+                      const selectId = `tf-select-${field.field_id}`;
 
                       const isHighlighted = highlightedFieldId === field.field_id;
+                      const isSelected = selectedFieldSet.has(field.field_id);
+                      const isInlineOpen = inlineOptimizeFieldId === field.field_id;
+                      const isFieldRefilling = refillingFieldSet.has(field.field_id);
+                      const isRecentlyRefilled = recentlyRefilledSet.has(field.field_id);
 
                       return (
                         <div
@@ -1155,15 +1637,28 @@ export default function TemplateFillerPage() {
                             'flex flex-col gap-2 rounded-lg border p-3 transition-colors',
                             isHighlighted
                               ? 'border-warning bg-warning-soft/45'
-                              : isDirty
-                                ? 'border-primary-border bg-primary-soft/25'
-                                : field.status === 'unfilled'
-                                  ? 'border-warning-border/70 bg-warning-soft/20'
-                                  : 'border-border bg-card',
+                              : isRecentlyRefilled
+                                ? 'border-success bg-success-soft/30'
+                                : isSelected || isInlineOpen
+                                  ? 'border-primary bg-primary-soft/20'
+                                  : isDirty
+                                    ? 'border-primary-border bg-primary-soft/25'
+                                    : field.status === 'unfilled'
+                                      ? 'border-warning-border/70 bg-warning-soft/20'
+                                      : 'border-border bg-card',
                           )}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                              <Checkbox
+                                id={selectId}
+                                checked={isSelected}
+                                disabled={busy}
+                                aria-label={`勾选字段用于批量优化：${field.label || field.field_id}`}
+                                onCheckedChange={(val) =>
+                                  handleToggleSelectField(field.field_id, val === true)
+                                }
+                              />
                               <Label
                                 htmlFor={inputId}
                                 className="text-sm font-semibold text-foreground"
@@ -1192,6 +1687,17 @@ export default function TemplateFillerPage() {
                                   <span>待补充</span>
                                 </Badge>
                               )}
+                              <Button
+                                variant={isInlineOpen ? 'soft' : 'ghost'}
+                                size="sm"
+                                type="button"
+                                disabled={busy && !isFieldRefilling}
+                                onClick={() => handleToggleInlineOptimize(field.field_id)}
+                                className="h-6 px-2 py-0 text-2xs text-primary hover:not-disabled:text-primary"
+                              >
+                                {isFieldRefilling ? <Spinner aria-hidden="true" /> : <Wand2 />}
+                                <span>{isFieldRefilling ? '优化中...' : 'AI 单项优化'}</span>
+                              </Button>
                               {isDirty && (
                                 <Tooltip content="恢复为上次已保存的值">
                                   <Button
@@ -1210,11 +1716,108 @@ export default function TemplateFillerPage() {
                             </div>
                           </div>
 
+                          {isInlineOpen && (
+                            <div
+                              role="region"
+                              aria-label={`AI 单项优化：${field.label || field.field_id}`}
+                              className="flex flex-col gap-2 rounded-md border border-primary-border/70 bg-primary-soft/25 p-2.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5 text-2xs text-muted-foreground">
+                                <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                                  <Lock className="size-3 text-primary" />
+                                  <span>
+                                    仅重填「{field.label || field.field_id}」，其余{' '}
+                                    {Math.max(0, result.fields.length - 1)} 个字段 100% 锁定不动
+                                  </span>
+                                </span>
+                                {hasUnsavedEdits && (
+                                  <span className="text-primary-strong">
+                                    将先同步锁定当前未保存修改
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+                                <Input
+                                  size="sm"
+                                  type="text"
+                                  aria-label={`输入「${field.label || field.field_id}」的 AI 优化要求`}
+                                  disabled={busy}
+                                  value={inlineInstruction}
+                                  onChange={(e) => setInlineInstruction(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && !busy) {
+                                      e.preventDefault();
+                                      void handleRefillFields(
+                                        [field.field_id],
+                                        inlineInstruction,
+                                        'single',
+                                      );
+                                    } else if (e.key === 'Escape' && !busy) {
+                                      setInlineOptimizeFieldId('');
+                                      setInlineInstruction('');
+                                    }
+                                  }}
+                                  placeholder="输入修改要求，如：精简至80字以内 / 突出政企云安全资质 / 改为要点表述..."
+                                  className="flex-1 bg-card"
+                                />
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void handleRefillFields(
+                                        [field.field_id],
+                                        inlineInstruction,
+                                        'single',
+                                      )
+                                    }
+                                  >
+                                    {isFieldRefilling ? (
+                                      <Spinner aria-hidden="true" />
+                                    ) : (
+                                      <Sparkles />
+                                    )}
+                                    <span>{isFieldRefilling ? '正在优化...' : '执行优化'}</span>
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setInlineOptimizeFieldId('');
+                                      setInlineInstruction('');
+                                    }}
+                                  >
+                                    取消
+                                  </Button>
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {REFILL_INSTRUCTION_PRESETS.slice(0, 3).map((preset) => (
+                                  <Button
+                                    key={preset}
+                                    variant="chip"
+                                    size="sm"
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => setInlineInstruction(preset)}
+                                    className="h-5.5 px-2 py-0 text-2xs"
+                                  >
+                                    {preset}
+                                  </Button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
                           {useMultiline ? (
                             <Textarea
                               id={inputId}
                               rows={Math.min(5, Math.max(2, currentValue.split('\n').length + 1))}
-                              disabled={applying || downloading}
+                              disabled={busy}
                               value={currentValue}
                               onChange={(e) =>
                                 handleFieldValueChange(field.field_id, e.target.value, baseValue)
@@ -1227,7 +1830,7 @@ export default function TemplateFillerPage() {
                               id={inputId}
                               size="sm"
                               type="text"
-                              disabled={applying || downloading}
+                              disabled={busy}
                               value={currentValue}
                               onChange={(e) =>
                                 handleFieldValueChange(field.field_id, e.target.value, baseValue)
@@ -1252,6 +1855,173 @@ export default function TemplateFillerPage() {
           </section>
         </Card>
       </div>
+
+      {/* 会话多轮编辑历史与一键回退抽屉 */}
+      <Sheet open={historyOpen} onOpenChange={setHistoryOpen}>
+        <SheetContent
+          side="right"
+          size="sm"
+          dismissible={!restoringVersionId}
+          closeLabel="关闭编辑历史抽屉"
+        >
+          <SheetHeader>
+            <SheetTitle className="inline-flex items-center gap-2">
+              <History className="size-4 text-primary" />
+              <span>编辑历史（当前第 {currentVersionNo} 轮）</span>
+            </SheetTitle>
+            <SheetDescription>
+              自动记录初始填充、人工保存与 AI 定向优化快照（最多保留 20 轮），支持随时一键回退并重生成 Word 文档。
+            </SheetDescription>
+            {result && (
+              <SheetHeaderActions>
+                <Tooltip content="刷新历史记录">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    type="button"
+                    aria-label="刷新编辑历史"
+                    disabled={historyLoading || Boolean(restoringVersionId)}
+                    onClick={() => void loadSessionVersions(result.session_id)}
+                  >
+                    <RefreshCw className={cn(historyLoading && 'animate-spin')} />
+                  </Button>
+                </Tooltip>
+              </SheetHeaderActions>
+            )}
+          </SheetHeader>
+          <SheetBody className="flex flex-col gap-3">
+            {historyError && (
+              <Alert variant="danger" role="alert">
+                <AlertTriangle />
+                <AlertDescription>{historyError}</AlertDescription>
+              </Alert>
+            )}
+
+            {hasUnsavedEdits && (
+              <Alert variant="warning" role="status">
+                <AlertTriangle />
+                <AlertDescription className="text-xs">
+                  当前有 {dirtyCount} 处未保存本地修改；执行回退前系统会自动将它们存为一轮保护快照，不会丢失。
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {historyLoading && sortedVersions.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
+                <Spinner aria-hidden="true" className="size-4" />
+                <span>正在加载编辑历史...</span>
+              </div>
+            ) : sortedVersions.length === 0 ? (
+              <Empty className="border border-dashed bg-muted/30 py-10">
+                <EmptyHeader>
+                  <EmptyTitle className="text-sm font-medium text-body">
+                    暂无历史版本记录
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    完成模板填充、保存人工修改或执行 AI 定向优化后，将自动在此保留每一轮快照。
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <div className="flex flex-col gap-2.5">
+                {sortedVersions.map((ver) => {
+                  const isCurrent =
+                    Boolean(currentVersionId) && ver.version_id === currentVersionId;
+                  const sourceMeta = getVersionSourceMeta(ver.source);
+                  const changedLabels = resolveVersionChangedLabels(ver, result?.fields ?? []);
+                  const isRestoringThis = restoringVersionId === ver.version_id;
+                  const filledCount =
+                    typeof ver.filled_count === 'number'
+                      ? ver.filled_count
+                      : Object.values(ver.values_snapshot || {}).filter((v) =>
+                          String(v || '').trim(),
+                        ).length;
+                  const totalCount =
+                    typeof ver.total_fields === 'number' && ver.total_fields > 0
+                      ? ver.total_fields
+                      : result?.summary.total_fields ?? Object.keys(ver.values_snapshot || {}).length;
+
+                  return (
+                    <div
+                      key={ver.version_id}
+                      className={cn(
+                        'flex flex-col gap-2 rounded-lg border p-3 transition-colors',
+                        isCurrent
+                          ? 'border-primary-border bg-primary-soft/25'
+                          : 'border-border bg-card',
+                      )}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant={isCurrent ? 'primary' : 'neutral'} size="sm" className="tabular-nums">
+                            第 {ver.version_no} 轮
+                          </Badge>
+                          <Badge variant={sourceMeta.variant} size="sm">
+                            {sourceMeta.label}
+                          </Badge>
+                          {isCurrent && (
+                            <Badge variant="success" size="sm">
+                              当前版本
+                            </Badge>
+                          )}
+                        </div>
+                        {ver.created_at && (
+                          <span className="text-2xs text-muted-foreground tabular-nums">
+                            {formatVersionTimestamp(ver.created_at)}
+                          </span>
+                        )}
+                      </div>
+
+                      {ver.note && (
+                        <p className="m-0 text-xs leading-relaxed text-foreground">
+                          {ver.note}
+                        </p>
+                      )}
+
+                      {changedLabels.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-2xs text-muted-foreground">涉及字段：</span>
+                          {changedLabels.slice(0, 6).map((lbl, idx) => (
+                            <Badge key={`${ver.version_id}-${idx}`} variant="neutral" size="sm">
+                              <span className="max-w-40 truncate" title={lbl}>
+                                {lbl}
+                              </span>
+                            </Badge>
+                          ))}
+                          {changedLabels.length > 6 && (
+                            <Badge variant="neutral" size="sm" className="tabular-nums">
+                              +{changedLabels.length - 6} 项
+                            </Badge>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <span className="text-2xs text-muted-foreground tabular-nums">
+                          已补充 {filledCount}/{totalCount} 项
+                        </span>
+                        {!isCurrent && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleRestoreVersion(ver)}
+                            className="h-6.5 px-2.5 py-0 text-2xs"
+                          >
+                            {isRestoringThis ? <Spinner aria-hidden="true" /> : <RotateCcw />}
+                            <span>{isRestoringThis ? '正在回退...' : '回退到此轮'}</span>
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </SheetBody>
+        </SheetContent>
+      </Sheet>
     </PageContainer>
   );
 }

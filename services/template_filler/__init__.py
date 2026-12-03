@@ -4,7 +4,11 @@ from __future__ import annotations
 from services.template_filler.models import (
     FillResultSummary,
     FilledField,
+    RefillFieldsRequest,
+    RestoreVersionRequest,
     TemplateFillResponseModel,
+    TemplateFillVersionModel,
+    TemplateFillVersionsResponseModel,
     TemplateSlot,
 )
 from services.template_filler.parser import parse_docx_template
@@ -13,7 +17,11 @@ from services.template_filler.writer import write_filled_docx
 __all__ = [
     "FillResultSummary",
     "FilledField",
+    "RefillFieldsRequest",
+    "RestoreVersionRequest",
     "TemplateFillResponseModel",
+    "TemplateFillVersionModel",
+    "TemplateFillVersionsResponseModel",
     "TemplateSlot",
     "parse_docx_template",
     "write_filled_docx",

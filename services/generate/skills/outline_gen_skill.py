@@ -12,10 +12,13 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
 import re
 import time
 from typing import Any
+from uuid import uuid4
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 from services.generate.skills.content_gen_skill import (
@@ -2223,14 +2226,344 @@ def _build_one_shot_messages(
 
 
 # ─────────────────────────────────────────────
+# 增量大纲树编辑模式（保护用户手动成果与稳定 node_id）
+# ─────────────────────────────────────────────
+
+_POSITIONAL_ID_RE = re.compile(r"^\d+(?:\.\d+)*$")
+
+
+def _clean_node_id_str(raw: Any) -> str:
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s or s.lower() in ("null", "none", "undefined"):
+        return ""
+    return s
+
+
+def _serialize_baseline_tree_for_edit(
+    chapters: list[dict[str, Any]],
+    *,
+    level: int = 1,
+) -> list[dict[str, Any]]:
+    """将当前大纲基线序列化为含完整 id/title/level/children 与元属性的 JSON 树，供增量编辑使用。"""
+    out: list[dict[str, Any]] = []
+    for node in chapters or []:
+        if not isinstance(node, dict):
+            continue
+        item: dict[str, Any] = {
+            "id": _clean_node_id_str(node.get("id")),
+            "title": str(node.get("title") or "").strip() or "未命名章节",
+            "level": level,
+        }
+        if node.get("chapter_type"):
+            item["chapter_type"] = str(node["chapter_type"])
+        if isinstance(node.get("score_mapping"), list) and node["score_mapping"]:
+            item["score_mapping"] = copy.deepcopy(node["score_mapping"])
+        if isinstance(node.get("req_mapping"), list) and node["req_mapping"]:
+            item["req_mapping"] = copy.deepcopy(node["req_mapping"])
+        if node.get("target_words") is not None:
+            item["target_words"] = node["target_words"]
+        if node.get("page_target") is not None:
+            item["page_target"] = node["page_target"]
+        if node.get("format_locked"):
+            item["format_locked"] = True
+        if node.get("is_volume"):
+            item["is_volume"] = True
+        if node.get("attachment_code"):
+            item["attachment_code"] = str(node["attachment_code"])
+        if node.get("description"):
+            item["description"] = str(node["description"])
+        raw_children = node.get("children")
+        if isinstance(raw_children, list) and raw_children and level < 3:
+            item["children"] = _serialize_baseline_tree_for_edit(raw_children, level=level + 1)
+        else:
+            item["children"] = []
+        out.append(item)
+    return out
+
+
+def _build_incremental_edit_messages(
+    outline_ctx: dict[str, Any],
+    mode: str,
+    *,
+    feedback: str,
+    baseline_chapters: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """构造增量大纲树编辑提示词：强制保留未改动章节与子节的 id/title/children，仅执行用户要求变更。"""
+    serialized = _serialize_baseline_tree_for_edit(baseline_chapters)
+    pretty_json = json.dumps({"chapters": serialized}, ensure_ascii=False, indent=2)
+    if len(pretty_json) > 16000:
+        tree_json = json.dumps({"chapters": serialized}, ensure_ascii=False, separators=(",", ":"))
+    else:
+        tree_json = pretty_json
+
+    system_msg = (
+        "你是资深标书目录增量编辑专家。用户已手工整理好一版标书大纲树（包含稳定节点 id、层级 level、全部二三级子节 children 与评分/条款映射）。\n"
+        "请严格执行**最小化增量编辑**，绝对遵守以下铁律：\n"
+        "1. **严格按意见定向修改**：只执行「用户修改意见」明确要求的增、删、改、移、升降级操作；\n"
+        "2. **未涉及节点 100% 原样保留**：对用户未要求变动的任何一级章、二级节、三级小节，必须原封不动保留其 `id`、`title`、`children`、`chapter_type`、`score_mapping`、`req_mapping`、`target_words`、`format_locked`、`is_volume`，严禁擅自重命名、删减、改写或重刷其子目录；\n"
+        "3. **移动/升降级严保原 ID**：当用户要求把某节移动到另一章上方/下方/内部，或把小节升级为独立章节、把章节降级为子节时，必须完整保留被移动节点及其所有子孙节点的原始 `id` 与 `children`，仅将 `level` 调整为移动后的真实层级（1~3，最大深度不超过 3 级）；\n"
+        "4. **仅新增节点可不填 id**：只有用户要求全新增加的节点才省略 `id`（或使用全新不冲突的 ID），绝不复用已有节点的 `id`；\n"
+        "5. 仅输出合法 JSON 对象 `{\"chapters\": [...]}`，不附加任何 Markdown 代码块解释文字。"
+    )
+
+    user_parts: list[str] = [
+        f"【当前大纲完整 JSON 树（基线，未涉及节点的 id/title/children 必须原封不动保留）】\n{tree_json}",
+        f"【用户修改意见（仅执行以下指令，严禁重刷无关章节与子节）】\n{feedback.strip()}",
+    ]
+
+    ref_parts: list[str] = []
+    if outline_ctx.get("scoring_text"):
+        ref_parts.append(f"评分细则参考（供新增章节映射 sp_id）：\n{str(outline_ctx['scoring_text'])[:2400]}")
+    if outline_ctx.get("mandatory_text"):
+        ref_parts.append(f"★/▲ 实质性要求参考（供新增章节映射 req_id）：\n{str(outline_ctx['mandatory_text'])[:1800]}")
+    if ref_parts:
+        user_parts.append("【招标上下文参考（仅在新增章节或用户明确要求补全时使用）】\n" + "\n\n".join(ref_parts))
+
+    return [
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": "\n\n".join(user_parts)},
+    ]
+
+
+def _reconcile_incremental_outline(
+    edited_chapters: list[Any],
+    baseline_chapters: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """后处理对齐增量编辑结果：按稳定 id（及唯一标题回退）恢复模型遗漏的未改动属性与节点 ID。
+
+    返回 (reconciled_chapters, matched_baseline_by_id)。
+    """
+    baseline_by_id: dict[str, dict[str, Any]] = {}
+    baseline_by_exact_title: dict[str, list[dict[str, Any]]] = {}
+    baseline_by_core_title: dict[str, list[dict[str, Any]]] = {}
+    used_ids: set[str] = set()
+
+    def _index_baseline(nodes: list[Any]) -> None:
+        for n in nodes or []:
+            if not isinstance(n, dict):
+                continue
+            nid = _clean_node_id_str(n.get("id"))
+            if nid:
+                used_ids.add(nid)
+                if nid not in baseline_by_id:
+                    baseline_by_id[nid] = n
+            title = str(n.get("title") or "").strip()
+            if title:
+                exact_k = title.lower()
+                baseline_by_exact_title.setdefault(exact_k, []).append(n)
+                core_k = _strip_heading_prefix(title).lower()
+                if core_k:
+                    baseline_by_core_title.setdefault(core_k, []).append(n)
+            raw_children = n.get("children")
+            if isinstance(raw_children, list) and raw_children:
+                _index_baseline(raw_children)
+
+    _index_baseline(baseline_chapters)
+
+    # 先扫描编辑结果中所有显式保留的基线 id，避免标题回退抢占显式 id
+    preclaimed_ids: set[str] = set()
+    all_edited_titles_lower: set[str] = set()
+
+    def _scan_edited(nodes: list[Any]) -> None:
+        for n in nodes or []:
+            if not isinstance(n, dict):
+                continue
+            nid = _clean_node_id_str(n.get("id"))
+            if nid and nid in baseline_by_id:
+                preclaimed_ids.add(nid)
+            t = str(n.get("title") or "").strip().lower()
+            if t:
+                all_edited_titles_lower.add(t)
+            raw_c = n.get("children")
+            if isinstance(raw_c, list):
+                _scan_edited(raw_c)
+
+    _scan_edited(edited_chapters)
+
+    claimed_ids: set[str] = set()
+    assigned_ids: set[str] = set()
+    matched_baseline_by_id: dict[str, dict[str, Any]] = {}
+
+    def _alloc_new_id() -> str:
+        while True:
+            cand = f"node_{uuid4().hex[:12]}"
+            if cand not in used_ids and cand not in assigned_ids:
+                used_ids.add(cand)
+                assigned_ids.add(cand)
+                return cand
+
+    def _match_baseline_node(raw_node: dict[str, Any]) -> dict[str, Any] | None:
+        raw_id = _clean_node_id_str(raw_node.get("id"))
+        if raw_id and raw_id in baseline_by_id and raw_id not in claimed_ids:
+            return baseline_by_id[raw_id]
+        # 若模型丢掉了原 ID 或输出了裸数字位置序号，按全局唯一标题回退找回原基线节点
+        if not raw_id or raw_id not in baseline_by_id or _POSITIONAL_ID_RE.fullmatch(raw_id):
+            title = str(raw_node.get("title") or "").strip()
+            if title:
+                exact_cands = [
+                    c for c in baseline_by_exact_title.get(title.lower(), [])
+                    if _clean_node_id_str(c.get("id")) not in preclaimed_ids
+                    and _clean_node_id_str(c.get("id")) not in claimed_ids
+                ]
+                if len(exact_cands) == 1:
+                    return exact_cands[0]
+                core = _strip_heading_prefix(title).lower()
+                core_cands = [
+                    c for c in baseline_by_core_title.get(core, [])
+                    if _clean_node_id_str(c.get("id")) not in preclaimed_ids
+                    and _clean_node_id_str(c.get("id")) not in claimed_ids
+                ]
+                if len(core_cands) == 1:
+                    return core_cands[0]
+        return None
+
+    def _clone_restored_subtree(node: dict[str, Any], level: int) -> dict[str, Any] | None:
+        nid = _clean_node_id_str(node.get("id"))
+        if nid and (nid in claimed_ids or nid in preclaimed_ids):
+            return None
+        if nid:
+            claimed_ids.add(nid)
+            assigned_ids.add(nid)
+            matched_baseline_by_id[nid] = node
+        else:
+            nid = _alloc_new_id()
+        restored = copy.deepcopy(node)
+        restored["id"] = nid
+        restored["level"] = min(level, 3)
+        raw_children = restored.get("children")
+        if isinstance(raw_children, list) and raw_children and level < 3:
+            fixed_sub = []
+            for ch in raw_children:
+                if isinstance(ch, dict):
+                    sub = _clone_restored_subtree(ch, level + 1)
+                    if sub is not None:
+                        fixed_sub.append(sub)
+            restored["children"] = fixed_sub
+        else:
+            restored["children"] = []
+        return restored
+
+    def _reconcile_list(nodes: list[Any], level: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(nodes or []):
+            if not isinstance(item, dict):
+                continue
+            matched = _match_baseline_node(item)
+            raw_id = _clean_node_id_str(item.get("id"))
+            if matched is not None:
+                matched_id = _clean_node_id_str(matched.get("id"))
+                if matched_id and matched_id not in assigned_ids:
+                    nid = matched_id
+                    claimed_ids.add(matched_id)
+                elif raw_id and raw_id not in assigned_ids and not _POSITIONAL_ID_RE.fullmatch(raw_id):
+                    nid = raw_id
+                else:
+                    nid = _alloc_new_id()
+                matched_baseline_by_id[nid] = matched
+            else:
+                if raw_id and raw_id not in assigned_ids and raw_id not in used_ids and not _POSITIONAL_ID_RE.fullmatch(raw_id):
+                    nid = raw_id
+                else:
+                    nid = _alloc_new_id()
+            assigned_ids.add(nid)
+            used_ids.add(nid)
+
+            title = str(item.get("title") or (matched.get("title") if matched else "") or f"章节 {idx + 1}").strip()
+            title = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", title)
+            if not title:
+                title = f"章节 {idx + 1}"
+
+            node_out: dict[str, Any] = {
+                "id": nid,
+                "title": title,
+                "level": min(level, 3),
+                "children": [],
+            }
+
+            # 恢复被模型省略的元数据属性
+            if matched is not None:
+                for key in (
+                    "chapter_type",
+                    "target_words",
+                    "page_target",
+                    "format_locked",
+                    "is_volume",
+                    "attachment_code",
+                    "description",
+                ):
+                    raw_val = item.get(key)
+                    if raw_val is not None and raw_val != "":
+                        node_out[key] = raw_val
+                    elif matched.get(key) is not None and matched.get(key) != "":
+                        node_out[key] = copy.deepcopy(matched[key])
+                for list_key in ("score_mapping", "req_mapping"):
+                    raw_list = item.get(list_key)
+                    if isinstance(raw_list, list) and len(raw_list) > 0:
+                        node_out[list_key] = copy.deepcopy(raw_list)
+                    elif isinstance(matched.get(list_key), list) and len(matched[list_key]) > 0:
+                        node_out[list_key] = copy.deepcopy(matched[list_key])
+                    elif level == 1:
+                        node_out[list_key] = []
+            else:
+                for key in (
+                    "chapter_type",
+                    "target_words",
+                    "page_target",
+                    "format_locked",
+                    "is_volume",
+                    "attachment_code",
+                    "description",
+                ):
+                    raw_val = item.get(key)
+                    if raw_val is not None and raw_val != "":
+                        node_out[key] = raw_val
+                for list_key in ("score_mapping", "req_mapping"):
+                    raw_list = item.get(list_key)
+                    if isinstance(raw_list, list):
+                        node_out[list_key] = copy.deepcopy(raw_list)
+                    elif level == 1:
+                        node_out[list_key] = []
+
+            if "children" in item and isinstance(item.get("children"), list):
+                if level < 3:
+                    node_out["children"] = _reconcile_list(item["children"], level + 1)
+                else:
+                    node_out["children"] = []
+            elif matched is not None and isinstance(matched.get("children"), list) and matched["children"] and level < 3:
+                # 若模型彻底省略了该未改动节点的 children 字段，自动找回未被移走的原子节
+                restored_children = []
+                for old_ch in matched["children"]:
+                    if isinstance(old_ch, dict):
+                        sub = _clone_restored_subtree(old_ch, level + 1)
+                        if sub is not None:
+                            restored_children.append(sub)
+                node_out["children"] = restored_children
+
+            if level == 1:
+                explicit_ctype = str(node_out.get("chapter_type") or "").strip().lower()
+                ctype = explicit_ctype if explicit_ctype in _VALID_CHAPTER_TYPES else classify_chapter_type(title, node_out)
+                node_out["chapter_type"] = ctype
+                raw_tw = node_out.get("target_words")
+                if not (isinstance(raw_tw, (int, float)) and int(raw_tw) >= 500):
+                    node_out["target_words"] = estimate_chapter_target_words(title, node_out, ctype)
+
+            out.append(node_out)
+        return out
+
+    return _reconcile_list(edited_chapters, 1), matched_baseline_by_id
+
+
+# ─────────────────────────────────────────────
 # 主 Skill 类
 # ─────────────────────────────────────────────
 
 class OutlineGenSkill(Skill):
     name = "outline_gen"
-    description = "大纲生成(三路召回+招标格式强约束锁定+分步模式+按意见重写+映射校验与覆盖度计算)"
+    description = "大纲生成(三路召回+招标格式强约束锁定+分步模式+按意见增量编辑+映射校验与覆盖度计算)"
     category = "generate"
-    version = "7.0.0"
+    version = "7.1.0"
     triggers = ["大纲", "目录", "提纲"]
 
     STEP2_MAX_TOKENS = 2048
@@ -2298,6 +2631,16 @@ class OutlineGenSkill(Skill):
             f"has_feedback={bool(feedback)}, baseline_chapters={len(existing_chapters)}"
         )
 
+        # C1 核心路径：存在修改意见且存在当前大纲基线时，走增量大纲树编辑模式，严保手动成果与稳定 node_id
+        if feedback and existing_chapters:
+            return await self._incremental_edit_outline(
+                ctx,
+                outline_ctx,
+                mode,
+                feedback=feedback,
+                existing_chapters=existing_chapters,
+            )
+
         try:
             result = await self._step_by_step_generate(
                 ctx,
@@ -2329,6 +2672,103 @@ class OutlineGenSkill(Skill):
                 feedback=feedback,
                 existing_chapters=existing_chapters,
             )
+
+    async def _incremental_edit_outline(
+        self,
+        ctx: SkillContext,
+        outline_ctx: dict[str, Any],
+        mode: str,
+        *,
+        feedback: str,
+        existing_chapters: list[dict[str, Any]],
+    ) -> SkillResult:
+        """增量大纲树编辑模式：将含稳定 ID 的完整 JSON 树传给 LLM，仅按意见局部改写并在后处理中保护未改动节点。"""
+        t0 = time.monotonic()
+        clean_feedback = (feedback or "").strip()
+        logger.info(
+            f"[OutlineGenSkill] 进入增量大纲树编辑模式: baseline_chapters={len(existing_chapters)}, "
+            f"feedback_len={len(clean_feedback)}"
+        )
+
+        messages = _build_incremental_edit_messages(
+            outline_ctx,
+            mode,
+            feedback=clean_feedback,
+            baseline_chapters=existing_chapters,
+        )
+        llm_temp = _resolve_outline_temperature(ctx.llm, ctx.parameters.get("temperature"))
+        call_kwargs: dict[str, Any] = {"messages": messages}
+        if llm_temp is not None:
+            call_kwargs["temperature"] = llm_temp
+
+        raw_result = await ctx.llm.collect_json(**call_kwargs)
+        raw_chapters: list[Any] = []
+        if isinstance(raw_result, dict):
+            for key in ("chapters", "sections", "items", "nodes", "outline"):
+                val = raw_result.get(key)
+                if isinstance(val, list):
+                    raw_chapters = val
+                    break
+        elif isinstance(raw_result, list):
+            raw_chapters = raw_result
+
+        if not raw_chapters:
+            return SkillResult(success=False, error="按意见修改大纲返回结果为空，请重试")
+
+        reconciled_chapters, matched_baseline_by_id = _reconcile_incremental_outline(
+            raw_chapters,
+            existing_chapters,
+        )
+        if not reconciled_chapters:
+            return SkillResult(success=False, error="按意见修改大纲解析失败，请重试")
+
+        # 记录原保留的自定义 score_mapping / req_mapping / chapter_type（避免无评分矩阵时被 _enrich 清空）
+        preserved_meta: dict[str, dict[str, Any]] = {}
+        for ch in reconciled_chapters:
+            cid = str(ch.get("id") or "")
+            if cid:
+                preserved_meta[cid] = {
+                    "score_mapping": copy.deepcopy(ch.get("score_mapping") or []),
+                    "req_mapping": copy.deepcopy(ch.get("req_mapping") or []),
+                    "chapter_type": ch.get("chapter_type"),
+                    "target_words": ch.get("target_words"),
+                }
+
+        enriched = _enrich_and_compute_coverage({"chapters": reconciled_chapters}, outline_ctx, mode)
+
+        has_scoring_points = bool(outline_ctx.get("scoring_points"))
+        has_mandatory_reqs = bool(outline_ctx.get("mandatory_reqs"))
+        for ch in enriched.get("chapters") or []:
+            if not isinstance(ch, dict):
+                continue
+            cid = str(ch.get("id") or "")
+            meta = preserved_meta.get(cid)
+            if not meta:
+                continue
+            if not has_scoring_points and not ch.get("score_mapping") and meta["score_mapping"]:
+                ch["score_mapping"] = meta["score_mapping"]
+            if not has_mandatory_reqs and not ch.get("req_mapping") and meta["req_mapping"]:
+                ch["req_mapping"] = meta["req_mapping"]
+            if cid in matched_baseline_by_id:
+                orig_ctype = str(meta.get("chapter_type") or "").strip().lower()
+                if orig_ctype in _VALID_CHAPTER_TYPES:
+                    ch["chapter_type"] = orig_ctype
+                if meta.get("target_words"):
+                    ch["target_words"] = meta["target_words"]
+
+        logger.info(
+            f"[OutlineGenSkill] 增量大纲编辑完成: chapters={len(enriched.get('chapters') or [])}, "
+            f"matched_baseline_nodes={len(matched_baseline_by_id)}, 耗时={time.monotonic()-t0:.2f}s"
+        )
+        return SkillResult(
+            success=True,
+            data={
+                "outline": enriched,
+                "mode": mode,
+                "rewritten": True,
+                "incremental": True,
+            },
+        )
 
     async def _step_by_step_generate(
         self,

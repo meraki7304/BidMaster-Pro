@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -79,6 +81,8 @@ DEFAULT_FORMAT_CONFIG = {
     'footer_distance': 1.5,
     'line_spacing': 25,
     'line_spacing_mode': '固定值(磅)',
+    'first_line_indent_chars': 2,
+    'header_text': '',
     'left_indent_cm': 0.0,
     'right_indent_cm': 0.0,
     'margin_top': 2.6,
@@ -178,6 +182,195 @@ def normalize_template_name(name: str | None) -> str:
     if not raw:
         return DEFAULT_TEMPLATE_NAME
     return LEGACY_TEMPLATE_ALIASES.get(raw, raw)
+
+
+STYLE_OVERRIDE_NUMERIC_BOUNDS: dict[str, tuple[float, float, str]] = {
+    "body_size_pt": (5.0, 72.0, "正文字号(磅)"),
+    "first_line_indent_chars": (0.0, 8.0, "首行缩进(字符)"),
+    "margin_top_cm": (0.5, 6.0, "上页边距(cm)"),
+    "margin_bottom_cm": (0.5, 6.0, "下页边距(cm)"),
+    "margin_left_cm": (0.5, 6.0, "左页边距(cm)"),
+    "margin_right_cm": (0.5, 6.0, "右页边距(cm)"),
+}
+LINE_SPACING_MULTIPLE_BOUNDS: tuple[float, float] = (0.8, 5.0)
+LINE_SPACING_PT_BOUNDS: tuple[float, float] = (8.0, 100.0)
+LINE_SPACING_MODE_ALIASES: dict[str, str] = {
+    "多倍行距": "多倍行距",
+    "multiple": "多倍行距",
+    "固定值(磅)": "固定值(磅)",
+    "固定值": "固定值(磅)",
+    "exact": "固定值(磅)",
+    "exactly": "固定值(磅)",
+    "最小值": "最小值",
+    "at_least": "最小值",
+}
+SUPPORTED_STYLE_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "body_font",
+        "heading_font",
+        "body_size_pt",
+        "line_spacing",
+        "line_spacing_mode",
+        "first_line_indent_chars",
+        "margin_top_cm",
+        "margin_bottom_cm",
+        "margin_left_cm",
+        "margin_right_cm",
+        "header_text",
+    }
+)
+_RE_UNSAFE_FONT_CHARS = re.compile(r'[\x00-\x1f<>\"\'&/\\]')
+_RE_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def _parse_bounded_number(raw_val: Any, min_val: float, max_val: float, label: str) -> float:
+    if isinstance(raw_val, bool):
+        raise ValueError(f"{label}必须为合法数值")
+    try:
+        num = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}必须为合法数值") from exc
+    if math.isnan(num) or math.isinf(num):
+        raise ValueError(f"{label}必须为有限数值")
+    if num < min_val or num > max_val:
+        raise ValueError(f"{label}超出允许范围（{min_val:g} ~ {max_val:g}）")
+    return round(num, 2)
+
+
+def validate_and_normalize_style_overrides(raw: Any) -> dict[str, Any]:
+    """校验并规范化版式微调覆盖参数（style_overrides），返回确定性 dict。"""
+    if raw is None or raw == "":
+        return {}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"style_overrides 不是合法的 JSON 格式: {exc.msg}") from exc
+    elif isinstance(raw, dict):
+        parsed = raw
+    else:
+        raise ValueError("style_overrides 必须为 JSON 对象")
+
+    if not isinstance(parsed, dict):
+        raise ValueError("style_overrides 必须为 JSON 对象")
+
+    unknown_keys = [str(k) for k in parsed.keys() if str(k) not in SUPPORTED_STYLE_OVERRIDE_KEYS]
+    if unknown_keys:
+        raise ValueError(f"不支持的版式微调参数: {', '.join(sorted(unknown_keys))}")
+
+    normalized: dict[str, Any] = {}
+
+    for font_key, label in (("body_font", "正文字体"), ("heading_font", "标题字体")):
+        if font_key not in parsed or parsed[font_key] is None:
+            continue
+        val = str(parsed[font_key]).strip()
+        if not val:
+            continue
+        if len(val) > 64 or _RE_UNSAFE_FONT_CHARS.search(val):
+            raise ValueError(f"{label}包含非法字符或长度超过 64 字符")
+        normalized[font_key] = val
+
+    for num_key, (min_v, max_v, label) in STYLE_OVERRIDE_NUMERIC_BOUNDS.items():
+        if num_key not in parsed or parsed[num_key] is None or parsed[num_key] == "":
+            continue
+        normalized[num_key] = _parse_bounded_number(parsed[num_key], min_v, max_v, label)
+
+    explicit_mode: str | None = None
+    if "line_spacing_mode" in parsed and parsed["line_spacing_mode"] is not None:
+        raw_mode = str(parsed["line_spacing_mode"]).strip()
+        if raw_mode:
+            mapped_mode = LINE_SPACING_MODE_ALIASES.get(raw_mode) or LINE_SPACING_MODE_ALIASES.get(raw_mode.lower())
+            if not mapped_mode:
+                raise ValueError("行距模式仅支持 多倍行距 / 固定值(磅) / 最小值")
+            explicit_mode = mapped_mode
+            normalized["line_spacing_mode"] = mapped_mode
+
+    if "line_spacing" in parsed and parsed["line_spacing"] is not None and parsed["line_spacing"] != "":
+        raw_ls = parsed["line_spacing"]
+        if isinstance(raw_ls, bool):
+            raise ValueError("行距必须为合法数值")
+        try:
+            ls_val = float(raw_ls)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("行距必须为合法数值") from exc
+        if math.isnan(ls_val) or math.isinf(ls_val):
+            raise ValueError("行距必须为有限数值")
+
+        if explicit_mode == "多倍行距":
+            lo, hi = LINE_SPACING_MULTIPLE_BOUNDS
+            if ls_val < lo or ls_val > hi:
+                raise ValueError(f"多倍行距超出允许范围（{lo:g} ~ {hi:g} 倍）")
+        elif explicit_mode in ("固定值(磅)", "最小值"):
+            lo, hi = LINE_SPACING_PT_BOUNDS
+            if ls_val < lo or ls_val > hi:
+                raise ValueError(f"磅值行距超出允许范围（{lo:g} ~ {hi:g} 磅）")
+        else:
+            mult_lo, mult_hi = LINE_SPACING_MULTIPLE_BOUNDS
+            pt_lo, pt_hi = LINE_SPACING_PT_BOUNDS
+            if not ((mult_lo <= ls_val <= mult_hi) or (10.0 <= ls_val <= pt_hi)):
+                raise ValueError(
+                    f"行距超出允许范围：倍数行距需在 {mult_lo:g}~{mult_hi:g} 倍，固定磅值需在 10~{pt_hi:g} 磅"
+                )
+        normalized["line_spacing"] = round(ls_val, 2)
+
+    if "header_text" in parsed and parsed["header_text"] is not None:
+        raw_hdr = str(parsed["header_text"]).strip()
+        if raw_hdr:
+            if _RE_CONTROL_CHARS.search(raw_hdr):
+                raise ValueError("自定义页眉不能包含换行或控制字符")
+            if len(raw_hdr) > 120:
+                raise ValueError("自定义页眉长度不能超过 120 字符")
+            normalized["header_text"] = raw_hdr
+
+    return {k: normalized[k] for k in sorted(normalized.keys())}
+
+
+def apply_style_overrides_to_config(
+    config: dict[str, Any],
+    style_overrides: dict[str, Any] | str | None,
+) -> dict[str, Any]:
+    """将已校验的局部微调参数叠加到模板配置上，不修改传入 dict。"""
+    normalized = validate_and_normalize_style_overrides(style_overrides)
+    merged = dict(config)
+    merged["_style_overrides"] = normalized
+    if not normalized:
+        return merged
+
+    if "body_font" in normalized:
+        merged["body_font"] = normalized["body_font"]
+    if "heading_font" in normalized:
+        heading_font = normalized["heading_font"]
+        for lvl in range(1, 9):
+            merged[f"h{lvl}_font"] = heading_font
+    if "body_size_pt" in normalized:
+        merged["body_size"] = normalized["body_size_pt"]
+    if "line_spacing" in normalized:
+        ls = normalized["line_spacing"]
+        merged["line_spacing"] = ls
+        if "line_spacing_mode" in normalized:
+            merged["line_spacing_mode"] = normalized["line_spacing_mode"]
+        elif ls <= LINE_SPACING_MULTIPLE_BOUNDS[1]:
+            merged["line_spacing_mode"] = "多倍行距"
+        else:
+            merged["line_spacing_mode"] = "固定值(磅)"
+    elif "line_spacing_mode" in normalized:
+        merged["line_spacing_mode"] = normalized["line_spacing_mode"]
+    if "first_line_indent_chars" in normalized:
+        merged["first_line_indent_chars"] = normalized["first_line_indent_chars"]
+    if "margin_top_cm" in normalized:
+        merged["margin_top"] = normalized["margin_top_cm"]
+    if "margin_bottom_cm" in normalized:
+        merged["margin_bottom"] = normalized["margin_bottom_cm"]
+    if "margin_left_cm" in normalized:
+        merged["margin_left"] = normalized["margin_left_cm"]
+    if "margin_right_cm" in normalized:
+        merged["margin_right"] = normalized["margin_right_cm"]
+    if "header_text" in normalized:
+        merged["header_text"] = normalized["header_text"]
+    return merged
 
 
 class DocxFormatSkill(Skill):
@@ -286,21 +479,31 @@ class DocxFormatSkill(Skill):
         mode = ctx.parameters.get("mode", "format")
         custom_config = ctx.parameters.get("config", {}) or {}
         auto_detect_tpl = bool(ctx.parameters.get("auto_detect_template", False))
+        raw_overrides = ctx.parameters.get("style_overrides")
+        explicit_output_path = str(ctx.parameters.get("output_path") or "").strip()
 
         if not file_path or not Path(file_path).exists():
             return SkillResult(success=False, error=f"文件不存在: {file_path}")
+
+        try:
+            normalized_overrides = validate_and_normalize_style_overrides(raw_overrides)
+        except ValueError as exc:
+            return SkillResult(success=False, error=str(exc))
 
         if auto_detect_tpl and mode in ("check", "diff"):
             detected = self.detect_document_template(file_path)
             if detected and (not raw_tpl or template_name == DEFAULT_TEMPLATE_NAME):
                 template_name = detected
 
-        config = {
+        base_config = {
             **DEFAULT_FORMAT_CONFIG,
             **self._load_template_config(template_name),
             **custom_config,
             "_template_name": template_name,
         }
+        config = apply_style_overrides_to_config(base_config, normalized_overrides)
+        if explicit_output_path:
+            config["_output_path"] = explicit_output_path
 
         if mode == "check":
             return await self._check_format(file_path, config)
@@ -411,17 +614,31 @@ class DocxFormatSkill(Skill):
                         })
 
             if expected_label == "正文" and "first_line_indent" in expected_rules:
+                expected_chars = float(expected_rules["first_line_indent"] or 0)
                 pf = para.paragraph_format
-                if pf.first_line_indent is None or pf.first_line_indent.pt == 0:
-                    issues.append({
-                        "type": "indent_missing",
-                        "expected": "首行缩进2字符",
-                        "actual": "无缩进",
-                        "text_preview": text[:30],
-                        "label": expected_label,
-                    })
+                actual_pt = pf.first_line_indent.pt if pf.first_line_indent is not None else 0.0
+                if expected_chars > 0:
+                    if actual_pt <= 0.1:
+                        issues.append({
+                            "type": "indent_missing",
+                            "expected": f"首行缩进{expected_chars:g}字符",
+                            "actual": "无缩进",
+                            "text_preview": text[:30],
+                            "label": expected_label,
+                        })
+                else:
+                    if actual_pt > 0.5:
+                        issues.append({
+                            "type": "indent_missing",
+                            "expected": "无首行缩进(0字符)",
+                            "actual": f"{actual_pt:.1f}pt",
+                            "text_preview": text[:30],
+                            "label": expected_label,
+                        })
 
-        for section in doc.sections:
+        custom_header_text = str(config.get("header_text") or "").strip()
+        is_multi_section = len(doc.sections) > 1
+        for sec_idx, section in enumerate(doc.sections):
             if abs(section.top_margin.cm - config["margin_top"]) > 0.1:
                 issues.append({
                     "type": "margin_mismatch",
@@ -450,6 +667,17 @@ class DocxFormatSkill(Skill):
                     "actual": f'{section.right_margin.cm:.1f}cm',
                     "detail": "右边距",
                 })
+            if custom_header_text and not (is_multi_section and sec_idx == 0):
+                actual_hdr = " ".join(
+                    p.text.strip() for p in section.header.paragraphs if p.text.strip()
+                ).strip()
+                if actual_hdr != custom_header_text:
+                    issues.append({
+                        "type": "header_mismatch",
+                        "expected": custom_header_text,
+                        "actual": actual_hdr or "无页眉",
+                        "detail": "页眉文案",
+                    })
 
         font_issues = [i for i in issues if i["type"] == "font_mismatch"]
         size_issues = [i for i in issues if i["type"] == "size_mismatch"]
@@ -470,6 +698,7 @@ class DocxFormatSkill(Skill):
                 "compliance_rate": max(0, round((1 - len(issues) / max(checked_paragraphs, 1)) * 100, 1)),
                 "active_template": active_template,
                 "detected_template": detected_template,
+                "applied_overrides": dict(config.get("_style_overrides") or {}),
             },
         )
 
@@ -493,9 +722,10 @@ class DocxFormatSkill(Skill):
             data={
                 "diff_count": len(diff_items),
                 "diffs": diff_items[:200],
-                "auto_fixable": len([d for d in diff_items if d["property"] in ("font_mismatch", "size_mismatch", "bold_mismatch", "indent_missing", "margin_mismatch")]),
+                "auto_fixable": len([d for d in diff_items if d["property"] in ("font_mismatch", "size_mismatch", "bold_mismatch", "indent_missing", "margin_mismatch", "header_mismatch")]),
                 "active_template": check_result.data.get("active_template"),
                 "detected_template": check_result.data.get("detected_template"),
+                "applied_overrides": dict(config.get("_style_overrides") or {}),
                 "check_summary": {
                     "total_paragraphs": check_result.data["total_paragraphs"],
                     "total_issues": check_result.data["total_issues"],
@@ -525,6 +755,7 @@ class DocxFormatSkill(Skill):
         is_multi_section = len(doc.sections) > 1
         page_align_str = str(config.get("page_number_align", "居中") or "").strip()
         strip_metadata = bool(config.get("strip_metadata", False))
+        custom_header_text = str(config.get("header_text") or "").strip()
 
         for sec_idx, section in enumerate(doc.sections):
             section.top_margin = Cm(config["margin_top"])
@@ -542,6 +773,12 @@ class DocxFormatSkill(Skill):
                 self._clear_header_footer(section.header, remove_borders=True)
                 self._clear_header_footer(section.first_page_header, remove_borders=True)
                 self._clear_header_footer(section.even_page_header, remove_borders=True)
+
+            if custom_header_text and not (is_multi_section and sec_idx == 0):
+                section.header_distance = Cm(float(config.get("header_distance", 1.5) or 1.5))
+                section.header.is_linked_to_previous = False
+                self._clear_header_footer(section.header, remove_borders=False)
+                self._write_header_text(section.header, custom_header_text, config)
 
             # 无页码模式：彻底清空所有节的页脚文本与页码域
             if page_align_str == "无页码":
@@ -633,7 +870,7 @@ class DocxFormatSkill(Skill):
         if has_toc_block(doc):
             stats["toc_entries"] = populate_docx_toc(doc, config=config, max_level=3)
 
-        output_path = str(Path(file_path).with_suffix("")) + "_formatted.docx"
+        output_path = str(config.get("_output_path") or (str(Path(file_path).with_suffix("")) + "_formatted.docx"))
         doc.save(output_path)
 
         return SkillResult(
@@ -642,6 +879,7 @@ class DocxFormatSkill(Skill):
                 "output_path": output_path,
                 "stats": stats,
                 "active_template": str(config.get("_template_name") or DEFAULT_TEMPLATE_NAME),
+                "applied_overrides": dict(config.get("_style_overrides") or {}),
             },
         )
 
@@ -699,7 +937,7 @@ class DocxFormatSkill(Skill):
                     f.write(sty_xml)
                 report["style_optimizations"] = len(sty_changes)
 
-            output_path = str(Path(file_path).with_suffix("")) + "_beautified.docx"
+            output_path = str(config.get("_output_path") or (str(Path(file_path).with_suffix("")) + "_beautified.docx"))
             with zipfile.ZipFile(output_path, 'w', zipfile.ZIP_DEFLATED) as zf:
                 for root, dirs, files in os.walk(tmp):
                     for fname in files:
@@ -707,9 +945,17 @@ class DocxFormatSkill(Skill):
                         arcname = os.path.relpath(fpath, tmp)
                         zf.write(fpath, arcname)
 
+            applied_overrides = dict(config.get("_style_overrides") or {})
+            if applied_overrides:
+                self._apply_style_overrides_to_docx(output_path, config, applied_overrides)
+
             return SkillResult(
                 success=True,
-                data={"output_path": output_path, "report": report},
+                data={
+                    "output_path": output_path,
+                    "report": report,
+                    "applied_overrides": applied_overrides,
+                },
             )
         except Exception as e:
             return SkillResult(success=False, error=f"XML美化失败: {e}")
@@ -949,13 +1195,21 @@ class DocxFormatSkill(Skill):
             }
         if label.startswith("h"):
             level = label[1:]
+            spacing_mode = str(config.get("line_spacing_mode", "固定值(磅)"))
+            if spacing_mode == "多倍行距":
+                heading_line_spacing = float(config.get("line_spacing", 1.5))
+            else:
+                heading_line_spacing = max(
+                    float(config.get("line_spacing", 24)),
+                    round(float(config.get(f"h{level}_size", 12)) * 1.5, 1),
+                )
             return {
                 "font_name": config.get(f"h{level}_font", config.get("body_font", "宋体")),
                 "font_size": config.get(f"h{level}_size", 12),
                 "bold": config.get(f"h{level}_bold", True),
                 "space_before": config.get(f"h{level}_space_before", 0),
                 "space_after": config.get(f"h{level}_space_after", 0),
-                "line_spacing": max(float(config.get("line_spacing", 24)), round(float(config.get(f"h{level}_size", 12)) * 1.5, 1)),
+                "line_spacing": heading_line_spacing,
                 "alignment": "left",
                 "first_line_indent": 0,
             }
@@ -998,7 +1252,7 @@ class DocxFormatSkill(Skill):
             "font_name": config.get("body_font", "仿宋"),
             "font_size": config.get("body_size", 12),
             "alignment": "justify",
-            "first_line_indent": 2,
+            "first_line_indent": float(config.get("first_line_indent_chars", 2)),
             "line_spacing": config.get("line_spacing", 25),
         }
 
@@ -1095,16 +1349,28 @@ class DocxFormatSkill(Skill):
             para.alignment = align_map.get(rules["alignment"], WD_ALIGN_PARAGRAPH.LEFT)
 
         if "first_line_indent" in rules:
-            if rules["first_line_indent"] == 0:
-                para.paragraph_format.first_line_indent = None
+            indent_chars = float(rules["first_line_indent"] or 0)
+            if indent_chars <= 0:
+                para.paragraph_format.first_line_indent = Pt(0) if label == "正文" else None
+                pPr = para._p.get_or_add_pPr()
+                ind = pPr.find(qn('w:ind'))
+                if ind is None and label == "正文":
+                    ind = OxmlElement('w:ind')
+                    pPr.append(ind)
+                if ind is not None:
+                    ind.set(qn("w:firstLineChars"), "0")
+                    if label == "正文":
+                        ind.set(qn("w:firstLine"), "0")
+                    else:
+                        ind.attrib.pop(qn('w:firstLine'), None)
+                    for attr in (qn('w:hanging'), qn('w:hangingChars')):
+                        ind.attrib.pop(attr, None)
+            elif "font_size" in rules:
+                para.paragraph_format.first_line_indent = Pt(rules["font_size"] * indent_chars)
                 pPr = para._p.get_or_add_pPr()
                 ind = pPr.find(qn('w:ind'))
                 if ind is not None:
-                    ind.set(qn("w:firstLineChars"), "0")
-                    for attr in (qn('w:firstLine'), qn('w:hanging'), qn('w:hangingChars')):
-                        ind.attrib.pop(attr, None)
-            elif "font_size" in rules:
-                para.paragraph_format.first_line_indent = Pt(rules["font_size"] * rules["first_line_indent"])
+                    ind.set(qn("w:firstLineChars"), str(int(round(indent_chars * 100))))
 
         if label == "正文":
             left_cm = float(config.get("left_indent_cm", 0) or 0)
@@ -1174,6 +1440,160 @@ class DocxFormatSkill(Skill):
                     pBdr = pPr.find(qn("w:pBdr"))
                     if pBdr is not None:
                         pPr.remove(pBdr)
+
+    @staticmethod
+    def _write_header_text(header, text: str, config: dict) -> None:
+        """向节页眉写入自定义文案与标准底边框横线。"""
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from docx.shared import Pt, RGBColor
+
+        font_name = config.get("page_number_font", "宋体")
+        en_font = (
+            config.get("english_font", "Times New Roman")
+            if config.get("use_custom_english_font", True)
+            else font_name
+        )
+        p = header.paragraphs[0] if header.paragraphs else header.add_paragraph()
+        p.clear()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+        pPr = p._p.get_or_add_pPr()
+        pBdr = pPr.find(qn("w:pBdr"))
+        if pBdr is None:
+            pBdr = OxmlElement("w:pBdr")
+            pPr.append(pBdr)
+        bottom = pBdr.find(qn("w:bottom"))
+        if bottom is None:
+            bottom = OxmlElement("w:bottom")
+            pBdr.append(bottom)
+        bottom.set(qn("w:val"), "single")
+        bottom.set(qn("w:sz"), "4")
+        bottom.set(qn("w:space"), "1")
+        bottom.set(qn("w:color"), "888888")
+
+        run = p.add_run(text)
+        run.font.size = Pt(9.0)
+        run.font.color.rgb = RGBColor(0, 0, 0)
+        run.font.name = en_font or font_name
+        rPr = run._element.get_or_add_rPr()
+        rFonts = rPr.find(qn("w:rFonts"))
+        if rFonts is None:
+            rFonts = OxmlElement("w:rFonts")
+            rPr.insert(0, rFonts)
+        for theme_attr in ("w:eastAsiaTheme", "w:asciiTheme", "w:hAnsiTheme", "w:cstheme", "w:csTheme"):
+            rFonts.attrib.pop(qn(theme_attr), None)
+        rFonts.set(qn("w:eastAsia"), font_name)
+        rFonts.set(qn("w:ascii"), en_font or font_name)
+        rFonts.set(qn("w:hAnsi"), en_font or font_name)
+
+    def _apply_style_overrides_to_docx(
+        self,
+        docx_path: str,
+        config: dict[str, Any],
+        overrides: dict[str, Any],
+    ) -> None:
+        """在 XML 美化后将显式指定的局部微调覆盖参数精确应用到产物文档。"""
+        from docx import Document
+        from docx.enum.text import WD_LINE_SPACING
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from docx.shared import Cm, Pt
+
+        doc = Document(docx_path)
+        is_multi_section = len(doc.sections) > 1
+        custom_header_text = str(overrides.get("header_text") or "").strip()
+
+        for sec_idx, section in enumerate(doc.sections):
+            if "margin_top_cm" in overrides:
+                section.top_margin = Cm(float(overrides["margin_top_cm"]))
+            if "margin_bottom_cm" in overrides:
+                section.bottom_margin = Cm(float(overrides["margin_bottom_cm"]))
+            if "margin_left_cm" in overrides:
+                section.left_margin = Cm(float(overrides["margin_left_cm"]))
+            if "margin_right_cm" in overrides:
+                section.right_margin = Cm(float(overrides["margin_right_cm"]))
+            if custom_header_text and not (is_multi_section and sec_idx == 0):
+                section.header_distance = Cm(float(config.get("header_distance", 1.5) or 1.5))
+                section.header.is_linked_to_previous = False
+                self._clear_header_footer(section.header, remove_borders=False)
+                self._write_header_text(section.header, custom_header_text, config)
+
+        has_para_overrides = any(
+            k in overrides
+            for k in ("body_font", "heading_font", "body_size_pt", "line_spacing", "line_spacing_mode", "first_line_indent_chars")
+        )
+        if has_para_overrides:
+            heading_shift = self._detect_export_heading_shift(doc)
+            has_chinese_headings = self._doc_has_chinese_headings(doc)
+            cfg_for_detect = {**config, "_has_chinese_headings": has_chinese_headings}
+            en_font = config.get("english_font", "Times New Roman") if config.get("use_custom_english_font", True) else None
+
+            def _set_run_font(run, cn_font: str) -> None:
+                ascii_font = en_font or cn_font
+                run.font.name = ascii_font
+                rPr = run._element.get_or_add_rPr()
+                rFonts = rPr.find(qn("w:rFonts"))
+                if rFonts is None:
+                    rFonts = OxmlElement("w:rFonts")
+                    rPr.insert(0, rFonts)
+                for theme_attr in ("w:eastAsiaTheme", "w:asciiTheme", "w:hAnsiTheme", "w:cstheme", "w:csTheme"):
+                    rFonts.attrib.pop(qn(theme_attr), None)
+                rFonts.set(qn("w:eastAsia"), cn_font)
+                rFonts.set(qn("w:ascii"), ascii_font)
+                rFonts.set(qn("w:hAnsi"), ascii_font)
+
+            for para in doc.paragraphs:
+                text = (para.text or "").strip()
+                if not text or self._is_toc_field_para(para) or para._p.findall(".//" + qn("w:drawing")):
+                    continue
+                label = self._detect_para_label(para, text, heading_shift, cfg_for_detect)
+                if label in ("toc", "cover"):
+                    continue
+                if label.startswith("h") and "heading_font" in overrides:
+                    for run in para.runs:
+                        _set_run_font(run, str(overrides["heading_font"]))
+                if label in ("正文", "list"):
+                    if "body_font" in overrides:
+                        for run in para.runs:
+                            _set_run_font(run, str(overrides["body_font"]))
+                    if "body_size_pt" in overrides:
+                        sz = Pt(float(overrides["body_size_pt"]))
+                        for run in para.runs:
+                            run.font.size = sz
+                    if "line_spacing" in overrides:
+                        spacing_val = float(config["line_spacing"])
+                        spacing_mode = str(config.get("line_spacing_mode", "固定值(磅)"))
+                        if spacing_mode == "最小值":
+                            para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
+                            para.paragraph_format.line_spacing = Pt(spacing_val)
+                        elif spacing_mode == "多倍行距":
+                            para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+                            para.paragraph_format.line_spacing = spacing_val
+                        else:
+                            para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+                            para.paragraph_format.line_spacing = Pt(spacing_val)
+                    if label == "正文" and "first_line_indent_chars" in overrides:
+                        indent_chars = float(overrides["first_line_indent_chars"])
+                        body_pt = float(overrides.get("body_size_pt", config.get("body_size", 12)))
+                        if indent_chars <= 0:
+                            para.paragraph_format.first_line_indent = Pt(0)
+                            pPr = para._p.get_or_add_pPr()
+                            ind = pPr.find(qn("w:ind"))
+                            if ind is None:
+                                ind = OxmlElement("w:ind")
+                                pPr.append(ind)
+                            ind.set(qn("w:firstLineChars"), "0")
+                            ind.set(qn("w:firstLine"), "0")
+                        else:
+                            para.paragraph_format.first_line_indent = Pt(body_pt * indent_chars)
+                            pPr = para._p.get_or_add_pPr()
+                            ind = pPr.find(qn("w:ind"))
+                            if ind is not None:
+                                ind.set(qn("w:firstLineChars"), str(int(round(indent_chars * 100))))
+
+        doc.save(docx_path)
 
     @staticmethod
     def _strip_document_metadata(doc) -> None:

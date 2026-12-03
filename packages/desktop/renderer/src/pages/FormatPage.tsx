@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   FileText,
@@ -15,8 +15,12 @@ import {
   GitCompareArrows,
   Lock,
   X,
+  SlidersHorizontal,
+  RotateCcw,
+  History,
+  Layers,
 } from 'lucide-react';
-import { formatApi, tasksApi, getApiErrorMessage, type BackgroundTaskResponse } from '../services/api';
+import api, { formatApi, tasksApi, getApiErrorMessage, type BackgroundTaskResponse } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { hasPermission } from '../utils/permissions';
@@ -52,6 +56,542 @@ import { cn } from '@/lib/utils';
 type FormatMode = 'format' | 'pdf' | 'check' | 'diff' | 'beautify';
 type FormatSubMode = 'format' | 'pdf' | 'beautify';
 type PageTab = 'format' | 'check' | 'diff' | 'revision';
+
+export type IterationAction = 'format' | 'beautify' | 'check' | 'diff' | 'pdf' | 'revision';
+
+export interface StyleOverridesFormState {
+  body_font: string;
+  heading_font: string;
+  body_size_pt: string;
+  line_spacing: string;
+  first_line_indent_chars: string;
+  margin_top_cm: string;
+  margin_bottom_cm: string;
+  margin_left_cm: string;
+  margin_right_cm: string;
+  header_text: string;
+}
+
+export interface StyleOverridesPayload {
+  body_font?: string;
+  heading_font?: string;
+  body_size_pt?: number;
+  line_spacing?: number;
+  first_line_indent_chars?: number;
+  margin_top_cm?: number;
+  margin_bottom_cm?: number;
+  margin_left_cm?: number;
+  margin_right_cm?: number;
+  header_text?: string;
+}
+
+export interface StyleOverridesSerializeResult {
+  overrides: StyleOverridesPayload;
+  json: string | undefined;
+  errors: string[];
+  activeCount: number;
+}
+
+export interface FormatIterationRound {
+  id: string;
+  roundNumber: number;
+  action: IterationAction;
+  template: string;
+  styleOverrides: StyleOverridesPayload;
+  overridesSummary: string;
+  sourceLabel: string;
+  sourceFileName?: string;
+  outputPath?: string;
+  outputFileName?: string;
+  downloadFileName?: string;
+  canContinueAsBase: boolean;
+  issueCount: number | null;
+  issueDelta: number | null;
+  complianceRate: number | null;
+  result: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface FormatIterationSession {
+  originalDisplayName: string;
+  originalFileName: string | null;
+  activeBaseMode: 'original' | 'round';
+  activeBaseRoundId: string | null;
+  activeBaseFileName: string | null;
+  activeBaseLabel: string;
+  selectedRoundId: string | null;
+  rounds: FormatIterationRound[];
+}
+
+export interface EffectiveIterationBase {
+  mode: 'round' | 'original_server' | 'original_upload';
+  sourceFileName: string | null;
+  originalFileName: string | null;
+  label: string;
+}
+
+export interface AppendIterationRoundInput {
+  action: IterationAction;
+  template: string;
+  styleOverrides?: StyleOverridesPayload | null;
+  result: Record<string, unknown>;
+  sourceLabel?: string;
+  sourceFileName?: string;
+  uploadedFileName?: string;
+  originalDisplayName?: string;
+  createdAt?: string;
+}
+
+interface PendingIterationRunMeta {
+  action: IterationAction;
+  template: string;
+  styleOverrides: StyleOverridesPayload;
+  sourceLabel: string;
+  sourceFileName?: string;
+  originalDisplayName?: string;
+}
+
+export const EMPTY_STYLE_OVERRIDES_FORM: StyleOverridesFormState = {
+  body_font: '',
+  heading_font: '',
+  body_size_pt: '',
+  line_spacing: '',
+  first_line_indent_chars: '',
+  margin_top_cm: '',
+  margin_bottom_cm: '',
+  margin_left_cm: '',
+  margin_right_cm: '',
+  header_text: '',
+};
+
+export const STYLE_OVERRIDE_BODY_FONTS = [
+  '仿宋',
+  '宋体',
+  '楷体',
+  '黑体',
+  '微软雅黑',
+  '仿宋_GB2312',
+  '楷体_GB2312',
+  '等线',
+];
+
+export const STYLE_OVERRIDE_HEADING_FONTS = [
+  '黑体',
+  '宋体',
+  '楷体',
+  '仿宋',
+  '微软雅黑',
+  '方正小标宋简体',
+  '华文中宋',
+];
+
+const SELECT_DEFAULT_SENTINEL = '__default__';
+const UNSAFE_FONT_RE = /[\x00-\x1f<>"'&/\\]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function roundToTwo(val: number): number {
+  return Math.round(val * 100) / 100;
+}
+
+function extractBasename(filePath?: unknown): string | undefined {
+  if (typeof filePath !== 'string' || !filePath.trim()) return undefined;
+  const parts = filePath.trim().split(/[\\/]/);
+  const last = parts[parts.length - 1]?.trim();
+  return last || undefined;
+}
+
+export function serializeStyleOverrides(
+  form: Partial<StyleOverridesFormState> | null | undefined,
+): StyleOverridesSerializeResult {
+  const src = form || {};
+  const overrides: StyleOverridesPayload = {};
+  const errors: string[] = [];
+
+  const bodyFont = String(src.body_font ?? '').trim();
+  if (bodyFont && bodyFont !== SELECT_DEFAULT_SENTINEL) {
+    if (bodyFont.length > 64 || UNSAFE_FONT_RE.test(bodyFont)) {
+      errors.push('正文字体包含非法字符或长度超过 64 字符');
+    } else {
+      overrides.body_font = bodyFont;
+    }
+  }
+
+  const headingFont = String(src.heading_font ?? '').trim();
+  if (headingFont && headingFont !== SELECT_DEFAULT_SENTINEL) {
+    if (headingFont.length > 64 || UNSAFE_FONT_RE.test(headingFont)) {
+      errors.push('标题字体包含非法字符或长度超过 64 字符');
+    } else {
+      overrides.heading_font = headingFont;
+    }
+  }
+
+  const parseNumericField = (
+    raw: string | undefined,
+    min: number,
+    max: number,
+    label: string,
+  ): number | undefined => {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed) return undefined;
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) {
+      errors.push(`${label}必须为合法数值`);
+      return undefined;
+    }
+    if (num < min || num > max) {
+      errors.push(`${label}超出允许范围（${min} ~ ${max}）`);
+      return undefined;
+    }
+    return roundToTwo(num);
+  };
+
+  const bodySize = parseNumericField(src.body_size_pt, 5, 72, '正文字号(磅)');
+  if (bodySize !== undefined) overrides.body_size_pt = bodySize;
+
+  const rawLineSpacing = String(src.line_spacing ?? '').trim();
+  if (rawLineSpacing) {
+    const lsNum = Number(rawLineSpacing);
+    if (!Number.isFinite(lsNum)) {
+      errors.push('行距必须为合法数值');
+    } else if (!((lsNum >= 0.8 && lsNum <= 5) || (lsNum >= 10 && lsNum <= 100))) {
+      errors.push('行距超出允许范围（倍数 0.8~5 倍，或固定磅值 10~100 磅）');
+    } else {
+      overrides.line_spacing = roundToTwo(lsNum);
+    }
+  }
+
+  const indentChars = parseNumericField(src.first_line_indent_chars, 0, 8, '首行缩进(字符)');
+  if (indentChars !== undefined) overrides.first_line_indent_chars = indentChars;
+
+  const marginTop = parseNumericField(src.margin_top_cm, 0.5, 6, '上页边距(cm)');
+  if (marginTop !== undefined) overrides.margin_top_cm = marginTop;
+
+  const marginBottom = parseNumericField(src.margin_bottom_cm, 0.5, 6, '下页边距(cm)');
+  if (marginBottom !== undefined) overrides.margin_bottom_cm = marginBottom;
+
+  const marginLeft = parseNumericField(src.margin_left_cm, 0.5, 6, '左页边距(cm)');
+  if (marginLeft !== undefined) overrides.margin_left_cm = marginLeft;
+
+  const marginRight = parseNumericField(src.margin_right_cm, 0.5, 6, '右页边距(cm)');
+  if (marginRight !== undefined) overrides.margin_right_cm = marginRight;
+
+  const headerText = String(src.header_text ?? '').trim();
+  if (headerText) {
+    if (CONTROL_CHAR_RE.test(headerText)) {
+      errors.push('自定义页眉不能包含换行或控制字符');
+    } else if (headerText.length > 120) {
+      errors.push('自定义页眉长度不能超过 120 字符');
+    } else {
+      overrides.header_text = headerText;
+    }
+  }
+
+  const sortedKeys = Object.keys(overrides).sort() as Array<keyof StyleOverridesPayload>;
+  const sortedPayload: StyleOverridesPayload = {};
+  for (const key of sortedKeys) {
+    (sortedPayload as Record<string, unknown>)[key] = overrides[key];
+  }
+
+  const activeCount = sortedKeys.length;
+  const json = activeCount > 0 ? JSON.stringify(sortedPayload) : undefined;
+  return { overrides: sortedPayload, json, errors, activeCount };
+}
+
+export function styleOverridesToFormState(
+  overrides?: StyleOverridesPayload | null,
+): StyleOverridesFormState {
+  if (!overrides) return { ...EMPTY_STYLE_OVERRIDES_FORM };
+  return {
+    body_font: overrides.body_font || '',
+    heading_font: overrides.heading_font || '',
+    body_size_pt: overrides.body_size_pt !== undefined ? String(overrides.body_size_pt) : '',
+    line_spacing: overrides.line_spacing !== undefined ? String(overrides.line_spacing) : '',
+    first_line_indent_chars:
+      overrides.first_line_indent_chars !== undefined ? String(overrides.first_line_indent_chars) : '',
+    margin_top_cm: overrides.margin_top_cm !== undefined ? String(overrides.margin_top_cm) : '',
+    margin_bottom_cm: overrides.margin_bottom_cm !== undefined ? String(overrides.margin_bottom_cm) : '',
+    margin_left_cm: overrides.margin_left_cm !== undefined ? String(overrides.margin_left_cm) : '',
+    margin_right_cm: overrides.margin_right_cm !== undefined ? String(overrides.margin_right_cm) : '',
+    header_text: overrides.header_text || '',
+  };
+}
+
+export function formatStyleOverridesSummary(overrides?: StyleOverridesPayload | null): string {
+  if (!overrides) return '模板默认（未微调）';
+  const parts: string[] = [];
+  if (overrides.body_font) parts.push(`正文${overrides.body_font}`);
+  if (overrides.heading_font) parts.push(`标题${overrides.heading_font}`);
+  if (overrides.body_size_pt !== undefined) {
+    const label =
+      overrides.body_size_pt === 12
+        ? '小四(12pt)'
+        : overrides.body_size_pt === 10.5
+          ? '五号(10.5pt)'
+          : overrides.body_size_pt === 14
+            ? '四号(14pt)'
+            : `${overrides.body_size_pt}pt`;
+    parts.push(label);
+  }
+  if (overrides.line_spacing !== undefined) {
+    parts.push(
+      overrides.line_spacing <= 5 ? `${overrides.line_spacing}倍行距` : `${overrides.line_spacing}磅行距`,
+    );
+  }
+  if (overrides.first_line_indent_chars !== undefined) {
+    parts.push(
+      overrides.first_line_indent_chars === 0
+        ? '无首行缩进'
+        : `首行缩进${overrides.first_line_indent_chars}字`,
+    );
+  }
+  const marginParts: string[] = [];
+  if (overrides.margin_top_cm !== undefined) marginParts.push(`上${overrides.margin_top_cm}`);
+  if (overrides.margin_bottom_cm !== undefined) marginParts.push(`下${overrides.margin_bottom_cm}`);
+  if (overrides.margin_left_cm !== undefined) marginParts.push(`左${overrides.margin_left_cm}`);
+  if (overrides.margin_right_cm !== undefined) marginParts.push(`右${overrides.margin_right_cm}`);
+  if (marginParts.length > 0) parts.push(`边距${marginParts.join('/')}cm`);
+  if (overrides.header_text) {
+    const hdrPreview =
+      overrides.header_text.length > 14
+        ? `${overrides.header_text.slice(0, 14)}…`
+        : overrides.header_text;
+    parts.push(`页眉「${hdrPreview}」`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : '模板默认（未微调）';
+}
+
+export function createEmptyIterationSession(originalDisplayName = ''): FormatIterationSession {
+  const cleanName = originalDisplayName.trim();
+  return {
+    originalDisplayName: cleanName,
+    originalFileName: null,
+    activeBaseMode: 'original',
+    activeBaseRoundId: null,
+    activeBaseFileName: null,
+    activeBaseLabel: cleanName ? `最初原稿：${cleanName}` : '最初原稿',
+    selectedRoundId: null,
+    rounds: [],
+  };
+}
+
+export function appendIterationRound(
+  session: FormatIterationSession,
+  input: AppendIterationRoundInput,
+): FormatIterationSession {
+  const result = input.result || {};
+  const roundNumber = session.rounds.length + 1;
+  const roundId = `round-${roundNumber}-${Date.now().toString(36)}`;
+
+  const outputPath = typeof result.output_path === 'string' && result.output_path.trim()
+    ? result.output_path.trim()
+    : undefined;
+  const outputFileName =
+    (typeof result.output_file_name === 'string' && result.output_file_name.trim()
+      ? result.output_file_name.trim()
+      : undefined) || extractBasename(outputPath);
+  const downloadFileName =
+    (typeof result.file_name === 'string' && result.file_name.trim()
+      ? result.file_name.trim()
+      : undefined) || outputFileName;
+
+  const canContinueAsBase =
+    (input.action === 'format' || input.action === 'beautify') &&
+    Boolean(outputFileName && outputFileName.toLowerCase().endsWith('.docx'));
+
+  const resultOverrides =
+    result.applied_overrides && typeof result.applied_overrides === 'object'
+      ? (result.applied_overrides as StyleOverridesPayload)
+      : undefined;
+  const effectiveOverrides: StyleOverridesPayload =
+    input.styleOverrides && Object.keys(input.styleOverrides).length > 0
+      ? { ...input.styleOverrides }
+      : resultOverrides && Object.keys(resultOverrides).length > 0
+        ? { ...resultOverrides }
+        : {};
+
+  let issueCount: number | null = null;
+  let complianceRate: number | null = null;
+  if (typeof result.total_issues === 'number') {
+    issueCount = result.total_issues;
+  } else if (typeof result.diff_count === 'number') {
+    issueCount = result.diff_count;
+  } else if (
+    result.check_summary &&
+    typeof result.check_summary === 'object' &&
+    typeof (result.check_summary as Record<string, unknown>).total_issues === 'number'
+  ) {
+    issueCount = Number((result.check_summary as Record<string, unknown>).total_issues);
+  }
+
+  if (typeof result.compliance_rate === 'number') {
+    complianceRate = result.compliance_rate;
+  } else if (
+    result.check_summary &&
+    typeof result.check_summary === 'object' &&
+    typeof (result.check_summary as Record<string, unknown>).compliance_rate === 'number'
+  ) {
+    complianceRate = Number((result.check_summary as Record<string, unknown>).compliance_rate);
+  }
+
+  let issueDelta: number | null = null;
+  if (issueCount !== null) {
+    for (let i = session.rounds.length - 1; i >= 0; i -= 1) {
+      const prevIssue = session.rounds[i]?.issueCount;
+      if (typeof prevIssue === 'number') {
+        issueDelta = issueCount - prevIssue;
+        break;
+      }
+    }
+  }
+
+  const uploadedFromResult =
+    (typeof input.uploadedFileName === 'string' && input.uploadedFileName.trim()
+      ? input.uploadedFileName.trim()
+      : undefined) ||
+    (typeof result.uploaded_file_name === 'string' && result.uploaded_file_name.trim()
+      ? result.uploaded_file_name.trim()
+      : undefined) ||
+    (typeof result.original_file_name === 'string' && result.original_file_name.trim()
+      ? result.original_file_name.trim()
+      : undefined);
+
+  const originalDisplayName =
+    session.originalDisplayName || (input.originalDisplayName || '').trim();
+  const originalFileName = session.originalFileName || uploadedFromResult || null;
+
+  const sourceFileName =
+    input.sourceFileName ||
+    (typeof result.source_file_name === 'string' && result.source_file_name.trim()
+      ? result.source_file_name.trim()
+      : undefined) ||
+    uploadedFromResult;
+
+  const activeTemplate =
+    (typeof result.active_template === 'string' && result.active_template.trim()
+      ? result.active_template.trim()
+      : undefined) ||
+    input.template ||
+    DEFAULT_TEMPLATE_NAME;
+
+  const newRound: FormatIterationRound = {
+    id: roundId,
+    roundNumber,
+    action: input.action,
+    template: input.action === 'beautify' || input.action === 'revision' ? '' : activeTemplate,
+    styleOverrides: effectiveOverrides,
+    overridesSummary: formatStyleOverridesSummary(effectiveOverrides),
+    sourceLabel:
+      input.sourceLabel ||
+      (session.activeBaseMode === 'round'
+        ? session.activeBaseLabel
+        : originalDisplayName
+          ? `最初原稿：${originalDisplayName}`
+          : '最初原稿'),
+    sourceFileName,
+    outputPath,
+    outputFileName,
+    downloadFileName,
+    canContinueAsBase,
+    issueCount,
+    issueDelta,
+    complianceRate,
+    result,
+    createdAt: input.createdAt || new Date().toISOString(),
+  };
+
+  const nextActiveBaseFileName =
+    session.activeBaseMode === 'round'
+      ? session.activeBaseFileName
+      : session.activeBaseFileName || originalFileName;
+  const nextActiveBaseLabel =
+    session.activeBaseMode === 'round'
+      ? session.activeBaseLabel
+      : originalDisplayName
+        ? `最初原稿：${originalDisplayName}`
+        : '最初原稿';
+
+  return {
+    ...session,
+    originalDisplayName,
+    originalFileName,
+    activeBaseFileName: nextActiveBaseFileName,
+    activeBaseLabel: nextActiveBaseLabel,
+    selectedRoundId: roundId,
+    rounds: [...session.rounds, newRound],
+  };
+}
+
+export function setBaseToRound(
+  session: FormatIterationSession,
+  roundId: string,
+): FormatIterationSession {
+  const target = session.rounds.find((r) => r.id === roundId);
+  if (!target || !target.canContinueAsBase || !target.outputFileName) {
+    return session;
+  }
+  const opLabel = getWordToolLabel(target.action);
+  return {
+    ...session,
+    activeBaseMode: 'round',
+    activeBaseRoundId: target.id,
+    activeBaseFileName: target.outputFileName,
+    activeBaseLabel: `第 ${target.roundNumber} 轮产出（${opLabel}）`,
+  };
+}
+
+export function resetBaseToOriginal(session: FormatIterationSession): FormatIterationSession {
+  return {
+    ...session,
+    activeBaseMode: 'original',
+    activeBaseRoundId: null,
+    activeBaseFileName: session.originalFileName,
+    activeBaseLabel: session.originalDisplayName
+      ? `最初原稿：${session.originalDisplayName}`
+      : '最初原稿',
+  };
+}
+
+export function selectIterationRound(
+  session: FormatIterationSession,
+  roundId: string,
+): FormatIterationSession {
+  if (!session.rounds.some((r) => r.id === roundId)) {
+    return session;
+  }
+  return {
+    ...session,
+    selectedRoundId: roundId,
+  };
+}
+
+export function resolveEffectiveBase(session: FormatIterationSession): EffectiveIterationBase {
+  if (session.activeBaseMode === 'round' && session.activeBaseFileName) {
+    return {
+      mode: 'round',
+      sourceFileName: session.activeBaseFileName,
+      originalFileName: session.originalFileName,
+      label: session.activeBaseLabel || '上一轮产出',
+    };
+  }
+  if (session.originalFileName) {
+    return {
+      mode: 'original_server',
+      sourceFileName: session.originalFileName,
+      originalFileName: session.originalFileName,
+      label: session.originalDisplayName
+        ? `最初原稿：${session.originalDisplayName}`
+        : '最初原稿',
+    };
+  }
+  return {
+    mode: 'original_upload',
+    sourceFileName: null,
+    originalFileName: null,
+    label: session.originalDisplayName
+      ? `最初原稿：${session.originalDisplayName}`
+      : '本地上传文件',
+  };
+}
 
 const FORMAT_SNAPSHOT_KEY = 'format:workspace';
 // 修订作者留空时的默认值（摘要、placeholder 与实际提交保持一致）
@@ -103,7 +643,7 @@ function doesToolMatchTab(tool: FormatMode | 'revision', tab: PageTab): boolean 
   if (tab === 'check') return tool === 'check';
   if (tab === 'diff') return tool === 'diff';
   if (tab === 'revision') return tool === 'revision';
-  return tool === 'format' || tool === 'pdf' || tool === 'beautify';
+  return tool === 'format' || tool === 'pdf' || tool === 'beautify' || tool === 'revision';
 }
 
 function extractWordTaskBusyState(err: unknown): WordTaskBusyState | null {
@@ -140,6 +680,10 @@ interface FormatWorkspaceSnapshot {
   formatResult?: Record<string, unknown> | null;
   pdfResult?: Record<string, unknown> | null;
   beautifyResult?: Record<string, unknown> | null;
+  iterRevResult?: Record<string, unknown> | null;
+  styleOverridesForm?: StyleOverridesFormState;
+  iterationSession?: FormatIterationSession;
+  pendingRunMeta?: PendingIterationRunMeta | null;
   revOrigFileName?: string;
   revOrigFileSize?: number;
   revNewFileName?: string;
@@ -159,9 +703,9 @@ function unwrapFormatBody(body: unknown): Record<string, unknown> {
   return b || {};
 }
 
-function normalizeFormatTool(raw: unknown): FormatMode {
+function normalizeFormatTool(raw: unknown): IterationAction {
   const v = String(raw || '').toLowerCase();
-  if (v === 'pdf' || v === 'check' || v === 'diff' || v === 'beautify') return v;
+  if (v === 'pdf' || v === 'check' || v === 'diff' || v === 'beautify' || v === 'revision') return v;
   return 'format';
 }
 
@@ -252,9 +796,40 @@ export default function FormatPage() {
   const [beautifyResult, setBeautifyResult] = useState<Record<string, unknown> | null>(
     initialSnapshot?.beautifyResult ?? null,
   );
+  const [iterRevResult, setIterRevResult] = useState<Record<string, unknown> | null>(
+    initialSnapshot?.iterRevResult ?? null,
+  );
+  const [styleOverridesForm, setStyleOverridesForm] = useState<StyleOverridesFormState>(() => ({
+    ...EMPTY_STYLE_OVERRIDES_FORM,
+    ...(initialSnapshot?.styleOverridesForm || {}),
+  }));
+  const [overridesOpen, setOverridesOpen] = useState<boolean>(() =>
+    serializeStyleOverrides(initialSnapshot?.styleOverridesForm).activeCount > 0,
+  );
+  const [iterationSession, setIterationSession] = useState<FormatIterationSession>(
+    () =>
+      initialSnapshot?.iterationSession ||
+      createEmptyIterationSession(cachedFormatFiles.file?.name || initialSnapshot?.fileName || ''),
+  );
   const [templates, setTemplates] = useState<StyleTemplateItem[]>(FALLBACK_TEMPLATES);
   const [leftPanelCollapsed, setLeftPanelCollapsed] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pendingRunMetaRef = useRef<PendingIterationRunMeta | null>(initialSnapshot?.pendingRunMeta ?? null);
+  const iterationSessionRef = useRef<FormatIterationSession>(iterationSession);
+  iterationSessionRef.current = iterationSession;
+
+  const serializedOverrides = useMemo(
+    () => serializeStyleOverrides(styleOverridesForm),
+    [styleOverridesForm],
+  );
+  const effectiveBase = useMemo(
+    () => resolveEffectiveBase(iterationSession),
+    [iterationSession],
+  );
+  const selectedRound = useMemo(
+    () => iterationSession.rounds.find((r) => r.id === iterationSession.selectedRoundId) || null,
+    [iterationSession],
+  );
 
   // 双版本标书修订对比（Track Changes）
   const [revOrigFile, setRevOrigFile] = useState<File | null>(() => cachedFormatFiles.revOrigFile);
@@ -311,6 +886,13 @@ export default function FormatPage() {
     if ('formatResult' in workspaceSnapshot) setFormatResult(workspaceSnapshot.formatResult ?? null);
     if ('pdfResult' in workspaceSnapshot) setPdfResult(workspaceSnapshot.pdfResult ?? null);
     if ('beautifyResult' in workspaceSnapshot) setBeautifyResult(workspaceSnapshot.beautifyResult ?? null);
+    if ('iterRevResult' in workspaceSnapshot) setIterRevResult(workspaceSnapshot.iterRevResult ?? null);
+    if ('iterationSession' in workspaceSnapshot && workspaceSnapshot.iterationSession) {
+      setIterationSession(workspaceSnapshot.iterationSession);
+    }
+    if ('styleOverridesForm' in workspaceSnapshot && workspaceSnapshot.styleOverridesForm) {
+      setStyleOverridesForm({ ...EMPTY_STYLE_OVERRIDES_FORM, ...workspaceSnapshot.styleOverridesForm });
+    }
     if ('revLoading' in workspaceSnapshot) setRevLoading(Boolean(workspaceSnapshot.revLoading));
     if ('revTaskProgress' in workspaceSnapshot) setRevTaskProgress(workspaceSnapshot.revTaskProgress ?? null);
     if ('revError' in workspaceSnapshot) setRevError(workspaceSnapshot.revError || '');
@@ -318,11 +900,12 @@ export default function FormatPage() {
   }, [workspaceSnapshot]);
 
   const applyDocFormatCompleted = useCallback(
-    (tool: FormatMode, rawResult: unknown) => {
+    (tool: IterationAction, rawResult: unknown, runMetaOverride?: PendingIterationRunMeta | null) => {
       const body = (rawResult && typeof rawResult === 'object' ? rawResult : {}) as Record<string, unknown>;
       if (body.success === false) {
         const errText = String(body.error || '文档处理失败');
-        patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errText });
+        pendingRunMetaRef.current = null;
+        patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errText, pendingRunMeta: null });
         if (mountedRef.current) {
           setLoading(false);
           setTaskProgress(null);
@@ -331,20 +914,40 @@ export default function FormatPage() {
         return;
       }
       const payload = unwrapFormatBody(body);
+      const snap = useTaskStore.getState().getPageSnapshot<FormatWorkspaceSnapshot>(FORMAT_SNAPSHOT_KEY);
+      const runMeta = runMetaOverride ?? pendingRunMetaRef.current ?? snap?.pendingRunMeta ?? null;
+      pendingRunMetaRef.current = null;
+
       const activeTpl =
-        payload && typeof payload === 'object' && typeof (payload as Record<string, unknown>).active_template === 'string'
-          ? String((payload as Record<string, unknown>).active_template).trim()
-          : payload && typeof payload === 'object' && typeof (payload as Record<string, unknown>).template === 'string'
-            ? String((payload as Record<string, unknown>).template).trim()
+        payload && typeof payload === 'object' && typeof payload.active_template === 'string'
+          ? String(payload.active_template).trim()
+          : payload && typeof payload === 'object' && typeof payload.template === 'string'
+            ? String(payload.template).trim()
             : '';
       const resolvedAppliedTpl =
         activeTpl ||
-        useTaskStore.getState().getPageSnapshot<FormatWorkspaceSnapshot>(FORMAT_SNAPSHOT_KEY)?.appliedTemplate ||
+        runMeta?.template ||
+        snap?.appliedTemplate ||
         template;
+
+      const prevSession = snap?.iterationSession || iterationSessionRef.current;
+      const nextSession = appendIterationRound(prevSession, {
+        action: tool,
+        template: resolvedAppliedTpl,
+        styleOverrides: runMeta?.styleOverrides,
+        result: payload,
+        sourceLabel: runMeta?.sourceLabel,
+        sourceFileName: runMeta?.sourceFileName,
+        originalDisplayName: runMeta?.originalDisplayName || file?.name || snap?.fileName || '',
+      });
+      iterationSessionRef.current = nextSession;
+
       const patch: Partial<FormatWorkspaceSnapshot> = {
         loading: false,
         taskProgress: null,
         error: '',
+        pendingRunMeta: null,
+        iterationSession: nextSession,
         ...(activeTpl && (tool === 'check' || tool === 'diff') ? { template: activeTpl } : {}),
         ...(resolvedAppliedTpl ? { appliedTemplate: resolvedAppliedTpl } : {}),
         checkResult: tool === 'check' ? payload : null,
@@ -352,12 +955,14 @@ export default function FormatPage() {
         formatResult: tool === 'format' ? payload : null,
         pdfResult: tool === 'pdf' ? payload : null,
         beautifyResult: tool === 'beautify' ? payload : null,
+        iterRevResult: tool === 'revision' ? payload : null,
       };
       patchWorkspaceSnapshot(patch);
       if (mountedRef.current) {
         setLoading(false);
         setTaskProgress(null);
         setError('');
+        setIterationSession(nextSession);
         if (activeTpl && (tool === 'check' || tool === 'diff')) {
           setTemplate(activeTpl);
         }
@@ -369,13 +974,19 @@ export default function FormatPage() {
         setFormatResult(tool === 'format' ? payload : null);
         setPdfResult(tool === 'pdf' ? payload : null);
         setBeautifyResult(tool === 'beautify' ? payload : null);
+        setIterRevResult(tool === 'revision' ? payload : null);
       }
     },
-    [patchWorkspaceSnapshot, template],
+    [file?.name, patchWorkspaceSnapshot, template],
   );
 
   const pollDocFormatTask = useCallback(
-    async (taskId: string, tool: FormatMode, initial?: FormatTaskProgress) => {
+    async (
+      taskId: string,
+      tool: IterationAction,
+      initial?: FormatTaskProgress,
+      runMeta?: PendingIterationRunMeta | null,
+    ) => {
       const token = ++docPollTokenRef.current;
       if (initial) {
         setLoading(true);
@@ -412,17 +1023,19 @@ export default function FormatPage() {
           }
           useTaskStore.getState().markTaskConsumed(taskId);
           if (task.status === 'completed') {
-            applyDocFormatCompleted(resolvedTool, task.result);
+            applyDocFormatCompleted(resolvedTool, task.result, runMeta);
             return;
           }
           if (task.status === 'cancelled') {
-            patchWorkspaceSnapshot({ loading: false, taskProgress: null });
+            pendingRunMetaRef.current = null;
+            patchWorkspaceSnapshot({ loading: false, taskProgress: null, pendingRunMeta: null });
             setLoading(false);
             setTaskProgress(null);
             return;
           }
           const errMsg = task.error || '文档处理失败';
-          patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg });
+          pendingRunMetaRef.current = null;
+          patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg, pendingRunMeta: null });
           setLoading(false);
           setTaskProgress(null);
           setError(errMsg);
@@ -434,7 +1047,8 @@ export default function FormatPage() {
               status === 404
                 ? '文档处理任务已过期或不存在，请重新执行'
                 : '登录状态已失效或暂无权限查看该任务，请重新登录后重试';
-            patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg });
+            pendingRunMetaRef.current = null;
+            patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg, pendingRunMeta: null });
             if (mountedRef.current) {
               setLoading(false);
               setTaskProgress(null);
@@ -445,7 +1059,8 @@ export default function FormatPage() {
           consecutiveErrors += 1;
           if (consecutiveErrors >= 5) {
             const errMsg = getApiErrorMessage(e, '无法获取文档处理进度，请检查网络或服务状态后重试');
-            patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg });
+            pendingRunMetaRef.current = null;
+            patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg, pendingRunMeta: null });
             if (mountedRef.current) {
               setLoading(false);
               setTaskProgress(null);
@@ -887,8 +1502,12 @@ export default function FormatPage() {
     // 重选文件时递增请求序号并脱离旧任务轮询，防止旧文件在途请求返回后覆写新文件结果
     formatExecSeq += 1;
     docPollTokenRef.current += 1;
+    pendingRunMetaRef.current = null;
     cachedFormatFiles.file = selected;
+    const freshSession = createEmptyIterationSession(selected.name);
+    iterationSessionRef.current = freshSession;
     setFile(selected);
+    setIterationSession(freshSession);
     setLoading(false);
     setTaskProgress(null);
     setError('');
@@ -898,17 +1517,21 @@ export default function FormatPage() {
     setFormatResult(null);
     setPdfResult(null);
     setBeautifyResult(null);
+    setIterRevResult(null);
     patchWorkspaceSnapshot({
       fileName: selected.name,
       fileSize: selected.size,
       loading: false,
       taskProgress: null,
       error: '',
+      pendingRunMeta: null,
+      iterationSession: freshSession,
       checkResult: null,
       diffResult: null,
       formatResult: null,
       pdfResult: null,
       beautifyResult: null,
+      iterRevResult: null,
     });
   };
 
@@ -983,16 +1606,76 @@ export default function FormatPage() {
     }
   };
 
-  const handleExecute = async (overrideMode?: FormatMode) => {
-    if (!file) {
-      setError('请先上传 .docx 文件');
-      patchWorkspaceSnapshot({ error: '请先上传 .docx 文件' });
-      return;
-    }
+  const updateOverrideField = (field: keyof StyleOverridesFormState, value: string) => {
+    setStyleOverridesForm((prev) => {
+      const next = { ...prev, [field]: value };
+      patchWorkspaceSnapshot({ styleOverridesForm: next });
+      return next;
+    });
+  };
+
+  const handleResetOverrides = () => {
+    const empty = { ...EMPTY_STYLE_OVERRIDES_FORM };
+    setStyleOverridesForm(empty);
+    patchWorkspaceSnapshot({ styleOverridesForm: empty });
+  };
+
+  const submitWorkspaceAction = async (opts: {
+    action: IterationAction;
+    targetTemplate: string;
+    overrides: StyleOverridesPayload;
+    overridesJson?: string;
+    sourceFileName?: string | null;
+    originalFileName?: string | null;
+    sourceLabel: string;
+    uploadFile?: File | null;
+    applyFormatBeforePdf?: boolean;
+    author?: string;
+  }) => {
     const seq = ++formatExecSeq;
-    const targetMode = overrideMode ?? mode;
-    const targetTemplate = template;
-    const targetFile = file;
+    const {
+      action,
+      targetTemplate,
+      overrides,
+      overridesJson,
+      sourceFileName,
+      originalFileName,
+      sourceLabel,
+      uploadFile,
+      applyFormatBeforePdf,
+      author,
+    } = opts;
+
+    const targetTab: PageTab =
+      action === 'check' ? 'check' : action === 'diff' ? 'diff' : 'format';
+    if (pageTab !== targetTab) {
+      setPageTab(targetTab);
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set('tab', targetTab);
+      setSearchParams(nextParams, { replace: true });
+    }
+    if (action === 'format' || action === 'pdf' || action === 'beautify') {
+      setFormatSubMode(action);
+      setMode(action);
+    } else if (action === 'check' || action === 'diff') {
+      setMode(action);
+    }
+
+    const displayName =
+      uploadFile?.name ||
+      iterationSessionRef.current.originalDisplayName ||
+      sourceFileName ||
+      'document.docx';
+
+    const runMeta: PendingIterationRunMeta = {
+      action,
+      template: targetTemplate,
+      styleOverrides: overrides,
+      sourceLabel,
+      sourceFileName: sourceFileName || undefined,
+      originalDisplayName: uploadFile?.name || iterationSessionRef.current.originalDisplayName || '',
+    };
+    pendingRunMetaRef.current = runMeta;
 
     setAppliedTemplate(targetTemplate);
     setLoading(true);
@@ -1003,71 +1686,136 @@ export default function FormatPage() {
     setFormatResult(null);
     setPdfResult(null);
     setBeautifyResult(null);
+    setIterRevResult(null);
     patchWorkspaceSnapshot({
+      pageTab: targetTab,
       loading: true,
-      mode: targetMode,
+      ...(action !== 'revision' ? { mode: action } : {}),
+      ...(action === 'format' || action === 'pdf' || action === 'beautify'
+        ? { formatSubMode: action }
+        : {}),
       template: targetTemplate,
       appliedTemplate: targetTemplate,
-      fileName: targetFile.name,
-      fileSize: targetFile.size,
       taskProgress: null,
       error: '',
+      pendingRunMeta: runMeta,
       checkResult: null,
       diffResult: null,
       formatResult: null,
       pdfResult: null,
       beautifyResult: null,
+      iterRevResult: null,
     });
 
     try {
-      const res =
-        targetMode === 'check'
-          ? await formatApi.checkFormat(targetFile, targetTemplate, { asyncMode: true })
-          : targetMode === 'diff'
-            ? await formatApi.diffFormat(targetFile, targetTemplate, { asyncMode: true })
-            : targetMode === 'beautify'
-              ? await formatApi.beautify(targetFile, { asyncMode: true })
-              : targetMode === 'pdf'
-                ? await formatApi.exportPdf(targetFile, targetTemplate, { asyncMode: true })
-                : await formatApi.format(targetFile, targetTemplate, 'format', { asyncMode: true });
+      let res;
+      if (sourceFileName) {
+        const iterBody: Record<string, unknown> = {
+          source_file_name: sourceFileName,
+          action,
+          template: action === 'pdf' && applyFormatBeforePdf === false ? 'none' : targetTemplate,
+        };
+        if (Object.keys(overrides).length > 0) {
+          iterBody.style_overrides = overrides;
+        }
+        if (originalFileName) {
+          iterBody.original_file_name = originalFileName;
+        }
+        if (typeof applyFormatBeforePdf === 'boolean') {
+          iterBody.apply_format_before_pdf = applyFormatBeforePdf;
+        }
+        if (author) {
+          iterBody.author = author;
+        }
+        res = await api.post('/format/iterate', iterBody, {
+          params: { async_mode: true },
+          timeout: action === 'pdf' ? 300000 : 180000,
+        });
+      } else {
+        if (!uploadFile) {
+          throw new Error('请先上传 .docx 文件');
+        }
+        const formData = new FormData();
+        formData.append('file', uploadFile);
+        const queryParams: Record<string, unknown> = { async_mode: true };
+        if (overridesJson) {
+          queryParams.style_overrides = overridesJson;
+        }
+        if (action === 'check') {
+          res = await api.post(
+            `/format/check-format?template=${encodeURIComponent(targetTemplate)}`,
+            formData,
+            { headers: { 'Content-Type': 'multipart/form-data' }, params: queryParams },
+          );
+        } else if (action === 'diff') {
+          res = await api.post(
+            `/format/diff-format?template=${encodeURIComponent(targetTemplate)}`,
+            formData,
+            { headers: { 'Content-Type': 'multipart/form-data' }, params: queryParams },
+          );
+        } else if (action === 'beautify') {
+          res = await api.post('/format/beautify', formData, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+            params: queryParams,
+          });
+        } else if (action === 'pdf') {
+          res = await api.post(
+            `/format/export-pdf?template=${encodeURIComponent(targetTemplate)}`,
+            formData,
+            {
+              headers: { 'Content-Type': 'multipart/form-data' },
+              timeout: 300000,
+              params: queryParams,
+            },
+          );
+        } else {
+          res = await api.post(
+            `/format/format?template=${encodeURIComponent(targetTemplate)}&mode=format`,
+            formData,
+            { headers: { 'Content-Type': 'multipart/form-data' }, params: queryParams },
+          );
+        }
+      }
 
       if (formatExecSeq !== seq) return;
       const body = (res.data || {}) as Record<string, unknown>;
       if (typeof body.task_id === 'string' && body.task_id) {
         const taskId = body.task_id;
         const reused = body.already_running === true;
+        const taskType = action === 'revision' ? 'doc_revision' : 'doc_format';
         useTaskStore.getState().notifyTaskStarted({
           task_id: taskId,
-          task_type: 'doc_format',
+          task_type: taskType,
           status: (body.status as BackgroundTaskResponse['status']) || 'running',
           progress: 0.08,
           progress_message: reused
             ? '检测到相同文档与参数的任务正在处理中，已自动接续进度...'
             : '正在提交文档处理任务...',
           project_id: null,
-          meta: { tool: targetMode, filename: targetFile.name },
+          meta: { tool: action, filename: displayName },
         });
         const initProg: FormatTaskProgress = {
           taskId,
-          tool: targetMode,
+          tool: action,
           progress: 0.08,
           message: reused
             ? '检测到相同文档与参数的任务正在处理中，已自动接续进度...'
             : '正在初始化文档处理任务...',
           elapsedSeconds: 0,
-          filename: targetFile.name,
+          filename: displayName,
         };
-        await pollDocFormatTask(taskId, targetMode, initProg);
+        await pollDocFormatTask(taskId, action, initProg, runMeta);
         return;
       }
 
-      // 兼容旧后端同步响应
-      applyDocFormatCompleted(targetMode, body);
+      // 兼容同步响应
+      applyDocFormatCompleted(action, body, runMeta);
     } catch (e: unknown) {
       if (formatExecSeq !== seq) return;
+      pendingRunMetaRef.current = null;
       const busy = extractWordTaskBusyState(e);
       if (busy) {
-        patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: '' });
+        patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: '', pendingRunMeta: null });
         if (mountedRef.current) {
           setBusyState(busy);
           setError('');
@@ -1077,7 +1825,7 @@ export default function FormatPage() {
         return;
       }
       const errMsg = getApiErrorMessage(e, '操作失败');
-      patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg });
+      patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg, pendingRunMeta: null });
       if (mountedRef.current) {
         setBusyState(null);
         setError(errMsg);
@@ -1085,6 +1833,172 @@ export default function FormatPage() {
         setTaskProgress(null);
       }
     }
+  };
+
+  const handleExecute = async (overrideMode?: FormatMode) => {
+    const base = resolveEffectiveBase(iterationSessionRef.current);
+    if (!file && !base.sourceFileName) {
+      setError('请先上传 .docx 文件');
+      patchWorkspaceSnapshot({ error: '请先上传 .docx 文件' });
+      return;
+    }
+    const serialized = serializeStyleOverrides(styleOverridesForm);
+    if (serialized.errors.length > 0) {
+      const msg = `版式微调参数有误：${serialized.errors[0]}`;
+      setError(msg);
+      patchWorkspaceSnapshot({ error: msg });
+      return;
+    }
+    const targetMode = overrideMode ?? mode;
+    await submitWorkspaceAction({
+      action: targetMode,
+      targetTemplate: template,
+      overrides: serialized.overrides,
+      overridesJson: serialized.json,
+      sourceFileName: base.sourceFileName,
+      originalFileName: base.originalFileName,
+      sourceLabel: base.label,
+      uploadFile: file,
+    });
+  };
+
+  const handleUseRoundAsBase = (round: FormatIterationRound) => {
+    if (!round.canContinueAsBase || !round.outputFileName) return;
+    const nextSession = setBaseToRound(iterationSessionRef.current, round.id);
+    iterationSessionRef.current = nextSession;
+    setIterationSession(nextSession);
+
+    const nextOverridesForm = styleOverridesToFormState(round.styleOverrides);
+    setStyleOverridesForm(nextOverridesForm);
+    if (round.template) {
+      setTemplate(round.template);
+    }
+    setPageTab('format');
+    setFormatSubMode('format');
+    setMode('format');
+    setLeftPanelCollapsed(false);
+    setOverridesOpen(true);
+    setError('');
+
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('tab', 'format');
+    setSearchParams(nextParams, { replace: true });
+
+    patchWorkspaceSnapshot({
+      pageTab: 'format',
+      formatSubMode: 'format',
+      mode: 'format',
+      ...(round.template ? { template: round.template } : {}),
+      styleOverridesForm: nextOverridesForm,
+      iterationSession: nextSession,
+      error: '',
+    });
+  };
+
+  const handleResetBaseToOriginal = () => {
+    const nextSession = resetBaseToOriginal(iterationSessionRef.current);
+    iterationSessionRef.current = nextSession;
+    setIterationSession(nextSession);
+    setError('');
+    patchWorkspaceSnapshot({ iterationSession: nextSession, error: '' });
+  };
+
+  const handleIterateFromRound = async (
+    round: FormatIterationRound,
+    action: IterationAction,
+  ) => {
+    if (!round.outputFileName) {
+      setError('当前轮次没有可接力的 .docx 产出文件');
+      return;
+    }
+    const nextSession = setBaseToRound(iterationSessionRef.current, round.id);
+    iterationSessionRef.current = nextSession;
+    setIterationSession(nextSession);
+    patchWorkspaceSnapshot({ iterationSession: nextSession });
+
+    const serialized = serializeStyleOverrides(styleOverridesForm);
+    if (action !== 'revision' && action !== 'pdf' && serialized.errors.length > 0) {
+      const msg = `版式微调参数有误：${serialized.errors[0]}`;
+      setError(msg);
+      patchWorkspaceSnapshot({ error: msg });
+      return;
+    }
+
+    const activeOverrides =
+      action === 'check' || action === 'diff'
+        ? Object.keys(round.styleOverrides).length > 0
+          ? round.styleOverrides
+          : serialized.overrides
+        : action === 'pdf' || action === 'revision'
+          ? {}
+          : serialized.overrides;
+
+    const targetTemplate = round.template || template;
+    const origFileName = nextSession.originalFileName;
+    if (action === 'revision' && !origFileName) {
+      setError('未找到最初原稿句柄，无法生成与原稿的修订对比文档');
+      return;
+    }
+
+    await submitWorkspaceAction({
+      action,
+      targetTemplate,
+      overrides: activeOverrides,
+      sourceFileName: round.outputFileName,
+      originalFileName: origFileName,
+      sourceLabel: `第 ${round.roundNumber} 轮产出（${getWordToolLabel(round.action)}）`,
+      applyFormatBeforePdf: action === 'pdf' ? false : undefined,
+      author: action === 'revision' ? revAuthor.trim() || DEFAULT_REVISION_AUTHOR : undefined,
+    });
+  };
+
+  const handleSelectHistoryRound = (roundId: string) => {
+    const current = iterationSessionRef.current;
+    const target = current.rounds.find((r) => r.id === roundId);
+    if (!target) return;
+
+    const nextSession = selectIterationRound(current, roundId);
+    iterationSessionRef.current = nextSession;
+    setIterationSession(nextSession);
+    setError('');
+    setBusyState(null);
+
+    const targetTab: PageTab =
+      target.action === 'check' ? 'check' : target.action === 'diff' ? 'diff' : 'format';
+    setPageTab(targetTab);
+    if (target.action === 'format' || target.action === 'pdf' || target.action === 'beautify') {
+      setFormatSubMode(target.action);
+      setMode(target.action);
+    } else if (target.action === 'check' || target.action === 'diff') {
+      setMode(target.action);
+    }
+    if (target.template) {
+      setAppliedTemplate(target.template);
+    }
+
+    setCheckResult(target.action === 'check' ? target.result : null);
+    setDiffResult(target.action === 'diff' ? target.result : null);
+    setFormatResult(target.action === 'format' ? target.result : null);
+    setPdfResult(target.action === 'pdf' ? target.result : null);
+    setBeautifyResult(target.action === 'beautify' ? target.result : null);
+    setIterRevResult(target.action === 'revision' ? target.result : null);
+
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('tab', targetTab);
+    setSearchParams(nextParams, { replace: true });
+
+    patchWorkspaceSnapshot({
+      pageTab: targetTab,
+      ...(target.template ? { appliedTemplate: target.template } : {}),
+      iterationSession: nextSession,
+      checkResult: target.action === 'check' ? target.result : null,
+      diffResult: target.action === 'diff' ? target.result : null,
+      formatResult: target.action === 'format' ? target.result : null,
+      pdfResult: target.action === 'pdf' ? target.result : null,
+      beautifyResult: target.action === 'beautify' ? target.result : null,
+      iterRevResult: target.action === 'revision' ? target.result : null,
+      error: '',
+    });
   };
 
   const formatSubOptions: Array<{ key: FormatSubMode; label: string; icon: React.ReactNode; desc: string }> = [
@@ -1111,7 +2025,8 @@ export default function FormatPage() {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set('tab', 'format');
     setSearchParams(nextParams, { replace: true });
-    if (file) {
+    const base = resolveEffectiveBase(iterationSessionRef.current);
+    if (file || base.sourceFileName) {
       void handleExecute('format');
     } else {
       setError('请先重新选择 .docx 文件后再执行一键排版');
@@ -1138,6 +2053,7 @@ export default function FormatPage() {
       if (type === 'size_mismatch') return { label: '字号', tone: 'warning' };
       if (type === 'indent_missing') return { label: '缩进', tone: 'primary' };
       if (type === 'bold_mismatch') return { label: '加粗', tone: 'neutral' };
+      if (type === 'header_mismatch') return { label: '页眉', tone: 'primary' };
       return { label: '边距', tone: 'primary' };
     };
 
@@ -1179,12 +2095,12 @@ export default function FormatPage() {
                 </span>
               }
               actions={
-                <Tooltip content={file ? `使用「${template}」模板自动修复上述格式偏差` : '请先重新选择文件'}>
+                <Tooltip content={file || effectiveBase.sourceFileName ? `使用「${template}」模板自动修复上述格式偏差` : '请先重新选择文件'}>
                   <Button
                     variant="primary"
                     size="sm"
                     type="button"
-                    disabled={isCurrentTabLoading || !file}
+                    disabled={isCurrentTabLoading || (!file && !effectiveBase.sourceFileName)}
                     onClick={handleOneClickFormatFix}
                   >
                     <Wand2 />
@@ -1271,12 +2187,12 @@ export default function FormatPage() {
                 </span>
               }
               actions={
-                <Tooltip content={file ? `使用「${template}」模板自动对齐上述格式差异` : '请先重新选择文件'}>
+                <Tooltip content={file || effectiveBase.sourceFileName ? `使用「${template}」模板自动对齐上述格式差异` : '请先重新选择文件'}>
                   <Button
                     variant="primary"
                     size="sm"
                     type="button"
-                    disabled={isCurrentTabLoading || !file}
+                    disabled={isCurrentTabLoading || (!file && !effectiveBase.sourceFileName)}
                     onClick={handleOneClickFormatFix}
                   >
                     <Wand2 />
@@ -1323,10 +2239,140 @@ export default function FormatPage() {
     );
   };
 
+  const resolveActiveDocxRound = (
+    fallbackAction: 'format' | 'beautify',
+    data: Record<string, unknown>,
+  ): FormatIterationRound | null => {
+    if (selectedRound && selectedRound.action === fallbackAction && selectedRound.canContinueAsBase) {
+      return selectedRound;
+    }
+    const outputPath = typeof data.output_path === 'string' ? data.output_path : undefined;
+    const outputFileName =
+      (typeof data.output_file_name === 'string' && data.output_file_name.trim()
+        ? data.output_file_name.trim()
+        : undefined) || extractBasename(outputPath);
+    if (!outputFileName || !outputFileName.toLowerCase().endsWith('.docx')) return null;
+    const matched = [...iterationSession.rounds]
+      .reverse()
+      .find((r) => r.outputFileName === outputFileName);
+    if (matched) return matched;
+    const overrides =
+      data.applied_overrides && typeof data.applied_overrides === 'object'
+        ? (data.applied_overrides as StyleOverridesPayload)
+        : {};
+    return {
+      id: `transient-${fallbackAction}`,
+      roundNumber: Math.max(1, iterationSession.rounds.length),
+      action: fallbackAction,
+      template: String(data.active_template || data.template || appliedTemplate || template),
+      styleOverrides: overrides,
+      overridesSummary: formatStyleOverridesSummary(overrides),
+      sourceLabel: effectiveBase.label,
+      outputPath,
+      outputFileName,
+      downloadFileName: (data.file_name as string) || outputFileName,
+      canContinueAsBase: true,
+      issueCount: null,
+      issueDelta: null,
+      complianceRate: null,
+      result: data,
+      createdAt: '',
+    };
+  };
+
+  const renderContinueOptimizeBar = (round: FormatIterationRound | null) => {
+    if (!round || !round.canContinueAsBase || !round.outputFileName) return null;
+    const hasOriginal = Boolean(iterationSession.originalFileName);
+    const isAlreadyBase =
+      iterationSession.activeBaseMode === 'round' &&
+      iterationSession.activeBaseRoundId === round.id;
+
+    return (
+      <div className="flex flex-col gap-2.5 rounded-lg border border-primary-border/70 bg-primary-soft/35 p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground">
+            <Layers className="size-4 text-primary" />
+            <span>基于本轮结果继续优化（免重传接力）</span>
+          </div>
+          {isAlreadyBase && <Badge variant="primary">当前已设为下一轮基底</Badge>}
+        </div>
+        <div className="text-xs text-muted-foreground">
+          无需重新下载再上传，可直接以本轮产出 <span className="font-medium text-foreground">{round.downloadFileName || round.outputFileName}</span> 为基底继续微调参数、复检合规、美化、转 PDF 或与最初原稿生成修订对比。
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="primary"
+            size="sm"
+            type="button"
+            disabled={isCurrentTabLoading}
+            onClick={() => handleUseRoundAsBase(round)}
+          >
+            <SlidersHorizontal />
+            <span>设为基底并微调参数重排</span>
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            type="button"
+            disabled={isCurrentTabLoading}
+            onClick={() => void handleIterateFromRound(round, 'check')}
+          >
+            <CheckCircle />
+            <span>格式复检（验证清零）</span>
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            type="button"
+            disabled={isCurrentTabLoading}
+            onClick={() => void handleIterateFromRound(round, 'beautify')}
+          >
+            <Palette />
+            <span>深度精细美化</span>
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            type="button"
+            disabled={isCurrentTabLoading}
+            onClick={() => void handleIterateFromRound(round, 'pdf')}
+          >
+            <FileText />
+            <span>直接转为 PDF</span>
+          </Button>
+          <Tooltip
+            content={
+              hasOriginal
+                ? '将本轮结果与最初上传原稿对比，生成带 Word 审阅修订痕迹的文档'
+                : '需保留最初上传原稿句柄后方可执行原稿修订对比'
+            }
+          >
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              disabled={isCurrentTabLoading || !hasOriginal}
+              onClick={() => void handleIterateFromRound(round, 'revision')}
+            >
+              <GitCompareArrows />
+              <span>与最初原稿修订对比</span>
+            </Button>
+          </Tooltip>
+        </div>
+      </div>
+    );
+  };
+
   const renderFormatResult = () => {
     if (!formatResult) return null;
     const data = formatResult as Record<string, unknown>;
     const stats = (data.stats as Record<string, unknown>) || {};
+    const appliedOverrides =
+      data.applied_overrides && typeof data.applied_overrides === 'object'
+        ? (data.applied_overrides as StyleOverridesPayload)
+        : undefined;
+    const overridesSummary = formatStyleOverridesSummary(appliedOverrides);
+    const activeRound = resolveActiveDocxRound('format', data);
 
     return (
       <div className="flex flex-col gap-4">
@@ -1335,6 +2381,9 @@ export default function FormatPage() {
           <AlertTitle>
             一键排版已完成，已应用模板「{String(data.active_template || data.template || appliedTemplate || template)}」规范
           </AlertTitle>
+          {appliedOverrides && Object.keys(appliedOverrides).length > 0 && (
+            <AlertDescription>微调覆盖：{overridesSummary}</AlertDescription>
+          )}
           {data.output_path ? (
             <AlertAction>
               <Button
@@ -1369,6 +2418,8 @@ export default function FormatPage() {
           <KpiCard label="正文格式化" value={(stats.body as number) || 0} tone="neutral" />
           <KpiCard label="表格格式化" value={(stats.tables as number) || 0} tone="neutral" />
         </div>
+
+        {renderContinueOptimizeBar(activeRound)}
       </div>
     );
   };
@@ -1422,6 +2473,19 @@ export default function FormatPage() {
     if (!beautifyResult) return null;
     const data = beautifyResult as Record<string, unknown>;
     const report = (data.report as Record<string, unknown>) || {};
+    const numOptCount =
+      typeof report.num_optimizations === 'number'
+        ? report.num_optimizations
+        : Array.isArray(report.num_optimizations)
+          ? report.num_optimizations.length
+          : 0;
+    const styleOptCount =
+      typeof report.style_optimizations === 'number'
+        ? report.style_optimizations
+        : Array.isArray(report.style_optimizations)
+          ? report.style_optimizations.length
+          : 0;
+    const activeRound = resolveActiveDocxRound('beautify', data);
 
     return (
       <div className="flex flex-col gap-4">
@@ -1461,8 +2525,468 @@ export default function FormatPage() {
           <KpiCard label="五级标题美化" value={(report.h5_applied as number) || 0} tone="primary" />
           <KpiCard label="重复前缀清理" value={(report.dup_stripped as number) || 0} tone="neutral" />
           <KpiCard label="正文缩进应用" value={(report.body_indent as number) || 0} tone="neutral" />
-          <KpiCard label="编号优化" value={((report.num_optimizations as unknown[]) || []).length} tone="success" />
-          <KpiCard label="样式优化" value={((report.style_optimizations as unknown[]) || []).length} tone="success" />
+          <KpiCard label="编号优化" value={numOptCount} tone="success" />
+          <KpiCard label="样式优化" value={styleOptCount} tone="success" />
+        </div>
+
+        {renderContinueOptimizeBar(activeRound)}
+      </div>
+    );
+  };
+
+  const renderIterativeRevisionResult = () => {
+    if (!iterRevResult) return null;
+    const data = iterRevResult as Record<string, unknown>;
+
+    return (
+      <div className="flex flex-col gap-4">
+        <Alert variant="success">
+          <GitCompareArrows />
+          <AlertTitle>已生成与最初原稿的 Word 修订对比文档</AlertTitle>
+          {data.output_path ? (
+            <AlertAction>
+              <Button
+                variant="primary"
+                size="sm"
+                type="button"
+                disabled={downloadingKey === 'iter-revision'}
+                onClick={() =>
+                  void handleSafeDownload(
+                    'iter-revision',
+                    String(data.output_path),
+                    String(data.file_name || 'revision_compare.docx'),
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    setError,
+                  )
+                }
+              >
+                {downloadingKey === 'iter-revision' ? (
+                  <Spinner className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <Download />
+                )}
+                <span>{downloadingKey === 'iter-revision' ? '下载中...' : '下载修订痕迹文档 (.docx)'}</span>
+              </Button>
+            </AlertAction>
+          ) : null}
+        </Alert>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <KpiCard label="新增段落" value={Number(data.added_count || 0)} tone="success" valueTone="success" />
+          <KpiCard label="删除段落" value={Number(data.deleted_count || 0)} tone="danger" valueTone="danger" />
+          <KpiCard label="修改段落" value={Number(data.modified_count || 0)} tone="warning" valueTone="warning" />
+          <KpiCard
+            label="总变更处"
+            value={Number(data.total_changes || 0)}
+            meta={`原 ${Number(data.original_paragraphs || 0)} 段 → 新 ${Number(data.revised_paragraphs || 0)} 段`}
+            tone="primary"
+          />
+        </div>
+      </div>
+    );
+  };
+
+  const renderStyleOverridesPanel = () => (
+    <Collapsible
+      open={overridesOpen}
+      onOpenChange={setOverridesOpen}
+      className="rounded-md border border-border bg-muted/35 p-1"
+    >
+      <div className="flex items-center justify-between gap-1">
+        <CollapsibleTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-auto flex-1 justify-start min-h-8 py-1 px-2 text-left whitespace-normal [&[data-state=open]>svg.override-chevron]:rotate-90"
+          >
+            <ChevronRight className="override-chevron size-3.5 shrink-0 transition-transform" />
+            <SlidersHorizontal className="size-3.5 shrink-0 text-primary" />
+            <span className="font-medium">版式微调参数（可选）</span>
+            {serializedOverrides.activeCount > 0 && (
+              <Badge variant="primary" className="ml-1">
+                已微调 {serializedOverrides.activeCount} 项
+              </Badge>
+            )}
+          </Button>
+        </CollapsibleTrigger>
+        {serializedOverrides.activeCount > 0 && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={handleResetOverrides}
+            className="h-7 shrink-0 px-2 text-2xs text-muted-foreground hover:text-foreground"
+          >
+            <RotateCcw className="size-3" />
+            <span>重置默认</span>
+          </Button>
+        )}
+      </div>
+      <CollapsibleContent className="flex flex-col gap-2.5 px-2 pt-2 pb-2">
+        <div className="text-2xs leading-relaxed text-muted-foreground">
+          在所选预设模板之上逐项局部覆盖，留空则沿用模板默认值。
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <Field className="gap-1">
+            <FieldLabel htmlFor="override-body-font" className="text-xs">正文字体</FieldLabel>
+            <Select
+              value={styleOverridesForm.body_font || SELECT_DEFAULT_SENTINEL}
+              onValueChange={(v) =>
+                updateOverrideField('body_font', v === SELECT_DEFAULT_SENTINEL ? '' : v)
+              }
+            >
+              <SelectTrigger id="override-body-font" aria-label="正文字体微调" className="h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={SELECT_DEFAULT_SENTINEL}>模板默认</SelectItem>
+                {STYLE_OVERRIDE_BODY_FONTS.map((font) => (
+                  <SelectItem key={font} value={font}>
+                    {font}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+
+          <Field className="gap-1">
+            <FieldLabel htmlFor="override-heading-font" className="text-xs">标题字体</FieldLabel>
+            <Select
+              value={styleOverridesForm.heading_font || SELECT_DEFAULT_SENTINEL}
+              onValueChange={(v) =>
+                updateOverrideField('heading_font', v === SELECT_DEFAULT_SENTINEL ? '' : v)
+              }
+            >
+              <SelectTrigger id="override-heading-font" aria-label="标题字体微调" className="h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={SELECT_DEFAULT_SENTINEL}>模板默认</SelectItem>
+                {STYLE_OVERRIDE_HEADING_FONTS.map((font) => (
+                  <SelectItem key={font} value={font}>
+                    {font}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <Field className="gap-1">
+            <FieldLabel htmlFor="override-body-size" className="text-xs">正文字号 (pt)</FieldLabel>
+            <Input
+              id="override-body-size"
+              size="sm"
+              type="number"
+              step="0.5"
+              min="5"
+              max="72"
+              placeholder="如 12（小四）"
+              value={styleOverridesForm.body_size_pt}
+              onChange={(e) => updateOverrideField('body_size_pt', e.target.value)}
+            />
+            <div className="flex flex-wrap gap-1">
+              {[
+                { label: '五号 10.5', val: '10.5' },
+                { label: '小四 12', val: '12' },
+                { label: '四号 14', val: '14' },
+              ].map((preset) => (
+                <button
+                  key={preset.val}
+                  type="button"
+                  onClick={() => updateOverrideField('body_size_pt', preset.val)}
+                  className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground hover:border-primary hover:text-primary"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </Field>
+
+          <Field className="gap-1">
+            <FieldLabel htmlFor="override-line-spacing" className="text-xs">行距 (倍 / 磅)</FieldLabel>
+            <Input
+              id="override-line-spacing"
+              size="sm"
+              type="number"
+              step="0.1"
+              min="0.8"
+              max="100"
+              placeholder="如 1.5 或 25"
+              value={styleOverridesForm.line_spacing}
+              onChange={(e) => updateOverrideField('line_spacing', e.target.value)}
+            />
+            <div className="flex flex-wrap gap-1">
+              {[
+                { label: '1.25倍', val: '1.25' },
+                { label: '1.5倍', val: '1.5' },
+                { label: '25磅', val: '25' },
+                { label: '28磅', val: '28' },
+              ].map((preset) => (
+                <button
+                  key={preset.val}
+                  type="button"
+                  onClick={() => updateOverrideField('line_spacing', preset.val)}
+                  className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground hover:border-primary hover:text-primary"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </Field>
+        </div>
+
+        <Field className="gap-1">
+          <div className="flex items-center justify-between gap-2">
+            <FieldLabel htmlFor="override-first-indent" className="text-xs">首行缩进 (字符数)</FieldLabel>
+            <div className="flex gap-1">
+              {[
+                { label: '2字符', val: '2' },
+                { label: '0 无缩进', val: '0' },
+              ].map((preset) => (
+                <button
+                  key={preset.val}
+                  type="button"
+                  onClick={() => updateOverrideField('first_line_indent_chars', preset.val)}
+                  className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground hover:border-primary hover:text-primary"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <Input
+            id="override-first-indent"
+            size="sm"
+            type="number"
+            step="0.5"
+            min="0"
+            max="8"
+            placeholder="模板默认 2"
+            value={styleOverridesForm.first_line_indent_chars}
+            onChange={(e) => updateOverrideField('first_line_indent_chars', e.target.value)}
+          />
+        </Field>
+
+        <div className="flex flex-col gap-1">
+          <span className="text-xs font-medium text-body">页边距微调 (cm，0.5 ~ 6.0)</span>
+          <div className="grid grid-cols-2 gap-2">
+            <Input
+              size="sm"
+              type="number"
+              step="0.1"
+              min="0.5"
+              max="6"
+              aria-label="上页边距(cm)"
+              placeholder="上边距 如 2.5"
+              value={styleOverridesForm.margin_top_cm}
+              onChange={(e) => updateOverrideField('margin_top_cm', e.target.value)}
+            />
+            <Input
+              size="sm"
+              type="number"
+              step="0.1"
+              min="0.5"
+              max="6"
+              aria-label="下页边距(cm)"
+              placeholder="下边距 如 2.5"
+              value={styleOverridesForm.margin_bottom_cm}
+              onChange={(e) => updateOverrideField('margin_bottom_cm', e.target.value)}
+            />
+            <Input
+              size="sm"
+              type="number"
+              step="0.1"
+              min="0.5"
+              max="6"
+              aria-label="左页边距(cm)"
+              placeholder="左边距 如 2.8"
+              value={styleOverridesForm.margin_left_cm}
+              onChange={(e) => updateOverrideField('margin_left_cm', e.target.value)}
+            />
+            <Input
+              size="sm"
+              type="number"
+              step="0.1"
+              min="0.5"
+              max="6"
+              aria-label="右页边距(cm)"
+              placeholder="右边距 如 2.5"
+              value={styleOverridesForm.margin_right_cm}
+              onChange={(e) => updateOverrideField('margin_right_cm', e.target.value)}
+            />
+          </div>
+        </div>
+
+        <Field className="gap-1">
+          <FieldLabel htmlFor="override-header-text" className="text-xs">自定义页眉文案</FieldLabel>
+          <Input
+            id="override-header-text"
+            size="sm"
+            type="text"
+            maxLength={120}
+            placeholder="留空则沿用模板默认页眉"
+            value={styleOverridesForm.header_text}
+            onChange={(e) => updateOverrideField('header_text', e.target.value)}
+          />
+        </Field>
+
+        {serializedOverrides.errors.length > 0 && (
+          <div className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-2xs text-destructive">
+            {serializedOverrides.errors[0]}
+          </div>
+        )}
+      </CollapsibleContent>
+    </Collapsible>
+  );
+
+  const renderIterationHistory = () => {
+    if (iterationSession.rounds.length === 0) return null;
+
+    return (
+      <div className="mt-2 flex flex-col gap-2.5 border-t border-border pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground">
+            <History className="size-4 text-primary" />
+            <span>本会话迭代记录</span>
+            <Badge variant="neutral">共 {iterationSession.rounds.length} 轮</Badge>
+          </div>
+          {iterationSession.activeBaseMode === 'round' && (
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              disabled={isCurrentTabLoading}
+              onClick={handleResetBaseToOriginal}
+              className="h-7 px-2.5 text-xs"
+            >
+              <RotateCcw className="size-3.5" />
+              <span>换回最初原稿作为基底</span>
+            </Button>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-2">
+          {iterationSession.rounds.map((round) => {
+            const isSelected = iterationSession.selectedRoundId === round.id;
+            const isBase =
+              iterationSession.activeBaseMode === 'round' &&
+              iterationSession.activeBaseRoundId === round.id;
+            const opLabel =
+              round.action === 'revision' ? '原稿修订对比' : getWordToolLabel(round.action);
+            const isPdf = round.action === 'pdf';
+            const dlKey = `history-${round.id}`;
+            const revChanges =
+              round.action === 'revision' && typeof round.result.total_changes === 'number'
+                ? round.result.total_changes
+                : null;
+
+            return (
+              <div
+                key={round.id}
+                className={cn(
+                  'flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-3 py-2.5 transition-colors',
+                  isSelected
+                    ? 'border-primary-border bg-primary-soft/35'
+                    : 'border-border bg-muted/25 hover:bg-muted/45',
+                )}
+              >
+                <div className="flex min-w-0 flex-[1_1_240px] flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant={isSelected ? 'primary' : 'neutral'}>
+                      第 {round.roundNumber} 轮
+                    </Badge>
+                    <Badge variant="neutral">{opLabel}</Badge>
+                    {round.template ? (
+                      <span className="text-xs font-medium text-foreground">{round.template}</span>
+                    ) : null}
+                    {isBase && <Badge variant="success">当前基底</Badge>}
+                    {isSelected && <Badge variant="primary">当前查看</Badge>}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted-foreground">
+                    <span>微调：{round.overridesSummary}</span>
+                    {round.issueCount !== null && (
+                      <span
+                        className={cn(
+                          'font-medium',
+                          round.issueCount === 0 ? 'text-success-strong' : 'text-destructive',
+                        )}
+                      >
+                        · 问题 {round.issueCount} 处
+                        {round.issueDelta !== null
+                          ? `（较上轮 ${round.issueDelta > 0 ? `+${round.issueDelta}` : round.issueDelta}）`
+                          : ''}
+                      </span>
+                    )}
+                    {round.complianceRate !== null && (
+                      <span>· 合规率 {round.complianceRate}%</span>
+                    )}
+                    {revChanges !== null && (
+                      <span>· 修订变更 {revChanges} 处</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant={isSelected ? 'secondary' : 'ghost'}
+                    size="sm"
+                    type="button"
+                    onClick={() => handleSelectHistoryRound(round.id)}
+                    className="h-7 px-2 text-xs"
+                  >
+                    <Eye className="size-3.5" />
+                    <span>{isSelected ? '查看中' : '查看报告'}</span>
+                  </Button>
+                  {round.outputPath && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      type="button"
+                      disabled={downloadingKey === dlKey}
+                      onClick={() =>
+                        void handleSafeDownload(
+                          dlKey,
+                          round.outputPath!,
+                          round.downloadFileName ||
+                            round.outputFileName ||
+                            (isPdf ? `round_${round.roundNumber}.pdf` : `round_${round.roundNumber}.docx`),
+                          isPdf
+                            ? 'application/pdf'
+                            : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                          setError,
+                        )
+                      }
+                      className="h-7 px-2 text-xs"
+                    >
+                      {downloadingKey === dlKey ? (
+                        <Spinner className="size-3" aria-hidden="true" />
+                      ) : (
+                        <Download className="size-3.5" />
+                      )}
+                      <span>下载</span>
+                    </Button>
+                  )}
+                  {round.canContinueAsBase && !isBase && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      disabled={isCurrentTabLoading}
+                      onClick={() => handleUseRoundAsBase(round)}
+                      className="h-7 px-2 text-xs text-primary hover:not-disabled:text-primary"
+                    >
+                      <Layers className="size-3.5" />
+                      <span>设为基底</span>
+                    </Button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
     );
@@ -1472,8 +2996,9 @@ export default function FormatPage() {
     const hasAnyResult = Boolean(
       (pageTab === 'check' && checkResult) ||
       (pageTab === 'diff' && diffResult) ||
-      (pageTab === 'format' && (formatResult || pdfResult || beautifyResult))
+      (pageTab === 'format' && (formatResult || pdfResult || beautifyResult || iterRevResult))
     );
+    const canExecute = Boolean(file || effectiveBase.sourceFileName);
 
     const workspaceTitle =
       pageTab === 'check'
@@ -1568,6 +3093,33 @@ export default function FormatPage() {
             </div>
           </div>
           <input className="hidden" ref={fileInputRef} type="file" accept=".docx" disabled={isCurrentTabLoading} onChange={handleFileChange} />
+
+          {effectiveBase.mode === 'round' ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary-border bg-primary-soft/50 px-3 py-2 text-xs">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 text-primary-strong">
+                <Layers className="size-3.5 shrink-0" />
+                <span className="truncate font-medium" title={effectiveBase.label}>
+                  当前输入基底：{effectiveBase.label}（免重传）
+                </span>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                type="button"
+                disabled={isCurrentTabLoading}
+                onClick={handleResetBaseToOriginal}
+                className="h-6 shrink-0 px-2 py-0 text-2xs"
+              >
+                <RotateCcw className="size-3" />
+                <span>换回原稿</span>
+              </Button>
+            </div>
+          ) : effectiveBase.mode === 'original_server' ? (
+            <div className="flex items-center gap-1.5 rounded-md border border-border bg-muted/40 px-3 py-1.5 text-2xs text-muted-foreground">
+              <Layers className="size-3 shrink-0 text-primary" />
+              <span className="truncate">当前输入基底：{effectiveBase.label}（服务端已缓存，调参免重传）</span>
+            </div>
+          ) : null}
 
           {pageTab === 'format' && formatSubMode === 'beautify' ? (
             <div className="text-xs text-muted-foreground">
@@ -1669,12 +3221,14 @@ export default function FormatPage() {
             );
           })()}
 
+          {renderStyleOverridesPanel()}
+
           <Button
             variant="primary"
             size="lg"
             type="button"
             onClick={() => void handleExecute()}
-            disabled={isCurrentTabLoading || !file}
+            disabled={isCurrentTabLoading || !canExecute || serializedOverrides.errors.length > 0}
             className="w-full"
           >
             {pageTab === 'check' ? <CheckCircle /> : pageTab === 'diff' ? <Eye /> : <Wand2 />}
@@ -1814,8 +3368,11 @@ export default function FormatPage() {
               {renderFormatResult()}
               {renderPdfResult()}
               {renderBeautifyResult()}
+              {renderIterativeRevisionResult()}
             </>
           )}
+
+          {renderIterationHistory()}
         </section></Card>
       </div>
     );

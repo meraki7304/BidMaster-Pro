@@ -34,8 +34,108 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { toneBorder, toneBorderL, toneSoftBg, toneSolidBg, toneText, toneTextStrong, type Tone } from '@/lib/tone';
 import { cn } from '@/lib/utils';
 
-type CheckType = 'fullCheck' | 'compliance' | 'disqualification' | 'qualification' | 'pricing' | 'fitScore' | 'selfcheck' | 'deposit' | 'signature' | 'validity' | 'consistency' | 'duplicate' | 'mandatoryReq' | 'docIntegrity' | 'aiTextCheck' | 'riskScore' | 'crossCheck' | 'sampleReport' | 'jointBid' | 'ebidSubmit' | 'pricingLogic';
+export type CheckType = 'fullCheck' | 'compliance' | 'disqualification' | 'qualification' | 'pricing' | 'fitScore' | 'selfcheck' | 'deposit' | 'signature' | 'validity' | 'consistency' | 'duplicate' | 'mandatoryReq' | 'docIntegrity' | 'aiTextCheck' | 'riskScore' | 'crossCheck' | 'sampleReport' | 'jointBid' | 'ebidSubmit' | 'pricingLogic';
 type CheckMode = 'project' | 'upload';
+
+export const TARGETABLE_RECHECK_CHECKS: CheckType[] = [
+  'compliance',
+  'disqualification',
+  'qualification',
+  'pricing',
+  'fitScore',
+  'deposit',
+  'signature',
+  'validity',
+  'consistency',
+  'duplicate',
+  'mandatoryReq',
+  'docIntegrity',
+  'aiTextCheck',
+  'crossCheck',
+  'pricingLogic',
+];
+
+const AGGREGATE_ONLY_CHECK_TYPES = new Set<CheckType>(['fullCheck', 'selfcheck', 'riskScore']);
+
+export interface RevisionDiffItem {
+  fingerprint?: string;
+  check_type: string;
+  route_key?: string;
+  check_label?: string;
+  item_id?: string | null;
+  title: string;
+  severity?: string;
+  detail?: string;
+  suggestion?: string;
+}
+
+export interface RevisionCheckDetail {
+  check_type: string;
+  route_key?: string;
+  label?: string;
+  transition: string;
+  previous_evaluation_status?: string;
+  current_evaluation_status?: string;
+  previous_risk_level?: string;
+  current_risk_level?: string;
+  previous_issue_count?: number;
+  current_issue_count?: number;
+  resolved_items?: RevisionDiffItem[];
+  persisting_items?: RevisionDiffItem[];
+  new_items?: RevisionDiffItem[];
+}
+
+export interface RevisionComparison {
+  has_previous: boolean;
+  scope?: string;
+  comparison_mode?: string;
+  from_version?: string | null;
+  to_version?: string | null;
+  previous_round?: Record<string, unknown> | null;
+  current_round?: Record<string, unknown> | null;
+  compared_checks: string[];
+  resolved_checks: string[];
+  persisting_checks: string[];
+  regressed_checks: string[];
+  newly_evaluated_checks: string[];
+  unchanged_passed_checks: string[];
+  not_rechecked_checks: string[];
+  unverified_previous_problem_checks: string[];
+  counts: {
+    resolved_checks: number;
+    persisting_checks: number;
+    regressed_checks: number;
+    newly_evaluated_checks: number;
+    unchanged_passed_checks: number;
+    not_rechecked_checks: number;
+    resolved_items: number;
+    persisting_items: number;
+    new_items: number;
+    remaining_items: number;
+    unverified_previous_items: number;
+  };
+  resolved_items: RevisionDiffItem[];
+  persisting_items: RevisionDiffItem[];
+  new_items: RevisionDiffItem[];
+  remaining_items: RevisionDiffItem[];
+  unverified_previous_items: RevisionDiffItem[];
+  check_details: RevisionCheckDetail[];
+  summary_text: string;
+}
+
+export interface UploadCheckRound {
+  roundNo: number;
+  createdAt: string;
+  scope: 'full_check' | 'targeted_recheck' | 'single_check';
+  checkType: CheckType;
+  checkTypes: CheckType[];
+  bidFilename: string | null;
+  tenderFilename: string | null;
+  tenderReused?: boolean;
+  results: Record<string, unknown>;
+  comparison: RevisionComparison | null;
+  problemChecks: CheckType[];
+}
 
 interface BidSourceSnapshot {
   source: 'upload' | 'chapters';
@@ -92,6 +192,41 @@ const updateProjectBidSource = (
     `/check/bid-source/${encodeURIComponent(projectId)}`,
     payload,
   );
+
+const uploadRecheckSessionApi = (
+  sessionId: string,
+  bidFile: File,
+  options: {
+    tenderFile?: File | null;
+    checkTypes?: CheckType[];
+    mode?: 'auto' | 'targeted' | 'full';
+    asyncMode?: boolean;
+  },
+) => {
+  const formData = new FormData();
+  formData.append('bid_file', bidFile);
+  if (options.tenderFile) {
+    formData.append('tender_file', options.tenderFile);
+  }
+  formData.append('mode', options.mode || 'auto');
+  if (options.mode === 'full') {
+    formData.append('check_types', 'fullCheck');
+  } else if (options.checkTypes && options.checkTypes.length > 0) {
+    formData.append('check_types', JSON.stringify(options.checkTypes));
+  }
+  return api.post<Record<string, unknown>>(
+    `/check/upload-recheck/${encodeURIComponent(sessionId)}`,
+    formData,
+    {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 300000,
+      params: options.asyncMode ? { async_mode: true } : undefined,
+    },
+  );
+};
+
+const fetchProjectCheckCompareApi = (projectId: string) =>
+  api.get<Record<string, unknown>>(`/check/${encodeURIComponent(projectId)}/compare`);
 
 function extractBidSourceSnapshot(raw: unknown): BidSourceSnapshot | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -234,9 +369,16 @@ function resolveCheckTypeFromTask(
 ): CheckType {
   if (!task) return 'fullCheck';
   if (task.task_type === 'selfcheck_rerun') return 'selfcheck';
-  if (task.task_type === 'full_check' || task.task_type === 'upload_full_check') return 'fullCheck';
+  if (
+    task.task_type === 'full_check' ||
+    task.task_type === 'upload_full_check' ||
+    task.task_type === 'upload_recheck'
+  ) {
+    return 'fullCheck';
+  }
   const metaType = task.meta?.check_type;
   if (typeof metaType === 'string' && metaType.trim()) {
+    if (metaType === 'targeted_recheck') return 'fullCheck';
     return mapBackendReportTypeToCheckType(metaType);
   }
   return 'fullCheck';
@@ -250,6 +392,7 @@ function resolveTaskTitle(
     return task.meta.label.trim();
   }
   if (task?.task_type === 'selfcheck_rerun') return '废标自查补跑';
+  if (task?.task_type === 'upload_recheck') return '修改稿复检';
   return getReportTypeLabel(fallbackCheckType);
 }
 
@@ -297,6 +440,350 @@ interface CheckPageSnapshot {
   reportMeta?: ReportMetaBanner | null;
   error?: string | null;
   bgCompletedAt?: number;
+  uploadSessionId?: string | null;
+  uploadSessionTenderName?: string | null;
+  uploadHasTender?: boolean;
+  uploadRounds?: UploadCheckRound[];
+  activeUploadRoundNo?: number | null;
+}
+
+function toStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((x) => String(x || '').trim()).filter(Boolean);
+}
+
+function toDiffItemArray(raw: unknown): RevisionDiffItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x)))
+    .map((item) => ({
+      fingerprint: typeof item.fingerprint === 'string' ? item.fingerprint : undefined,
+      check_type: String(item.check_type || '').trim(),
+      route_key: typeof item.route_key === 'string' ? item.route_key : undefined,
+      check_label: typeof item.check_label === 'string' ? item.check_label : undefined,
+      item_id: typeof item.item_id === 'string' ? item.item_id : null,
+      title: String(item.title || '').trim() || '未命名问题项',
+      severity: typeof item.severity === 'string' ? item.severity : undefined,
+      detail: typeof item.detail === 'string' ? item.detail : undefined,
+      suggestion: typeof item.suggestion === 'string' ? item.suggestion : undefined,
+    }));
+}
+
+export function buildComparisonSummaryBannerText(comparison: RevisionComparison): string {
+  const resolved = comparison.counts?.resolved_checks ?? comparison.resolved_checks.length;
+  const persisting = comparison.counts?.persisting_checks ?? comparison.persisting_checks.length;
+  const regressed = comparison.counts?.regressed_checks ?? comparison.regressed_checks.length;
+  return `已消缺 ${resolved} 项 · 待继续优化 ${persisting} 项 · 新增风险 ${regressed} 项`;
+}
+
+export function normalizeRevisionComparison(raw: unknown): RevisionComparison | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const candidate =
+    rec.comparison && typeof rec.comparison === 'object' && !Array.isArray(rec.comparison)
+      ? (rec.comparison as Record<string, unknown>)
+      : rec.previous_round_diff && typeof rec.previous_round_diff === 'object' && !Array.isArray(rec.previous_round_diff)
+        ? (rec.previous_round_diff as Record<string, unknown>)
+        : rec;
+
+  if (candidate.has_previous !== true) return null;
+
+  const resolvedChecks = toStringArray(candidate.resolved_checks);
+  const persistingChecks = toStringArray(candidate.persisting_checks);
+  const regressedChecks = toStringArray(candidate.regressed_checks);
+  const newlyEvaluatedChecks = toStringArray(candidate.newly_evaluated_checks);
+  const unchangedPassedChecks = toStringArray(candidate.unchanged_passed_checks);
+  const notRecheckedChecks = toStringArray(candidate.not_rechecked_checks);
+  const unverifiedPrevProblemChecks = toStringArray(candidate.unverified_previous_problem_checks);
+  const comparedChecks = toStringArray(candidate.compared_checks);
+
+  const resolvedItems = toDiffItemArray(candidate.resolved_items);
+  const persistingItems = toDiffItemArray(candidate.persisting_items);
+  const newItems = toDiffItemArray(candidate.new_items);
+  const remainingItems =
+    Array.isArray(candidate.remaining_items)
+      ? toDiffItemArray(candidate.remaining_items)
+      : [...persistingItems, ...newItems];
+  const unverifiedPrevItems = toDiffItemArray(candidate.unverified_previous_items);
+
+  const rawCounts =
+    candidate.counts && typeof candidate.counts === 'object' && !Array.isArray(candidate.counts)
+      ? (candidate.counts as Record<string, unknown>)
+      : {};
+
+  const counts = {
+    resolved_checks: Number(rawCounts.resolved_checks ?? resolvedChecks.length) || 0,
+    persisting_checks: Number(rawCounts.persisting_checks ?? persistingChecks.length) || 0,
+    regressed_checks: Number(rawCounts.regressed_checks ?? regressedChecks.length) || 0,
+    newly_evaluated_checks: Number(rawCounts.newly_evaluated_checks ?? newlyEvaluatedChecks.length) || 0,
+    unchanged_passed_checks: Number(rawCounts.unchanged_passed_checks ?? unchangedPassedChecks.length) || 0,
+    not_rechecked_checks: Number(rawCounts.not_rechecked_checks ?? notRecheckedChecks.length) || 0,
+    resolved_items: Number(rawCounts.resolved_items ?? resolvedItems.length) || 0,
+    persisting_items: Number(rawCounts.persisting_items ?? persistingItems.length) || 0,
+    new_items: Number(rawCounts.new_items ?? newItems.length) || 0,
+    remaining_items: Number(rawCounts.remaining_items ?? remainingItems.length) || 0,
+    unverified_previous_items: Number(rawCounts.unverified_previous_items ?? unverifiedPrevItems.length) || 0,
+  };
+
+  const checkDetails: RevisionCheckDetail[] = Array.isArray(candidate.check_details)
+    ? candidate.check_details
+        .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object' && !Array.isArray(d)))
+        .map((d) => ({
+          check_type: String(d.check_type || '').trim(),
+          route_key: typeof d.route_key === 'string' ? d.route_key : undefined,
+          label: typeof d.label === 'string' ? d.label : undefined,
+          transition: String(d.transition || '').trim(),
+          previous_evaluation_status: typeof d.previous_evaluation_status === 'string' ? d.previous_evaluation_status : undefined,
+          current_evaluation_status: typeof d.current_evaluation_status === 'string' ? d.current_evaluation_status : undefined,
+          previous_risk_level: typeof d.previous_risk_level === 'string' ? d.previous_risk_level : undefined,
+          current_risk_level: typeof d.current_risk_level === 'string' ? d.current_risk_level : undefined,
+          previous_issue_count: typeof d.previous_issue_count === 'number' ? d.previous_issue_count : undefined,
+          current_issue_count: typeof d.current_issue_count === 'number' ? d.current_issue_count : undefined,
+          resolved_items: toDiffItemArray(d.resolved_items),
+          persisting_items: toDiffItemArray(d.persisting_items),
+          new_items: toDiffItemArray(d.new_items),
+        }))
+    : [];
+
+  const normalized: RevisionComparison = {
+    has_previous: true,
+    scope: typeof candidate.scope === 'string' ? candidate.scope : typeof rec.scope === 'string' ? rec.scope : undefined,
+    comparison_mode:
+      typeof candidate.comparison_mode === 'string'
+        ? candidate.comparison_mode
+        : typeof rec.comparison_mode === 'string'
+          ? rec.comparison_mode
+          : undefined,
+    from_version:
+      typeof candidate.from_version === 'string'
+        ? candidate.from_version
+        : typeof rec.from_version === 'string'
+          ? rec.from_version
+          : null,
+    to_version:
+      typeof candidate.to_version === 'string'
+        ? candidate.to_version
+        : typeof rec.to_version === 'string'
+          ? rec.to_version
+          : null,
+    previous_round:
+      candidate.previous_round && typeof candidate.previous_round === 'object' && !Array.isArray(candidate.previous_round)
+        ? (candidate.previous_round as Record<string, unknown>)
+        : null,
+    current_round:
+      candidate.current_round && typeof candidate.current_round === 'object' && !Array.isArray(candidate.current_round)
+        ? (candidate.current_round as Record<string, unknown>)
+        : null,
+    compared_checks: comparedChecks,
+    resolved_checks: resolvedChecks,
+    persisting_checks: persistingChecks,
+    regressed_checks: regressedChecks,
+    newly_evaluated_checks: newlyEvaluatedChecks,
+    unchanged_passed_checks: unchangedPassedChecks,
+    not_rechecked_checks: notRecheckedChecks,
+    unverified_previous_problem_checks: unverifiedPrevProblemChecks,
+    counts,
+    resolved_items: resolvedItems,
+    persisting_items: persistingItems,
+    new_items: newItems,
+    remaining_items: remainingItems,
+    unverified_previous_items: unverifiedPrevItems,
+    check_details: checkDetails,
+    summary_text: '',
+  };
+  normalized.summary_text =
+    typeof candidate.summary_text === 'string' && candidate.summary_text.trim()
+      ? candidate.summary_text.trim()
+      : buildComparisonSummaryBannerText(normalized);
+  return normalized;
+}
+
+function toTargetableCheckType(rawKey: string): CheckType | null {
+  const key = String(rawKey || '').trim();
+  if (!key) return null;
+  const mapped = BACKEND_TYPE_TO_CHECK_TYPE[key] || BACKEND_TYPE_TO_CHECK_TYPE[key.toLowerCase()];
+  if (!mapped || AGGREGATE_ONLY_CHECK_TYPES.has(mapped)) return null;
+  return mapped;
+}
+
+export function extractProblemCheckTypes(
+  raw: unknown,
+  resultCheckType?: CheckType,
+): CheckType[] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const rec = raw as Record<string, unknown>;
+  const out: CheckType[] = [];
+  const pushUnique = (ct: CheckType | null) => {
+    if (ct && !out.includes(ct)) out.push(ct);
+  };
+
+  // 1) 若后端已直接给出 problem_checks 列表，优先归一化采纳
+  if (Array.isArray(rec.problem_checks)) {
+    for (const item of rec.problem_checks) {
+      pushUnique(toTargetableCheckType(String(item || '')));
+    }
+    if (out.length > 0 || rec.problem_checks.length === 0) {
+      // 若后端明确提供 problem_checks（包括空数组且当前为完整多子项结构），仍校验是否存在本地识别到的异常
+      if (out.length > 0) return out;
+    }
+  }
+
+  const isEntryProblem = (entryKey: string, rawEntry: Record<string, unknown>): boolean => {
+    if (isSkippedMissingTenderEntry(rawEntry)) return false;
+    if (rawEntry.success === false) return true;
+    const inner =
+      rawEntry.data && typeof rawEntry.data === 'object' && !Array.isArray(rawEntry.data)
+        ? (rawEntry.data as Record<string, unknown>)
+        : rawEntry;
+    const evalSt = (strVal(rawEntry, 'evaluation_status') || strVal(inner, 'evaluation_status')).toLowerCase();
+    const riskLvl = (strVal(rawEntry, 'risk_level') || strVal(inner, 'risk_level', 'overall_risk')).toLowerCase();
+    if (evalSt === 'not_applicable' || riskLvl === 'not_applicable') return false;
+    if (
+      evalSt === 'unevaluated' ||
+      inner.execution_failed === true ||
+      riskLvl === 'high' ||
+      riskLvl === 'critical' ||
+      riskLvl === 'medium' ||
+      riskLvl === 'unrated' ||
+      riskLvl === 'unknown' ||
+      inner.has_critical_issues === true ||
+      inner.disqualification_risk === true ||
+      inner.veto === true
+    ) {
+      return true;
+    }
+    const norm = normalizeCompareRows(inner, entryKey);
+    if (norm.mode === 'compare') {
+      return norm.rows.some((r) => r.bucket === 'fail' || r.bucket === 'partial');
+    }
+    if (norm.mode === 'consistency') {
+      return norm.consistencyRows.some((c) => {
+        const st = strVal(c, 'status').toLowerCase();
+        return st === 'inconsistent' || st === 'warning';
+      });
+    }
+    return false;
+  };
+
+  // 2) 多子项结构（fullCheck / targeted_recheck）
+  const isMultiCheck =
+    resultCheckType === 'fullCheck' ||
+    rec.scope === 'full_check' ||
+    rec.scope === 'targeted_recheck';
+  if (isMultiCheck && rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)) {
+    for (const [k, v] of Object.entries(rec.data as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      if (isEntryProblem(k, v as Record<string, unknown>)) {
+        pushUnique(toTargetableCheckType(k));
+      }
+    }
+    return out;
+  }
+
+  // 3) 单项审查结构
+  if (resultCheckType && !AGGREGATE_ONLY_CHECK_TYPES.has(resultCheckType)) {
+    if (isEntryProblem(resultCheckType, rec)) {
+      pushUnique(resultCheckType);
+    }
+  }
+  return out;
+}
+
+export function appendUploadRoundRecord(
+  rounds: UploadCheckRound[],
+  nextRound: UploadCheckRound,
+  maxRounds = 20,
+): UploadCheckRound[] {
+  const filtered = rounds.filter((r) => r.roundNo !== nextRound.roundNo);
+  const merged = [...filtered, nextRound].sort((a, b) => a.roundNo - b.roundNo);
+  return merged.length > maxRounds ? merged.slice(merged.length - maxRounds) : merged;
+}
+
+export function buildUploadRoundRecordFromResult(
+  resultObj: Record<string, unknown>,
+  fallback: {
+    checkType: CheckType;
+    bidFilename?: string | null;
+    tenderFilename?: string | null;
+    existingRounds: UploadCheckRound[];
+  },
+): UploadCheckRound {
+  const maxExisting = fallback.existingRounds.reduce((m, r) => Math.max(m, r.roundNo), 0);
+  const rawRoundNo = Number(resultObj.round_no);
+  const roundNo = Number.isInteger(rawRoundNo) && rawRoundNo > 0 ? rawRoundNo : maxExisting + 1;
+
+  const rawScope = String(resultObj.scope || '').trim();
+  const scope: UploadCheckRound['scope'] =
+    rawScope === 'targeted_recheck'
+      ? 'targeted_recheck'
+      : rawScope === 'single_check'
+        ? 'single_check'
+        : fallback.checkType === 'fullCheck'
+          ? 'full_check'
+          : 'single_check';
+
+  const effectiveCheckType: CheckType =
+    scope === 'targeted_recheck' || scope === 'full_check' ? 'fullCheck' : fallback.checkType;
+
+  const rawCheckTypes = Array.isArray(resultObj.check_types)
+    ? resultObj.check_types
+        .map((x) => toTargetableCheckType(String(x || '')))
+        .filter((x): x is CheckType => Boolean(x))
+    : [];
+  const checkTypes =
+    rawCheckTypes.length > 0
+      ? rawCheckTypes
+      : effectiveCheckType === 'fullCheck' &&
+          resultObj.data &&
+          typeof resultObj.data === 'object' &&
+          !Array.isArray(resultObj.data)
+        ? Object.keys(resultObj.data as Record<string, unknown>)
+            .map((k) => toTargetableCheckType(k))
+            .filter((x): x is CheckType => Boolean(x))
+        : !AGGREGATE_ONLY_CHECK_TYPES.has(effectiveCheckType)
+          ? [effectiveCheckType]
+          : [];
+
+  return {
+    roundNo,
+    createdAt: new Date().toISOString(),
+    scope,
+    checkType: effectiveCheckType,
+    checkTypes,
+    bidFilename:
+      typeof resultObj.bid_filename === 'string' && resultObj.bid_filename.trim()
+        ? resultObj.bid_filename.trim()
+        : fallback.bidFilename ?? null,
+    tenderFilename:
+      typeof resultObj.tender_filename === 'string' && resultObj.tender_filename.trim()
+        ? resultObj.tender_filename.trim()
+        : fallback.tenderFilename ?? null,
+    tenderReused: resultObj.tender_reused === true,
+    results: resultObj,
+    comparison: normalizeRevisionComparison(resultObj),
+    problemChecks: extractProblemCheckTypes(resultObj, effectiveCheckType),
+  };
+}
+
+export function resolveDefaultRecheckSelection(round: UploadCheckRound | null): CheckType[] {
+  if (!round) return [];
+  const out: CheckType[] = [...round.problemChecks];
+  if (round.comparison?.unverified_previous_problem_checks?.length) {
+    for (const rawKey of round.comparison.unverified_previous_problem_checks) {
+      const mapped = toTargetableCheckType(rawKey);
+      if (mapped && !out.includes(mapped)) {
+        out.push(mapped);
+      }
+    }
+  }
+  return out;
+}
+
+export function toggleRecheckCheckType(selected: CheckType[], target: CheckType): CheckType[] {
+  if (selected.includes(target)) {
+    return selected.filter((k) => k !== target);
+  }
+  return [...selected, target];
 }
 
 interface CheckOption {
@@ -2813,6 +3300,24 @@ export default function CheckPage() {
   // 报告导出下拉菜单（受控，同一时间只打开一个；开始导出或切换项目时收起）；值为菜单标识，如 current:<id>、history:<id>
   const [openExportMenu, setOpenExportMenu] = useState<string | null>(null);
 
+  // C6：外部上传多轮复检会话与前后轮消缺对比状态（项目与外部模式共用消缺对比横幅）
+  const [uploadSessionId, setUploadSessionId] = useState<string | null>(null);
+  const [uploadSessionTenderName, setUploadSessionTenderName] = useState<string | null>(null);
+  const [uploadHasTender, setUploadHasTender] = useState<boolean>(false);
+  const [uploadRounds, setUploadRounds] = useState<UploadCheckRound[]>([]);
+  const uploadRoundsRef = useRef<UploadCheckRound[]>([]);
+  uploadRoundsRef.current = uploadRounds;
+  const [activeUploadRoundNo, setActiveUploadRoundNo] = useState<number | null>(null);
+  const [recheckBidFile, setRecheckBidFile] = useState<File | null>(null);
+  const [recheckTenderFile, setRecheckTenderFile] = useState<File | null>(null);
+  const [showReplaceRecheckTender, setShowReplaceRecheckTender] = useState<boolean>(false);
+  const [recheckSelectedChecks, setRecheckSelectedChecks] = useState<CheckType[]>([]);
+  const [showCustomRecheckPicker, setShowCustomRecheckPicker] = useState<boolean>(false);
+  const recheckBidFileRef = useRef<HTMLInputElement>(null);
+  const recheckTenderFileRef = useRef<HTMLInputElement>(null);
+  const [projectComparison, setProjectComparison] = useState<RevisionComparison | null>(null);
+  const [showComparisonDetails, setShowComparisonDetails] = useState<boolean>(false);
+
   const snapshotKey =
     checkMode === 'project'
       ? (selectedProjectId ? `check:project:${selectedProjectId}` : '')
@@ -2833,6 +3338,100 @@ export default function CheckPage() {
   const persistSnapshot = (key: string, patch: Partial<CheckPageSnapshot>) => {
     if (!key) return;
     useTaskStore.getState().setPageSnapshot(key, patch);
+  };
+
+  const applyUploadRoundResult = (
+    resultObj: Record<string, unknown>,
+    checkType: CheckType,
+    hints?: {
+      sessionId?: string | null;
+      bidFilename?: string | null;
+      tenderFilename?: string | null;
+      resetRounds?: boolean;
+    },
+  ): {
+    nextRounds: UploadCheckRound[];
+    nextRound: UploadCheckRound;
+    resolvedSessionId: string | null;
+    resolvedTenderName: string | null;
+    hasTender: boolean;
+  } => {
+    const resolvedSessionId =
+      typeof resultObj.session_id === 'string' && resultObj.session_id.trim()
+        ? resultObj.session_id.trim()
+        : (hints?.sessionId ?? uploadSessionId ?? null);
+    const resolvedTenderName =
+      typeof resultObj.tender_filename === 'string' && resultObj.tender_filename.trim()
+        ? resultObj.tender_filename.trim()
+        : (hints?.tenderFilename ?? uploadSessionTenderName ?? null);
+    const hasTender = Boolean(
+      resolvedTenderName ||
+      resultObj.tender_reused === true ||
+      tenderFile ||
+      recheckTenderFile ||
+      uploadHasTender,
+    );
+    const existingRounds = hints?.resetRounds ? [] : uploadRoundsRef.current;
+    const nextRound = buildUploadRoundRecordFromResult(resultObj, {
+      checkType,
+      bidFilename: hints?.bidFilename ?? bidFile?.name ?? uploadFileHints.bidFileName ?? null,
+      tenderFilename: resolvedTenderName,
+      existingRounds,
+    });
+    const nextRounds = appendUploadRoundRecord(existingRounds, nextRound);
+    uploadRoundsRef.current = nextRounds;
+    setUploadSessionId(resolvedSessionId);
+    setUploadSessionTenderName(resolvedTenderName);
+    setUploadHasTender(hasTender);
+    setUploadRounds(nextRounds);
+    setActiveUploadRoundNo(nextRound.roundNo);
+    const defaultSel = resolveDefaultRecheckSelection(nextRound);
+    setRecheckSelectedChecks(defaultSel);
+    setShowComparisonDetails(false);
+    return { nextRounds, nextRound, resolvedSessionId, resolvedTenderName, hasTender };
+  };
+
+  const loadProjectComparison = async (targetProjectId: string) => {
+    const pid = targetProjectId.trim();
+    if (!pid) {
+      setProjectComparison(null);
+      return;
+    }
+    try {
+      const res = await fetchProjectCheckCompareApi(pid);
+      if (selectedProjectIdRef.current !== pid) return;
+      setProjectComparison(normalizeRevisionComparison(res.data));
+    } catch {
+      if (selectedProjectIdRef.current !== pid) return;
+      setProjectComparison(null);
+    }
+  };
+
+  const handleSelectUploadRound = (roundNo: number) => {
+    const found = uploadRounds.find((r) => r.roundNo === roundNo);
+    if (!found) return;
+    setActiveUploadRoundNo(found.roundNo);
+    setResultCheckType(found.checkType);
+    setResults(found.results);
+    const typeLabel =
+      found.scope === 'targeted_recheck'
+        ? `第 ${found.roundNo} 轮定向复检（${found.checkTypes.length} 项）`
+        : found.scope === 'full_check'
+          ? `第 ${found.roundNo} 轮全面体检`
+          : `第 ${found.roundNo} 轮 · ${getReportTypeLabel(found.checkType)}`;
+    setReportMeta({
+      typeLabel,
+      createdAt: found.createdAt,
+      source: 'history_click',
+    });
+    setFullCheckFilter('all');
+    setExpandedChecks({});
+    persistSnapshot('check:upload', {
+      results: found.results,
+      resultCheckType: found.checkType,
+      activeUploadRoundNo: found.roundNo,
+      reportMeta: { typeLabel, createdAt: found.createdAt, source: 'history_click' },
+    });
   };
 
   const handleSelectActiveCheck = (nextCheck: CheckType) => {
@@ -3082,43 +3681,73 @@ export default function CheckPage() {
             resultObj,
             (t as unknown as { report_id?: string | null }).report_id,
           );
+          const effectiveViewType: CheckType =
+            resultObj.scope === 'targeted_recheck' || resultObj.scope === 'full_check'
+              ? 'fullCheck'
+              : checkType;
+          const resolvedRoundNo = Number(resultObj.round_no);
+          const typeLabel =
+            resultObj.scope === 'targeted_recheck'
+              ? `第 ${Number.isInteger(resolvedRoundNo) && resolvedRoundNo > 0 ? resolvedRoundNo : uploadRoundsRef.current.length + 1} 轮定向复检`
+              : !reqProjectId && Number.isInteger(resolvedRoundNo) && resolvedRoundNo > 0
+                ? `第 ${resolvedRoundNo} 轮 · ${getReportTypeLabel(effectiveViewType)}`
+                : getReportTypeLabel(effectiveViewType);
           const metaBanner: ReportMetaBanner = {
             reportId: resolvedReportId,
-            typeLabel: getReportTypeLabel(checkType),
+            typeLabel,
             createdAt: new Date().toISOString(),
             source: 'live',
           };
           setNotice('');
           setError('');
-          setResultCheckType(checkType);
+          setResultCheckType(effectiveViewType);
           setResults(resultObj);
           setReportMeta(metaBanner);
-          const uploadPatch: Partial<CheckPageSnapshot> = reqProjectId
-            ? {}
-            : {
-                bidFileName:
-                  typeof resultObj.bid_filename === 'string'
-                    ? resultObj.bid_filename
-                    : typeof t.meta?.bid_filename === 'string'
-                      ? t.meta.bid_filename
-                      : undefined,
-                tenderFileName:
-                  typeof resultObj.tender_filename === 'string'
-                    ? resultObj.tender_filename
-                    : typeof t.meta?.tender_filename === 'string'
-                      ? t.meta.tender_filename
-                      : undefined,
-              };
-          if (!reqProjectId && (uploadPatch.bidFileName || uploadPatch.tenderFileName)) {
-            setUploadFileHints((prev) => ({
-              bidFileName: uploadPatch.bidFileName ?? prev.bidFileName,
-              tenderFileName: uploadPatch.tenderFileName ?? prev.tenderFileName,
-            }));
+          let uploadPatch: Partial<CheckPageSnapshot> = {};
+          if (!reqProjectId) {
+            const resolvedBidName =
+              typeof resultObj.bid_filename === 'string'
+                ? resultObj.bid_filename
+                : typeof t.meta?.bid_filename === 'string'
+                  ? t.meta.bid_filename
+                  : undefined;
+            const resolvedTenderName =
+              typeof resultObj.tender_filename === 'string'
+                ? resultObj.tender_filename
+                : typeof t.meta?.tender_filename === 'string'
+                  ? t.meta.tender_filename
+                  : undefined;
+            const metaSessionId =
+              typeof resultObj.session_id === 'string'
+                ? resultObj.session_id
+                : typeof t.meta?.session_id === 'string'
+                  ? t.meta.session_id
+                  : null;
+            const roundUpdate = applyUploadRoundResult(resultObj, effectiveViewType, {
+              sessionId: metaSessionId,
+              bidFilename: resolvedBidName ?? null,
+              tenderFilename: resolvedTenderName ?? null,
+            });
+            uploadPatch = {
+              bidFileName: resolvedBidName,
+              tenderFileName: resolvedTenderName,
+              uploadSessionId: roundUpdate.resolvedSessionId,
+              uploadSessionTenderName: roundUpdate.resolvedTenderName,
+              uploadHasTender: roundUpdate.hasTender,
+              uploadRounds: roundUpdate.nextRounds,
+              activeUploadRoundNo: roundUpdate.nextRound.roundNo,
+            };
+            if (resolvedBidName || resolvedTenderName) {
+              setUploadFileHints((prev) => ({
+                bidFileName: resolvedBidName ?? prev.bidFileName,
+                tenderFileName: resolvedTenderName ?? prev.tenderFileName,
+              }));
+            }
           }
           persistSnapshot(targetSnapshotKey, {
             results: resultObj,
-            resultCheckType: checkType,
-            activeCheck: checkType,
+            resultCheckType: effectiveViewType,
+            activeCheck: effectiveViewType,
             reportMeta: metaBanner,
             singleCheckLoading: false,
             error: null,
@@ -3126,6 +3755,7 @@ export default function CheckPage() {
           });
           if (reqProjectId) {
             void loadReports(reqProjectId);
+            void loadProjectComparison(reqProjectId);
             void refreshProjects().catch(() => undefined);
           }
           void useTaskStore.getState().syncTasks(reqProjectId || undefined).catch(() => undefined);
@@ -3293,6 +3923,7 @@ export default function CheckPage() {
           setResults(dataObj);
           setReportMeta(metaBanner);
           void loadReports(reqProjectId);
+          void loadProjectComparison(reqProjectId);
         }
       }
     } catch (e: unknown) {
@@ -3345,6 +3976,18 @@ export default function CheckPage() {
     setTaskProgress(null);
     setExpandedChecks({});
     setFullCheckFilter('all');
+    // 发起全新的外部首轮上传审查时重置上一会话轮次记录
+    uploadRoundsRef.current = [];
+    setUploadSessionId(null);
+    setUploadSessionTenderName(reqTenderFile?.name || null);
+    setUploadHasTender(Boolean(reqTenderFile));
+    setUploadRounds([]);
+    setActiveUploadRoundNo(null);
+    setRecheckBidFile(null);
+    setRecheckTenderFile(null);
+    setShowReplaceRecheckTender(false);
+    setRecheckSelectedChecks([]);
+    setShowCustomRecheckPicker(false);
     persistSnapshot('check:upload', {
       activeCheck: reqCheckType,
       results: null,
@@ -3353,12 +3996,26 @@ export default function CheckPage() {
       singleCheckLoading: false,
       bidFileName: reqBidFile.name,
       tenderFileName: reqTenderFile?.name || null,
+      uploadSessionId: null,
+      uploadSessionTenderName: reqTenderFile?.name || null,
+      uploadHasTender: Boolean(reqTenderFile),
+      uploadRounds: [],
+      activeUploadRoundNo: null,
     });
 
     try {
       // 外部标书对比模式与站内项目严格隔离，固定传 undefined，防止污染当前项目的 bid 文档与检查报告
       const res = await checkApi.uploadCheck(reqBidFile, reqTenderFile, reqCheckType, undefined, { asyncMode: true });
       const dataObj = res.data as Record<string, unknown>;
+      const initialSessionId = typeof dataObj?.session_id === 'string' ? dataObj.session_id : null;
+      if (initialSessionId) {
+        setUploadSessionId(initialSessionId);
+        persistSnapshot('check:upload', {
+          uploadSessionId: initialSessionId,
+          uploadSessionTenderName: reqTenderFile?.name || null,
+          uploadHasTender: Boolean(reqTenderFile),
+        });
+      }
       if (dataObj && typeof dataObj.task_id === 'string' && dataObj.task_id) {
         const resolvedTaskType =
           typeof dataObj.task_type === 'string' && dataObj.task_type
@@ -3375,6 +4032,7 @@ export default function CheckPage() {
             mode: 'upload',
             check_type: reqCheckType,
             label: checkLabel,
+            session_id: initialSessionId,
             bid_filename:
               typeof dataObj.bid_filename === 'string' ? dataObj.bid_filename : reqBidFile.name,
             tender_filename:
@@ -3392,11 +4050,21 @@ export default function CheckPage() {
       } else {
         const metaBanner: ReportMetaBanner = {
           reportId: extractReportId(dataObj),
-          typeLabel: checkLabel,
+          typeLabel: `第 1 轮 · ${checkLabel}`,
           createdAt: new Date().toISOString(),
           source: 'live',
         };
         const stale = pollRunTokenRef.current !== runToken;
+        const roundUpdate = applyUploadRoundResult(dataObj, reqCheckType, {
+          sessionId: initialSessionId,
+          bidFilename:
+            typeof dataObj?.bid_filename === 'string' ? dataObj.bid_filename : reqBidFile.name,
+          tenderFilename:
+            typeof dataObj?.tender_filename === 'string'
+              ? dataObj.tender_filename
+              : reqTenderFile?.name || null,
+          resetRounds: true,
+        });
         persistSnapshot('check:upload', {
           results: dataObj,
           resultCheckType: reqCheckType,
@@ -3409,6 +4077,11 @@ export default function CheckPage() {
             typeof dataObj?.tender_filename === 'string'
               ? dataObj.tender_filename
               : reqTenderFile?.name || null,
+          uploadSessionId: roundUpdate.resolvedSessionId,
+          uploadSessionTenderName: roundUpdate.resolvedTenderName,
+          uploadHasTender: roundUpdate.hasTender,
+          uploadRounds: roundUpdate.nextRounds,
+          activeUploadRoundNo: roundUpdate.nextRound.roundNo,
           singleCheckLoading: false,
           ...(stale ? { bgCompletedAt: Date.now() } : {}),
         });
@@ -3431,6 +4104,126 @@ export default function CheckPage() {
         });
       } else {
         setError(errMsg);
+      }
+    } finally {
+      if (pollRunTokenRef.current === runToken) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const handleUploadRecheck = async (
+    recheckMode: 'targeted' | 'full',
+    explicitChecks?: CheckType[],
+  ) => {
+    if (!uploadSessionId) {
+      setError('当前复检会话不可用，请重新上传文件发起首轮审查');
+      return;
+    }
+    if (!recheckBidFile) {
+      setError('请先选择修改后的新版投标文件');
+      return;
+    }
+    const targetChecks =
+      recheckMode === 'full'
+        ? []
+        : (explicitChecks && explicitChecks.length > 0 ? explicitChecks : recheckSelectedChecks);
+    if (recheckMode === 'targeted' && targetChecks.length === 0) {
+      setError('请至少勾选 1 项需要定向复检的子项，或直接选择「全量复检」');
+      return;
+    }
+
+    const runToken = ++pollRunTokenRef.current;
+    const reqBid = recheckBidFile;
+    const reqTender = recheckTenderFile;
+    const recheckTitle =
+      recheckMode === 'full'
+        ? '修改稿全量复检'
+        : `修改稿定向复检（${targetChecks.length} 项）`;
+
+    setLoading(true);
+    setError('');
+    setNotice('');
+    setReportExportMsg(null);
+    setTaskProgress(null);
+    setExpandedChecks({});
+    setFullCheckFilter('all');
+
+    try {
+      const res = await uploadRecheckSessionApi(uploadSessionId, reqBid, {
+        tenderFile: reqTender,
+        checkTypes: targetChecks,
+        mode: recheckMode,
+        asyncMode: true,
+      });
+      const dataObj = res.data as Record<string, unknown>;
+      if (dataObj && typeof dataObj.task_id === 'string' && dataObj.task_id) {
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: dataObj.task_id,
+          task_type: 'upload_recheck',
+          status: (dataObj.status as BackgroundTaskResponse['status']) || 'pending',
+          project_id: null,
+          meta: {
+            mode: 'upload',
+            check_type: recheckMode === 'full' ? 'fullCheck' : 'targeted_recheck',
+            label: recheckTitle,
+            session_id: uploadSessionId,
+            scope: recheckMode === 'full' ? 'full_check' : 'targeted_recheck',
+            bid_filename: reqBid.name,
+            tender_filename: reqTender?.name || uploadSessionTenderName || null,
+          },
+        });
+        if (pollRunTokenRef.current !== runToken) return;
+        await pollCheckTask(dataObj.task_id, 'fullCheck', runToken, '', {
+          immediateFirstPoll: Boolean(dataObj.already_running),
+          taskType: 'upload_recheck',
+          title: recheckTitle,
+        });
+      } else {
+        const roundUpdate = applyUploadRoundResult(dataObj, 'fullCheck', {
+          sessionId: uploadSessionId,
+          bidFilename: reqBid.name,
+          tenderFilename: reqTender?.name || uploadSessionTenderName || null,
+        });
+        const metaBanner: ReportMetaBanner = {
+          typeLabel:
+            roundUpdate.nextRound.scope === 'targeted_recheck'
+              ? `第 ${roundUpdate.nextRound.roundNo} 轮定向复检（${roundUpdate.nextRound.checkTypes.length} 项）`
+              : `第 ${roundUpdate.nextRound.roundNo} 轮全量复检`,
+          createdAt: roundUpdate.nextRound.createdAt,
+          source: 'live',
+        };
+        if (pollRunTokenRef.current === runToken) {
+          setResultCheckType('fullCheck');
+          setResults(dataObj);
+          setReportMeta(metaBanner);
+        }
+        persistSnapshot('check:upload', {
+          results: dataObj,
+          resultCheckType: 'fullCheck',
+          activeCheck: 'fullCheck',
+          reportMeta: metaBanner,
+          error: null,
+          bidFileName: reqBid.name,
+          tenderFileName: roundUpdate.resolvedTenderName,
+          uploadSessionId: roundUpdate.resolvedSessionId,
+          uploadSessionTenderName: roundUpdate.resolvedTenderName,
+          uploadHasTender: roundUpdate.hasTender,
+          uploadRounds: roundUpdate.nextRounds,
+          activeUploadRoundNo: roundUpdate.nextRound.roundNo,
+        });
+      }
+      if (pollRunTokenRef.current === runToken) {
+        setRecheckBidFile(null);
+        setRecheckTenderFile(null);
+        setShowReplaceRecheckTender(false);
+        setShowCustomRecheckPicker(false);
+        if (recheckBidFileRef.current) recheckBidFileRef.current.value = '';
+        if (recheckTenderFileRef.current) recheckTenderFileRef.current.value = '';
+      }
+    } catch (e: unknown) {
+      if (pollRunTokenRef.current === runToken) {
+        setError(getApiErrorMessage(e, '修改稿复检失败'));
       }
     } finally {
       if (pollRunTokenRef.current === runToken) {
@@ -3585,6 +4378,7 @@ export default function CheckPage() {
       setResults(null);
       setReportMeta(null);
       void loadReports(reqProjectId);
+      void loadProjectComparison(reqProjectId);
       const eff = res.data.effective || res.data.bid_source;
       const hashShort = eff?.content_sha256 ? eff.content_sha256.slice(0, 10) : '';
       setBidUploadMsg({
@@ -3843,11 +4637,13 @@ export default function CheckPage() {
         setResults(null);
         setReportMeta(null);
         setBidSourceInfo(null);
+        setProjectComparison(null);
         setActiveCheck('fullCheck');
         return;
       }
 
       void loadBidSource(selectedProjectId);
+      void loadProjectComparison(selectedProjectId);
 
       const targetProjectId = selectedProjectId;
       const snapKey = `check:project:${targetProjectId}`;
@@ -4022,9 +4818,23 @@ export default function CheckPage() {
     }
 
     // 外部上传模式（checkMode === 'upload'）：恢复快照并检测后台上传任务 / 项目活跃任务
+    setProjectComparison(null);
     const uploadSnap = useTaskStore.getState().getPageSnapshot<CheckPageSnapshot>('check:upload');
     lastSyncedBgCompletedRef.current = uploadSnap?.bgCompletedAt || 0;
     setActiveCheck(uploadSnap?.activeCheck || 'fullCheck');
+    const restoredRounds = Array.isArray(uploadSnap?.uploadRounds) ? uploadSnap.uploadRounds : [];
+    uploadRoundsRef.current = restoredRounds;
+    setUploadRounds(restoredRounds);
+    setUploadSessionId(uploadSnap?.uploadSessionId ?? null);
+    setUploadSessionTenderName(uploadSnap?.uploadSessionTenderName ?? uploadSnap?.tenderFileName ?? null);
+    setUploadHasTender(Boolean(uploadSnap?.uploadHasTender ?? uploadSnap?.tenderFileName));
+    setActiveUploadRoundNo(
+      uploadSnap?.activeUploadRoundNo ??
+      (restoredRounds.length > 0 ? restoredRounds[restoredRounds.length - 1].roundNo : null),
+    );
+    if (restoredRounds.length > 0) {
+      setRecheckSelectedChecks(resolveDefaultRecheckSelection(restoredRounds[restoredRounds.length - 1]));
+    }
     if (uploadSnap?.results) {
       setResultCheckType(uploadSnap.resultCheckType || 'fullCheck');
       setResults(uploadSnap.results);
@@ -4052,7 +4862,7 @@ export default function CheckPage() {
 
       const [uploadTasksOutcome, projectTasksOutcome] = await Promise.allSettled([
         tasksApi.list({
-          task_types: ['upload_full_check', 'upload_single_check', 'full_check'],
+          task_types: ['upload_full_check', 'upload_single_check', 'upload_recheck', 'full_check'],
           projectless_only: true,
         }),
         shouldProbeProjectActive
@@ -4085,6 +4895,11 @@ export default function CheckPage() {
         const metaBid = typeof uploadActive.meta?.bid_filename === 'string' ? uploadActive.meta.bid_filename : null;
         const metaTender =
           typeof uploadActive.meta?.tender_filename === 'string' ? uploadActive.meta.tender_filename : null;
+        const metaSessionId =
+          typeof uploadActive.meta?.session_id === 'string' ? uploadActive.meta.session_id : null;
+        if (metaSessionId) {
+          setUploadSessionId(metaSessionId);
+        }
         if (metaBid || metaTender) {
           setUploadFileHints((prev) => ({
             bidFileName: metaBid ?? prev.bidFileName,
@@ -4093,6 +4908,7 @@ export default function CheckPage() {
           persistSnapshot('check:upload', {
             bidFileName: metaBid ?? uploadSnap?.bidFileName ?? null,
             tenderFileName: metaTender ?? uploadSnap?.tenderFileName ?? null,
+            ...(metaSessionId ? { uploadSessionId: metaSessionId } : {}),
           });
         }
         setActiveCheck(recoveredType);
@@ -4154,6 +4970,21 @@ export default function CheckPage() {
                   : typeof fullTask.meta?.tender_filename === 'string'
                     ? fullTask.meta.tender_filename
                     : null;
+              const metaSessionId =
+                typeof resultObj.session_id === 'string'
+                  ? resultObj.session_id
+                  : typeof fullTask.meta?.session_id === 'string'
+                    ? fullTask.meta.session_id
+                    : null;
+              const effectiveViewType: CheckType =
+                resultObj.scope === 'targeted_recheck' || resultObj.scope === 'full_check'
+                  ? 'fullCheck'
+                  : recoveredType;
+              const roundUpdate = applyUploadRoundResult(resultObj, effectiveViewType, {
+                sessionId: metaSessionId,
+                bidFilename: metaBid,
+                tenderFilename: metaTender,
+              });
               const metaBanner: ReportMetaBanner = {
                 typeLabel: recoveredTitle,
                 createdAt: fullTask.created_at
@@ -4161,7 +4992,7 @@ export default function CheckPage() {
                   : new Date().toISOString(),
                 source: 'task_recovery',
               };
-              setResultCheckType(recoveredType);
+              setResultCheckType(effectiveViewType);
               setResults(resultObj);
               setReportMeta(metaBanner);
               if (metaBid || metaTender) {
@@ -4172,10 +5003,15 @@ export default function CheckPage() {
               }
               persistSnapshot('check:upload', {
                 results: resultObj,
-                resultCheckType: recoveredType,
-                activeCheck: recoveredType,
+                resultCheckType: effectiveViewType,
+                activeCheck: effectiveViewType,
                 reportMeta: metaBanner,
                 error: null,
+                uploadSessionId: roundUpdate.resolvedSessionId,
+                uploadSessionTenderName: roundUpdate.resolvedTenderName,
+                uploadHasTender: roundUpdate.hasTender,
+                uploadRounds: roundUpdate.nextRounds,
+                activeUploadRoundNo: roundUpdate.nextRound.roundNo,
                 ...(metaBid ? { bidFileName: metaBid } : {}),
                 ...(metaTender ? { tenderFileName: metaTender } : {}),
               });
@@ -4467,8 +5303,15 @@ export default function CheckPage() {
     const attachedSelfcheck = (fullRaw.selfcheck && typeof fullRaw.selfcheck === 'object' && Object.keys(fullRaw.selfcheck as object).length > 0)
       ? (fullRaw.selfcheck as Record<string, unknown>)
       : null;
-    const gateCanRelease = fullRaw.can_release === true && fullRaw.coverage_complete !== false;
+    const isTargetedRecheck = fullRaw.scope === 'targeted_recheck';
+    const targetedSummaryObj =
+      fullRaw.targeted_summary && typeof fullRaw.targeted_summary === 'object' && !Array.isArray(fullRaw.targeted_summary)
+        ? (fullRaw.targeted_summary as Record<string, unknown>)
+        : null;
+    const allTargetedPassed = isTargetedRecheck && targetedSummaryObj?.all_targeted_passed === true;
+    const gateCanRelease = !isTargetedRecheck && fullRaw.can_release === true && fullRaw.coverage_complete !== false;
     const gateBlocked =
+      isTargetedRecheck ||
       fullRaw.can_release === false ||
       fullRaw.gate_passed === false ||
       fullRaw.coverage_complete === false ||
@@ -4487,27 +5330,34 @@ export default function CheckPage() {
 
     return (
       <div className="min-w-0 max-w-full">
-        {/* 顶层覆盖度与放行门禁结论条（A2：任意必检项未评估/失败严禁展示放行） */}
+        {/* 顶层覆盖度与放行门禁结论条（A2：定向复检或任意必检项未评估/失败严禁展示全量放行） */}
         {(gateConclusion || gateBlocked || gateCanRelease) && (
           <Alert
             variant={
               failCount > 0 || fullRaw.has_critical === true
                 ? 'danger'
-                : gateBlocked
-                  ? 'warning'
-                  : 'success'
+                : isTargetedRecheck
+                  ? (allTargetedPassed ? 'info' : 'warning')
+                  : gateBlocked
+                    ? 'warning'
+                    : 'success'
             }
             layout="stacked"
             className="mb-3.5 gap-1.5"
           >
             <AlertHeader>
               <AlertTitle className="flex-wrap gap-2 font-bold">
-                {gateCanRelease && !gateBlocked ? <CheckCircle2 className="size-4" /> : <AlertTriangle className="size-4" />}
+                {gateCanRelease && !gateBlocked ? <CheckCircle2 className="size-4" /> : isTargetedRecheck && allTargetedPassed ? <Info className="size-4" /> : <AlertTriangle className="size-4" />}
                 <span>
-                  {gateCanRelease && !gateBlocked
-                    ? '本轮全面体检门禁通过：全部必检项已完成评估'
-                    : '本轮全面体检未通过放行门禁（禁止评定低风险或直接放行）'}
+                  {isTargetedRecheck
+                    ? `定向复检已完成（仅复核勾选的 ${checkItems.length} 项；未覆盖其余必检项，不构成全量放行结论）`
+                    : gateCanRelease && !gateBlocked
+                      ? '本轮全面体检门禁通过：全部必检项已完成评估'
+                      : '本轮全面体检未通过放行门禁（禁止评定低风险或直接放行）'}
                 </span>
+                {isTargetedRecheck && (
+                  <Badge variant="primary">定向复检</Badge>
+                )}
                 {typeof fullRaw.risk_level === 'string' && fullRaw.risk_level && (
                   <Badge variant={getRiskBadgeTone(fullRaw.risk_level)}>
                     {ENUM_ZH_LABELS[fullRaw.risk_level.toLowerCase()] || fullRaw.risk_level}
@@ -4524,7 +5374,10 @@ export default function CheckPage() {
                   <span className="mr-3">失败/超时项：{failedChecksList.join('、')}</span>
                 )}
                 {missingMandatory.length > 0 && (
-                  <span>未完成评估必检项：{missingMandatory.join('、')}</span>
+                  <span>
+                    {isTargetedRecheck ? '本轮未复核必检项：' : '未完成评估必检项：'}
+                    {missingMandatory.join('、')}
+                  </span>
                 )}
               </div>
             )}
@@ -5813,7 +6666,338 @@ export default function CheckPage() {
         </Alert>
       )}
 
-      {results && (
+      {/* C6 外部上传模式：上传修改稿继续复检（免重传招标书）与多轮回看面板 */}
+      {checkMode === 'upload' && uploadSessionId && results && !effectiveLoading && (() => {
+        const latestRound = uploadRounds.length > 0 ? uploadRounds[uploadRounds.length - 1] : null;
+        const latestProblemChecks = latestRound
+          ? resolveDefaultRecheckSelection(latestRound)
+          : extractProblemCheckTypes(results, resultCheckType);
+        const canUseTenderChecks = uploadHasTender || Boolean(recheckTenderFile);
+        const actionableProblemChecks = canUseTenderChecks
+          ? latestProblemChecks
+          : latestProblemChecks.filter((k) => !needsTenderCheck(k));
+        const actionableSelectedChecks = canUseTenderChecks
+          ? recheckSelectedChecks
+          : recheckSelectedChecks.filter((k) => !needsTenderCheck(k));
+
+        return (
+          <Card asChild className="min-w-0 max-w-full gap-3.5 px-4 md:px-5">
+          <section aria-label="上传修改稿继续复检">
+            <SectionHeader
+              icon={<RefreshCw />}
+              title="上传修改稿继续复检（免重传招标书）"
+              titleExtra={
+                <Badge variant={canUseTenderChecks ? 'success' : 'neutral'}>
+                  {recheckTenderFile
+                    ? `将替换为新招标书：${recheckTenderFile.name}`
+                    : uploadSessionTenderName
+                      ? `已缓存招标书：${uploadSessionTenderName}`
+                      : uploadHasTender
+                        ? '已缓存首轮招标书'
+                        : '无招标书（仅标书自检）'}
+                </Badge>
+              }
+              actions={
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  onClick={() => setShowReplaceRecheckTender((prev) => !prev)}
+                >
+                  <span>{showReplaceRecheckTender ? '收起招标书替换' : '替换招标书（可选）'}</span>
+                </Button>
+              }
+            />
+
+            {/* 本会话多轮记录标签（第 1 轮、第 2 轮... 可切换回看） */}
+            {uploadRounds.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="本会话复检轮次">
+                <span className="text-xs font-medium text-muted-foreground">本会话轮次：</span>
+                {uploadRounds.map((rd) => {
+                  const isActiveRound = activeUploadRoundNo === rd.roundNo;
+                  const scopeText =
+                    rd.scope === 'targeted_recheck'
+                      ? `定向 ${rd.checkTypes.length} 项`
+                      : rd.scope === 'full_check'
+                        ? '全量'
+                        : getReportTypeLabel(rd.checkType);
+                  const rdRisk = String((rd.results as Record<string, unknown>).risk_level || '').toLowerCase();
+                  return (
+                    <Button
+                      key={rd.roundNo}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActiveRound}
+                      variant={isActiveRound ? 'soft' : 'secondary'}
+                      size="sm"
+                      onClick={() => handleSelectUploadRound(rd.roundNo)}
+                      className="h-auto gap-1.5 py-1 text-xs"
+                      title={rd.bidFilename ? `标书：${rd.bidFilename}` : undefined}
+                    >
+                      <span className="font-semibold">第 {rd.roundNo} 轮</span>
+                      <span className="text-muted-foreground">({scopeText})</span>
+                      {rdRisk && (
+                        <Badge variant={getRiskBadgeTone(rdRisk)} className="px-1.5 py-0 text-2xs">
+                          {ENUM_ZH_LABELS[rdRisk] || rdRisk}
+                        </Badge>
+                      )}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* 选择修改后的新版投标文件 */}
+            <div className="flex flex-wrap items-center gap-2.5 rounded-lg border bg-muted/35 px-3.5 py-3">
+              <input
+                className="hidden"
+                ref={recheckBidFileRef}
+                type="file"
+                accept=".docx,.doc,.wps,.pdf,.txt,.md"
+                onChange={(e) => {
+                  const picked = e.target.files?.[0] || null;
+                  if (picked) {
+                    setError('');
+                    setRecheckBidFile(picked);
+                  }
+                  e.target.value = '';
+                }}
+              />
+              <Button
+                variant={recheckBidFile ? 'secondary' : 'primary'}
+                size="sm"
+                type="button"
+                onClick={() => recheckBidFileRef.current?.click()}
+              >
+                <Upload />
+                <span>{recheckBidFile ? '更换修改稿' : '选择修改后的新投标文件'}</span>
+              </Button>
+              {recheckBidFile ? (
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-xs">
+                  <Badge variant="success" className="max-w-72">
+                    <span className="truncate">{recheckBidFile.name}</span>
+                  </Badge>
+                  <span className="text-muted-foreground">
+                    {(recheckBidFile.size / 1024).toFixed(1)} KB · 自动沿用本会话招标文件
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    onClick={() => {
+                      setRecheckBidFile(null);
+                      if (recheckBidFileRef.current) recheckBidFileRef.current.value = '';
+                    }}
+                    className="h-6 px-1.5 text-destructive hover:not-disabled:text-destructive"
+                  >
+                    移除
+                  </Button>
+                </div>
+              ) : (
+                <span className="text-xs text-muted-foreground">
+                  修改完废标点后直接上传修订稿 V2 / V3，系统自动复用首轮已解析招标正文并生成前后轮消缺对比。
+                </span>
+              )}
+            </div>
+
+            {showReplaceRecheckTender && (
+              <div className="flex flex-wrap items-center gap-2.5 rounded-lg border border-dashed bg-muted/20 px-3.5 py-2.5 text-xs">
+                <input
+                  className="hidden"
+                  ref={recheckTenderFileRef}
+                  type="file"
+                  accept=".docx,.doc,.wps,.pdf,.txt,.md"
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0] || null;
+                    if (picked) setRecheckTenderFile(picked);
+                    e.target.value = '';
+                  }}
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => recheckTenderFileRef.current?.click()}
+                >
+                  <Upload />
+                  <span>{recheckTenderFile ? '重选招标书' : '上传新版招标书（可选）'}</span>
+                </Button>
+                {recheckTenderFile ? (
+                  <>
+                    <span className="font-medium text-foreground">{recheckTenderFile.name}</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      onClick={() => {
+                        setRecheckTenderFile(null);
+                        if (recheckTenderFileRef.current) recheckTenderFileRef.current.value = '';
+                      }}
+                      className="h-6 px-1.5 text-destructive hover:not-disabled:text-destructive"
+                    >
+                      取消替换
+                    </Button>
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">若招标文件发布了补遗/澄清，可在此上传新招标书覆盖缓存。</span>
+                )}
+              </div>
+            )}
+
+            {/* 快捷复检动作栏：一键复检上轮问题项 / 自定义多选 / 全量复检 */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {actionableProblemChecks.length > 0 && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    type="button"
+                    disabled={!recheckBidFile || effectiveLoading}
+                    onClick={() => void handleUploadRecheck('targeted', actionableProblemChecks)}
+                  >
+                    <RefreshCw />
+                    <span>仅复检上轮问题项（{actionableProblemChecks.length}项）</span>
+                  </Button>
+                )}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  onClick={() => setShowCustomRecheckPicker((prev) => !prev)}
+                >
+                  {showCustomRecheckPicker ? <ChevronDown /> : <ChevronRight />}
+                  <span>自定义复检子项（已选 {actionableSelectedChecks.length} 项）</span>
+                </Button>
+                <Button
+                  variant={actionableProblemChecks.length === 0 ? 'primary' : 'soft'}
+                  size="sm"
+                  type="button"
+                  disabled={!recheckBidFile || effectiveLoading}
+                  onClick={() => void handleUploadRecheck('full')}
+                >
+                  <ShieldCheck />
+                  <span>全量复检（15 项 · 获取放行结论）</span>
+                </Button>
+              </div>
+              {actionableProblemChecks.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+                  <span>上轮问题项：</span>
+                  {actionableProblemChecks.slice(0, 6).map((ck) => (
+                    <Badge key={ck} variant="warning" className="px-1.5 py-0 text-2xs">
+                      {getReportTypeLabel(ck)}
+                    </Badge>
+                  ))}
+                  {actionableProblemChecks.length > 6 && (
+                    <span>等 {actionableProblemChecks.length} 项</span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 自定义多选复检子项网格 */}
+            {showCustomRecheckPicker && (
+              <div className="rounded-lg border bg-card p-3.5">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground">
+                    勾选本轮要定向复检的子项（定向复检仅复核勾选子项，不替代全量放行门禁）：
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {actionableProblemChecks.length > 0 && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        type="button"
+                        className="h-6 px-2 text-xs"
+                        onClick={() => setRecheckSelectedChecks(actionableProblemChecks)}
+                      >
+                        仅选问题项
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="h-6 px-2 text-xs"
+                      onClick={() =>
+                        setRecheckSelectedChecks(
+                          canUseTenderChecks
+                            ? [...TARGETABLE_RECHECK_CHECKS]
+                            : TARGETABLE_RECHECK_CHECKS.filter((k) => !needsTenderCheck(k)),
+                        )
+                      }
+                    >
+                      全选
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      className="h-6 px-2 text-xs"
+                      onClick={() => setRecheckSelectedChecks([])}
+                    >
+                      清空
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-5">
+                  {TARGETABLE_RECHECK_CHECKS.map((ck) => {
+                    const disabled = !canUseTenderChecks && needsTenderCheck(ck);
+                    const checked = actionableSelectedChecks.includes(ck);
+                    const isProblem = actionableProblemChecks.includes(ck);
+                    return (
+                      <label
+                        key={ck}
+                        className={cn(
+                          'flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors',
+                          disabled
+                            ? 'cursor-not-allowed bg-muted/50 text-muted-foreground opacity-65'
+                            : checked
+                              ? 'border-primary bg-primary-soft/40 text-foreground'
+                              : 'border-border bg-card text-body hover:bg-muted/40',
+                        )}
+                      >
+                        <Checkbox
+                          checked={checked}
+                          disabled={disabled}
+                          onCheckedChange={() => {
+                            if (!disabled) {
+                              setRecheckSelectedChecks((prev) => toggleRecheckCheckType(prev, ck));
+                            }
+                          }}
+                        />
+                        <span className="min-w-0 flex-1 truncate">{getReportTypeLabel(ck)}</span>
+                        {isProblem && (
+                          <span className="size-1.5 shrink-0 rounded-full bg-destructive" title="上轮存在问题" />
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+                <div className="mt-3 flex justify-end">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    type="button"
+                    disabled={!recheckBidFile || actionableSelectedChecks.length === 0 || effectiveLoading}
+                    onClick={() => void handleUploadRecheck('targeted', actionableSelectedChecks)}
+                  >
+                    <RefreshCw />
+                    <span>执行定向复检（已选 {actionableSelectedChecks.length} 项）</span>
+                  </Button>
+                </div>
+              </div>
+            )}
+          </section>
+          </Card>
+        );
+      })()}
+
+      {results && (() => {
+        const activeComparison =
+          normalizeRevisionComparison(results) ||
+          (checkMode === 'project' ? projectComparison : null);
+
+        return (
         <Card asChild className="min-w-0 max-w-full gap-3.5 px-4 md:px-5">
         <section ref={resultsSectionRef} aria-label="审查结果详情">
           <SectionHeader
@@ -5940,6 +7124,129 @@ export default function CheckPage() {
             }
           />
 
+          {/* C6 双模式通用「整改消缺对比横幅」 */}
+          {activeComparison && activeComparison.has_previous && (() => {
+            const bannerText = buildComparisonSummaryBannerText(activeComparison);
+            const prevRoundNo = activeComparison.previous_round?.round_no;
+            const currRoundNo = activeComparison.current_round?.round_no;
+            const roundLabel =
+              prevRoundNo && currRoundNo
+                ? `第 ${String(prevRoundNo)} 轮 → 第 ${String(currRoundNo)} 轮`
+                : activeComparison.comparison_mode === 'same_draft'
+                  ? '同稿前后轮对比'
+                  : '上一版定稿 → 当前定稿';
+            const hasItemDetails =
+              activeComparison.resolved_items.length > 0 ||
+              activeComparison.remaining_items.length > 0;
+            const bannerVariant =
+              activeComparison.counts.regressed_checks > 0
+                ? 'danger'
+                : activeComparison.counts.persisting_checks > 0
+                  ? 'warning'
+                  : 'success';
+
+            return (
+              <Alert variant={bannerVariant} layout="stacked" className="gap-2">
+                <AlertHeader>
+                  <AlertTitle className="flex-wrap gap-2 text-sm font-bold">
+                    <ArrowLeftRight className="size-4" />
+                    <span>整改消缺对比</span>
+                    <Badge variant="neutral" className="bg-card">{roundLabel}</Badge>
+                    <span>{bannerText}</span>
+                    {activeComparison.counts.newly_evaluated_checks > 0 && (
+                      <Badge variant="primary">
+                        新增评估 {activeComparison.counts.newly_evaluated_checks} 项
+                      </Badge>
+                    )}
+                  </AlertTitle>
+                  {hasItemDetails && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      onClick={() => setShowComparisonDetails((prev) => !prev)}
+                      className="h-6 px-2 py-0 text-xs"
+                    >
+                      {showComparisonDetails ? <ChevronDown /> : <ChevronRight />}
+                      <span>
+                        {showComparisonDetails
+                          ? '收起条目明细'
+                          : `查看条目明细（已消缺 ${activeComparison.counts.resolved_items} / 待整改 ${activeComparison.counts.remaining_items}）`}
+                      </span>
+                    </Button>
+                  )}
+                </AlertHeader>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  {activeComparison.resolved_checks.map((ck) => (
+                    <Badge key={`res-${ck}`} variant="success">
+                      已消缺：{getReportTypeLabel(ck)}
+                    </Badge>
+                  ))}
+                  {activeComparison.persisting_checks.map((ck) => (
+                    <Badge key={`per-${ck}`} variant="warning">
+                      待优化：{getReportTypeLabel(ck)}
+                    </Badge>
+                  ))}
+                  {activeComparison.regressed_checks.map((ck) => (
+                    <Badge key={`reg-${ck}`} variant="danger">
+                      新增风险：{getReportTypeLabel(ck)}
+                    </Badge>
+                  ))}
+                  {activeComparison.not_rechecked_checks.length > 0 && (
+                    <span className="text-muted-foreground">
+                      · 本轮未重检 {activeComparison.not_rechecked_checks.length} 项（不视为新稿已通过）
+                    </span>
+                  )}
+                </div>
+
+                {showComparisonDetails && hasItemDetails && (
+                  <div className="grid grid-cols-1 gap-2.5 border-t border-border/60 pt-2.5 md:grid-cols-2">
+                    <div className="rounded-md border bg-card/85 p-2.5">
+                      <div className="mb-1.5 text-xs font-semibold text-success-strong">
+                        已消缺问题条目（{activeComparison.resolved_items.length}）
+                      </div>
+                      {activeComparison.resolved_items.length > 0 ? (
+                        <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs text-body">
+                          {activeComparison.resolved_items.map((it, idx) => (
+                            <li key={`${it.fingerprint || idx}`} className="flex items-start gap-1.5">
+                              <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-success" />
+                              <span className="line-through opacity-80">
+                                [{it.check_label || getReportTypeLabel(it.check_type)}] {it.title}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="text-xs text-muted-foreground">本轮暂无新消缺条目</div>
+                      )}
+                    </div>
+                    <div className="rounded-md border bg-card/85 p-2.5">
+                      <div className="mb-1.5 text-xs font-semibold text-destructive">
+                        待继续整改条目（{activeComparison.remaining_items.length}）
+                      </div>
+                      {activeComparison.remaining_items.length > 0 ? (
+                        <ul className="m-0 flex list-none flex-col gap-1 p-0 text-xs text-body">
+                          {activeComparison.remaining_items.map((it, idx) => (
+                            <li key={`${it.fingerprint || idx}`} className="flex items-start gap-1.5">
+                              <XCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
+                              <span>
+                                [{it.check_label || getReportTypeLabel(it.check_type)}] {it.title}
+                                {it.suggestion ? ` — ${it.suggestion}` : ''}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="text-xs text-success-strong">当前复检范围内的待整改条目已清零！</div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </Alert>
+            );
+          })()}
+
           {/* 报告导出反馈移至结果区顶栏醒目位置，成功/失败立即可见 */}
           {reportExportMsg && (
             <Alert variant={reportExportMsg.type === 'success' ? 'success' : 'danger'}>
@@ -5962,7 +7269,8 @@ export default function CheckPage() {
             : renderSingleCheckResult(results as Record<string, unknown>, resultCheckType)}
         </section>
         </Card>
-      )}
+        );
+      })()}
 
       {/* 历史检查报告加载失败时的轻量非阻塞提示（不再静默吞错） */}
       {checkMode === 'project' && selectedProjectId && reportsLoadError && (

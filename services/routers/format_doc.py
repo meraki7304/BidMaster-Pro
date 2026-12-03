@@ -5,13 +5,15 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -300,6 +302,62 @@ class PackageProjectPayload(BaseModel):
     export_version: str | None = None
 
 
+class FormatIteratePayload(BaseModel):
+    source_file_name: str
+    action: str | None = None
+    mode: str | None = None
+    template: str | None = "通用标准标书"
+    style_overrides: dict[str, Any] | str | None = None
+    original_file_name: str | None = None
+    author: str | None = None
+    apply_format_before_pdf: bool | None = None
+
+
+_ITERATE_ALLOWED_ACTIONS: frozenset[str] = frozenset(
+    {"format", "beautify", "check", "diff", "pdf", "revision"}
+)
+_RE_INTERNAL_PREFIX = re.compile(
+    r"^(?:(?:iter_)?(?:format|check|diff|beautify|pdf|rev_orig|rev_new|rev_out|rev)_[0-9a-f]{12}_)+"
+)
+_RE_OUTPUT_SUFFIX = re.compile(r"(?:_(?:formatted|beautified|revised))+$")
+
+
+def _parse_style_overrides_param(raw: str | dict[str, Any] | None) -> dict[str, Any]:
+    """解析并校验可选的版式局部微调参数（非法 JSON 或越界数值统一返回 HTTP 400）。"""
+    from services.format.skills.docx_format_skill import validate_and_normalize_style_overrides
+
+    if raw is None or raw == "":
+        return {}
+    try:
+        return validate_and_normalize_style_overrides(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _extract_style_overrides(query_value: str | None, request: Request) -> dict[str, Any]:
+    """优先读取 Query 参数，兼容 multipart Form 字段传递 style_overrides。"""
+    raw: Any = query_value
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        try:
+            form = await request.form()
+            form_val = form.get("style_overrides")
+            if isinstance(form_val, str) and form_val.strip():
+                raw = form_val
+        except Exception:
+            pass
+    return _parse_style_overrides_param(raw)
+
+
+def _normalize_iterate_action(action: str | None, mode: str | None = None) -> str:
+    raw = str(action or mode or "format").strip().lower()
+    if raw not in _ITERATE_ALLOWED_ACTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="不支持的迭代操作类型，仅支持 format / beautify / check / diff / pdf / revision",
+        )
+    return raw
+
+
 def _get_upload_dir(*, ensure: bool = False) -> Path:
     """动态解析排版上传目录，避免在模块导入期向只读安装目录执行 mkdir。"""
     upload_dir = (get_settings().get_uploads_dir() / "formatted").resolve()
@@ -364,6 +422,105 @@ def _safe_upload_path(filename: str, prefix: str = "", user_id: str | None = Non
     name = re.sub(r'[\\/:*?"<>|\s]+', "_", name) or "upload.docx"
     base_dir = _get_user_upload_dir(user_id, ensure=True) if user_id else _get_upload_dir(ensure=True)
     return base_dir / f"{prefix}{uuid.uuid4().hex[:12]}_{name}"
+
+
+def _clean_display_stem(filename: str, default_stem: str = "document") -> str:
+    """去掉系统内部随机前缀与重复产出后缀，保留可读的基础文档名。"""
+    base = Path(filename or "").name
+    stem = Path(base).stem if base else default_stem
+    stem = _RE_INTERNAL_PREFIX.sub("", stem)
+    stem = _RE_OUTPUT_SUFFIX.sub("", stem)
+    stem = re.sub(r'[\\/:*?"<>|\s]+', "_", stem).strip("_")
+    return stem or default_stem
+
+
+def _safe_iter_output_path(
+    source_name: str,
+    *,
+    prefix: str,
+    suffix: str = ".docx",
+    user_id: str,
+) -> Path:
+    """为每一轮接力产物分配独立唯一文件，避免覆盖历史轮次或拼接冗长后缀。"""
+    clean_stem = _clean_display_stem(source_name)
+    base_dir = _get_user_upload_dir(user_id, ensure=True)
+    return base_dir / f"{prefix}{uuid.uuid4().hex[:12]}_{clean_stem}{suffix}"
+
+
+def _get_user_controlled_docx_dirs(user_id: str) -> list[Path]:
+    """列出当前用户受控的独立排版与独立导出目录（严格按 uid 隔离）。"""
+    uid = _clean_user_dir_segment(user_id)
+    uploads_root = get_settings().get_uploads_dir().resolve()
+    exports_root = _get_export_dir()
+
+    candidates = [
+        (_get_user_upload_dir(uid), _get_upload_dir()),
+        (_get_standalone_export_dir(uid), exports_root),
+        ((uploads_root / uid).resolve(), uploads_root),
+        ((exports_root / "standalone" / uid).resolve(), exports_root),
+    ]
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for d, root in candidates:
+        try:
+            d.relative_to(root)
+        except ValueError:
+            continue
+        if d not in seen:
+            seen.add(d)
+            dirs.append(d)
+    return dirs
+
+
+def _resolve_user_controlled_docx(
+    file_name: str | None,
+    *,
+    user_id: str,
+    label: str = "源文件",
+) -> Path:
+    """严格解析当前用户受控目录内的 .docx 文件名，阻断路径穿越、符号链接逃逸与跨用户越权。"""
+    raw = str(file_name or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail=f"缺少{label}名称")
+    if (
+        "/" in raw
+        or "\\" in raw
+        or "\x00" in raw
+        or ".." in raw
+        or ":" in raw
+        or raw in (".", "..")
+        or Path(raw).name != raw
+    ):
+        raise HTTPException(status_code=400, detail=f"非法{label}名称，禁止路径穿越或跨目录访问")
+    if Path(raw).suffix.lower() != ".docx":
+        raise HTTPException(status_code=400, detail=f"{label}仅支持 .docx 格式")
+
+    for base_dir in _get_user_controlled_docx_dirs(user_id):
+        candidate = base_dir / raw
+        if not candidate.exists() and not candidate.is_symlink():
+            continue
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(base_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=f"{label}路径超出当前用户受控目录") from exc
+        if not resolved.is_file():
+            raise HTTPException(status_code=400, detail=f"{label}不是有效文件")
+        try:
+            size = resolved.stat().st_size
+            if size > MAX_FILE_SIZE:
+                raise HTTPException(status_code=413, detail=f"{label}大小超过限制")
+            with open(resolved, "rb") as f:
+                magic = f.read(4)
+        except HTTPException:
+            raise
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail=f"{label}不可读或已失效") from exc
+        if len(magic) < 4 or magic[:4] not in _DOCX_ZIP_MAGICS:
+            raise HTTPException(status_code=400, detail=f"{label}不是有效的 .docx 文档")
+        return resolved
+
+    raise HTTPException(status_code=404, detail=f"{label}不存在或无权访问")
 
 
 def _clean_template_name(name: str) -> str:
@@ -572,6 +729,46 @@ def _run_pure_skill_sync(skill, ctx: SkillContext):
     return asyncio.run(skill.safe_execute(ctx))
 
 
+def _run_revision_skill_isolated(
+    *,
+    orig_path: Path,
+    rev_path: Path,
+    uid: str,
+    author: str,
+):
+    """在隔离临时目录中执行 RevisionSkill，并将产出移动到用户目录下的唯一文件，防止重复对比相互覆盖。"""
+    from services.format.skills.revision_skill import RevisionSkill
+
+    with tempfile.TemporaryDirectory(prefix="bidrev_") as tmp_dir:
+        ctx = SkillContext(
+            project_id="",
+            db=None,
+            llm=None,
+            parameters={
+                "original_path": str(orig_path),
+                "revised_path": str(rev_path),
+                "output_dir": tmp_dir,
+                "author": author,
+            },
+        )
+        res = _run_pure_skill_sync(RevisionSkill(), ctx)
+        if res.success and res.data:
+            data = dict(res.data)
+            out_p = Path(str(data.get("output_path") or ""))
+            if out_p.is_file():
+                final_out = _safe_iter_output_path(
+                    orig_path.name,
+                    prefix="rev_out_",
+                    suffix="_revised.docx",
+                    user_id=uid,
+                )
+                shutil.move(str(out_p), str(final_out))
+                data["output_path"] = str(final_out)
+                data["output_file_name"] = final_out.name
+            res.data = data
+        return res
+
+
 async def _do_doc_format_task(
     task: AsyncTask,
     *,
@@ -579,6 +776,10 @@ async def _do_doc_format_task(
     template: str,
     mode: str,
     orig_filename: str,
+    style_overrides: dict[str, Any] | None = None,
+    output_path: Path | None = None,
+    source_file_name: str | None = None,
+    original_file_name: str | None = None,
 ) -> dict:
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
@@ -603,14 +804,18 @@ async def _do_doc_format_task(
     task.progress_message = msg2
     await asyncio.sleep(0)
 
-    params: dict = {
+    params: dict[str, Any] = {
         "file_path": str(temp_path),
         "mode": mode,
     }
     if mode != "beautify":
         params["template"] = normalized_tpl
     if mode in ("check", "diff"):
-        params["auto_detect_template"] = True
+        params["auto_detect_template"] = not bool(style_overrides)
+    if style_overrides:
+        params["style_overrides"] = style_overrides
+    if output_path is not None:
+        params["output_path"] = str(output_path)
 
     skill = DocxFormatSkill()
     ctx = SkillContext(project_id="", db=None, llm=None, parameters=params)
@@ -625,9 +830,18 @@ async def _do_doc_format_task(
     if skill_result.success and skill_result.data is not None:
         result_data = dict(skill_result.data) if isinstance(skill_result.data, dict) else skill_result.data
         if isinstance(result_data, dict):
-            output_path = result_data.get("output_path", "")
-            if output_path and Path(output_path).exists() and not result_data.get("file_name"):
-                result_data["file_name"] = Path(output_path).name
+            out_p = result_data.get("output_path", "")
+            if out_p and Path(out_p).exists():
+                if not result_data.get("file_name"):
+                    result_data["file_name"] = Path(out_p).name
+                result_data["output_file_name"] = Path(out_p).name
+            if not source_file_name:
+                result_data["uploaded_file_name"] = temp_path.name
+            result_data["source_file_name"] = source_file_name or temp_path.name
+            if original_file_name:
+                result_data["original_file_name"] = original_file_name
+            if "applied_overrides" not in result_data:
+                result_data["applied_overrides"] = dict(style_overrides or {})
         task.progress_message = "处理完成"
         return {"success": True, "data": result_data, "tool": mode, "filename": orig_filename}
 
@@ -642,11 +856,16 @@ async def _do_export_pdf_task(
     template: str,
     uid: str,
     orig_filename: str,
+    style_overrides: dict[str, Any] | None = None,
+    apply_format_before_pdf: bool | None = None,
+    source_file_name: str | None = None,
+    original_file_name: str | None = None,
 ) -> dict:
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
     from services.format.skills.pdf_export_skill import PdfExportSkill
 
-    normalized_template = normalize_template_name(template)
+    raw_tpl = (template or "").strip()
+    normalized_template = "none" if raw_tpl.lower() == "none" else normalize_template_name(raw_tpl)
     target_docx = str(temp_path)
 
     if task.cancel_event.is_set():
@@ -655,21 +874,36 @@ async def _do_export_pdf_task(
     task.progress_message = "正在解析上传文档结构..."
     await asyncio.sleep(0)
 
-    if normalized_template and normalized_template != "none":
+    if apply_format_before_pdf is False:
+        should_format = False
+    elif apply_format_before_pdf is True:
+        should_format = True
+    else:
+        should_format = bool((normalized_template and normalized_template != "none") or style_overrides)
+
+    if should_format:
+        effective_tpl = "通用标准标书" if normalized_template == "none" else normalized_template
         if task.cancel_event.is_set():
             raise asyncio.CancelledError()
         task.progress = 0.38
-        task.progress_message = f"正在按「{normalized_template}」标准排版 Word..."
+        task.progress_message = f"正在按「{effective_tpl}」标准排版 Word..."
         await asyncio.sleep(0)
+        fmt_params: dict[str, Any] = {
+            "file_path": str(temp_path),
+            "template": effective_tpl,
+            "mode": "format",
+        }
+        if style_overrides:
+            fmt_params["style_overrides"] = style_overrides
+        if source_file_name:
+            fmt_params["output_path"] = str(
+                _safe_iter_output_path(temp_path.name, prefix="iter_pdf_", suffix=".docx", user_id=uid)
+            )
         fmt_ctx = SkillContext(
             project_id="",
             db=None,
             llm=None,
-            parameters={
-                "file_path": str(temp_path),
-                "template": normalized_template,
-                "mode": "format",
-            },
+            parameters=fmt_params,
         )
         fmt_res = await asyncio.to_thread(_run_pure_skill_sync, DocxFormatSkill(), fmt_ctx)
         fmt_out = (fmt_res.data or {}).get("output_path", "") if fmt_res.success else ""
@@ -705,8 +939,15 @@ async def _do_export_pdf_task(
         result_data = dict(pdf_res.data)
         out_path = str(result_data.get("output_path", ""))
         if out_path and Path(out_path).exists():
-            orig_stem = Path(orig_filename or "formatted").stem
+            orig_stem = _clean_display_stem(orig_filename or "formatted", default_stem="formatted")
             result_data["file_name"] = f"{orig_stem}.pdf"
+            result_data["output_file_name"] = Path(out_path).name
+        if not source_file_name:
+            result_data["uploaded_file_name"] = temp_path.name
+        result_data["source_file_name"] = source_file_name or temp_path.name
+        if original_file_name:
+            result_data["original_file_name"] = original_file_name
+        result_data["applied_overrides"] = dict(style_overrides or {})
         task.progress_message = "PDF 导出完成"
         return {"success": True, "data": result_data, "tool": "pdf", "filename": orig_filename}
 
@@ -721,9 +962,9 @@ async def _do_revision_task(
     uid: str,
     author: str,
     orig_filename: str,
+    source_file_name: str | None = None,
+    original_file_name: str | None = None,
 ) -> dict:
-    from services.format.skills.revision_skill import RevisionSkill
-
     if task.cancel_event.is_set():
         raise asyncio.CancelledError()
     task.progress = 0.18
@@ -736,18 +977,13 @@ async def _do_revision_task(
     task.progress_message = "正在逐段对比并写入审阅修订标记..."
     await asyncio.sleep(0)
 
-    ctx = SkillContext(
-        project_id="",
-        db=None,
-        llm=None,
-        parameters={
-            "original_path": str(orig_path),
-            "revised_path": str(rev_path),
-            "output_dir": str(_get_user_upload_dir(uid, ensure=True)),
-            "author": author,
-        },
+    res = await asyncio.to_thread(
+        _run_revision_skill_isolated,
+        orig_path=orig_path,
+        rev_path=rev_path,
+        uid=uid,
+        author=author,
     )
-    res = await asyncio.to_thread(_run_pure_skill_sync, RevisionSkill(), ctx)
 
     if task.cancel_event.is_set():
         raise asyncio.CancelledError()
@@ -759,8 +995,11 @@ async def _do_revision_task(
         data = dict(res.data)
         out_p = str(data.get("output_path", ""))
         if out_p and Path(out_p).exists():
-            orig_stem = Path(orig_filename or "document").stem
+            orig_stem = _clean_display_stem(orig_filename or "document")
             data["file_name"] = f"{orig_stem}_修订对比.docx"
+            data["output_file_name"] = Path(out_p).name
+        data["source_file_name"] = source_file_name or rev_path.name
+        data["original_file_name"] = original_file_name or orig_path.name
         task.progress_message = "修订对比文档已生成"
         return {"success": True, "data": data, "tool": "revision"}
 
@@ -850,9 +1089,11 @@ async def _do_project_format_check_task(
 
 @router.post("/format")
 async def format_document(
+    request: Request,
     file: UploadFile = File(...),
     template: str = "通用标准标书",
     mode: str = Query("format", description="format|check|diff|beautify"),
+    style_overrides: str | None = Query(None, description="可选 JSON 格式版式局部微调覆盖参数"),
     async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -860,6 +1101,7 @@ async def format_document(
     content = await _read_upload_limited(file)
     orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
+    normalized_overrides = await _extract_style_overrides(style_overrides, request)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
@@ -868,11 +1110,13 @@ async def format_document(
 
     if async_mode:
         file_sha256 = _sha256_bytes(content)
+        dedup_params = {"style_overrides": normalized_overrides} if normalized_overrides else None
         dedup_key = build_word_task_dedup_key(
             user_id=uid,
             operation=op_mode,
             content_hashes={"file": file_sha256},
             template=normalized_tpl,
+            params=dedup_params,
         )
 
         def _prepare_upload() -> dict[str, Any]:
@@ -887,6 +1131,12 @@ async def format_document(
         }
         if normalized_tpl:
             task_meta["template"] = normalized_tpl
+        if normalized_overrides:
+            task_meta["style_overrides"] = normalized_overrides
+
+        extra_kwargs: dict[str, Any] = {}
+        if normalized_overrides:
+            extra_kwargs["style_overrides"] = normalized_overrides
 
         return await _submit_word_async_task(
             task_type="doc_format",
@@ -902,30 +1152,38 @@ async def format_document(
             template=normalized_tpl,
             mode=op_mode,
             orig_filename=orig_name,
+            **extra_kwargs,
         )
 
     temp_path = _safe_upload_path(orig_name, prefix=f"{op_mode}_", user_id=uid)
     temp_path.write_bytes(content)
 
     skill = DocxFormatSkill()
+    skill_params: dict[str, Any] = {
+        "file_path": str(temp_path),
+        "template": normalize_template_name(template),
+        "mode": op_mode,
+        "auto_detect_template": op_mode in ("check", "diff") and not bool(normalized_overrides),
+    }
+    if normalized_overrides:
+        skill_params["style_overrides"] = normalized_overrides
     ctx = SkillContext(
         project_id="",
         db=db,
         llm=None,
-        parameters={
-            "file_path": str(temp_path),
-            "template": normalize_template_name(template),
-            "mode": op_mode,
-            "auto_detect_template": op_mode in ("check", "diff"),
-        },
+        parameters=skill_params,
     )
     skill_result = await skill.safe_execute(ctx)
 
     if skill_result.success and skill_result.data:
-        result_data = skill_result.data
+        result_data = dict(skill_result.data)
         output_path = result_data.get("output_path", "")
         if output_path and Path(output_path).exists():
             result_data["file_name"] = Path(output_path).name
+            result_data["output_file_name"] = Path(output_path).name
+        result_data["uploaded_file_name"] = temp_path.name
+        result_data["source_file_name"] = temp_path.name
+        result_data.setdefault("applied_overrides", normalized_overrides)
 
         return {
             "success": True,
@@ -940,8 +1198,10 @@ async def format_document(
 
 @router.post("/check-format")
 async def check_format(
+    request: Request,
     file: UploadFile = File(...),
     template: str = "通用标准标书",
+    style_overrides: str | None = Query(None, description="可选 JSON 格式版式局部微调覆盖参数"),
     async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -949,6 +1209,7 @@ async def check_format(
     content = await _read_upload_limited(file)
     orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
+    normalized_overrides = await _extract_style_overrides(style_overrides, request)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
@@ -956,11 +1217,13 @@ async def check_format(
 
     if async_mode:
         file_sha256 = _sha256_bytes(content)
+        dedup_params = {"style_overrides": normalized_overrides} if normalized_overrides else None
         dedup_key = build_word_task_dedup_key(
             user_id=uid,
             operation="check",
             content_hashes={"file": file_sha256},
             template=normalized_tpl,
+            params=dedup_params,
         )
 
         def _prepare_upload() -> dict[str, Any]:
@@ -968,6 +1231,19 @@ async def check_format(
             path.write_bytes(content)
             return {"temp_path": path}
 
+        task_meta: dict[str, Any] = {
+            "tool": "check",
+            "filename": orig_name,
+            "template": normalized_tpl,
+            "content_sha256": file_sha256,
+        }
+        if normalized_overrides:
+            task_meta["style_overrides"] = normalized_overrides
+
+        extra_kwargs: dict[str, Any] = {}
+        if normalized_overrides:
+            extra_kwargs["style_overrides"] = normalized_overrides
+
         return await _submit_word_async_task(
             task_type="doc_format",
             operation="check",
@@ -976,46 +1252,51 @@ async def check_format(
             owner_id=uid,
             project_id=None,
             projectless_only=True,
-            meta={
-                "tool": "check",
-                "filename": orig_name,
-                "template": normalized_tpl,
-                "content_sha256": file_sha256,
-            },
+            meta=task_meta,
             concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
             prepare_fn=_prepare_upload,
             template=normalized_tpl,
             mode="check",
             orig_filename=orig_name,
+            **extra_kwargs,
         )
 
     temp_path = _safe_upload_path(orig_name, prefix="check_", user_id=uid)
     temp_path.write_bytes(content)
 
     skill = DocxFormatSkill()
+    skill_params: dict[str, Any] = {
+        "file_path": str(temp_path),
+        "template": normalized_tpl,
+        "mode": "check",
+        "auto_detect_template": not bool(normalized_overrides),
+    }
+    if normalized_overrides:
+        skill_params["style_overrides"] = normalized_overrides
     ctx = SkillContext(
         project_id="",
         db=db,
         llm=None,
-        parameters={
-            "file_path": str(temp_path),
-            "template": normalized_tpl,
-            "mode": "check",
-            "auto_detect_template": True,
-        },
+        parameters=skill_params,
     )
     skill_result = await skill.safe_execute(ctx)
 
     if skill_result.success:
-        return {"success": True, "data": skill_result.data}
+        result_data = dict(skill_result.data or {})
+        result_data["uploaded_file_name"] = temp_path.name
+        result_data["source_file_name"] = temp_path.name
+        result_data.setdefault("applied_overrides", normalized_overrides)
+        return {"success": True, "data": result_data}
 
     return {"success": False, "error": skill_result.error}
 
 
 @router.post("/diff-format")
 async def diff_format(
+    request: Request,
     file: UploadFile = File(...),
     template: str = "通用标准标书",
+    style_overrides: str | None = Query(None, description="可选 JSON 格式版式局部微调覆盖参数"),
     async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -1023,6 +1304,7 @@ async def diff_format(
     content = await _read_upload_limited(file)
     orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
+    normalized_overrides = await _extract_style_overrides(style_overrides, request)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
@@ -1030,11 +1312,13 @@ async def diff_format(
 
     if async_mode:
         file_sha256 = _sha256_bytes(content)
+        dedup_params = {"style_overrides": normalized_overrides} if normalized_overrides else None
         dedup_key = build_word_task_dedup_key(
             user_id=uid,
             operation="diff",
             content_hashes={"file": file_sha256},
             template=normalized_tpl,
+            params=dedup_params,
         )
 
         def _prepare_upload() -> dict[str, Any]:
@@ -1042,6 +1326,19 @@ async def diff_format(
             path.write_bytes(content)
             return {"temp_path": path}
 
+        task_meta: dict[str, Any] = {
+            "tool": "diff",
+            "filename": orig_name,
+            "template": normalized_tpl,
+            "content_sha256": file_sha256,
+        }
+        if normalized_overrides:
+            task_meta["style_overrides"] = normalized_overrides
+
+        extra_kwargs: dict[str, Any] = {}
+        if normalized_overrides:
+            extra_kwargs["style_overrides"] = normalized_overrides
+
         return await _submit_word_async_task(
             task_type="doc_format",
             operation="diff",
@@ -1050,45 +1347,50 @@ async def diff_format(
             owner_id=uid,
             project_id=None,
             projectless_only=True,
-            meta={
-                "tool": "diff",
-                "filename": orig_name,
-                "template": normalized_tpl,
-                "content_sha256": file_sha256,
-            },
+            meta=task_meta,
             concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
             prepare_fn=_prepare_upload,
             template=normalized_tpl,
             mode="diff",
             orig_filename=orig_name,
+            **extra_kwargs,
         )
 
     temp_path = _safe_upload_path(orig_name, prefix="diff_", user_id=uid)
     temp_path.write_bytes(content)
 
     skill = DocxFormatSkill()
+    skill_params: dict[str, Any] = {
+        "file_path": str(temp_path),
+        "template": normalized_tpl,
+        "mode": "diff",
+        "auto_detect_template": not bool(normalized_overrides),
+    }
+    if normalized_overrides:
+        skill_params["style_overrides"] = normalized_overrides
     ctx = SkillContext(
         project_id="",
         db=db,
         llm=None,
-        parameters={
-            "file_path": str(temp_path),
-            "template": normalized_tpl,
-            "mode": "diff",
-            "auto_detect_template": True,
-        },
+        parameters=skill_params,
     )
     skill_result = await skill.safe_execute(ctx)
 
     if skill_result.success:
-        return {"success": True, "data": skill_result.data}
+        result_data = dict(skill_result.data or {})
+        result_data["uploaded_file_name"] = temp_path.name
+        result_data["source_file_name"] = temp_path.name
+        result_data.setdefault("applied_overrides", normalized_overrides)
+        return {"success": True, "data": result_data}
 
     return {"success": False, "error": skill_result.error}
 
 
 @router.post("/beautify")
 async def beautify_document(
+    request: Request,
     file: UploadFile = File(...),
+    style_overrides: str | None = Query(None, description="可选 JSON 格式版式局部微调覆盖参数"),
     async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -1096,22 +1398,37 @@ async def beautify_document(
     content = await _read_upload_limited(file)
     orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
+    normalized_overrides = await _extract_style_overrides(style_overrides, request)
 
     from services.format.skills.docx_format_skill import DocxFormatSkill
 
     if async_mode:
         file_sha256 = _sha256_bytes(content)
+        dedup_params = {"style_overrides": normalized_overrides} if normalized_overrides else None
         dedup_key = build_word_task_dedup_key(
             user_id=uid,
             operation="beautify",
             content_hashes={"file": file_sha256},
             template="",
+            params=dedup_params,
         )
 
         def _prepare_upload() -> dict[str, Any]:
             path = _safe_upload_path(orig_name, prefix="beautify_", user_id=uid)
             path.write_bytes(content)
             return {"temp_path": path}
+
+        task_meta: dict[str, Any] = {
+            "tool": "beautify",
+            "filename": orig_name,
+            "content_sha256": file_sha256,
+        }
+        if normalized_overrides:
+            task_meta["style_overrides"] = normalized_overrides
+
+        extra_kwargs: dict[str, Any] = {}
+        if normalized_overrides:
+            extra_kwargs["style_overrides"] = normalized_overrides
 
         return await _submit_word_async_task(
             task_type="doc_format",
@@ -1121,43 +1438,53 @@ async def beautify_document(
             owner_id=uid,
             project_id=None,
             projectless_only=True,
-            meta={
-                "tool": "beautify",
-                "filename": orig_name,
-                "content_sha256": file_sha256,
-            },
+            meta=task_meta,
             concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
             prepare_fn=_prepare_upload,
             template="",
             mode="beautify",
             orig_filename=orig_name,
+            **extra_kwargs,
         )
 
     temp_path = _safe_upload_path(orig_name, prefix="beautify_", user_id=uid)
     temp_path.write_bytes(content)
 
     skill = DocxFormatSkill()
+    skill_params: dict[str, Any] = {
+        "file_path": str(temp_path),
+        "mode": "beautify",
+    }
+    if normalized_overrides:
+        skill_params["style_overrides"] = normalized_overrides
     ctx = SkillContext(
         project_id="",
         db=db,
         llm=None,
-        parameters={
-            "file_path": str(temp_path),
-            "mode": "beautify",
-        },
+        parameters=skill_params,
     )
     skill_result = await skill.safe_execute(ctx)
 
     if skill_result.success and skill_result.data:
-        return {"success": True, "data": skill_result.data}
+        result_data = dict(skill_result.data)
+        output_path = result_data.get("output_path", "")
+        if output_path and Path(output_path).exists():
+            result_data["file_name"] = Path(output_path).name
+            result_data["output_file_name"] = Path(output_path).name
+        result_data["uploaded_file_name"] = temp_path.name
+        result_data["source_file_name"] = temp_path.name
+        result_data.setdefault("applied_overrides", normalized_overrides)
+        return {"success": True, "data": result_data}
 
     return {"success": False, "error": skill_result.error}
 
 
 @router.post("/export-pdf")
 async def export_uploaded_docx_to_pdf(
+    request: Request,
     file: UploadFile = File(...),
     template: str = Query("通用标准标书", description="排版模板；传 none 则保持原样直接转 PDF"),
+    style_overrides: str | None = Query(None, description="可选 JSON 格式版式局部微调覆盖参数"),
     async_mode: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -1168,22 +1495,38 @@ async def export_uploaded_docx_to_pdf(
     content = await _read_upload_limited(file)
     orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
+    normalized_overrides = await _extract_style_overrides(style_overrides, request)
     raw_tpl = (template or "").strip()
     normalized_template = "none" if raw_tpl.lower() == "none" else normalize_template_name(raw_tpl)
 
     if async_mode:
         file_sha256 = _sha256_bytes(content)
+        dedup_params = {"style_overrides": normalized_overrides} if normalized_overrides else None
         dedup_key = build_word_task_dedup_key(
             user_id=uid,
             operation="pdf",
             content_hashes={"file": file_sha256},
             template=normalized_template,
+            params=dedup_params,
         )
 
         def _prepare_upload() -> dict[str, Any]:
             path = _safe_upload_path(orig_name, prefix="pdf_", user_id=uid)
             path.write_bytes(content)
             return {"temp_path": path}
+
+        task_meta: dict[str, Any] = {
+            "tool": "pdf",
+            "filename": orig_name,
+            "template": normalized_template,
+            "content_sha256": file_sha256,
+        }
+        if normalized_overrides:
+            task_meta["style_overrides"] = normalized_overrides
+
+        extra_kwargs: dict[str, Any] = {}
+        if normalized_overrides:
+            extra_kwargs["style_overrides"] = normalized_overrides
 
         return await _submit_word_async_task(
             task_type="doc_format",
@@ -1193,17 +1536,13 @@ async def export_uploaded_docx_to_pdf(
             owner_id=uid,
             project_id=None,
             projectless_only=True,
-            meta={
-                "tool": "pdf",
-                "filename": orig_name,
-                "template": normalized_template,
-                "content_sha256": file_sha256,
-            },
+            meta=task_meta,
             concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
             prepare_fn=_prepare_upload,
             template=normalized_template,
             uid=uid,
             orig_filename=orig_name,
+            **extra_kwargs,
         )
 
     temp_path = _safe_upload_path(orig_name, prefix="pdf_", user_id=uid)
@@ -1211,17 +1550,21 @@ async def export_uploaded_docx_to_pdf(
         f.write(content)
 
     target_docx = str(temp_path)
-    if normalized_template and normalized_template != "none":
+    if (normalized_template and normalized_template != "none") or normalized_overrides:
+        effective_tpl = "通用标准标书" if normalized_template == "none" else normalized_template
+        fmt_params: dict[str, Any] = {
+            "file_path": str(temp_path),
+            "template": effective_tpl,
+            "mode": "format",
+        }
+        if normalized_overrides:
+            fmt_params["style_overrides"] = normalized_overrides
         fmt_res = await DocxFormatSkill().safe_execute(
             SkillContext(
                 project_id="",
                 db=db,
                 llm=None,
-                parameters={
-                    "file_path": str(temp_path),
-                    "template": normalized_template,
-                    "mode": "format",
-                },
+                parameters=fmt_params,
             )
         )
         fmt_out = (fmt_res.data or {}).get("output_path", "") if fmt_res.success else ""
@@ -1248,9 +1591,299 @@ async def export_uploaded_docx_to_pdf(
         if out_path and Path(out_path).exists():
             orig_stem = Path(orig_name or "formatted").stem
             result_data["file_name"] = f"{orig_stem}.pdf"
+            result_data["output_file_name"] = Path(out_path).name
+        result_data["uploaded_file_name"] = temp_path.name
+        result_data["source_file_name"] = temp_path.name
+        result_data["applied_overrides"] = normalized_overrides
         return {"success": True, "data": result_data}
 
     return {"success": False, "error": pdf_res.error or "PDF转换失败"}
+
+
+@router.post("/iterate")
+async def iterate_formatted_document(
+    payload: FormatIteratePayload,
+    async_mode: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """免重传连续接力接口：基于当前用户受控目录内上一轮 .docx 产物继续微调重排/美化/复检/转PDF/原稿修订对比。"""
+    from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
+    from services.format.skills.pdf_export_skill import PdfExportSkill
+
+    uid = str(current_user.id)
+    action = _normalize_iterate_action(payload.action, payload.mode)
+    normalized_overrides = _parse_style_overrides_param(payload.style_overrides)
+
+    source_path = _resolve_user_controlled_docx(payload.source_file_name, user_id=uid, label="源文件")
+    orig_path: Path | None = None
+    if payload.original_file_name and payload.original_file_name.strip():
+        orig_path = _resolve_user_controlled_docx(payload.original_file_name, user_id=uid, label="初始原稿")
+    elif action == "revision":
+        raise HTTPException(status_code=400, detail="生成与原稿修订对比文档需要提供 original_file_name")
+
+    raw_tpl = (payload.template or "").strip()
+    if action == "beautify":
+        normalized_tpl = ""
+    elif action == "pdf":
+        normalized_tpl = "none" if raw_tpl.lower() == "none" else normalize_template_name(raw_tpl)
+    elif action == "revision":
+        normalized_tpl = ""
+    else:
+        normalized_tpl = normalize_template_name(raw_tpl)
+
+    display_name = f"{_clean_display_stem(source_path.name)}.docx"
+    orig_file_name = orig_path.name if orig_path is not None else None
+
+    if action == "revision":
+        assert orig_path is not None
+        normalized_author = (payload.author or "").strip() or "BidMaster-Pro"
+        if async_mode:
+            orig_sha256 = _sha256_bytes(orig_path.read_bytes())
+            rev_sha256 = _sha256_bytes(source_path.read_bytes())
+            dedup_key = build_word_task_dedup_key(
+                user_id=uid,
+                operation="revision",
+                content_hashes={"original": orig_sha256, "revised": rev_sha256},
+                template="",
+                params={
+                    "author": normalized_author,
+                    "source_file_name": source_path.name,
+                    "original_file_name": orig_path.name,
+                },
+            )
+            orig_display = f"{_clean_display_stem(orig_path.name)}.docx"
+            return await _submit_word_async_task(
+                task_type="doc_revision",
+                operation="revision",
+                coro_fn=_do_revision_task,
+                dedup_key=dedup_key,
+                owner_id=uid,
+                project_id=None,
+                projectless_only=True,
+                meta={
+                    "tool": "revision",
+                    "filename": f"{orig_display} vs {display_name}",
+                    "orig_filename": orig_display,
+                    "rev_filename": display_name,
+                    "author": normalized_author,
+                    "source_file_name": source_path.name,
+                    "original_file_name": orig_path.name,
+                    "original_sha256": orig_sha256,
+                    "revised_sha256": rev_sha256,
+                },
+                concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
+                orig_path=orig_path,
+                rev_path=source_path,
+                uid=uid,
+                author=normalized_author,
+                orig_filename=orig_display,
+                source_file_name=source_path.name,
+                original_file_name=orig_path.name,
+            )
+
+        res = await asyncio.to_thread(
+            _run_revision_skill_isolated,
+            orig_path=orig_path,
+            rev_path=source_path,
+            uid=uid,
+            author=normalized_author,
+        )
+        if res.success and res.data:
+            data = dict(res.data)
+            out_p = str(data.get("output_path", ""))
+            if out_p and Path(out_p).exists():
+                orig_stem = _clean_display_stem(orig_path.name)
+                data["file_name"] = f"{orig_stem}_修订对比.docx"
+                data["output_file_name"] = Path(out_p).name
+            data["source_file_name"] = source_path.name
+            data["original_file_name"] = orig_path.name
+            return {"success": True, "action": "revision", "data": data}
+        return {"success": False, "action": "revision", "error": res.error or "修订对比文档生成失败"}
+
+    if action == "pdf":
+        if payload.apply_format_before_pdf is False:
+            should_format = False
+        elif payload.apply_format_before_pdf is True:
+            should_format = True
+        else:
+            should_format = bool((normalized_tpl and normalized_tpl != "none") or normalized_overrides)
+
+        if async_mode:
+            source_sha256 = _sha256_bytes(source_path.read_bytes())
+            dedup_params: dict[str, Any] = {
+                "source_file_name": source_path.name,
+                "apply_format_before_pdf": should_format,
+            }
+            if normalized_overrides:
+                dedup_params["style_overrides"] = normalized_overrides
+            dedup_key = build_word_task_dedup_key(
+                user_id=uid,
+                operation="pdf",
+                content_hashes={"file": source_sha256},
+                template=normalized_tpl,
+                params=dedup_params,
+            )
+            task_meta = {
+                "tool": "pdf",
+                "filename": display_name,
+                "template": normalized_tpl,
+                "source_file_name": source_path.name,
+                "content_sha256": source_sha256,
+            }
+            if orig_file_name:
+                task_meta["original_file_name"] = orig_file_name
+            if normalized_overrides:
+                task_meta["style_overrides"] = normalized_overrides
+
+            return await _submit_word_async_task(
+                task_type="doc_format",
+                operation="pdf",
+                coro_fn=_do_export_pdf_task,
+                dedup_key=dedup_key,
+                owner_id=uid,
+                project_id=None,
+                projectless_only=True,
+                meta=task_meta,
+                concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
+                temp_path=source_path,
+                template=normalized_tpl,
+                uid=uid,
+                orig_filename=display_name,
+                style_overrides=normalized_overrides or None,
+                apply_format_before_pdf=should_format,
+                source_file_name=source_path.name,
+                original_file_name=orig_file_name,
+            )
+
+        target_docx = str(source_path)
+        if should_format:
+            effective_tpl = "通用标准标书" if normalized_tpl == "none" else normalized_tpl
+            fmt_out_path = _safe_iter_output_path(source_path.name, prefix="iter_pdf_", suffix=".docx", user_id=uid)
+            fmt_params: dict[str, Any] = {
+                "file_path": str(source_path),
+                "template": effective_tpl,
+                "mode": "format",
+                "output_path": str(fmt_out_path),
+            }
+            if normalized_overrides:
+                fmt_params["style_overrides"] = normalized_overrides
+            fmt_res = await DocxFormatSkill().safe_execute(
+                SkillContext(project_id="", db=db, llm=None, parameters=fmt_params)
+            )
+            fmt_out = (fmt_res.data or {}).get("output_path", "") if fmt_res.success else ""
+            if fmt_out and Path(fmt_out).exists():
+                target_docx = fmt_out
+
+        pdf_res = await PdfExportSkill().safe_execute(
+            SkillContext(
+                project_id="",
+                db=db,
+                llm=None,
+                parameters={
+                    "input_path": target_docx,
+                    "output_dir": str(_get_standalone_export_dir(uid, ensure=True)),
+                    "template": normalized_tpl,
+                },
+            )
+        )
+        if pdf_res.success and pdf_res.data:
+            result_data = dict(pdf_res.data)
+            out_path = str(result_data.get("output_path", ""))
+            if out_path and Path(out_path).exists():
+                orig_stem = _clean_display_stem(display_name, default_stem="formatted")
+                result_data["file_name"] = f"{orig_stem}.pdf"
+                result_data["output_file_name"] = Path(out_path).name
+            result_data["source_file_name"] = source_path.name
+            if orig_file_name:
+                result_data["original_file_name"] = orig_file_name
+            result_data["applied_overrides"] = normalized_overrides
+            return {"success": True, "action": "pdf", "data": result_data}
+        return {"success": False, "action": "pdf", "error": pdf_res.error or "PDF转换失败"}
+
+    # action in ("format", "beautify", "check", "diff")
+    out_path_target: Path | None = None
+    if action in ("format", "beautify"):
+        out_path_target = _safe_iter_output_path(
+            source_path.name,
+            prefix=f"iter_{action}_",
+            suffix=".docx",
+            user_id=uid,
+        )
+
+    if async_mode:
+        source_sha256 = _sha256_bytes(source_path.read_bytes())
+        dedup_params = {"source_file_name": source_path.name}
+        if normalized_overrides:
+            dedup_params["style_overrides"] = normalized_overrides
+        dedup_key = build_word_task_dedup_key(
+            user_id=uid,
+            operation=action,
+            content_hashes={"file": source_sha256},
+            template=normalized_tpl,
+            params=dedup_params,
+        )
+        task_meta = {
+            "tool": action,
+            "filename": display_name,
+            "source_file_name": source_path.name,
+            "content_sha256": source_sha256,
+        }
+        if normalized_tpl:
+            task_meta["template"] = normalized_tpl
+        if orig_file_name:
+            task_meta["original_file_name"] = orig_file_name
+        if normalized_overrides:
+            task_meta["style_overrides"] = normalized_overrides
+
+        return await _submit_word_async_task(
+            task_type="doc_format",
+            operation=action,
+            coro_fn=_do_doc_format_task,
+            dedup_key=dedup_key,
+            owner_id=uid,
+            project_id=None,
+            projectless_only=True,
+            meta=task_meta,
+            concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
+            temp_path=source_path,
+            template=normalized_tpl,
+            mode=action,
+            orig_filename=display_name,
+            style_overrides=normalized_overrides or None,
+            output_path=out_path_target,
+            source_file_name=source_path.name,
+            original_file_name=orig_file_name,
+        )
+
+    skill_params: dict[str, Any] = {
+        "file_path": str(source_path),
+        "mode": action,
+        "auto_detect_template": action in ("check", "diff") and not bool(normalized_overrides),
+    }
+    if action != "beautify":
+        skill_params["template"] = normalized_tpl
+    if normalized_overrides:
+        skill_params["style_overrides"] = normalized_overrides
+    if out_path_target is not None:
+        skill_params["output_path"] = str(out_path_target)
+
+    skill_result = await DocxFormatSkill().safe_execute(
+        SkillContext(project_id="", db=db, llm=None, parameters=skill_params)
+    )
+    if skill_result.success and skill_result.data is not None:
+        result_data = dict(skill_result.data)
+        out_p = result_data.get("output_path", "")
+        if out_p and Path(out_p).exists():
+            result_data["file_name"] = Path(out_p).name
+            result_data["output_file_name"] = Path(out_p).name
+        result_data["source_file_name"] = source_path.name
+        if orig_file_name:
+            result_data["original_file_name"] = orig_file_name
+        result_data.setdefault("applied_overrides", normalized_overrides)
+        return {"success": True, "action": action, "data": result_data}
+
+    return {"success": False, "action": action, "error": skill_result.error or "文档处理失败"}
 
 
 @router.get("/templates")

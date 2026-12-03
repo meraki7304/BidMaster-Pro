@@ -35,6 +35,20 @@ _RISK_LABELS = {
     "critical": "极高风险",
     "medium": "中风险",
     "low": "低风险",
+    "unrated": "未评级（未完成评估）",
+    "unknown": "未评级（未完成评估）",
+    "not_applicable": "不适用",
+}
+
+_EVAL_STATUS_LABELS = {
+    "evaluated": "已评估",
+    "unevaluated": "未评估",
+    "not_applicable": "不适用",
+}
+
+_SOURCE_LABELS = {
+    "upload": "外部上传定稿",
+    "chapters": "站内生成章节",
 }
 
 _STATUS_LABELS = {
@@ -47,6 +61,9 @@ _STATUS_LABELS = {
     "warning": "警告",
     "pending": "待检查",
     "manual": "待人工确认",
+    "unevaluated": "未评估",
+    "unrated": "未评级",
+    "not_applicable": "不适用",
 }
 
 
@@ -321,14 +338,51 @@ class CheckReportExportSkill(Skill):
         lines.append("")
         lines.append(f"**项目名称**: {project_name}")
         lines.append(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+        bid_source = data.get("bid_source")
+        if isinstance(bid_source, dict) and bid_source:
+            src_code = str(bid_source.get("source") or "")
+            src_label = _SOURCE_LABELS.get(src_code, src_code or "未知")
+            lines.append(f"**审查定稿来源**: {src_label} ({src_code})")
+            if bid_source.get("filename"):
+                lines.append(f"**定稿文件**: {bid_source.get('filename')}")
+            if bid_source.get("document_id"):
+                lines.append(f"**定稿文档ID**: `{bid_source.get('document_id')}`")
+            if bid_source.get("version"):
+                lines.append(f"**定稿版本**: `{bid_source.get('version')}`")
+            if bid_source.get("content_sha256"):
+                lines.append(f"**正文摘要(SHA-256)**: `{bid_source.get('content_sha256')}`")
         lines.append("")
 
-        risk_level = str(data.get("risk_level") or data.get("overall_risk") or "low").lower()
-        risk_emoji = {"high": "🔴", "critical": "🔴", "medium": "🟡", "low": "🟢"}.get(risk_level, "⚪")
+        eval_status = str(data.get("evaluation_status") or "").strip().lower()
+        risk_level = str(data.get("risk_level") or data.get("overall_risk") or "unrated").strip().lower()
+        if eval_status == "unevaluated" and risk_level == "low":
+            risk_level = "unrated"
+        risk_emoji = {
+            "high": "🔴",
+            "critical": "🔴",
+            "medium": "🟡",
+            "low": "🟢",
+            "unrated": "🟠",
+            "unknown": "🟠",
+            "not_applicable": "⚪",
+        }.get(risk_level, "⚪")
         lines.append("## 检查概要")
         lines.append("")
+        if eval_status:
+            lines.append(f"- 评估状态: {_EVAL_STATUS_LABELS.get(eval_status, eval_status)}")
         lines.append(f"- 风险等级: {risk_emoji} {_RISK_LABELS.get(risk_level, risk_level)}")
-        if "composite_score" in data:
+        if "can_release" in data:
+            lines.append(f"- 放行门禁: {'允许放行' if data.get('can_release') else '禁止放行'}")
+        if "coverage_complete" in data:
+            lines.append(f"- 必检项覆盖完整: {'是' if data.get('coverage_complete') else '否'}")
+        if data.get("unevaluated_reason"):
+            lines.append(f"- 未评估原因: {data.get('unevaluated_reason')}")
+        if data.get("not_applicable_reason"):
+            lines.append(f"- 不适用依据: {data.get('not_applicable_reason')}")
+        if data.get("conclusion"):
+            lines.append(f"- 综合结论: {data.get('conclusion')}")
+        if "composite_score" in data and data.get("composite_score") is not None:
             lines.append(f"- 综合风险评分: {data.get('composite_score')} / 100")
         if data.get("veto"):
             lines.append(f"- 一票否决: 是（{'；'.join(data.get('veto_reasons') or [])}）")
@@ -407,12 +461,15 @@ class CheckReportExportSkill(Skill):
         for_pdf: bool = False,
     ) -> str:
         esc = html_lib.escape
-        risk_level = str(data.get("risk_level") or data.get("overall_risk") or "low").lower()
+        eval_status = str(data.get("evaluation_status") or "").strip().lower()
+        risk_level = str(data.get("risk_level") or data.get("overall_risk") or "unrated").strip().lower()
+        if eval_status == "unevaluated" and risk_level == "low":
+            risk_level = "unrated"
         risk_cn = _RISK_LABELS.get(risk_level, risk_level)
         badge_cls = (
             "badge-high"
             if risk_level in ("high", "critical")
-            else ("badge-medium" if risk_level == "medium" else "badge-low")
+            else ("badge-medium" if risk_level in ("medium", "unrated", "unknown") else "badge-low")
         )
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -441,9 +498,36 @@ class CheckReportExportSkill(Skill):
         parts.append("<h1>投标文件检查报告</h1>")
         parts.append(f"<p class='meta'><strong>项目名称：</strong>{esc(project_name)} &nbsp;|&nbsp; <strong>生成时间：</strong>{esc(now_str)}</p>")
 
+        bid_source = data.get("bid_source")
+        if isinstance(bid_source, dict) and bid_source:
+            src_code = str(bid_source.get("source") or "")
+            src_label = _SOURCE_LABELS.get(src_code, src_code or "未知")
+            src_bits = [f"<strong>审查定稿来源：</strong>{esc(src_label)} ({esc(src_code)})"]
+            if bid_source.get("filename"):
+                src_bits.append(f"<strong>文件：</strong>{esc(str(bid_source.get('filename')))}")
+            if bid_source.get("document_id"):
+                src_bits.append(f"<strong>文档ID：</strong>{esc(str(bid_source.get('document_id')))}")
+            if bid_source.get("version"):
+                src_bits.append(f"<strong>版本：</strong>{esc(str(bid_source.get('version')))}")
+            if bid_source.get("content_sha256"):
+                src_bits.append(f"<strong>摘要(SHA-256)：</strong>{esc(str(bid_source.get('content_sha256')))}")
+            parts.append(f"<p class='meta'>{' &nbsp;|&nbsp; '.join(src_bits)}</p>")
+
         parts.append("<h2>检查概要</h2><ul>")
+        if eval_status:
+            parts.append(f"<li><strong>评估状态：</strong>{esc(_EVAL_STATUS_LABELS.get(eval_status, eval_status))}</li>")
         parts.append(f"<li><strong>综合风险等级：</strong><span class='{badge_cls}'>{esc(risk_cn)}</span></li>")
-        if "composite_score" in data:
+        if "can_release" in data:
+            rel_txt = "允许放行" if data.get("can_release") else "禁止放行"
+            rel_cls = "badge-low" if data.get("can_release") else "badge-high"
+            parts.append(f"<li><strong>放行门禁：</strong><span class='{rel_cls}'>{rel_txt}</span></li>")
+        if data.get("unevaluated_reason"):
+            parts.append(f"<li><strong>未评估原因：</strong>{esc(str(data.get('unevaluated_reason')))}</li>")
+        if data.get("not_applicable_reason"):
+            parts.append(f"<li><strong>不适用依据：</strong>{esc(str(data.get('not_applicable_reason')))}</li>")
+        if data.get("conclusion"):
+            parts.append(f"<li><strong>综合结论：</strong>{esc(str(data.get('conclusion')))}</li>")
+        if "composite_score" in data and data.get("composite_score") is not None:
             parts.append(f"<li><strong>综合风险评分：</strong>{esc(str(data.get('composite_score')))} / 100</li>")
         if data.get("veto"):
             reasons = "；".join(str(r) for r in (data.get("veto_reasons") or []))

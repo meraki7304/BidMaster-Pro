@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import EVAL_EVALUATED, make_unevaluated_result
 from services.check.skills._passage_matcher import (
     match_bid_passages_for_items,
     select_relevant_passages,
@@ -180,7 +181,14 @@ class DisqualificationCheckSkill(Skill):
         ]
 
         raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-        result = raw_result if isinstance(raw_result, dict) else {}
+        if not isinstance(raw_result, dict) or not raw_result:
+            reason = "废标项检查：模型返回空结果或非预期 JSON 结构，未完成有效评估"
+            return SkillResult(
+                success=True,
+                data=make_unevaluated_result(reason, list_field="items"),
+                warnings=[reason],
+            )
+        result = dict(raw_result)
 
         raw_items = result.get("items")
         items: list[dict] = []
@@ -188,10 +196,15 @@ class DisqualificationCheckSkill(Skill):
             for idx, item in enumerate(raw_items, start=1):
                 if not isinstance(item, dict):
                     continue
+                clause_content = str(item.get("clause_content") or item.get("requirement") or "").strip()
                 item_risk = str(item.get("risk_level") or "").strip().lower()
                 quality = str(item.get("response_quality") or "").strip()
                 resp_found = item.get("response_found")
                 status = str(item.get("status") or "").strip().lower()
+                if not clause_content or (
+                    not status and item_risk not in ("high", "medium", "low") and resp_found is None and not quality
+                ):
+                    continue
 
                 if not status:
                     if item_risk == "high" or resp_found is False or quality == "缺失":
@@ -210,7 +223,6 @@ class DisqualificationCheckSkill(Skill):
                 if not quality:
                     quality = "明确" if status == "compliant" else ("模糊" if status == "partial" else "缺失")
 
-                clause_content = str(item.get("clause_content") or item.get("requirement") or "")
                 items.append({
                     "clause_id": str(item.get("clause_id") or f"DQ-{idx:03d}"),
                     "source_location": str(item.get("source_location") or item.get("clause_no") or ""),
@@ -227,29 +239,44 @@ class DisqualificationCheckSkill(Skill):
                     "suggestion": str(item.get("suggestion") or ""),
                 })
 
+        if not items:
+            reason = (
+                "废标项检查：模型输出缺少核心核查列表字段 items，未完成有效评估"
+                if not isinstance(raw_items, list)
+                else "废标项检查：输入非空但未产出有效废标条款核查条目，标记为未评估"
+            )
+            uneval = make_unevaluated_result(reason, base=result, list_field="items")
+            uneval["total_clauses"] = len(dq_clauses)
+            uneval["fully_responded"] = 0
+            uneval["partial"] = 0
+            uneval["missing"] = 0
+            return SkillResult(success=True, data=uneval, warnings=[reason])
+
         result["items"] = items
         high_risk = [i for i in items if i["risk_level"] == "high" or i["status"] == "non_compliant"]
         medium_risk = [i for i in items if i["risk_level"] == "medium" or i["status"] == "partial"]
 
-        if items:
-            result["total_clauses"] = len(items)
-            result["fully_responded"] = sum(1 for i in items if i["status"] == "compliant")
-            result["partial"] = len(medium_risk)
-            result["missing"] = len(high_risk)
-            result["has_critical_issues"] = len(high_risk) > 0
-            if high_risk:
-                result["risk_level"] = "high"
-            elif medium_risk:
-                result["risk_level"] = "medium"
-            else:
-                result["risk_level"] = "low"
+        result["total_clauses"] = len(items)
+        result["fully_responded"] = sum(1 for i in items if i["status"] == "compliant")
+        result["partial"] = len(medium_risk)
+        result["missing"] = len(high_risk)
+        result["has_critical_issues"] = len(high_risk) > 0
+        if high_risk:
+            result["risk_level"] = "high"
+        elif medium_risk:
+            result["risk_level"] = "medium"
         else:
-            result.setdefault("total_clauses", len(dq_clauses))
-            result.setdefault("fully_responded", 0)
-            result.setdefault("partial", 0)
-            result.setdefault("missing", 0)
-            result["has_critical_issues"] = bool(result.get("has_critical_issues", False))
-            result.setdefault("risk_level", "high" if result["has_critical_issues"] else "low")
+            result["risk_level"] = "low"
+        result["evaluation_status"] = EVAL_EVALUATED
+        result["can_release"] = not result["has_critical_issues"]
+        result["gate_passed"] = not result["has_critical_issues"]
+        result["evidence_count"] = len(items)
+        result["coverage"] = {
+            "evaluation_status": EVAL_EVALUATED,
+            "evidence_count": len(items),
+            "evaluated": True,
+            "complete": True,
+        }
 
         return SkillResult(
             success=True,

@@ -4,7 +4,9 @@ import re
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import EVAL_EVALUATED
 from services.check.skills._passage_matcher import parse_budget_yuan
+from services.check.skills._text_window import validate_non_empty_texts
 
 _UNIT_MULTIPLIERS: dict[str, float] = {
     "亿元": 100_000_000.0,
@@ -143,6 +145,10 @@ class PricingCheckSkill(Skill):
         budget_display = str(ctx.parameters.get("budget_display") or "").strip()
         analysis_ctx = ctx.parameters.get("analysis_context") or {}
 
+        err = validate_non_empty_texts(bid_text=bid_text, require_tender=False, require_bid=True)
+        if err:
+            return SkillResult(success=False, error=err)
+
         max_price_yuan, resolved_budget_display = _resolve_max_price_yuan(
             max_price, budget_display, analysis_ctx, tender_text
         )
@@ -162,6 +168,7 @@ class PricingCheckSkill(Skill):
         failed = [c for c in checks if c.get("status") == "fail"]
         warning_items = [c for c in checks if c.get("status") == "warning"]
         risk_level = "high" if failed else ("medium" if warning_items else "low")
+        has_critical = len(failed) > 0
 
         warnings: list[str] = []
         if failed:
@@ -177,8 +184,18 @@ class PricingCheckSkill(Skill):
                     "failed": len(failed),
                     "warning": len(warning_items),
                 },
+                "evaluation_status": EVAL_EVALUATED,
                 "risk_level": risk_level,
-                "has_critical_issues": len(failed) > 0,
+                "has_critical_issues": has_critical,
+                "can_release": not has_critical,
+                "gate_passed": not has_critical,
+                "evidence_count": len(checks),
+                "coverage": {
+                    "evaluation_status": EVAL_EVALUATED,
+                    "evidence_count": len(checks),
+                    "evaluated": True,
+                    "complete": True,
+                },
                 "bid_total_yuan": bid_total_yuan,
                 "max_price_yuan": max_price_yuan,
                 "budget_display": resolved_budget_display,

@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ShieldCheck, AlertTriangle, CheckCircle2, XCircle, Download, Upload, FolderOpen, ChevronDown, ChevronRight, Search, ArrowLeftRight, Info, X, ArrowRight, RefreshCw, ClipboardCheck, Lock, Trash2, Eye, Edit3 } from 'lucide-react';
-import { checkApi, tasksApi, getApiErrorMessage, summarizeErrorText, type BackgroundTaskResponse } from '../services/api';
+import api, { checkApi, tasksApi, getApiErrorMessage, summarizeErrorText, type BackgroundTaskResponse } from '../services/api';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { getProjectWorkflowState } from '../utils/workflow';
@@ -36,6 +36,85 @@ import { cn } from '@/lib/utils';
 
 type CheckType = 'fullCheck' | 'compliance' | 'disqualification' | 'qualification' | 'pricing' | 'fitScore' | 'selfcheck' | 'deposit' | 'signature' | 'validity' | 'consistency' | 'duplicate' | 'mandatoryReq' | 'docIntegrity' | 'aiTextCheck' | 'riskScore' | 'crossCheck' | 'sampleReport' | 'jointBid' | 'ebidSubmit' | 'pricingLogic';
 type CheckMode = 'project' | 'upload';
+
+interface BidSourceSnapshot {
+  source: 'upload' | 'chapters';
+  document_id?: string | null;
+  filename?: string | null;
+  content_sha256?: string;
+  version?: string;
+  selection_version?: number;
+  text_length?: number;
+  explicit?: boolean;
+  updated_at?: string;
+}
+
+interface BidSourceAvailableUpload {
+  document_id: string;
+  filename: string;
+  file_size?: number | null;
+  text_length: number;
+  content_sha256: string;
+  version: string;
+  created_at?: string | null;
+}
+
+interface BidSourceStatusResponse {
+  project_id: string;
+  status: 'valid' | 'invalid' | 'ambiguous' | 'empty';
+  code?: string | null;
+  error?: string | null;
+  selected?: BidSourceSnapshot | null;
+  effective?: BidSourceSnapshot | null;
+  auto_detected?: boolean;
+  available: {
+    chapters: {
+      available: boolean;
+      chapter_count: number;
+      non_empty_count: number;
+      text_length: number;
+      content_sha256?: string | null;
+      version?: string | null;
+      updated_at?: string | null;
+    };
+    uploads: BidSourceAvailableUpload[];
+  };
+}
+
+const fetchProjectBidSource = (projectId: string) =>
+  api.get<BidSourceStatusResponse>(`/check/bid-source/${encodeURIComponent(projectId)}`);
+
+const updateProjectBidSource = (
+  projectId: string,
+  payload: { source: 'upload' | 'chapters'; document_id?: string | null },
+) =>
+  api.put<BidSourceStatusResponse & { success?: boolean; bid_source?: BidSourceSnapshot }>(
+    `/check/bid-source/${encodeURIComponent(projectId)}`,
+    payload,
+  );
+
+function extractBidSourceSnapshot(raw: unknown): BidSourceSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const candidates: unknown[] = [
+    rec.bid_source,
+    (rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data))
+      ? (rec.data as Record<string, unknown>).bid_source
+      : null,
+    (rec.summary && typeof rec.summary === 'object' && !Array.isArray(rec.summary))
+      ? (rec.summary as Record<string, unknown>).bid_source
+      : null,
+  ];
+  for (const cand of candidates) {
+    if (cand && typeof cand === 'object' && !Array.isArray(cand)) {
+      const obj = cand as Record<string, unknown>;
+      if (obj.source === 'upload' || obj.source === 'chapters') {
+        return obj as unknown as BidSourceSnapshot;
+      }
+    }
+  }
+  return null;
+}
 
 const CHECK_MODE_STORAGE_KEY = 'bidmaster:check_mode';
 
@@ -421,6 +500,18 @@ const FIELD_ZH_LABELS: Record<string, string> = {
   paragraph_count: '段落数',
   risk_summary: '风险概述',
   conclusion: '核查结论',
+  evaluation_status: '评估状态',
+  coverage_complete: '覆盖完整',
+  can_release: '是否可放行',
+  gate_passed: '门禁通过',
+  evaluated_count: '已评估项数',
+  unevaluated_count: '未评估项数',
+  not_applicable_count: '不适用项数',
+  failed_checks: '执行失败项',
+  missing_mandatory_checks: '未完成必检项',
+  unevaluated_reason: '未评估原因',
+  not_applicable_reason: '不适用依据',
+  bid_source: '审查定稿快照',
 };
 
 const ENUM_ZH_LABELS: Record<string, string> = {
@@ -428,6 +519,11 @@ const ENUM_ZH_LABELS: Record<string, string> = {
   high: '高风险',
   medium: '中风险',
   low: '低风险',
+  unrated: '未评级',
+  unknown: '未评级',
+  evaluated: '已评估',
+  unevaluated: '未评估',
+  not_applicable: '不适用',
   pass: '通过',
   passed: '通过',
   ok: '通过',
@@ -1208,33 +1304,66 @@ function StructuredCheckView({
     setManualChecked(nextChecked);
   }, [raw, isSelfcheckMode]);
 
-  // 推断风险等级
+  // 识别评估状态与风险等级（严禁将未评估 / unrated 误标为低风险）
+  const evaluationStatus = strVal(payload, 'evaluation_status').toLowerCase();
+  const isUnevaluated =
+    evaluationStatus === 'unevaluated' ||
+    payload.execution_failed === true ||
+    payload.coverage_complete === false;
+  const isNotApplicable = evaluationStatus === 'not_applicable';
   let riskLevel = strVal(payload, 'risk_level', 'overall_risk').toLowerCase();
+  if (isNotApplicable && !riskLevel) {
+    riskLevel = 'not_applicable';
+  }
   if (!riskLevel) {
-    if (payload.has_critical_issues === true || payload.disqualification_risk === true || payload.can_submit === false) {
+    if (payload.has_critical_issues === true || payload.disqualification_risk === true) {
       riskLevel = 'high';
+    } else if (isUnevaluated) {
+      riskLevel = 'unrated';
+    } else if (payload.can_submit === false) {
+      riskLevel = Number(payload.failed_items || 0) > 0 ? 'high' : 'unrated';
     } else if (normalized.mode === 'compare') {
-      if (normalized.rows.some((r) => r.bucket === 'fail')) riskLevel = 'high';
+      if (normalized.rows.length === 0) riskLevel = 'unrated';
+      else if (normalized.rows.some((r) => r.bucket === 'fail')) riskLevel = 'high';
       else if (normalized.rows.some((r) => r.bucket === 'partial')) riskLevel = 'medium';
       else riskLevel = 'low';
     } else if (normalized.mode === 'consistency') {
-      if (normalized.consistencyRows.some((c) => strVal(c, 'status').toLowerCase() === 'inconsistent')) riskLevel = 'high';
+      if (normalized.consistencyRows.length === 0) riskLevel = 'unrated';
+      else if (normalized.consistencyRows.some((c) => strVal(c, 'status').toLowerCase() === 'inconsistent')) riskLevel = 'high';
       else if (normalized.consistencyRows.some((c) => strVal(c, 'status').toLowerCase() === 'warning')) riskLevel = 'medium';
       else riskLevel = 'low';
     } else if (typeof payload.fit_score === 'number') {
       riskLevel = payload.fit_score < 60 ? 'high' : payload.fit_score < 80 ? 'medium' : 'low';
     } else {
-      riskLevel = 'low';
+      riskLevel = 'unrated';
     }
   }
+  if (isUnevaluated && riskLevel === 'low') {
+    riskLevel = 'unrated';
+  }
 
+  const isUnratedRisk = riskLevel === 'unrated' || riskLevel === 'unknown' || riskLevel === 'not_assessed';
+  const isNaRisk = riskLevel === 'not_applicable' || isNotApplicable;
   const riskTone: Tone =
     riskLevel === 'high' || riskLevel === 'critical'
       ? 'danger'
-      : riskLevel === 'medium'
+      : riskLevel === 'medium' || isUnratedRisk
         ? 'warning'
-        : 'success';
-  const riskLabel = riskLevel === 'high' || riskLevel === 'critical' ? '高风险' : riskLevel === 'medium' ? '中风险' : '低风险';
+        : isNaRisk
+          ? 'neutral'
+          : 'success';
+  const riskLabel =
+    riskLevel === 'high' || riskLevel === 'critical'
+      ? '高风险'
+      : isUnratedRisk
+        ? '未评级（未完成评估）'
+        : isNaRisk
+          ? '不适用'
+          : riskLevel === 'medium'
+            ? '中风险'
+            : '低风险';
+  const unevaluatedReason = strVal(payload, 'unevaluated_reason', 'conclusion');
+  const notApplicableReason = strVal(payload, 'not_applicable_reason');
 
   const rawRecord = (raw && typeof raw === 'object' && !Array.isArray(raw))
     ? (raw as Record<string, unknown>)
@@ -1278,16 +1407,26 @@ function StructuredCheckView({
             <AlertTitle className="flex-wrap gap-2 text-base">
               {riskLevel === 'high' || riskLevel === 'critical' ? (
                 <XCircle className="size-5" />
-              ) : riskLevel === 'medium' ? (
+              ) : riskLevel === 'medium' || isUnratedRisk ? (
                 <AlertTriangle className="size-5" />
+              ) : isNaRisk ? (
+                <Info className="size-5" />
               ) : (
                 <CheckCircle2 className="size-5" />
               )}
               <span>风险判定：{riskLabel}</span>
+              {evaluationStatus && (
+                <Badge variant={isUnratedRisk ? 'warning' : isNaRisk ? 'neutral' : 'primary'}>
+                  {ENUM_ZH_LABELS[evaluationStatus] || evaluationStatus}
+                </Badge>
+              )}
               {payload.has_critical_issues === true && (
                 <Badge variant="danger">
                   存在致命 / 废标隐患
                 </Badge>
+              )}
+              {payload.can_release === false && !isSelfcheckMode && (
+                <Badge variant="danger">禁止放行</Badge>
               )}
               {typeof payload.overall_quality === 'string' && payload.overall_quality && (
                 <Badge variant="neutral" className="bg-card">
@@ -1301,6 +1440,16 @@ function StructuredCheckView({
               </Badge>
             )}
           </AlertHeader>
+          {isUnratedRisk && unevaluatedReason && (
+            <div className="text-xs leading-normal">
+              未完成有效评估：{humanizeCheckText(unevaluatedReason)}
+            </div>
+          )}
+          {isNaRisk && notApplicableReason && (
+            <div className="text-xs leading-normal">
+              不适用依据：{notApplicableReason}
+            </div>
+          )}
         </Alert>
       )}
 
@@ -2650,11 +2799,14 @@ export default function CheckPage() {
   const bidFileRef = useRef<HTMLInputElement>(null);
   const tenderFileRef = useRef<HTMLInputElement>(null);
 
-  // 项目模式：上传外部成稿的投标文件（type=bid 落库）
+  // 项目模式：上传外部成稿的投标文件（type=bid 落库）与显式定稿来源切换（A1）
   const [projectBidFile, setProjectBidFile] = useState<File | null>(null);
   const [bidUploading, setBidUploading] = useState(false);
   const [bidClearing, setBidClearing] = useState(false);
   const [bidUploadMsg, setBidUploadMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [bidSourceInfo, setBidSourceInfo] = useState<BidSourceStatusResponse | null>(null);
+  const [bidSourceLoading, setBidSourceLoading] = useState(false);
+  const [bidSourceSwitching, setBidSourceSwitching] = useState(false);
   // 删除已上传定稿属于破坏性操作，先行内二次确认
   const [confirmClearBid, setConfirmClearBid] = useState(false);
   const projectBidFileRef = useRef<HTMLInputElement>(null);
@@ -3145,6 +3297,10 @@ export default function CheckPage() {
       }
     } catch (e: unknown) {
       const errMsg = getApiErrorMessage(e, '检查失败');
+      const status = (e as { response?: { status?: number } })?.response?.status;
+      if (status === 409 && !isProjectContextStale(reqProjectId, runToken)) {
+        void loadBidSource(reqProjectId);
+      }
       const stale = isProjectContextStale(reqProjectId, runToken);
       if (stale) {
         persistSnapshot(targetSnapshotKey, {
@@ -3388,6 +3544,67 @@ export default function CheckPage() {
     }
   };
 
+  const loadBidSource = async (targetProjectId: string) => {
+    const pid = targetProjectId.trim();
+    if (!pid) {
+      setBidSourceInfo(null);
+      return;
+    }
+    setBidSourceLoading(true);
+    try {
+      const res = await fetchProjectBidSource(pid);
+      if (selectedProjectIdRef.current !== pid) return;
+      setBidSourceInfo(res.data);
+    } catch {
+      if (selectedProjectIdRef.current !== pid) return;
+      setBidSourceInfo(null);
+    } finally {
+      if (selectedProjectIdRef.current === pid) {
+        setBidSourceLoading(false);
+      }
+    }
+  };
+
+  const handleSwitchBidSource = async (
+    nextSource: 'upload' | 'chapters',
+    documentId?: string | null,
+  ) => {
+    const reqProjectId = selectedProjectId;
+    if (!reqProjectId || bidSourceSwitching) return;
+    const runToken = pollRunTokenRef.current;
+    setBidSourceSwitching(true);
+    setBidUploadMsg(null);
+    setError('');
+    try {
+      const res = await updateProjectBidSource(reqProjectId, {
+        source: nextSource,
+        document_id: nextSource === 'upload' ? (documentId ?? null) : null,
+      });
+      if (isProjectContextStale(reqProjectId, runToken)) return;
+      setBidSourceInfo(res.data);
+      setResults(null);
+      setReportMeta(null);
+      void loadReports(reqProjectId);
+      const eff = res.data.effective || res.data.bid_source;
+      const hashShort = eff?.content_sha256 ? eff.content_sha256.slice(0, 10) : '';
+      setBidUploadMsg({
+        type: 'success',
+        text:
+          nextSource === 'chapters'
+            ? `已显式切换审查来源为「站内生成章节」${hashShort ? `（摘要 ${hashShort}）` : ''}`
+            : `已显式切换审查来源为「外部定稿：${eff?.filename || '已选定稿'}」${hashShort ? `（摘要 ${hashShort}）` : ''}`,
+      });
+    } catch (e) {
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setBidUploadMsg({ type: 'error', text: getApiErrorMessage(e, '切换审查定稿来源失败') });
+      }
+    } finally {
+      if (!isProjectContextStale(reqProjectId, runToken)) {
+        setBidSourceSwitching(false);
+      }
+    }
+  };
+
   const handleUploadBid = async () => {
     const reqProjectId = selectedProjectId;
     const fileToUpload = projectBidFile;
@@ -3399,11 +3616,12 @@ export default function CheckPage() {
       const res = await checkApi.uploadBid(reqProjectId, fileToUpload);
       if (isProjectContextStale(reqProjectId, runToken)) return;
       const textLength = (res.data as { text_length?: number })?.text_length ?? 0;
-      setBidUploadMsg({ type: 'success', text: `定稿已上传（解析 ${textLength} 字），审查将以该文件为准` });
+      setBidUploadMsg({ type: 'success', text: `定稿已上传（解析 ${textLength} 字），项目审查来源已固定为该外部定稿` });
       setProjectBidFile(null);
       if (projectBidFileRef.current) {
         projectBidFileRef.current.value = '';
       }
+      void loadBidSource(reqProjectId);
     } catch (e) {
       if (!isProjectContextStale(reqProjectId, runToken)) {
         setBidUploadMsg({ type: 'error', text: getApiErrorMessage(e, '上传失败') });
@@ -3425,6 +3643,7 @@ export default function CheckPage() {
       const res = await checkApi.clearBidDocuments(reqProjectId);
       if (isProjectContextStale(reqProjectId, runToken)) return;
       const deleted = res.data?.deleted ?? 0;
+      const serverMsg = (res.data as { message?: string })?.message;
       setProjectBidFile(null);
       if (projectBidFileRef.current) {
         projectBidFileRef.current.value = '';
@@ -3433,10 +3652,12 @@ export default function CheckPage() {
       setBidUploadMsg({
         type: 'success',
         text:
-          deleted > 0
-            ? `已删除 ${deleted} 份定稿，审查改用站内章节`
-            : '项目中没有已上传的定稿，审查使用站内章节',
+          serverMsg ||
+          (deleted > 0
+            ? `已删除 ${deleted} 份外部定稿；请显式重新选择审查定稿来源（系统不会静默回退至站内章节）`
+            : '项目中没有已上传的外部定稿'),
       });
+      void loadBidSource(reqProjectId);
     } catch (e) {
       if (!isProjectContextStale(reqProjectId, runToken)) {
         setBidUploadMsg({ type: 'error', text: getApiErrorMessage(e, '删除定稿失败') });
@@ -3457,10 +3678,14 @@ export default function CheckPage() {
   };
 
   const getRiskBadgeTone = (level: string): Tone => {
-    switch (level) {
-      case 'high': return 'danger';
-      case 'medium': return 'warning';
+    switch (String(level || '').toLowerCase()) {
+      case 'high':
+      case 'critical': return 'danger';
+      case 'medium':
+      case 'unrated':
+      case 'unknown': return 'warning';
       case 'low': return 'success';
+      case 'not_applicable': return 'neutral';
       default: return 'neutral';
     }
   };
@@ -3617,9 +3842,12 @@ export default function CheckPage() {
         setReports([]);
         setResults(null);
         setReportMeta(null);
+        setBidSourceInfo(null);
         setActiveCheck('fullCheck');
         return;
       }
+
+      void loadBidSource(selectedProjectId);
 
       const targetProjectId = selectedProjectId;
       const snapKey = `check:project:${targetProjectId}`;
@@ -4114,6 +4342,8 @@ export default function CheckPage() {
     let failCount = 0;
     let skippedCount = 0;
     let errorCount = 0;
+    let unevaluatedCount = 0;
+    let notApplicableCount = 0;
 
     const checkItems = checks.map(([key, val]) => {
       const rawEntry = (val && typeof val === 'object' && !Array.isArray(val))
@@ -4140,13 +4370,27 @@ export default function CheckPage() {
         rowPartialCnt = normalized.consistencyRows.filter((c) => strVal(c, 'status').toLowerCase() === 'warning').length;
       }
 
-      const riskLevel = strVal(d, 'risk_level', 'overall_risk').toLowerCase();
+      const evalStatus = (
+        strVal(rawEntry, 'evaluation_status') ||
+        strVal(d, 'evaluation_status')
+      ).toLowerCase();
+      const riskLevel = (
+        strVal(rawEntry, 'risk_level') ||
+        strVal(d, 'risk_level', 'overall_risk')
+      ).toLowerCase();
+      const isNotApplicable = success && (evalStatus === 'not_applicable' || riskLevel === 'not_applicable');
+      const isUnevaluated =
+        success &&
+        !isNotApplicable &&
+        (evalStatus === 'unevaluated' || riskLevel === 'unrated' || riskLevel === 'unknown');
       const hasCritical = Boolean(d.has_critical_issues || d.disqualification_risk);
-      const isHigh = success && (riskLevel === 'high' || riskLevel === 'critical' || hasCritical || rowFailCnt > 0);
-      const isMedium = success && !isHigh && (riskLevel === 'medium' || rowPartialCnt > 0);
+      const isHigh = success && !isUnevaluated && !isNotApplicable && (riskLevel === 'high' || riskLevel === 'critical' || hasCritical || rowFailCnt > 0);
+      const isMedium = success && !isUnevaluated && !isNotApplicable && !isHigh && (riskLevel === 'medium' || rowPartialCnt > 0);
 
       if (isSkippedNoTender) skippedCount++;
       else if (!success) errorCount++;
+      else if (isUnevaluated) unevaluatedCount++;
+      else if (isNotApplicable) notApplicableCount++;
       else if (isHigh) failCount++;
       else if (isMedium) mediumCount++;
       else passCount++;
@@ -4157,24 +4401,41 @@ export default function CheckPage() {
         brief = '';
       } else if (!success) {
         brief = errText ? `异常：${errText}` : '检查执行异常';
+      } else if (isUnevaluated) {
+        brief = strVal(d, 'unevaluated_reason') || '未产出有效核查证据，未完成评估';
+      } else if (isNotApplicable) {
+        brief = strVal(d, 'not_applicable_reason') || '本项目不适用';
       } else if (rowTotalCnt > 0) {
         const parts = [`共 ${rowTotalCnt} 项`];
         if (rowFailCnt > 0) parts.push(`${rowFailCnt} 项不满足`);
         if (rowPartialCnt > 0) parts.push(`${rowPartialCnt} 项待核实`);
         if (rowFailCnt === 0 && rowPartialCnt === 0) parts.push('全部通过');
         brief = parts.join(' · ');
-      } else if (d.fit_score !== undefined) {
+      } else if (d.fit_score !== undefined && d.fit_score !== null) {
         brief = `贴合度得分：${String(d.fit_score)} 分`;
-      } else if (d.duplicate_score !== undefined) {
+      } else if (d.duplicate_score !== undefined && d.duplicate_score !== null) {
         brief = `重复度：${String(d.duplicate_score)}%`;
-      } else if (d.composite_score !== undefined) {
+      } else if (d.composite_score !== undefined && d.composite_score !== null) {
         brief = `综合风险分：${String(d.composite_score)} 分`;
       }
 
       const label = checkOptions.find((o) => o.key === key)?.label || getReportTypeLabel(key);
-      const isAbnormal = !isSkippedNoTender && (!success || isHigh || isMedium);
+      const isAbnormal = !isSkippedNoTender && (!success || isUnevaluated || isHigh || isMedium);
 
-      return { key, label, success, isSkippedNoTender, riskLevel, isHigh, isMedium, isAbnormal, brief, rawEntry };
+      return {
+        key,
+        label,
+        success,
+        isSkippedNoTender,
+        isUnevaluated,
+        isNotApplicable,
+        riskLevel,
+        isHigh,
+        isMedium,
+        isAbnormal,
+        brief,
+        rawEntry,
+      };
     });
 
     const abnormalItems = checkItems.filter((item) => item.isAbnormal);
@@ -4206,12 +4467,70 @@ export default function CheckPage() {
     const attachedSelfcheck = (fullRaw.selfcheck && typeof fullRaw.selfcheck === 'object' && Object.keys(fullRaw.selfcheck as object).length > 0)
       ? (fullRaw.selfcheck as Record<string, unknown>)
       : null;
+    const gateCanRelease = fullRaw.can_release === true && fullRaw.coverage_complete !== false;
+    const gateBlocked =
+      fullRaw.can_release === false ||
+      fullRaw.gate_passed === false ||
+      fullRaw.coverage_complete === false ||
+      errorCount > 0 ||
+      unevaluatedCount > 0;
+    const gateConclusion = typeof fullRaw.conclusion === 'string' ? fullRaw.conclusion : '';
+    const missingMandatory = Array.isArray(fullRaw.missing_mandatory_checks)
+      ? fullRaw.missing_mandatory_checks.map((x) => getReportTypeLabel(String(x))).filter(Boolean)
+      : [];
+    const failedChecksList = Array.isArray(fullRaw.failed_checks)
+      ? fullRaw.failed_checks.map((x) => getReportTypeLabel(String(x))).filter(Boolean)
+      : [];
     const viewKeyPrefix = `${checkMode === 'project' ? (selectedProjectId || 'no-project') : 'upload'}-${reportMeta?.reportId || reportMeta?.createdAt || 'live'}`;
     const isRiskExpanded = Boolean(expandedChecks.__attached_risk);
     const isSelfcheckExpanded = Boolean(expandedChecks.__attached_selfcheck);
 
     return (
       <div className="min-w-0 max-w-full">
+        {/* 顶层覆盖度与放行门禁结论条（A2：任意必检项未评估/失败严禁展示放行） */}
+        {(gateConclusion || gateBlocked || gateCanRelease) && (
+          <Alert
+            variant={
+              failCount > 0 || fullRaw.has_critical === true
+                ? 'danger'
+                : gateBlocked
+                  ? 'warning'
+                  : 'success'
+            }
+            layout="stacked"
+            className="mb-3.5 gap-1.5"
+          >
+            <AlertHeader>
+              <AlertTitle className="flex-wrap gap-2 font-bold">
+                {gateCanRelease && !gateBlocked ? <CheckCircle2 className="size-4" /> : <AlertTriangle className="size-4" />}
+                <span>
+                  {gateCanRelease && !gateBlocked
+                    ? '本轮全面体检门禁通过：全部必检项已完成评估'
+                    : '本轮全面体检未通过放行门禁（禁止评定低风险或直接放行）'}
+                </span>
+                {typeof fullRaw.risk_level === 'string' && fullRaw.risk_level && (
+                  <Badge variant={getRiskBadgeTone(fullRaw.risk_level)}>
+                    {ENUM_ZH_LABELS[fullRaw.risk_level.toLowerCase()] || fullRaw.risk_level}
+                  </Badge>
+                )}
+              </AlertTitle>
+            </AlertHeader>
+            {gateConclusion && (
+              <div className="text-xs leading-normal">{humanizeCheckText(gateConclusion)}</div>
+            )}
+            {(missingMandatory.length > 0 || failedChecksList.length > 0) && (
+              <div className="text-xs leading-normal">
+                {failedChecksList.length > 0 && (
+                  <span className="mr-3">失败/超时项：{failedChecksList.join('、')}</span>
+                )}
+                {missingMandatory.length > 0 && (
+                  <span>未完成评估必检项：{missingMandatory.join('、')}</span>
+                )}
+              </div>
+            )}
+          </Alert>
+        )}
+
         {/* 未传招标文件时的说明条（跳过项数量见下方「未对比」筛选） */}
         {skippedCount > 0 && (
           <Alert variant="info" className="mb-3.5">
@@ -4227,11 +4546,21 @@ export default function CheckPage() {
               className="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))]"
             >
               {attachedRisk && (
-                <Alert variant={attachedRisk.veto ? 'danger' : 'info'} layout="stacked" className="gap-1.5">
+                <Alert
+                  variant={
+                    attachedRisk.veto || attachedRisk.risk_level === 'high'
+                      ? 'danger'
+                      : attachedRisk.risk_level === 'unrated' || attachedRisk.coverage_complete === false
+                        ? 'warning'
+                        : 'info'
+                  }
+                  layout="stacked"
+                  className="gap-1.5"
+                >
                   <AlertHeader>
                     <AlertTitle className="font-bold">
                       <span>
-                        综合风险分：{String(attachedRisk.composite_score ?? '-')} 分（越低越安全）
+                        综合风险分：{attachedRisk.composite_score !== null && attachedRisk.composite_score !== undefined ? `${String(attachedRisk.composite_score)} 分（越低越安全）` : '未评级（必检项未评估完成）'}
                         {attachedRisk.veto ? ' · 已触发一票否决' : ''}
                       </span>
                     </AlertTitle>
@@ -4256,7 +4585,7 @@ export default function CheckPage() {
                   <AlertHeader>
                     <AlertTitle className="font-bold">
                       <span>
-                        20 项废标自查：{attachedSelfcheck.can_submit ? '自动项全部通过，可准备投递' : '存在阻断或待检项，暂不建议直接投递'}
+                        20 项废标自查：{attachedSelfcheck.can_submit ? '自动项全部通过，可准备投递' : '存在阻断或未完成评估项，暂不建议直接投递'}
                       </span>
                     </AlertTitle>
                     <Button
@@ -4306,10 +4635,10 @@ export default function CheckPage() {
           </div>
         )}
 
-        {/* 汇总 KPI 卡（仅风险数字 > 0 时语义着色；跳过项数量见「未对比」筛选，执行异常仅在出现时展示） */}
+        {/* 汇总 KPI 卡（未评估/执行异常绝不混入通过项） */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 mb-4">
           <KpiCard
-            label="通过项"
+            label="已评估通过"
             value={passCount}
             icon={<CheckCircle2 />}
             tone="success"
@@ -4329,13 +4658,21 @@ export default function CheckPage() {
             tone={failCount > 0 ? 'danger' : 'neutral'}
             valueTone={failCount > 0 ? 'danger' : undefined}
           />
-          {errorCount > 0 && (
+          {(errorCount + unevaluatedCount) > 0 && (
             <KpiCard
-              label="执行异常"
-              value={errorCount}
+              label="未评估 / 执行异常"
+              value={errorCount + unevaluatedCount}
               icon={<Info />}
               tone="warning"
               valueTone="warning"
+            />
+          )}
+          {notApplicableCount > 0 && (errorCount + unevaluatedCount) === 0 && (
+            <KpiCard
+              label="不适用项"
+              value={notApplicableCount}
+              icon={<Info />}
+              tone="neutral"
             />
           )}
         </div>
@@ -4399,9 +4736,9 @@ export default function CheckPage() {
             {visibleItems.map((item) => {
               const isExpanded = Boolean(expandedChecks[item.key]);
               // 左侧色条与状态徽章共用同一色调（未对比为中性灰）
-              const itemTone: Tone = item.isSkippedNoTender
+              const itemTone: Tone = item.isSkippedNoTender || item.isNotApplicable
                 ? 'neutral'
-                : !item.success
+                : !item.success || item.isUnevaluated
                   ? 'warning'
                   : item.isHigh
                     ? 'danger'
@@ -4412,11 +4749,15 @@ export default function CheckPage() {
                 ? '未对比'
                 : !item.success
                   ? '执行异常'
-                  : item.isHigh
-                    ? '高风险'
-                    : item.isMedium
-                      ? '中风险 / 警告'
-                      : '通过';
+                  : item.isUnevaluated
+                    ? '未评估'
+                    : item.isNotApplicable
+                      ? '不适用'
+                      : item.isHigh
+                        ? '高风险'
+                        : item.isMedium
+                          ? '中风险 / 警告'
+                          : '通过';
 
               return (
                 <Collapsible
@@ -4437,9 +4778,9 @@ export default function CheckPage() {
                   >
                     <span className="flex min-w-0 flex-1 items-center gap-2.5">
                       {isExpanded ? <ChevronDown className="size-4 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-4 shrink-0 text-muted-foreground" />}
-                      {item.isSkippedNoTender ? (
+                      {item.isSkippedNoTender || item.isNotApplicable ? (
                         <Info className="size-4 shrink-0 text-muted-foreground/70" />
-                      ) : !item.success ? (
+                      ) : !item.success || item.isUnevaluated ? (
                         <AlertTriangle className="size-4 shrink-0 text-warning" />
                       ) : item.isHigh ? (
                         <XCircle className="size-4 shrink-0 text-destructive" />
@@ -4563,7 +4904,11 @@ export default function CheckPage() {
     if (resultCheckType === 'fullCheck') {
       const fullObj = results as Record<string, unknown>;
       let hasHighRisk = Boolean(fullObj.has_critical);
-      let hasAnyIssues = hasHighRisk;
+      let hasAnyIssues =
+        hasHighRisk ||
+        fullObj.can_release === false ||
+        fullObj.coverage_complete === false ||
+        fullObj.risk_level === 'unrated';
       const riskObj = fullObj.risk_score as Record<string, unknown> | undefined;
       if (riskObj && typeof riskObj === 'object') {
         const rl = String(riskObj.risk_level || '').toLowerCase();
@@ -4632,6 +4977,10 @@ export default function CheckPage() {
     const hasAnyIssues =
       hasHighRisk ||
       rl === 'medium' ||
+      rl === 'unrated' ||
+      rl === 'unknown' ||
+      payload.evaluation_status === 'unevaluated' ||
+      payload.can_release === false ||
       hasWarnRow ||
       (typeof payload.fit_score === 'number' && payload.fit_score < 80);
     return { hasHighRisk, hasAnyIssues };
@@ -4929,6 +5278,94 @@ export default function CheckPage() {
             }
           />
 
+          {/* A1：显式审查定稿来源展示与手动切换区（绝不因编辑章节静默切换，来源失效明确提示重选） */}
+          <div className="rounded-lg border bg-muted/35 px-3.5 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-semibold text-foreground">当前审查定稿来源：</span>
+                {bidSourceLoading && !bidSourceInfo ? (
+                  <Badge variant="neutral">加载中...</Badge>
+                ) : bidSourceInfo?.status === 'valid' && bidSourceInfo.effective ? (
+                  <>
+                    <Badge variant={bidSourceInfo.effective.source === 'upload' ? 'primary' : 'success'}>
+                      {bidSourceInfo.effective.source === 'upload'
+                        ? `外部上传定稿 · ${bidSourceInfo.effective.filename || '已上传定稿'}`
+                        : `站内生成章节（${bidSourceInfo.available.chapters.non_empty_count} 章）`}
+                    </Badge>
+                    {bidSourceInfo.effective.content_sha256 && (
+                      <span className="font-mono text-muted-foreground" title={`SHA-256: ${bidSourceInfo.effective.content_sha256}`}>
+                        摘要 {bidSourceInfo.effective.content_sha256.slice(0, 10)}
+                      </span>
+                    )}
+                    {bidSourceInfo.effective.source === 'upload' && (
+                      <span className="text-muted-foreground">
+                        （已固定，编辑站内章节不会自动切换）
+                      </span>
+                    )}
+                  </>
+                ) : bidSourceInfo?.status === 'invalid' || bidSourceInfo?.status === 'ambiguous' ? (
+                  <Badge variant="danger">
+                    {bidSourceInfo.status === 'ambiguous' ? '来源待显式选择' : '已选来源失效，需重新选择'}
+                  </Badge>
+                ) : (
+                  <Badge variant="neutral">暂无可用投标正文</Badge>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {bidSourceInfo?.available.chapters.available && (
+                  <Button
+                    variant={
+                      bidSourceInfo.status === 'valid' && bidSourceInfo.effective?.source === 'chapters'
+                        ? 'soft'
+                        : 'secondary'
+                    }
+                    size="sm"
+                    type="button"
+                    disabled={
+                      bidSourceSwitching ||
+                      (bidSourceInfo.status === 'valid' && bidSourceInfo.effective?.source === 'chapters')
+                    }
+                    onClick={() => void handleSwitchBidSource('chapters')}
+                  >
+                    <span>
+                      {bidSourceInfo.status === 'valid' && bidSourceInfo.effective?.source === 'chapters'
+                        ? '当前：站内章节'
+                        : '切换为站内章节'}
+                    </span>
+                  </Button>
+                )}
+                {(bidSourceInfo?.available.uploads || []).slice(0, 3).map((u) => {
+                  const isCurrentUpload =
+                    bidSourceInfo?.status === 'valid' &&
+                    bidSourceInfo.effective?.source === 'upload' &&
+                    bidSourceInfo.effective?.document_id === u.document_id;
+                  return (
+                    <Button
+                      key={u.document_id}
+                      variant={isCurrentUpload ? 'soft' : 'secondary'}
+                      size="sm"
+                      type="button"
+                      disabled={bidSourceSwitching || isCurrentUpload}
+                      onClick={() => void handleSwitchBidSource('upload', u.document_id)}
+                      title={`${u.filename}（摘要 ${u.content_sha256.slice(0, 12)}）`}
+                    >
+                      <span className="max-w-44 truncate">
+                        {isCurrentUpload ? `当前：${u.filename}` : `切换为：${u.filename}`}
+                      </span>
+                    </Button>
+                  );
+                })}
+              </div>
+            </div>
+            {(bidSourceInfo?.status === 'invalid' || bidSourceInfo?.status === 'ambiguous') && bidSourceInfo.error && (
+              <Alert variant="danger" size="sm" className="mt-2.5">
+                <AlertTriangle />
+                <AlertDescription>{bidSourceInfo.error}</AlertDescription>
+              </Alert>
+            )}
+          </div>
+
           <Collapsible className="border-t border-dashed border-t-border pt-3">
             <CollapsibleTrigger asChild>
               <Button
@@ -4995,7 +5432,7 @@ export default function CheckPage() {
                 {confirmClearBid ? (
                   <div className="inline-flex flex-wrap items-center gap-1.5">
                     <span className="text-xs font-medium text-destructive">
-                      删除项目中已上传的全部定稿，改用站内章节审查？
+                      删除项目中已上传的全部外部定稿？（删除后需显式重新选择定稿来源，不会静默回退）
                     </span>
                     <Button
                       variant="danger"
@@ -5029,7 +5466,7 @@ export default function CheckPage() {
                     className="text-destructive hover:not-disabled:text-destructive"
                   >
                     <Trash2 />
-                    <span>删除已上传定稿，改用站内章节</span>
+                    <span>删除已上传外部定稿</span>
                   </Button>
                 )}
               </div>
@@ -5039,7 +5476,7 @@ export default function CheckPage() {
                     {bidUploadMsg.text}
                   </span>
                 ) : (
-                  '默认审查当前项目在「投标生成」中编写的章节；如已导出并在线下定稿，可上传定稿以替代正文参与审查。'
+                  '上传外部定稿后会自动锁定审查来源为该定稿；此后编辑站内章节不会自动切换，如需切回请点击上方「切换为站内章节」。'
                 )}
               </div>
             </CollapsibleContent>
@@ -5467,7 +5904,24 @@ export default function CheckPage() {
                   </span>
                 </Badge>
               )}
-              {(results as Record<string, unknown>).source === 'upload' && (
+              {(() => {
+                const snap = extractBidSourceSnapshot(results);
+                if (!snap) return null;
+                const hashPart = snap.content_sha256 ? ` · ${snap.content_sha256.slice(0, 8)}` : '';
+                const label =
+                  snap.source === 'upload'
+                    ? `外部定稿 · ${snap.filename || snap.document_id || '已上传定稿'}${hashPart}`
+                    : `站内章节${hashPart}`;
+                return (
+                  <Badge
+                    variant="primary"
+                    title={`版本：${snap.version || '-'} | 摘要：${snap.content_sha256 || '-'}`}
+                  >
+                    <span className="min-w-0 truncate">{label}</span>
+                  </Badge>
+                );
+              })()}
+              {(results as Record<string, unknown>).source === 'upload' && !extractBidSourceSnapshot(results) && (
                 <Badge
                   variant="neutral"
                   title={
@@ -5595,7 +6049,14 @@ export default function CheckPage() {
           );
         };
 
-        const getRiskLabel = (level: string) => (level === 'high' ? '高风险' : level === 'medium' ? '中风险' : '低风险');
+        const getRiskLabel = (level: string) => {
+          const norm = String(level || '').toLowerCase();
+          if (norm === 'high' || norm === 'critical') return '高风险';
+          if (norm === 'medium') return '中风险';
+          if (norm === 'unrated' || norm === 'unknown') return '未评级';
+          if (norm === 'not_applicable') return '不适用';
+          return '低风险';
+        };
 
         return (
         <Card asChild className="min-w-0 max-w-full gap-3 px-4 md:px-5">

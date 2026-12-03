@@ -6,6 +6,7 @@ DB查询工具、Agent通信工具。
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from core.agent_framework.db_query_tools import DB_QUERY_TOOLS, DbQueryToolFactory
@@ -15,35 +16,157 @@ from core.agent_framework.types import CURRENT_AGENT_CTX, AgentContext, ToolDef
 
 from services.agents.skill_tool_adapter import wrap_skill_for_agent
 
+logger = logging.getLogger(__name__)
+
 
 # ─────────────────────────────────────────────
 # 自动落库 persist 钩子（延迟 import S2/S3 persistence.py）
 # ─────────────────────────────────────────────
 
+def _resolve_expected_tender_version(ctx: AgentContext, params: dict[str, Any]) -> str | None:
+    for src in (params, getattr(ctx, "parameters", None)):
+        if not isinstance(src, dict):
+            continue
+        for key in ("expected_tender_version", "tender_version"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _resolve_expected_doc_ids(ctx: AgentContext, params: dict[str, Any]) -> list[str] | None:
+    for src in (params, getattr(ctx, "parameters", None)):
+        if not isinstance(src, dict):
+            continue
+        raw = src.get("expected_doc_ids")
+        if isinstance(raw, (list, tuple)) and raw:
+            return [str(x) for x in raw if x]
+    return None
+
+
+def _wrap_tender_versioned_tool(tool_def: ToolDef) -> ToolDef:
+    """在解读类 Agent 工具执行前快照当前 tender_version，防止附件删换后晚到结果覆写 Analysis。"""
+    orig_handler = tool_def.handler
+    orig_ctx_provider = tool_def.ctx_provider
+
+    async def versioned_handler(**kwargs):
+        ctx: AgentContext | None = (
+            CURRENT_AGENT_CTX.get()
+            or getattr(versioned_handler, "_agent_ctx", None)
+            or getattr(orig_handler, "_agent_ctx", None)
+        )
+        call_kwargs = dict(kwargs)
+        if ctx is not None and ctx.db is not None and ctx.project_id:
+            if _resolve_expected_tender_version(ctx, call_kwargs) is None:
+                try:
+                    from services.interpret.persistence import (
+                        load_project_fresh,
+                        load_project_tender_docs,
+                        resolve_current_tender_version,
+                    )
+
+                    proj = await load_project_fresh(ctx.db, str(ctx.project_id), populate_existing=True)
+                    docs = await load_project_tender_docs(ctx.db, str(ctx.project_id), populate_existing=True)
+                    call_kwargs["expected_tender_version"] = resolve_current_tender_version(proj, docs)
+                    if docs and "expected_doc_ids" not in call_kwargs:
+                        call_kwargs["expected_doc_ids"] = [str(d.id) for d in docs]
+                except Exception as exc:
+                    logger.warning("Agent 工具 %s 快照 tender_version 失败: %s", tool_def.name, exc)
+        return await orig_handler(**call_kwargs)
+
+    def versioned_ctx_provider(ctx: AgentContext):
+        versioned_handler._agent_ctx = ctx
+        if orig_ctx_provider is not None:
+            orig_ctx_provider(ctx)
+
+    return ToolDef(
+        name=tool_def.name,
+        description=tool_def.description,
+        parameters=tool_def.parameters,
+        handler=versioned_handler,
+        ctx_provider=versioned_ctx_provider,
+    )
+
+
 async def _persist_dimensions(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
     if not isinstance(data, dict):
         return
-    from services.interpret.persistence import upsert_analysis
+    from services.interpret.persistence import StaleTenderVersionError, upsert_analysis
 
     dims = data.get("dimensions") if isinstance(data.get("dimensions"), dict) else data
     sections = data.get("sections") if isinstance(data.get("sections"), list) else None
-    await upsert_analysis(ctx.db, ctx.project_id, dimensions=dims, sections=sections, merge=True)
+    try:
+        await upsert_analysis(
+            ctx.db,
+            ctx.project_id,
+            dimensions=dims,
+            sections=sections,
+            merge=True,
+            expected_tender_version=_resolve_expected_tender_version(ctx, params),
+            expected_doc_ids=_resolve_expected_doc_ids(ctx, params),
+            require_tender_docs=True,
+            check_committed_snapshot=True,
+        )
+    except StaleTenderVersionError as exc:
+        logger.warning(
+            "[Agent落库] 忽略过期 dimensions 写入(project=%s, expected=%s, current=%s): %s",
+            ctx.project_id,
+            exc.expected_version,
+            exc.current_version,
+            exc,
+        )
 
 
 async def _persist_scoring_matrix(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
     if not isinstance(data, dict):
         return
-    from services.interpret.persistence import upsert_analysis
+    from services.interpret.persistence import StaleTenderVersionError, upsert_analysis
 
-    await upsert_analysis(ctx.db, ctx.project_id, scoring_matrix=data, merge=True)
+    try:
+        await upsert_analysis(
+            ctx.db,
+            ctx.project_id,
+            scoring_matrix=data,
+            merge=True,
+            expected_tender_version=_resolve_expected_tender_version(ctx, params),
+            expected_doc_ids=_resolve_expected_doc_ids(ctx, params),
+            require_tender_docs=True,
+            check_committed_snapshot=True,
+        )
+    except StaleTenderVersionError as exc:
+        logger.warning(
+            "[Agent落库] 忽略过期 scoring_matrix 写入(project=%s, expected=%s, current=%s): %s",
+            ctx.project_id,
+            exc.expected_version,
+            exc.current_version,
+            exc,
+        )
 
 
 async def _persist_risk_flags(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
     if not isinstance(data, dict):
         return
-    from services.interpret.persistence import upsert_analysis
+    from services.interpret.persistence import StaleTenderVersionError, upsert_analysis
 
-    await upsert_analysis(ctx.db, ctx.project_id, risk_flags=data, merge=True)
+    try:
+        await upsert_analysis(
+            ctx.db,
+            ctx.project_id,
+            risk_flags=data,
+            merge=True,
+            expected_tender_version=_resolve_expected_tender_version(ctx, params),
+            expected_doc_ids=_resolve_expected_doc_ids(ctx, params),
+            require_tender_docs=True,
+            check_committed_snapshot=True,
+        )
+    except StaleTenderVersionError as exc:
+        logger.warning(
+            "[Agent落库] 忽略过期 risk_flags 写入(project=%s, expected=%s, current=%s): %s",
+            ctx.project_id,
+            exc.expected_version,
+            exc.current_version,
+            exc,
+        )
 
 
 async def _persist_outline(ctx: AgentContext, params: dict[str, Any], data: Any) -> None:
@@ -443,7 +566,7 @@ def register_all_skill_tools(registry: ToolRegistry):
     from services.interpret.skills.scoring_matrix_skill import ScoringMatrixSkill
     from services.interpret.skills.risk_alert_skill import RiskAlertSkill
 
-    registry.register_global(wrap_skill_for_agent(
+    registry.register_global(_wrap_tender_versioned_tool(wrap_skill_for_agent(
         TenderInterpretSkill, "dimension_extract",
         description="从招标文件中提取15个关键维度的信息（项目信息/资格要求/技术需求/评分标准等）",
         param_schema={
@@ -461,9 +584,9 @@ def register_all_skill_tools(registry: ToolRegistry):
             "required": ["document_text"],
         },
         persist=_persist_dimensions,
-    ))
+    )))
 
-    registry.register_global(wrap_skill_for_agent(
+    registry.register_global(_wrap_tender_versioned_tool(wrap_skill_for_agent(
         ScoringMatrixSkill, "scoring_matrix_build",
         description="根据招标文件的评分标准构建评分矩阵，包括评分项、分值、评分标准",
         param_schema={
@@ -477,9 +600,9 @@ def register_all_skill_tools(registry: ToolRegistry):
             "required": ["scoring_data"],
         },
         persist=_persist_scoring_matrix,
-    ))
+    )))
 
-    registry.register_global(wrap_skill_for_agent(
+    registry.register_global(_wrap_tender_versioned_tool(wrap_skill_for_agent(
         RiskAlertSkill, "risk_identify",
         description="识别招标文件中的潜在风险点、废标条款和注意事项",
         param_schema={
@@ -493,7 +616,7 @@ def register_all_skill_tools(registry: ToolRegistry):
             "required": ["tender_text"],
         },
         persist=_persist_risk_flags,
-    ))
+    )))
 
     # ── 生成类 Skill ──
     from services.generate.skills.outline_gen_skill import OutlineGenSkill

@@ -30,7 +30,7 @@ import {
   Database,
   MapPin,
 } from 'lucide-react';
-import {
+import api, {
   generateApi,
   formatApi,
   checkApi,
@@ -133,9 +133,110 @@ interface ReadyExportDownloadState {
   projectId: string;
   exportType: 'docx' | 'pdf' | 'package';
   filename: string;
+  isDraft?: boolean;
+  exportId?: string;
   fromBackground?: boolean;
   /** 已触发浏览器下载的文件大小（KB），下载入口据此就地显示结果，不再另起成功条 */
   downloadedKb?: number;
+}
+
+interface UnreadyChapterItem {
+  chapter_id: string;
+  title: string;
+  status: string;
+  has_content?: boolean;
+  word_count?: number;
+  reason_code?: string;
+  reason: string;
+}
+
+interface ExtendedDarkBidLeak {
+  source?: string;
+  chapter_id?: string;
+  chapter_title: string;
+  location?: string;
+  field_label: string;
+  matched_text?: string;
+  hit_count: number;
+  snippet?: string;
+}
+
+interface ExtendedExportReadinessReport extends Omit<ExportReadinessReport, 'dark_bid_guard'> {
+  export_version?: string;
+  can_formal_export?: boolean;
+  can_draft_export?: boolean;
+  completed_chapters?: number;
+  total_chapters?: number;
+  progress_ratio?: string;
+  partial_chapters_count?: number;
+  empty_chapters_count?: number;
+  unready_chapters?: UnreadyChapterItem[];
+  blocking_reasons?: string[];
+  dark_bid_guard?: {
+    active: boolean;
+    blocked_placeholder_count: number;
+    blocked_cert_count: number;
+    literal_leaks: ExtendedDarkBidLeak[];
+    blocking?: boolean;
+    export_version?: string;
+  };
+}
+
+interface VolumeMissingItem {
+  volume_index: number;
+  chapter_id?: string;
+  volume_title: string;
+  format: string;
+  reason: string;
+}
+
+interface ExtendedExportVolumeItem {
+  volume_index: number;
+  chapter_id: string;
+  title: string;
+  docx_path: string;
+  docx_download_url?: string;
+  filename: string;
+  pdf_path?: string | null;
+  pdf_filename?: string | null;
+  pdf_download_url?: string | null;
+  requested_formats?: string[];
+  actual_formats?: string[];
+  missing_formats?: string[];
+  pdf_status?: 'not_requested' | 'completed' | 'failed' | string;
+  pdf_error?: string | null;
+  sub_section_count: number;
+  word_count: number;
+}
+
+export interface ExtendedExportVolumesResponse extends Omit<ExportVolumesResponse, 'volumes'> {
+  export_id?: string;
+  export_version?: string;
+  is_draft?: boolean;
+  include_pdf?: boolean;
+  status?: 'completed' | 'partial' | string;
+  all_completed?: boolean;
+  download_url?: string;
+  missing_items?: VolumeMissingItem[];
+  warnings?: string[];
+  volumes: ExtendedExportVolumeItem[];
+}
+
+export function isVolumeExportPartial(res: ExtendedExportVolumesResponse | null | undefined): boolean {
+  if (!res) return false;
+  if (res.all_completed === false || res.status === 'partial') return true;
+  if (Array.isArray(res.missing_items) && res.missing_items.length > 0) return true;
+  return (res.volumes || []).some(
+    (v) =>
+      v.pdf_status === 'failed' ||
+      (Array.isArray(v.missing_formats) && v.missing_formats.length > 0),
+  );
+}
+
+function resolveExportDownloadPathForApi(downloadUrl: string): string {
+  const trimmed = String(downloadUrl || '').trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/^\/api(?=\/)/, '');
 }
 
 interface ExportProjectSnapshot {
@@ -152,7 +253,7 @@ interface ExportProjectSnapshot {
   markingCompleted?: boolean;
   volumeExporting?: boolean;
   volumeIncludePdf?: boolean;
-  volumeExportResult?: ExportVolumesResponse | null;
+  volumeExportResult?: ExtendedExportVolumesResponse | null;
   volumeExportError?: string;
 }
 
@@ -192,12 +293,17 @@ function getExportSnapshotKey(projectId: string): string {
 }
 
 function isChapterPartial(ch: ChapterInfo): boolean {
-  return ch.status === 'partial';
+  return String(ch.status || '').toLowerCase() === 'partial';
 }
 
 function isChapterGenerated(ch: ChapterInfo): boolean {
-  if (ch.status === 'partial') return false;
-  return ch.status === 'generated' || ch.status === 'done' || (ch.word_count || 0) > 0;
+  const st = String(ch.status || '').toLowerCase();
+  if (st !== 'generated' && st !== 'done' && st !== 'completed') return false;
+  return (ch.word_count || 0) > 0;
+}
+
+function hasChapterDraftContent(ch: ChapterInfo): boolean {
+  return (ch.word_count || 0) > 0;
 }
 
 interface TemplateCardOption {
@@ -256,7 +362,7 @@ export default function ExportPage() {
   const [bindingMsg, setBindingMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [coverTemplateLoaded, setCoverTemplateLoaded] = useState<boolean>(false);
 
-  const [exportReadiness, setExportReadiness] = useState<ExportReadinessReport | null>(null);
+  const [exportReadiness, setExportReadiness] = useState<ExtendedExportReadinessReport | null>(null);
   const [readinessLoading, setReadinessLoading] = useState<boolean>(false);
   const [readinessError, setReadinessError] = useState<string>('');
   const [allowExpiredCerts, setAllowExpiredCerts] = useState<boolean>(false);
@@ -272,7 +378,7 @@ export default function ExportPage() {
   const [downloadingReadyFile, setDownloadingReadyFile] = useState(false);
   const [volumeExporting, setVolumeExporting] = useState(false);
   const [volumeIncludePdf, setVolumeIncludePdf] = useState(false);
-  const [volumeExportResult, setVolumeExportResult] = useState<ExportVolumesResponse | null>(null);
+  const [volumeExportResult, setVolumeExportResult] = useState<ExtendedExportVolumesResponse | null>(null);
   const [volumeExportError, setVolumeExportError] = useState('');
   const [volumeDownloadingKey, setVolumeDownloadingKey] = useState<string | null>(null);
   const [showCoverForm, setShowCoverForm] = useState(false);
@@ -491,17 +597,33 @@ export default function ExportPage() {
       const checkSeq = ++readinessSeqRef.current;
       setReadinessLoading(true);
       setReadinessError('');
+      const payload = {
+        template: templateName,
+        ...(profileId ? { company_profile_id: profileId } : {}),
+      };
       try {
-        const res = await projectCompanyApi.checkProjectExportReadiness(projectId, {
-          template: templateName,
-          ...(profileId ? { company_profile_id: profileId } : {}),
-        });
+        let data: ExtendedExportReadinessReport | null = null;
+        try {
+          const res = await api.post<ExtendedExportReadinessReport>(
+            `/generate/${encodeURIComponent(projectId)}/export/readiness`,
+            payload,
+          );
+          data = res.data || null;
+        } catch (unifiedErr) {
+          const st = (unifiedErr as { response?: { status?: number } })?.response?.status;
+          if (st === 404 || st === 405) {
+            const legacyRes = await projectCompanyApi.checkProjectExportReadiness(projectId, payload);
+            data = (legacyRes.data || null) as ExtendedExportReadinessReport | null;
+          } else {
+            throw unifiedErr;
+          }
+        }
         if (!isSameProjectContext(projectId, reqSeq) || readinessSeqRef.current !== checkSeq) return;
-        setExportReadiness(res.data || null);
+        setExportReadiness(data);
       } catch (e) {
         if (!isSameProjectContext(projectId, reqSeq) || readinessSeqRef.current !== checkSeq) return;
         setExportReadiness(null);
-        setReadinessError(getApiErrorMessage(e, '导出前企业资料与证照核验失败'));
+        setReadinessError(getApiErrorMessage(e, '导出前完整性与合规核验失败'));
       } finally {
         if (isSameProjectContext(projectId, reqSeq) && readinessSeqRef.current === checkSeq) {
           setReadinessLoading(false);
@@ -843,6 +965,8 @@ export default function ExportPage() {
               projectId: reqProjectId,
               exportType: resolvedExportType,
               filename,
+              isDraft: Boolean(body.is_draft),
+              exportId: body.export_id ? String(body.export_id) : undefined,
               fromBackground: !autoDownloadOnFinish,
             };
             patchProjectSnapshot(reqProjectId, {
@@ -1153,13 +1277,14 @@ export default function ExportPage() {
   ]);
 
   const readyChapterCount = chapters.filter(isChapterGenerated).length;
+  const draftContentChapterCount = chapters.filter(hasChapterDraftContent).length;
 
-  // 当项目、章节、模板与企业档案绑定就绪后，自动运行导出前企业资料与暗标合规核验
+  // 当项目、章节、模板与企业档案绑定就绪后，自动运行统一导出前完整性、企业资料与暗标合规核验
   useEffect(() => {
     if (!selectedProjectId || !bindingLoaded || !coverTemplateLoaded || !chaptersLoaded) {
       return;
     }
-    if (readyChapterCount === 0) {
+    if (chapters.length === 0 && draftContentChapterCount === 0) {
       setExportReadiness(null);
       setReadinessError('');
       setReadinessLoading(false);
@@ -1171,7 +1296,9 @@ export default function ExportPage() {
     bindingLoaded,
     coverTemplateLoaded,
     chaptersLoaded,
+    chapters.length,
     readyChapterCount,
+    draftContentChapterCount,
     exportTemplate,
     selectedProfileId,
     loadExportReadiness,
@@ -1605,8 +1732,12 @@ export default function ExportPage() {
     }
   };
 
-  const handleExportProjectFile = async (kind: 'docx' | 'pdf' | 'zip') => {
+  const handleExportProjectFile = async (
+    kind: 'docx' | 'pdf' | 'zip',
+    options?: { isDraft?: boolean },
+  ) => {
     if (!selectedProjectId) return;
+    const isDraft = Boolean(options?.isDraft);
     const reqSeq = projectSeqRef.current;
     const reqProjectId = selectedProjectId;
     const reqTemplate = exportTemplate;
@@ -1615,11 +1746,12 @@ export default function ExportPage() {
     const isDarkBidExport = reqTemplate === '技术标暗标';
     const projName = useAppStore.getState().projects.find((p) => p.id === reqProjectId)?.name || '';
     const resolvedWatermarkText = watermarkText.trim() || getDefaultWatermarkText(projName);
+    const exportVersion = exportReadiness?.export_version;
     const exportAssemblyOptions = {
       company_profile_id: !isDarkBidExport && selectedProfileId ? selectedProfileId : undefined,
       enable_watermark: !isDarkBidExport ? enableWatermark : false,
       watermark_text: !isDarkBidExport && enableWatermark ? resolvedWatermarkText : undefined,
-      allow_expired_certs: allowExpiredCerts,
+      allow_expired_certs: isDraft ? true : allowExpiredCerts,
     };
 
     setExportMsg(null);
@@ -1633,11 +1765,37 @@ export default function ExportPage() {
 
     // 优先走后端异步导出任务接口（实时进度条 + 后台完成后保留下载入口）
     try {
-      const startRes = await generateApi.startExportTask(reqProjectId, exportType, reqTemplate, {
+      const taskBody: Record<string, unknown> = {
+        template: reqTemplate || '通用标准标书',
         copy_type: copyType,
         include_pdf: true,
-        ...exportAssemblyOptions,
-      });
+        is_draft: isDraft,
+      };
+      if (exportAssemblyOptions.company_profile_id) {
+        taskBody.company_profile_id = exportAssemblyOptions.company_profile_id;
+      }
+      if (typeof exportAssemblyOptions.enable_watermark === 'boolean') {
+        taskBody.enable_watermark = exportAssemblyOptions.enable_watermark;
+      }
+      if (exportAssemblyOptions.watermark_text) {
+        taskBody.watermark_text = exportAssemblyOptions.watermark_text;
+      }
+      if (exportAssemblyOptions.allow_expired_certs) {
+        taskBody.allow_expired_certs = true;
+      }
+      if (exportVersion) {
+        taskBody.export_version = exportVersion;
+      }
+      const startRes = isDraft || exportVersion
+        ? await api.post<{ task_id: string; task_type: string; status: string; already_running?: boolean }>(
+            `/generate/${encodeURIComponent(reqProjectId)}/export-task/${exportType}`,
+            taskBody,
+          )
+        : await generateApi.startExportTask(reqProjectId, exportType, reqTemplate, {
+            copy_type: copyType,
+            include_pdf: true,
+            ...exportAssemblyOptions,
+          });
       const taskId = startRes.data?.task_id;
       if (taskId) {
         useTaskStore.getState().notifyTaskStarted({
@@ -1645,14 +1803,14 @@ export default function ExportPage() {
           task_type: 'project_export',
           status: (startRes.data.status as BackgroundTaskResponse['status']) || 'running',
           progress: 0.12,
-          progress_message: '正在读取封面、企业档案与目录配置...',
+          progress_message: isDraft ? '正在组装草稿版本标书...' : '正在读取封面、企业档案与目录配置...',
           project_id: reqProjectId,
-          meta: { export_type: exportType, template: reqTemplate },
+          meta: { export_type: exportType, template: reqTemplate, is_draft: isDraft },
         });
         const initProg: ExportTaskProgressState = {
           taskId,
           progress: 0.12,
-          message: '正在读取封面、企业档案与目录配置...',
+          message: isDraft ? '正在组装草稿版本标书...' : '正在读取封面、企业档案与目录配置...',
           elapsedSeconds: 0,
           exportType,
         };
@@ -1673,7 +1831,7 @@ export default function ExportPage() {
           setExportMsg(errMsg);
           setExportingType(null);
           setExportTaskProgress(null);
-          if (errText.includes('过期') || status === 400) {
+          if (errText.includes('过期') || errText.includes('拦截') || status === 400 || status === 409) {
             void loadExportReadiness(reqProjectId, reqTemplate, selectedProfileId);
           }
         }
@@ -1683,11 +1841,37 @@ export default function ExportPage() {
 
     // 仅当旧版服务端未提供 /export-task 时回退同步 Blob 下载
     try {
-      const res = kind === 'pdf'
-        ? await generateApi.exportPdf(reqProjectId, reqTemplate, copyType, exportAssemblyOptions)
-        : kind === 'zip'
-          ? await generateApi.exportPackage(reqProjectId, reqTemplate, true, copyType, exportAssemblyOptions)
-          : await generateApi.exportDocx(reqProjectId, reqTemplate, copyType, exportAssemblyOptions);
+      let res;
+      if (isDraft) {
+        const qs = new URLSearchParams();
+        qs.set('template', reqTemplate);
+        qs.set('copy_type', copyType);
+        qs.set('is_draft', 'true');
+        if (kind === 'zip') qs.set('include_pdf', 'true');
+        if (exportAssemblyOptions.company_profile_id) {
+          qs.set('company_profile_id', exportAssemblyOptions.company_profile_id);
+        }
+        if (typeof exportAssemblyOptions.enable_watermark === 'boolean') {
+          qs.set('enable_watermark', String(exportAssemblyOptions.enable_watermark));
+        }
+        if (exportAssemblyOptions.watermark_text) {
+          qs.set('watermark_text', exportAssemblyOptions.watermark_text);
+        }
+        if (exportVersion) {
+          qs.set('export_version', exportVersion);
+        }
+        const pathSuffix = kind === 'pdf' ? 'pdf' : kind === 'zip' ? 'package' : 'docx';
+        res = await api.get(`/generate/${encodeURIComponent(reqProjectId)}/export/${pathSuffix}?${qs.toString()}`, {
+          responseType: 'blob',
+          timeout: kind === 'docx' ? 180000 : 300000,
+        });
+      } else {
+        res = kind === 'pdf'
+          ? await generateApi.exportPdf(reqProjectId, reqTemplate, copyType, exportAssemblyOptions)
+          : kind === 'zip'
+            ? await generateApi.exportPackage(reqProjectId, reqTemplate, true, copyType, exportAssemblyOptions)
+            : await generateApi.exportDocx(reqProjectId, reqTemplate, copyType, exportAssemblyOptions);
+      }
 
       const mimeType = kind === 'pdf'
         ? 'application/pdf'
@@ -1701,7 +1885,9 @@ export default function ExportPage() {
       const a = document.createElement('a');
       const proj = useAppStore.getState().projects.find((p) => p.id === reqProjectId);
       a.href = url;
-      a.download = `${proj?.name || '投标文件'}_${copyType}.${ext}`;
+      a.download = isDraft
+        ? `【草稿】${proj?.name || '投标文件'}_草稿.${ext}`
+        : `${proj?.name || '投标文件'}_${copyType}.${ext}`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -1710,9 +1896,10 @@ export default function ExportPage() {
       const stats = String(res.headers?.['x-generated-chapters'] || '');
       const [done, total] = stats.split('/');
       const kindLabel = kind === 'pdf' ? 'PDF' : kind === 'zip' ? 'ZIP 压缩包（含 Word + PDF）' : 'Word';
+      const draftTag = isDraft ? '【草稿版本 · 未改项目状态】' : '';
       let text = done && total
-        ? `${kindLabel}（${copyType}）导出成功：已包含 ${done}/${total} 章${done !== total ? '（未生成正文的章节未包含）' : ''}`
-        : `${kindLabel}（${copyType}）导出成功`;
+        ? `${draftTag}${kindLabel}（${copyType}）导出成功：已包含 ${done}/${total} 章${done !== total ? '（未生成正文的章节未包含）' : ''}`
+        : `${draftTag}${kindLabel}（${copyType}）导出成功`;
       const pdfPages = res.headers?.['x-pdf-pages'];
       const pdfBookmarks = res.headers?.['x-pdf-bookmarks'];
       const bundleFiles = res.headers?.['x-bundle-files'];
@@ -1768,11 +1955,16 @@ export default function ExportPage() {
     }
   };
 
-  const handleExportVolumes = async () => {
+  const handleExportVolumes = async (options?: { isDraft?: boolean }) => {
     if (!selectedProjectId || volumeExporting) return;
+    const isDraft = Boolean(options?.isDraft);
     const reqSeq = projectSeqRef.current;
     const reqProjectId = selectedProjectId;
     const reqTemplate = exportTemplate === 'none' ? DEFAULT_TEMPLATE_NAME : exportTemplate;
+    const isDarkBidExport = reqTemplate === '技术标暗标';
+    const projName = useAppStore.getState().projects.find((p) => p.id === reqProjectId)?.name || '';
+    const resolvedWatermarkText = watermarkText.trim() || getDefaultWatermarkText(projName);
+    const exportVersion = exportReadiness?.export_version;
 
     setVolumeExportError('');
     patchProjectSnapshot(reqProjectId, { volumeExportError: '' });
@@ -1788,11 +1980,33 @@ export default function ExportPage() {
       volumeIncludePdf,
     });
     try {
-      const res = await formatApi.exportVolumes(reqProjectId, {
-        template: reqTemplate,
-        include_pdf: volumeIncludePdf,
-      });
-      const data = res.data;
+      const hasExtraOpts =
+        isDraft ||
+        Boolean(exportVersion) ||
+        Boolean(!isDarkBidExport && selectedProfileId) ||
+        allowExpiredCerts;
+      const res = hasExtraOpts
+        ? await api.post<ExtendedExportVolumesResponse>(
+            `/format/export-volumes/${encodeURIComponent(reqProjectId)}`,
+            {
+              template: reqTemplate,
+              include_pdf: volumeIncludePdf,
+              is_draft: isDraft,
+              allow_expired_certs: isDraft ? true : allowExpiredCerts,
+              ...(!isDarkBidExport && selectedProfileId ? { company_profile_id: selectedProfileId } : {}),
+              ...(!isDarkBidExport ? { enable_watermark: enableWatermark } : {}),
+              ...(!isDarkBidExport && enableWatermark && resolvedWatermarkText
+                ? { watermark_text: resolvedWatermarkText }
+                : {}),
+              ...(exportVersion ? { export_version: exportVersion } : {}),
+            },
+            { timeout: 300000 },
+          )
+        : await formatApi.exportVolumes(reqProjectId, {
+            template: reqTemplate,
+            include_pdf: volumeIncludePdf,
+          });
+      const data = res.data as ExtendedExportVolumesResponse;
       patchProjectSnapshot(reqProjectId, {
         volumeExporting: false,
         volumeExportResult: data,
@@ -1811,6 +2025,9 @@ export default function ExportPage() {
       });
       if (isSameProjectContext(reqProjectId, reqSeq)) {
         setVolumeExportError(errText);
+        if (errText.includes('拦截') || errText.includes('过期')) {
+          void loadExportReadiness(reqProjectId, reqTemplate, selectedProfileId);
+        }
       }
     } finally {
       patchProjectSnapshot(reqProjectId, { volumeExporting: false });
@@ -1825,12 +2042,16 @@ export default function ExportPage() {
     filePath: string,
     filename: string,
     mimeType: string,
+    downloadUrl?: string | null,
   ) => {
-    if (!filePath || volumeDownloadingKey) return;
+    if ((!filePath && !downloadUrl) || volumeDownloadingKey) return;
     setVolumeDownloadingKey(downloadKey);
     setVolumeExportError('');
     try {
-      const res = await formatApi.download(filePath);
+      const apiPath = downloadUrl ? resolveExportDownloadPathForApi(downloadUrl) : '';
+      const res = apiPath
+        ? await api.get(apiPath, { responseType: 'blob', timeout: 180000 })
+        : await formatApi.download(filePath);
       const blob = new Blob([res.data as unknown as BlobPart], { type: mimeType });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -1881,12 +2102,48 @@ export default function ExportPage() {
     }
   };
 
-  const totalChapters = chapters.length;
+  const totalChapters = exportReadiness?.total_chapters ?? chapters.length;
   const partialChapters = chapters.filter(isChapterPartial);
-  const partialCount = partialChapters.length;
+  const partialCount = exportReadiness?.partial_chapters_count ?? partialChapters.length;
   const generatedChapters = chapters.filter(isChapterGenerated);
-  const generatedCount = generatedChapters.length;
-  const pendingCount = totalChapters - generatedCount;
+  const generatedCount = exportReadiness?.completed_chapters ?? generatedChapters.length;
+  const draftContentChapters = chapters.filter(hasChapterDraftContent);
+  const progressRatio = exportReadiness?.progress_ratio || `${generatedCount}/${totalChapters}`;
+  const unreadyChapters: UnreadyChapterItem[] = Array.isArray(exportReadiness?.unready_chapters)
+    ? exportReadiness.unready_chapters
+    : chapters
+        .filter((ch) => !isChapterGenerated(ch))
+        .map((ch) => {
+          const st = String(ch.status || 'pending').toLowerCase();
+          const hasText = hasChapterDraftContent(ch);
+          const reason =
+            st === 'partial'
+              ? '流式中断保存的半章草稿（status=partial），正文不完整'
+              : st === 'generating'
+                ? '章节正在生成中（status=generating），尚未完成'
+                : st === 'failed'
+                  ? '章节生成失败（status=failed），请重新生成'
+                  : !hasText
+                    ? `空白缺章（status=${st || 'pending'}，正文为空）`
+                    : `章节状态未完成（status=${st || 'pending'}）`;
+          return {
+            chapter_id: ch.id,
+            title: ch.title,
+            status: st || 'pending',
+            has_content: hasText,
+            word_count: ch.word_count || 0,
+            reason,
+          };
+        });
+  const pendingCount = unreadyChapters.length;
+  const chaptersAllReady =
+    typeof exportReadiness?.can_formal_export === 'boolean' && !exportReadiness.is_dark_bid && !exportReadiness.has_blocking_expired_certs
+      ? exportReadiness.can_formal_export
+      : totalChapters > 0 && unreadyChapters.length === 0;
+  const canDraftExport =
+    typeof exportReadiness?.can_draft_export === 'boolean'
+      ? exportReadiness.can_draft_export
+      : draftContentChapters.length > 0;
   const totalWords = generatedChapters.reduce((sum, ch) => sum + (ch.word_count || 0), 0);
   const completionPct = totalChapters > 0 ? Math.round((generatedCount / totalChapters) * 100) : 0;
 
@@ -1897,6 +2154,7 @@ export default function ExportPage() {
   const canMarkCompleted =
     Boolean(selectedProjectId && currentProject) &&
     currentWorkflow.getStep(3).unlocked &&
+    chaptersAllReady &&
     !isProjectCompleted;
 
   const customTemplates = templates.filter(t => !BUILTIN_TEMPLATE_NAMES.includes(t.name));
@@ -1907,10 +2165,17 @@ export default function ExportPage() {
     exportTemplate === '技术标暗标' ||
     Boolean(exportReadiness?.is_dark_bid) ||
     Boolean(exportReadiness?.dark_bid_guard?.active);
+  const darkBidLiteralLeaks = Array.isArray(exportReadiness?.dark_bid_guard?.literal_leaks)
+    ? exportReadiness.dark_bid_guard.literal_leaks
+    : [];
+  const darkBidLeakBlocked = isDarkBidSelected && darkBidLiteralLeaks.length > 0;
   const defaultWatermarkForCurrentProject = getDefaultWatermarkText(currentProject?.name);
   const needsRiskConfirm = selfcheckGate.loaded && selfcheckGate.canSubmit === false;
-  const expiredCertBlocked = isExpiredCertGateBlocking(exportReadiness, allowExpiredCerts);
-  const exportDisabled =
+  const expiredCertBlocked = isExpiredCertGateBlocking(
+    exportReadiness as ExportReadinessReport | null,
+    allowExpiredCerts,
+  );
+  const baseExportBusy =
     !!exportingType ||
     coverSaving ||
     bindingSaving ||
@@ -1918,10 +2183,17 @@ export default function ExportPage() {
     chaptersLoading ||
     coverLoading ||
     !chaptersLoaded ||
-    Boolean(chaptersError) ||
-    generatedCount === 0 ||
+    Boolean(chaptersError);
+  const exportDisabled =
+    baseExportBusy ||
+    !chaptersAllReady ||
+    darkBidLeakBlocked ||
     (needsRiskConfirm && !ackRiskBeforeExport) ||
     expiredCertBlocked;
+  const draftExportDisabled =
+    baseExportBusy ||
+    !canDraftExport ||
+    darkBidLeakBlocked;
 
   const templateOptions: TemplateCardOption[] = [
     {
@@ -2046,23 +2318,28 @@ export default function ExportPage() {
             >
               <div className="flex min-w-0 flex-wrap flex-[1_1_240px] items-center gap-4 text-sm tabular-nums">
                 <div className="inline-flex items-center gap-2">
-                  <CheckCircle2 className={cn('size-4', completionPct === 100 ? 'text-success' : 'text-primary')} />
+                  <CheckCircle2 className={cn('size-4', chaptersAllReady ? 'text-success' : 'text-primary')} />
                   <span>
-                    已生成 <strong className="text-foreground">{generatedCount}</strong> / {totalChapters} 章
+                    完整章节 <strong className="text-foreground">{progressRatio}</strong> 章
                   </span>
                   <Progress
                     value={completionPct}
-                    tone={completionPct === 100 ? 'success' : 'primary'}
+                    tone={chaptersAllReady ? 'success' : 'primary'}
                     size="sm"
                     aria-label="章节生成进度"
                     className="w-20"
                   />
+                  {!chaptersAllReady && totalChapters > 0 && (
+                    <Badge variant="warning" size="sm">
+                      {pendingCount} 章未就绪
+                    </Badge>
+                  )}
                 </div>
                 <span className="text-muted-foreground">
                   累计正文 <strong className="text-foreground">{totalWords.toLocaleString()}</strong> 字
                 </span>
               </div>
-              {generatedCount > 0 && (
+              {(generatedCount > 0 || canDraftExport) && (
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="secondary"
@@ -2089,7 +2366,7 @@ export default function ExportPage() {
               )}
             </div>
 
-            {generatedCount === 0 ? (
+            {!canDraftExport ? (
               <Alert variant="warning">
                 <AlertTriangle />
                 <AlertTitle>
@@ -2112,12 +2389,30 @@ export default function ExportPage() {
               </Alert>
             ) : (
               <>
-                {pendingCount > 0 && (
-                  <Alert variant="warning" className="py-2">
-                    <AlertTriangle />
-                    <AlertDescription>
-                      还有 {pendingCount} 章待生成，当前导出仅包含已生成的 {generatedCount} 章。
-                    </AlertDescription>
+                {unreadyChapters.length > 0 && (
+                  <Alert variant="warning" layout="stacked" className="py-2.5">
+                    <AlertHeader>
+                      <AlertTitle className="text-xs">
+                        <AlertTriangle className="size-3.5" />
+                        <span>
+                          章节完整度 {progressRatio}（尚有 {unreadyChapters.length} 章未就绪）：正式导出已拦截，请补全全部章节或使用下方「草稿导出」
+                        </span>
+                      </AlertTitle>
+                    </AlertHeader>
+                    <div className="flex flex-col gap-1 text-xs">
+                      {unreadyChapters.slice(0, 6).map((item) => (
+                        <div key={item.chapter_id || item.title} className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant={item.status === 'partial' ? 'warning' : 'neutral'} size="sm">
+                            {item.status === 'partial' ? '半章草稿' : item.status === 'failed' ? '生成失败' : '未完成'}
+                          </Badge>
+                          <strong>{item.title}</strong>
+                          <span className="text-muted-foreground">· {item.reason}</span>
+                        </div>
+                      ))}
+                      {unreadyChapters.length > 6 && (
+                        <div className="text-muted-foreground">另有 {unreadyChapters.length - 6} 章未就绪</div>
+                      )}
+                    </div>
                   </Alert>
                 )}
 
@@ -2903,7 +3198,7 @@ export default function ExportPage() {
         )}
 
         {/* 导出前企业资料、证照有效期与暗标合规核验卡 */}
-        {selectedProjectId && generatedCount > 0 && (() => {
+        {selectedProjectId && (totalChapters > 0 || canDraftExport) && (() => {
           const r = exportReadiness;
           const darkBidGuard = r?.dark_bid_guard;
           const literalLeaks = Array.isArray(darkBidGuard?.literal_leaks) ? darkBidGuard.literal_leaks : [];
@@ -2992,6 +3287,11 @@ export default function ExportPage() {
                     导出前企业资料与证照核验
                   </span>
                   {statusBadge && <Badge variant={statusBadge.tone}>{statusBadge.text}</Badge>}
+                  {r?.export_version && (
+                    <Badge variant="neutral" size="sm" title="当前预检与导出绑定的内容版本摘要">
+                      版本 {r.export_version}
+                    </Badge>
+                  )}
                 </div>
                 <Button
                   variant="secondary"
@@ -3035,7 +3335,7 @@ export default function ExportPage() {
                       <AlertHeader>
                         <AlertTitle>
                           <ShieldAlert className="size-4" />
-                          <span>暗标泄密预警：正文中直接写出了企业明文信息，盲评阶段可能直接废标！</span>
+                          <span>暗标泄密已拦截：正文中检测到企业敏感身份信息，正式导出已被后端门禁阻断！</span>
                         </AlertTitle>
                         <Button
                           variant="secondary"
@@ -3050,12 +3350,14 @@ export default function ExportPage() {
                       <div className="flex flex-col gap-1 text-xs">
                         {literalLeaks.slice(0, 8).map((leak, idx) => (
                           <div key={`${leak.chapter_title}-${leak.field_label}-${idx}`}>
-                            · 章节「<strong>{leak.chapter_title}</strong>」疑似泄露 <strong>{leak.field_label}</strong>（出现 {leak.hit_count} 次）
+                            · 章节「<strong>{leak.chapter_title}</strong>」
+                            {leak.location ? `（${leak.location}）` : ''}命中 <strong>{leak.field_label}</strong>
+                            {leak.matched_text ? `「${leak.matched_text}」` : ''}（出现 {leak.hit_count} 次）
                           </div>
                         ))}
                         {literalLeaks.length > 8 && (
                           <div className="text-muted-foreground">
-                            另有 {literalLeaks.length - 8} 处疑似明文泄密，请前往章节正文全面排查。
+                            另有 {literalLeaks.length - 8} 处明文泄密，请前往章节正文全面排查后重新核验。
                           </div>
                         )}
                       </div>
@@ -3554,19 +3856,16 @@ export default function ExportPage() {
           </Alert>
         )}
 
-        {partialCount > 0 && (
-          <Alert variant="warning">
-            <AlertTriangle />
-            <AlertDescription>
-              当前存在 <strong>{partialCount}</strong> 个半途保存的草稿章节（
-              {partialChapters
-                .slice(0, 3)
-                .map((c) => `「${c.title}」`)
-                .join('、')}
-              {partialCount > 3 ? '等' : ''}
-              ），内容可能不完整，建议先返回「投标生成」补全后再正式交付。
-            </AlertDescription>
-            <AlertAction>
+        {!chaptersAllReady && totalChapters > 0 && (
+          <Alert variant="warning" layout="stacked" className="gap-2 px-3.5 py-3">
+            <AlertHeader>
+              <AlertTitle className="gap-2">
+                <AlertTriangle className="size-4" />
+                <span>
+                  正式导出已拦截：当前章节完整度 {progressRatio}（{unreadyChapters.length} 章未就绪
+                  {partialCount > 0 ? `，含 ${partialCount} 章半途草稿` : ''}）
+                </span>
+              </AlertTitle>
               <Button
                 variant="secondary"
                 size="sm"
@@ -3574,9 +3873,62 @@ export default function ExportPage() {
                 onClick={() => navigate('/generate?tab=generate')}
               >
                 <PenTool />
-                <span>前往补全草稿</span>
+                <span>前往补全未就绪章节</span>
               </Button>
-            </AlertAction>
+            </AlertHeader>
+            <div className="flex flex-col gap-1 text-xs">
+              {unreadyChapters.slice(0, 6).map((item) => (
+                <div key={item.chapter_id || item.title} className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant={item.status === 'partial' ? 'warning' : 'neutral'} size="sm">
+                    {item.status === 'partial' ? '半章草稿' : item.status === 'failed' ? '生成失败' : '缺章/未完成'}
+                  </Badge>
+                  <strong>{item.title}</strong>
+                  <span className="text-muted-foreground">· {item.reason}</span>
+                </div>
+              ))}
+              {unreadyChapters.length > 6 && (
+                <div className="text-muted-foreground">另有 {unreadyChapters.length - 6} 章未就绪</div>
+              )}
+            </div>
+            {canDraftExport && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-t-warning-border pt-2">
+                <span className="text-xs text-muted-foreground">
+                  如需内部审阅，可显式执行草稿导出（文件与页眉自动标注「草稿」，且不会将项目标为已完成）：
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    disabled={draftExportDisabled}
+                    onClick={() => void handleExportProjectFile('docx', { isDraft: true })}
+                  >
+                    <Download />
+                    <span>草稿导出 Word</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    disabled={draftExportDisabled}
+                    onClick={() => void handleExportProjectFile('pdf', { isDraft: true })}
+                  >
+                    <FileText />
+                    <span>草稿导出 PDF</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    disabled={draftExportDisabled}
+                    onClick={() => void handleExportProjectFile('zip', { isDraft: true })}
+                  >
+                    <Archive />
+                    <span>草稿打包 ZIP</span>
+                  </Button>
+                </div>
+              </div>
+            )}
           </Alert>
         )}
 
@@ -3705,9 +4057,10 @@ export default function ExportPage() {
 
         {/* 后台或本次已就绪文件下载入口 */}
         {readyExportDownload && readyExportDownload.projectId === selectedProjectId && !exportingType && (
-          <Alert variant="success">
-            <CheckCircle2 />
+          <Alert variant={readyExportDownload.isDraft ? 'warning' : 'success'}>
+            {readyExportDownload.isDraft ? <AlertTriangle /> : <CheckCircle2 />}
             <AlertDescription className="wrap-anywhere">
+              {readyExportDownload.isDraft ? '【草稿版本 · 严禁正式投递】' : ''}
               {typeof readyExportDownload.downloadedKb === 'number'
                 ? `《${readyExportDownload.filename}》已开始下载（${readyExportDownload.downloadedKb} KB）`
                 : readyExportDownload.fromBackground
@@ -3773,7 +4126,7 @@ export default function ExportPage() {
                 <Checkbox
                   id="export-volume-include-pdf"
                   checked={volumeIncludePdf}
-                  disabled={volumeExporting || exportDisabled}
+                  disabled={volumeExporting || (exportDisabled && draftExportDisabled)}
                   onCheckedChange={(checked) => {
                     const nextVal = checked === true;
                     setVolumeIncludePdf(nextVal);
@@ -3789,6 +4142,18 @@ export default function ExportPage() {
                   同时生成各分册 PDF
                 </Label>
               </div>
+              {!chaptersAllReady && canDraftExport && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  type="button"
+                  disabled={draftExportDisabled || volumeExporting}
+                  onClick={() => void handleExportVolumes({ isDraft: true })}
+                >
+                  {volumeExporting ? <Spinner aria-hidden="true" /> : <Layers />}
+                  <span>分册草稿导出</span>
+                </Button>
+              )}
               <Button
                 variant="primary"
                 size="sm"
@@ -3804,7 +4169,7 @@ export default function ExportPage() {
 
           {generatedChapters.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-              <span>当前将按 {generatedChapters.length} 个已生成顶层目录拆册：</span>
+              <span>当前将按 {generatedChapters.length} 个已完成顶层目录拆册：</span>
               {generatedChapters.map((ch, idx) => (
                 <Badge key={ch.id} variant="neutral" size="sm" className="max-w-55">
                   <span className="truncate">
@@ -3833,16 +4198,41 @@ export default function ExportPage() {
 
           {volumeExportResult &&
             volumeExportResult.project_id === selectedProjectId &&
-            !volumeExporting && (
+            !volumeExporting && (() => {
+              const isPartialVolumeExport = isVolumeExportPartial(volumeExportResult);
+              const volumeMissingItems = Array.isArray(volumeExportResult.missing_items)
+                ? volumeExportResult.missing_items
+                : [];
+              const volumeWarnings = Array.isArray(volumeExportResult.warnings)
+                ? volumeExportResult.warnings
+                : [];
+              return (
               <div className="flex flex-col gap-2.5 rounded-md border bg-card p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-semibold text-foreground">
-                    <CheckCircle2 className="size-4 text-success" />
+                    {isPartialVolumeExport ? (
+                      <AlertTriangle className="size-4 text-warning" />
+                    ) : (
+                      <CheckCircle2 className="size-4 text-success" />
+                    )}
                     <span>
-                      已拆分为 {volumeExportResult.volumes.length} 个独立分册（模板：{volumeExportResult.template}）
+                      {isPartialVolumeExport
+                        ? `分册部分完成：已生成 ${volumeExportResult.volumes.length} 个分册，但存在格式缺件（模板：${volumeExportResult.template}）`
+                        : `已全部完成：拆分为 ${volumeExportResult.volumes.length} 个独立分册（模板：${volumeExportResult.template}）`}
                     </span>
+                    {isPartialVolumeExport && (
+                      <Badge variant="warning" size="sm">部分完成 · 缺少 PDF</Badge>
+                    )}
+                    {volumeExportResult.is_draft && (
+                      <Badge variant="warning" size="sm">草稿版本</Badge>
+                    )}
+                    {volumeExportResult.export_id && (
+                      <Badge variant="neutral" size="sm" title="独立导出批次ID，新导出不会覆盖该批次文件">
+                        批次 {volumeExportResult.export_id}
+                      </Badge>
+                    )}
                   </div>
-                  {volumeExportResult.zip_path && (
+                  {(volumeExportResult.download_url || volumeExportResult.zip_path) && (
                     <Button
                       variant="primary"
                       size="sm"
@@ -3854,6 +4244,7 @@ export default function ExportPage() {
                           volumeExportResult.zip_path,
                           volumeExportResult.zip_filename || '分册标书包.zip',
                           'application/zip',
+                          volumeExportResult.download_url,
                         )
                       }
                     >
@@ -3865,38 +4256,91 @@ export default function ExportPage() {
                       <span>
                         {volumeDownloadingKey === 'zip'
                           ? '正在下载总包...'
-                          : `下载全部分册 (.zip)`}
+                          : isPartialVolumeExport
+                            ? '下载当前分册包 (.zip · 含缺件)'
+                            : '下载全部分册 (.zip)'}
                       </span>
                     </Button>
                   )}
                 </div>
+
+                {(isPartialVolumeExport || volumeMissingItems.length > 0 || volumeWarnings.length > 0) && (
+                  <Alert variant="warning" layout="stacked" role="alert" className="gap-1.5 px-3 py-2.5">
+                    <AlertHeader>
+                      <AlertTitle className="text-xs">
+                        <AlertTriangle className="size-3.5" />
+                        <span>
+                          {volumeMissingItems.length > 0
+                            ? `部分分册 PDF 转换失败（共缺 ${volumeMissingItems.length} 项，请核对失败原因后重试）`
+                            : '分册导出存在告警，请核对下方明细'}
+                        </span>
+                      </AlertTitle>
+                    </AlertHeader>
+                    <div className="flex flex-col gap-1 text-xs">
+                      {volumeMissingItems.map((mi, idx) => (
+                        <div key={`${mi.volume_index}-${mi.format}-${idx}`}>
+                          · 第 {String(mi.volume_index).padStart(2, '0')} 册「<strong>{mi.volume_title}</strong>」缺少{' '}
+                          <strong>{String(mi.format || 'pdf').toUpperCase()}</strong>：{mi.reason}
+                        </div>
+                      ))}
+                      {volumeMissingItems.length === 0 && volumeWarnings.map((w, idx) => (
+                        <div key={`warn-${idx}`}>· {w}</div>
+                      ))}
+                    </div>
+                  </Alert>
+                )}
 
                 {volumeExportResult.volumes.length > 0 && (
                   <div className="flex flex-col gap-2">
                     {volumeExportResult.volumes.map((vol) => {
                       const docxKey = `vol-docx-${vol.volume_index}-${vol.chapter_id}`;
                       const pdfKey = `vol-pdf-${vol.volume_index}-${vol.chapter_id}`;
+                      const actualFmts = Array.isArray(vol.actual_formats) && vol.actual_formats.length > 0
+                        ? vol.actual_formats
+                        : vol.pdf_path
+                          ? ['docx', 'pdf']
+                          : ['docx'];
+                      const pdfFailed =
+                        vol.pdf_status === 'failed' ||
+                        (Array.isArray(vol.missing_formats) && vol.missing_formats.includes('pdf'));
                       return (
                         <div
                           key={`${vol.volume_index}-${vol.chapter_id}`}
                           className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border bg-muted/40 px-3 py-2.5"
                         >
-                          <div className="flex min-w-0 flex-[1_1_220px] flex-wrap items-center gap-2">
-                            <Badge variant="teal" size="sm" className="tabular-nums">
-                              第 {String(vol.volume_index).padStart(2, '0')} 册
-                            </Badge>
-                            <span className="font-semibold text-sm text-foreground">
-                              {vol.title}
-                            </span>
-                            <span
-                              className="truncate text-xs text-muted-foreground"
-                              title={vol.filename}
-                            >
-                              {vol.filename}
-                            </span>
-                            <span className="text-xs text-muted-foreground tabular-nums">
-                              · {vol.sub_section_count} 个子节 · {vol.word_count.toLocaleString()} 字
-                            </span>
+                          <div className="flex min-w-0 flex-[1_1_220px] flex-col gap-1">
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                              <Badge variant="teal" size="sm" className="tabular-nums">
+                                第 {String(vol.volume_index).padStart(2, '0')} 册
+                              </Badge>
+                              <span className="font-semibold text-sm text-foreground">
+                                {vol.title}
+                              </span>
+                              {actualFmts.map((fmt) => (
+                                <Badge key={fmt} variant="neutral" size="sm">
+                                  {fmt.toUpperCase()}
+                                </Badge>
+                              ))}
+                              {pdfFailed && (
+                                <Badge variant="danger" size="sm">
+                                  缺少 PDF
+                                </Badge>
+                              )}
+                              <span
+                                className="truncate text-xs text-muted-foreground"
+                                title={vol.filename}
+                              >
+                                {vol.filename}
+                              </span>
+                              <span className="text-xs text-muted-foreground tabular-nums">
+                                · {vol.sub_section_count} 个子节 · {vol.word_count.toLocaleString()} 字
+                              </span>
+                            </div>
+                            {pdfFailed && vol.pdf_error && (
+                              <div className="text-xs text-destructive">
+                                PDF 转换失败原因：{vol.pdf_error}
+                              </div>
+                            )}
                           </div>
                           <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
                             <Button
@@ -3910,6 +4354,7 @@ export default function ExportPage() {
                                   vol.docx_path,
                                   vol.filename || `${vol.title}.docx`,
                                   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                                  vol.docx_download_url,
                                 )
                               }
                             >
@@ -3922,7 +4367,7 @@ export default function ExportPage() {
                                 {volumeDownloadingKey === docxKey ? '下载中...' : '下载 .docx'}
                               </span>
                             </Button>
-                            {vol.pdf_path && (
+                            {(vol.pdf_download_url || vol.pdf_path) && (
                               <Button
                                 variant="soft"
                                 size="sm"
@@ -3931,9 +4376,10 @@ export default function ExportPage() {
                                 onClick={() =>
                                   void handleDownloadVolumeFile(
                                     pdfKey,
-                                    vol.pdf_path!,
-                                    (vol.filename || `${vol.title}.docx`).replace(/\.docx$/i, '.pdf'),
+                                    vol.pdf_path || '',
+                                    vol.pdf_filename || (vol.filename || `${vol.title}.docx`).replace(/\.docx$/i, '.pdf'),
                                     'application/pdf',
+                                    vol.pdf_download_url,
                                   )
                                 }
                               >
@@ -3954,7 +4400,8 @@ export default function ExportPage() {
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
         </div>
 
         {/* 合规审查入口底栏：上方已有门禁提醒或审查已通过提示时不再重复 */}

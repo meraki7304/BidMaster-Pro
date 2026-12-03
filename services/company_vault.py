@@ -10,10 +10,15 @@
 """
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import logging
 import re
 import shutil
+import tempfile
+import zipfile
+from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -792,6 +797,85 @@ async def resolve_company_profile_for_project(
     return None
 
 
+async def resolve_dark_bid_identity_profiles(
+    db: AsyncSession | None,
+    project: Any | None,
+    *,
+    explicit_profile_id: str | None = None,
+    user_id: str | None = None,
+) -> tuple[CompanyProfile | None, list[CompanyProfile]]:
+    """暗标防泄密门禁专用：解析项目绑定档案、默认档案及当前/项目归属用户名下的全部企业档案。
+
+    暗标模式下绝不跳过企业档案加载，也不允许通过 explicit_profile_id='none' 绕过身份词检测。
+    返回 `(primary_profile, all_deduped_profiles)`。
+    """
+    if db is None:
+        return None, []
+
+    collected: list[CompanyProfile] = []
+    seen_ids: set[str] = set()
+
+    def _add(prof: CompanyProfile | None) -> None:
+        if prof is None:
+            return
+        pid = str(getattr(prof, "id", "") or "")
+        if pid and pid in seen_ids:
+            return
+        if pid:
+            seen_ids.add(pid)
+        collected.append(prof)
+
+    exp_id = str(explicit_profile_id or "").strip()
+    if exp_id and exp_id.lower() != "none":
+        row = (
+            await db.execute(select(CompanyProfile).where(CompanyProfile.id == exp_id))
+        ).scalar_one_or_none()
+        _add(row)
+
+    cfg = getattr(project, "config", None) if project is not None else None
+    if isinstance(cfg, dict):
+        bound_id = str(cfg.get("company_profile_id") or "").strip()
+        if bound_id and bound_id.lower() != "none":
+            row = (
+                await db.execute(select(CompanyProfile).where(CompanyProfile.id == bound_id))
+            ).scalar_one_or_none()
+            _add(row)
+
+    # 加载项目归属人及当前操作者名下关联的企业档案
+    owner_ids: list[str] = []
+    proj_uid = str(getattr(project, "user_id", "") or "").strip() if project is not None else ""
+    if proj_uid:
+        owner_ids.append(proj_uid)
+    act_uid = str(user_id or "").strip()
+    if act_uid and act_uid not in owner_ids:
+        owner_ids.append(act_uid)
+
+    if owner_ids:
+        owner_rows = (
+            await db.execute(
+                select(CompanyProfile)
+                .where(CompanyProfile.created_by.in_(owner_ids))
+                .order_by(CompanyProfile.is_default.desc(), CompanyProfile.created_at.asc())
+            )
+        ).scalars().all()
+        for r in owner_rows:
+            _add(r)
+
+    # 加载默认企业档案
+    default_rows = (
+        await db.execute(
+            select(CompanyProfile)
+            .where(CompanyProfile.is_default.is_(True))
+            .order_by(CompanyProfile.created_at.asc())
+        )
+    ).scalars().all()
+    for r in default_rows:
+        _add(r)
+
+    primary = collected[0] if collected else None
+    return primary, collected
+
+
 async def load_profile_assets(
     db: AsyncSession | None,
     profile_id: str | None,
@@ -1201,52 +1285,813 @@ def strip_dark_bid_placeholders(
     return cleaned
 
 
-def scan_dark_bid_literal_leaks(
-    chapters: list[tuple[str, str]],
-    profile: CompanyProfile | None,
-) -> list[dict[str, Any]]:
-    """扫描暗标章节文本中是否明文泄露投标人企业名称、信用代码、人员姓名或敏感证件号。"""
-    if profile is None or not chapters:
-        return []
+# ── 正式导出完整性校验（A3）、导出版本摘要与暗标防泄密门禁（A4） ────
 
-    # (中文标签, 待检敏感原文, 最小长度门槛)
-    candidates: list[tuple[str, str, int]] = [
-        ("企业全称", str(profile.name or "").strip(), 2),
-        ("企业简称", str(profile.short_name or "").strip(), 2),
-        ("统一社会信用代码", str(profile.credit_code or "").strip(), 8),
-        ("法定代表人姓名", str(profile.legal_rep_name or "").strip(), 2),
-        ("授权代表姓名", str(profile.authorized_rep_name or "").strip(), 2),
-        ("企业联系电话", str(profile.phone or "").strip(), 7),
-        ("企业电子邮箱", str(profile.email or "").strip(), 5),
-        ("企业官网", str(profile.website or "").strip(), 6),
-        ("基本户银行账号", str(profile.bank_account or "").strip(), 8),
-        ("注册地址", str(profile.registered_address or "").strip(), 6),
-        ("法定代表人身份证号", str(profile.legal_rep_id_no or "").strip(), 10),
-        ("授权代表身份证号", str(profile.authorized_rep_id_no or "").strip(), 10),
-    ]
+COMPLETED_CHAPTER_STATUSES: frozenset[str] = frozenset({"generated", "done", "completed"})
+
+_DARK_BID_GENERIC_SKIP_TERMS: frozenset[str] = frozenset({
+    "投标人",
+    "供应商",
+    "响应人",
+    "响应供应商",
+    "本公司",
+    "我公司",
+    "贵公司",
+    "招标人",
+    "采购人",
+    "采购单位",
+    "招标单位",
+    "甲方",
+    "乙方",
+    "待补",
+    "待填",
+    "待填写",
+    "待补充",
+    "未填写",
+    "无",
+    "暂无",
+    "自然人",
+    "法人",
+    "法人/机构",
+})
+
+
+class ExportBlockedError(ValueError):
+    """正式导出或暗标门禁阻断异常（继承 ValueError 兼容旧捕获逻辑，同时携带结构化明细）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "EXPORT_BLOCKED",
+        status_code: int = 400,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = str(message)
+        self.code = str(code)
+        self.status_code = int(status_code)
+        self.payload = dict(payload or {})
+
+
+def _get_attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def evaluate_chapters_export_readiness(chapters: Sequence[Any]) -> dict[str, Any]:
+    """统一评估项目全部章节的正式导出完整性（供 DOCX/PDF/分册/ZIP 及预检共用）。
+
+    仅当项目至少有 1 章，且全部章节均正文非空且 status 属于完成态（generated / done / completed）时，
+    `can_formal_export` 为 True；任何 partial、pending、generating、failed 或空白缺章均判定为未就绪。
+    """
+    items = list(chapters or [])
+    total_chapters = len(items)
+    ready_chapter_ids: list[str] = []
+    draft_chapter_ids: list[str] = []
+    unready_chapters: list[dict[str, Any]] = []
+    partial_count = 0
+    empty_count = 0
+
+    for idx, ch in enumerate(items, start=1):
+        ch_id = str(_get_attr_or_key(ch, "id", "") or _get_attr_or_key(ch, "chapter_id", "") or "")
+        ch_title = str(_get_attr_or_key(ch, "title", "") or f"第{idx}章").strip() or f"第{idx}章"
+        raw_status = str(_get_attr_or_key(ch, "status", "") or "").strip().lower()
+        content = str(_get_attr_or_key(ch, "content", "") or "")
+        has_content = bool(content.strip())
+        word_count = len(content.strip()) if has_content else 0
+
+        if has_content:
+            draft_chapter_ids.append(ch_id)
+
+        if has_content and raw_status in COMPLETED_CHAPTER_STATUSES:
+            ready_chapter_ids.append(ch_id)
+            continue
+
+        if raw_status == "partial":
+            partial_count += 1
+            reason_code = "partial_content"
+            reason = (
+                "流式中断保存的半章草稿（status=partial），正文不完整"
+                if has_content
+                else "半章草稿且正文为空（status=partial）"
+            )
+            if not has_content:
+                empty_count += 1
+        elif raw_status == "generating":
+            reason_code = "generating"
+            reason = "章节正在生成中（status=generating），尚未完成"
+            if not has_content:
+                empty_count += 1
+        elif raw_status == "failed":
+            reason_code = "failed"
+            reason = "章节生成失败（status=failed），请重新生成"
+            if not has_content:
+                empty_count += 1
+        elif not has_content:
+            empty_count += 1
+            reason_code = "empty_content"
+            reason = f"空白缺章（status={raw_status or 'pending'}，正文为空）"
+        else:
+            reason_code = "status_not_completed"
+            reason = f"章节状态未完成（status={raw_status or 'pending'}）"
+
+        unready_chapters.append({
+            "chapter_id": ch_id,
+            "title": ch_title,
+            "status": raw_status or "pending",
+            "has_content": has_content,
+            "word_count": word_count,
+            "reason_code": reason_code,
+            "reason": reason,
+        })
+
+    completed_chapters = len(ready_chapter_ids)
+    progress_ratio = f"{completed_chapters}/{total_chapters}"
+    can_draft_export = len(draft_chapter_ids) > 0
+    can_formal_export = total_chapters > 0 and len(unready_chapters) == 0
+
+    blocking_reason = ""
+    if total_chapters == 0 or not can_draft_export:
+        blocking_reason = "导出已拦截：没有已生成正文的章节，请先生成正文再导出"
+    elif not can_formal_export:
+        preview = "；".join(
+            f"《{item['title']}》（{item['reason']}）"
+            for item in unready_chapters[:5]
+        )
+        suffix = f" 等共 {len(unready_chapters)} 章" if len(unready_chapters) > 5 else ""
+        blocking_reason = (
+            f"导出已拦截：当前章节完整度为 {progress_ratio}，尚有 {len(unready_chapters)} 章未就绪"
+            f"（{preview}{suffix}）。请补全全部章节后再导出正式稿，或显式选择草稿导出（is_draft=true）。"
+        )
+
+    return {
+        "completed_chapters": completed_chapters,
+        "total_chapters": total_chapters,
+        "progress_ratio": progress_ratio,
+        "can_formal_export": can_formal_export,
+        "can_draft_export": can_draft_export,
+        "partial_chapters_count": partial_count,
+        "empty_chapters_count": empty_count,
+        "ready_chapter_ids": ready_chapter_ids,
+        "draft_chapter_ids": draft_chapter_ids,
+        "unready_chapters": unready_chapters,
+        "blocking_reason": blocking_reason,
+    }
+
+
+def _canonicalize_template_for_version(template: str | None) -> str:
+    raw = str(template or "").strip()
+    if not raw:
+        return "通用标准标书"
+    if raw.lower() == "none":
+        return "none"
+    try:
+        from services.format.skills.docx_format_skill import normalize_template_name
+
+        return normalize_template_name(raw)
+    except Exception:
+        return raw
+
+
+def compute_export_version(
+    *,
+    project_id: str,
+    template: str | None,
+    chapters: Sequence[Any],
+    profile: CompanyProfile | None = None,
+    extra_profiles: Sequence[CompanyProfile] | None = None,
+    project: Any | None = None,
+    project_meta: dict[str, Any] | None = None,
+    cover: dict[str, Any] | None = None,
+) -> str:
+    """计算当前导出版本的确定性摘要（绑定章节内容/状态、模板与企业档案，在预检与导出间一致）。"""
+    norm_tpl = _canonicalize_template_for_version(template)
+
+    # 归一化主企业档案摘要（确保 /export-check、/export/readiness 与各导出接口产出完全一致的版本摘要）
+    all_profs: list[CompanyProfile] = [profile] if profile is not None else []
+    _ = extra_profiles  # 保留参数兼容，暗标探针会独立覆盖全部关联档案
+
+    prof_entries: list[dict[str, str]] = []
+    for p in sorted(all_profs, key=lambda x: (str(getattr(x, "id", "") or ""), str(getattr(x, "name", "") or ""))):
+        prof_entries.append({
+            "id": str(getattr(p, "id", "") or ""),
+            "name": str(getattr(p, "name", "") or "").strip(),
+            "short_name": str(getattr(p, "short_name", "") or "").strip(),
+            "credit_code": str(getattr(p, "credit_code", "") or "").strip(),
+            "legal_rep_name": str(getattr(p, "legal_rep_name", "") or "").strip(),
+            "authorized_rep_name": str(getattr(p, "authorized_rep_name", "") or "").strip(),
+            "phone": str(getattr(p, "phone", "") or "").strip(),
+            "email": str(getattr(p, "email", "") or "").strip(),
+            "bank_account": str(getattr(p, "bank_account", "") or "").strip(),
+        })
+
+    # 归一化封面投标人身份字段（兼容从 project.config、cover 或 project_meta 读取）
+    cov_bidder = ""
+    cov_legal = ""
+    cov_auth = ""
+    cfg = getattr(project, "config", None) if project is not None else None
+    if isinstance(cfg, dict):
+        for ck in ("cover", "bid_cover"):
+            cd = cfg.get(ck)
+            if isinstance(cd, dict):
+                cov_bidder = str(cd.get("bidder_name") or cov_bidder).strip()
+                cov_legal = str(cd.get("legal_rep") or cov_legal).strip()
+                cov_auth = str(cd.get("authorized_rep") or cov_auth).strip()
+    if isinstance(cover, dict):
+        cov_bidder = str(cover.get("bidder_name") or cov_bidder).strip()
+        cov_legal = str(cover.get("legal_rep") or cov_legal).strip()
+        cov_auth = str(cover.get("authorized_rep") or cov_auth).strip()
+    if isinstance(project_meta, dict):
+        cov_bidder = str(project_meta.get("_cover_bidder_name") or cov_bidder).strip()
+        cov_legal = str(project_meta.get("_cover_legal_rep") or cov_legal).strip()
+        cov_auth = str(project_meta.get("_cover_authorized_rep") or cov_auth).strip()
+
+    # 归一化章节列表（支持 Chapter ORM、dict、2-tuple、3-tuple；就绪章统一 canonical_status="" 以确保跨入口一致）
+    ch_entries: list[dict[str, str]] = []
+    for ch in chapters or []:
+        if isinstance(ch, tuple):
+            if len(ch) >= 3:
+                ch_id, ch_title, ch_content = str(ch[0] or ""), str(ch[1] or ""), str(ch[2] or "")
+            elif len(ch) == 2:
+                ch_id, ch_title, ch_content = "", str(ch[0] or ""), str(ch[1] or "")
+            else:
+                continue
+            raw_status = ""
+        else:
+            ch_id = str(_get_attr_or_key(ch, "id", "") or _get_attr_or_key(ch, "chapter_id", "") or "")
+            ch_title = str(_get_attr_or_key(ch, "title", "") or "")
+            ch_content = str(_get_attr_or_key(ch, "content", "") or "")
+            raw_status = str(_get_attr_or_key(ch, "status", "") or "").strip().lower()
+
+        has_content = bool(ch_content.strip())
+        canonical_status = "" if (not raw_status or (has_content and raw_status in COMPLETED_CHAPTER_STATUSES)) else raw_status
+        content_sha = hashlib.sha256(ch_content.encode("utf-8")).hexdigest()
+        ch_entries.append({
+            "id": ch_id,
+            "title": ch_title.strip(),
+            "status": canonical_status,
+            "content_sha": content_sha,
+        })
+
+    payload = {
+        "project_id": str(project_id or ""),
+        "template": norm_tpl,
+        "profiles": prof_entries,
+        "cover_identity": {
+            "bidder_name": cov_bidder,
+            "legal_rep": cov_legal,
+            "authorized_rep": cov_auth,
+        },
+        "chapters": ch_entries,
+    }
+    raw_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()[:24]
+    return f"expv1_{digest}"
+
+
+def _is_valid_dark_bid_probe(val: str, min_len: int) -> bool:
+    s = str(val or "").strip()
+    if len(s) < min_len:
+        return False
+    if s in _DARK_BID_GENERIC_SKIP_TERMS:
+        return False
+    if "{{" in s or "}}" in s or "[[证照" in s:
+        return False
+    if (s.startswith("【") and s.endswith("】")) or (s.startswith("[") and s.endswith("]")):
+        return False
+    if set(s) <= set("_-—/\\|.·*# \t"):
+        return False
+    return True
+
+
+def build_dark_bid_identity_probes(
+    profile: CompanyProfile | None,
+    *,
+    extra_profiles: Sequence[CompanyProfile] | None = None,
+    project: Any | None = None,
+    project_meta: dict[str, Any] | None = None,
+    cover: dict[str, Any] | None = None,
+) -> list[tuple[str, str]]:
+    """构造暗标防泄密敏感身份词探针列表 `[(中文标签, 敏感值), ...]`。"""
+    profiles: list[CompanyProfile] = []
+    seen_pids: set[str] = set()
+    for p in [profile, *(list(extra_profiles or []))]:
+        if p is None:
+            continue
+        pid = str(getattr(p, "id", "") or "")
+        if pid and pid in seen_pids:
+            continue
+        if pid:
+            seen_pids.add(pid)
+        profiles.append(p)
+
+    candidates: list[tuple[str, str, int]] = []
+    for p in profiles:
+        candidates.extend([
+            ("企业全称", str(getattr(p, "name", "") or "").strip(), 2),
+            ("企业简称", str(getattr(p, "short_name", "") or "").strip(), 2),
+            ("统一社会信用代码", str(getattr(p, "credit_code", "") or "").strip(), 8),
+            ("法定代表人姓名", str(getattr(p, "legal_rep_name", "") or "").strip(), 2),
+            ("法定代表人联系电话", str(getattr(p, "legal_rep_phone", "") or "").strip(), 7),
+            ("授权代表姓名", str(getattr(p, "authorized_rep_name", "") or "").strip(), 2),
+            ("授权代表联系电话", str(getattr(p, "authorized_rep_phone", "") or "").strip(), 7),
+            ("企业联系电话", str(getattr(p, "phone", "") or "").strip(), 7),
+            ("企业电子邮箱", str(getattr(p, "email", "") or "").strip(), 5),
+            ("企业官网", str(getattr(p, "website", "") or "").strip(), 6),
+            ("开户银行", str(getattr(p, "bank_name", "") or "").strip(), 4),
+            ("基本户银行账号", str(getattr(p, "bank_account", "") or "").strip(), 8),
+            ("注册地址", str(getattr(p, "registered_address", "") or "").strip(), 6),
+            ("法定代表人身份证号", str(getattr(p, "legal_rep_id_no", "") or "").strip(), 10),
+            ("授权代表身份证号", str(getattr(p, "authorized_rep_id_no", "") or "").strip(), 10),
+        ])
+        for sh in normalize_shareholders(getattr(p, "shareholders", None) or []):
+            sh_name = str(sh.get("name") or "").strip()
+            sh_id = str(sh.get("id_no") or "").strip()
+            if sh_name:
+                candidates.append(("股东名称", sh_name, 2))
+            if sh_id:
+                candidates.append(("股东证件号", sh_id, 10))
+
+    # 项目封面配置与覆盖参数中的投标人/代表身份信息
+    cover_dicts: list[dict[str, Any]] = []
+    cfg = getattr(project, "config", None) if project is not None else None
+    if isinstance(cfg, dict):
+        for ck in ("bid_cover", "cover"):
+            if isinstance(cfg.get(ck), dict):
+                cover_dicts.append(cfg[ck])
+    if isinstance(cover, dict):
+        cover_dicts.append(cover)
+
+    for cd in cover_dicts:
+        candidates.append(("封面投标人名称", str(cd.get("bidder_name") or "").strip(), 2))
+        candidates.append(("封面法定代表人", str(cd.get("legal_rep") or "").strip(), 2))
+        candidates.append(("封面授权代表", str(cd.get("authorized_rep") or "").strip(), 2))
+
+    if isinstance(project_meta, dict):
+        candidates.append(("封面投标人名称", str(project_meta.get("_cover_bidder_name") or project_meta.get("bidder_name") or "").strip(), 2))
+        candidates.append(("封面法定代表人", str(project_meta.get("_cover_legal_rep") or "").strip(), 2))
+        candidates.append(("封面授权代表", str(project_meta.get("_cover_authorized_rep") or "").strip(), 2))
+
     seen_values: set[str] = set()
     active_probes: list[tuple[str, str]] = []
     for label, val, min_len in candidates:
-        if len(val) >= min_len and val not in seen_values:
+        if _is_valid_dark_bid_probe(val, min_len) and val not in seen_values:
             seen_values.add(val)
             active_probes.append((label, val))
+    return active_probes
+
+
+def _make_dark_bid_snippet(text: str, needle: str, radius: int = 24) -> str:
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return ""
+    idx = raw.find(needle)
+    if idx < 0:
+        return raw[: radius * 2 + len(needle)]
+    start = max(0, idx - radius)
+    end = min(len(raw), idx + len(needle) + radius)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(raw) else ""
+    return f"{prefix}{raw[start:end]}{suffix}"
+
+
+def scan_dark_bid_literal_leaks(
+    chapters: Sequence[Any],
+    profile: CompanyProfile | None,
+    *,
+    extra_profiles: Sequence[CompanyProfile] | None = None,
+    project: Any | None = None,
+    project_meta: dict[str, Any] | None = None,
+    cover: dict[str, Any] | None = None,
+    probes: Sequence[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """扫描暗标章节文本（含章节标题与正文行）中是否明文泄露投标人身份信息。"""
+    if not chapters:
+        return []
+    active_probes = (
+        list(probes)
+        if probes is not None
+        else build_dark_bid_identity_probes(
+            profile,
+            extra_profiles=extra_profiles,
+            project=project,
+            project_meta=project_meta,
+            cover=cover,
+        )
+    )
+    if not active_probes:
+        return []
 
     leaks: list[dict[str, Any]] = []
-    for ch_title, ch_content in chapters:
-        raw = str(ch_content or "")
-        if not raw.strip():
-            continue
-        # 剔除占位符标签后扫描真实明文泄露
-        plain = CERT_PLACEHOLDER_RE.sub("", COMPANY_PLACEHOLDER_RE.sub("", raw))
+    for ch in chapters:
+        if isinstance(ch, tuple):
+            if len(ch) >= 3:
+                ch_id, ch_title, ch_content = str(ch[0] or ""), str(ch[1] or ""), str(ch[2] or "")
+            elif len(ch) == 2:
+                ch_id, ch_title, ch_content = "", str(ch[0] or ""), str(ch[1] or "")
+            else:
+                continue
+        else:
+            ch_id = str(_get_attr_or_key(ch, "id", "") or _get_attr_or_key(ch, "chapter_id", "") or "")
+            ch_title = str(_get_attr_or_key(ch, "title", "") or "")
+            ch_content = str(_get_attr_or_key(ch, "content", "") or "")
+
+        safe_title = ch_title.strip() or "未命名章节"
+        plain_title = CERT_PLACEHOLDER_RE.sub("", COMPANY_PLACEHOLDER_RE.sub("", safe_title))
+        raw_body = str(ch_content or "")
+        plain_body = CERT_PLACEHOLDER_RE.sub("", COMPANY_PLACEHOLDER_RE.sub("", raw_body))
+        lines = plain_body.splitlines()
+
         for label, needle in active_probes:
-            cnt = plain.count(needle)
-            if cnt > 0:
-                leaks.append({
-                    "field_label": label,
-                    "chapter_title": str(ch_title or "未命名章节"),
-                    "hit_count": cnt,
-                })
+            title_cnt = plain_title.count(needle)
+            body_cnt = plain_body.count(needle)
+            total_cnt = title_cnt + body_cnt
+            if total_cnt <= 0:
+                continue
+
+            hit_locations: list[str] = []
+            first_snippet = ""
+            if title_cnt > 0:
+                hit_locations.append("章节标题")
+                first_snippet = _make_dark_bid_snippet(plain_title, needle)
+            for ln_no, ln in enumerate(lines, start=1):
+                if needle in ln:
+                    hit_locations.append(f"正文第{ln_no}行")
+                    if not first_snippet:
+                        first_snippet = _make_dark_bid_snippet(ln, needle)
+                    if len(hit_locations) >= 3:
+                        break
+
+            loc_desc = "、".join(hit_locations) if hit_locations else "正文"
+            leaks.append({
+                "source": "chapter",
+                "chapter_id": ch_id,
+                "chapter_title": safe_title,
+                "location": loc_desc,
+                "field_label": label,
+                "matched_text": needle,
+                "hit_count": total_cnt,
+                "snippet": first_snippet,
+            })
     return leaks
+
+
+def _scan_text_against_probes(
+    text: str,
+    probes: Sequence[tuple[str, str]],
+    *,
+    allow_collapsed_match: bool = False,
+) -> list[tuple[str, str, int, str]]:
+    """检查单段文本命中的暗标身份探针，返回 `[(label, needle, hit_count, snippet), ...]`。"""
+    raw = str(text or "")
+    if not raw.strip() or not probes:
+        return []
+    collapsed = re.sub(r"\s+", "", raw) if allow_collapsed_match else ""
+    hits: list[tuple[str, str, int, str]] = []
+    for label, needle in probes:
+        cnt = raw.count(needle)
+        if cnt > 0:
+            hits.append((label, needle, cnt, _make_dark_bid_snippet(raw, needle)))
+            continue
+        if allow_collapsed_match and len(needle) >= 4:
+            needle_compact = re.sub(r"\s+", "", needle)
+            if len(needle_compact) >= 4:
+                c_cnt = collapsed.count(needle_compact)
+                if c_cnt > 0:
+                    hits.append((label, needle, c_cnt, _make_dark_bid_snippet(collapsed, needle_compact)))
+    return hits
+
+
+def scan_docx_file_for_dark_bid_leaks(
+    docx_path: str | Path,
+    probes: Sequence[tuple[str, str]],
+    *,
+    artifact_name: str = "",
+    volume_title: str = "",
+) -> list[dict[str, Any]]:
+    """直接解析最终导出的 .docx 文件，全面扫描正文段落、表格（含嵌套表）、页眉页脚、文档属性与底层 XML。"""
+    if not probes:
+        return []
+    path_obj = Path(docx_path)
+    if not path_obj.is_file():
+        return []
+
+    from xml.etree import ElementTree as ET
+    from docx import Document as _DocxDocument
+
+    art_name = artifact_name or path_obj.name
+    vol_prefix = f"分册《{volume_title}》 · " if volume_title else ""
+    leaks: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    covered_by_structured: set[tuple[str, str]] = set()
+
+    def _record(location: str, label: str, needle: str, cnt: int, snippet: str, *, structured_part: str = "") -> None:
+        key = (location, label, needle)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        if structured_part:
+            covered_by_structured.add((structured_part, needle))
+        leaks.append({
+            "source": "docx",
+            "artifact_name": art_name,
+            "volume_title": volume_title,
+            "chapter_title": volume_title or art_name,
+            "location": f"{vol_prefix}{location}",
+            "field_label": label,
+            "matched_text": needle,
+            "hit_count": cnt,
+            "snippet": snippet,
+        })
+
+    def _scan_table_recursive(tbl: Any, loc_prefix: str, *, structured_part: str) -> None:
+        for r_idx, row in enumerate(tbl.rows, start=1):
+            seen_cells: set[int] = set()
+            for c_idx, cell in enumerate(row.cells, start=1):
+                cid = id(cell._tc)
+                if cid in seen_cells:
+                    continue
+                seen_cells.add(cid)
+                cell_text = "\n".join(p.text for p in cell.paragraphs if p.text)
+                for label, needle, cnt, snippet in _scan_text_against_probes(cell_text, probes):
+                    _record(
+                        f"{loc_prefix}第{r_idx}行第{c_idx}列",
+                        label,
+                        needle,
+                        cnt,
+                        snippet,
+                        structured_part=structured_part,
+                    )
+                for nt_idx, nested_tbl in enumerate(cell.tables, start=1):
+                    _scan_table_recursive(
+                        nested_tbl,
+                        f"{loc_prefix}第{r_idx}行第{c_idx}列嵌套表#{nt_idx} ",
+                        structured_part=structured_part,
+                    )
+
+    # 1. python-docx 结构化遍历：段落、表格（含嵌套表）、页眉页脚、core_properties
+    doc = _DocxDocument(str(path_obj))
+    current_heading = ""
+    for p_idx, para in enumerate(doc.paragraphs, start=1):
+        txt = para.text or ""
+        sname = (para.style.name if para.style is not None else "") or ""
+        if sname.startswith("Heading") or sname.startswith("标题") or sname == "Title":
+            if txt.strip():
+                current_heading = txt.strip()[:40]
+        for label, needle, cnt, snippet in _scan_text_against_probes(txt, probes):
+            sec_tag = f"（{current_heading}）" if current_heading else ""
+            _record(
+                f"正文第{p_idx}段{sec_tag}",
+                label,
+                needle,
+                cnt,
+                snippet,
+                structured_part="word/document.xml",
+            )
+
+    for t_idx, tbl in enumerate(doc.tables, start=1):
+        _scan_table_recursive(tbl, f"表格#{t_idx} ", structured_part="word/document.xml")
+
+    for s_idx, sec in enumerate(doc.sections, start=1):
+        hf_slots = (
+            ("页眉", sec.header),
+            ("首页页眉", sec.first_page_header),
+            ("偶数页页眉", sec.even_page_header),
+            ("页脚", sec.footer),
+            ("首页页脚", sec.first_page_footer),
+            ("偶数页页脚", sec.even_page_footer),
+        )
+        for hf_label, hf in hf_slots:
+            if hf is None:
+                continue
+            for p_idx, para in enumerate(hf.paragraphs, start=1):
+                for label, needle, cnt, snippet in _scan_text_against_probes(para.text or "", probes):
+                    _record(
+                        f"第{s_idx}节{hf_label}第{p_idx}段",
+                        label,
+                        needle,
+                        cnt,
+                        snippet,
+                        structured_part="header_footer",
+                    )
+            for t_idx, tbl in enumerate(hf.tables, start=1):
+                _scan_table_recursive(tbl, f"第{s_idx}节{hf_label}表格#{t_idx} ", structured_part="header_footer")
+
+    cp = doc.core_properties
+    for prop_name in ("author", "last_modified_by", "title", "subject", "keywords", "comments", "category"):
+        prop_val = str(getattr(cp, prop_name, "") or "").strip()
+        if not prop_val:
+            continue
+        for label, needle, cnt, snippet in _scan_text_against_probes(prop_val, probes):
+            _record(
+                f"文档属性({prop_name})",
+                label,
+                needle,
+                cnt,
+                snippet,
+                structured_part="docProps/core.xml",
+            )
+
+    # 2. 底层 OOXML 全量扫描：捕获文本框、图形标注、批注、脚注、docProps/app.xml(Company/Manager) 等隐蔽位置
+    with zipfile.ZipFile(str(path_obj), "r") as zf:
+        for member in zf.namelist():
+            if not member.lower().endswith(".xml"):
+                continue
+            try:
+                raw_xml = zf.read(member)
+                root = ET.fromstring(raw_xml)
+            except Exception:
+                continue
+
+            # 按段落节点聚合文本（含文本框 w:txbxContent 内段落），再补充非段落文本与图形元数据属性
+            xml_chunks: list[str] = []
+            for elem in root.iter():
+                local = elem.tag.split("}", 1)[-1] if "}" in elem.tag else elem.tag
+                if local == "p":
+                    p_txt = "".join(t for t in elem.itertext() if t)
+                    if p_txt.strip():
+                        xml_chunks.append(p_txt)
+                elif local in ("Company", "Manager", "Creator", "Author", "Title", "Subject", "Keywords", "Description", "LastModifiedBy"):
+                    t_val = "".join(elem.itertext()).strip()
+                    if t_val:
+                        xml_chunks.append(t_val)
+                elif local in ("docPr", "cNvPr"):
+                    for attr_k in ("name", "descr", "title"):
+                        av = str(elem.attrib.get(attr_k) or "").strip()
+                        if av:
+                            xml_chunks.append(av)
+
+            if not xml_chunks and member.startswith(("docProps/", "customXml/")):
+                whole_txt = " ".join(t.strip() for t in root.itertext() if t and t.strip())
+                if whole_txt:
+                    xml_chunks.append(whole_txt)
+
+            combined = "\n".join(xml_chunks)
+            if not combined.strip():
+                continue
+            part_bucket = (
+                "header_footer"
+                if member.startswith(("word/header", "word/footer"))
+                else member
+            )
+            for label, needle, cnt, snippet in _scan_text_against_probes(combined, probes):
+                if (part_bucket, needle) in covered_by_structured:
+                    continue
+                _record(f"底层XML({member})", label, needle, cnt, snippet)
+
+    return leaks
+
+
+def scan_pdf_file_for_dark_bid_leaks(
+    pdf_path: str | Path,
+    probes: Sequence[tuple[str, str]],
+    *,
+    artifact_name: str = "",
+    volume_title: str = "",
+) -> list[dict[str, Any]]:
+    """直接解析最终导出的 .pdf 文件，逐页提取文本（含跨行折行归一化）、书签与 PDF 元数据检查。"""
+    if not probes:
+        return []
+    path_obj = Path(pdf_path)
+    if not path_obj.is_file():
+        return []
+
+    import pymupdf
+
+    art_name = artifact_name or path_obj.name
+    vol_prefix = f"分册《{volume_title}》 · " if volume_title else ""
+    leaks: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    def _record(location: str, label: str, needle: str, cnt: int, snippet: str) -> None:
+        key = (location, label, needle)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        leaks.append({
+            "source": "pdf",
+            "artifact_name": art_name,
+            "volume_title": volume_title,
+            "chapter_title": volume_title or art_name,
+            "location": f"{vol_prefix}{location}",
+            "field_label": label,
+            "matched_text": needle,
+            "hit_count": cnt,
+            "snippet": snippet,
+        })
+
+    doc = pymupdf.open(str(path_obj))
+    try:
+        meta = doc.metadata or {}
+        for mk, mv in meta.items():
+            mv_str = str(mv or "").strip()
+            if not mv_str:
+                continue
+            for label, needle, cnt, snippet in _scan_text_against_probes(mv_str, probes):
+                _record(f"PDF元数据({mk})", label, needle, cnt, snippet)
+
+        for toc_item in doc.get_toc() or []:
+            toc_title = str(toc_item[1] if len(toc_item) > 1 else "").strip()
+            if not toc_title:
+                continue
+            for label, needle, cnt, snippet in _scan_text_against_probes(toc_title, probes):
+                _record("PDF书签目录", label, needle, cnt, snippet)
+
+        for page_idx in range(doc.page_count):
+            page_text = doc[page_idx].get_text("text") or ""
+            for label, needle, cnt, snippet in _scan_text_against_probes(
+                page_text, probes, allow_collapsed_match=True
+            ):
+                _record(f"PDF第{page_idx + 1}页", label, needle, cnt, snippet)
+    finally:
+        doc.close()
+
+    return leaks
+
+
+def scan_zip_file_for_dark_bid_leaks(
+    zip_path: str | Path,
+    probes: Sequence[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """直接检查最终 .zip 包内的文件名及全部 .docx / .pdf 条目。"""
+    if not probes:
+        return []
+    path_obj = Path(zip_path)
+    if not path_obj.is_file():
+        return []
+
+    leaks: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="dark_bid_zip_scan_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        with zipfile.ZipFile(str(path_obj), "r") as zf:
+            for idx, info in enumerate(zf.infolist(), start=1):
+                if info.is_dir():
+                    continue
+                entry_name = info.filename
+                for label, needle, cnt, snippet in _scan_text_against_probes(entry_name, probes):
+                    leaks.append({
+                        "source": "zip",
+                        "artifact_name": entry_name,
+                        "volume_title": Path(entry_name).stem,
+                        "chapter_title": entry_name,
+                        "location": f"ZIP条目文件名({entry_name})",
+                        "field_label": label,
+                        "matched_text": needle,
+                        "hit_count": cnt,
+                        "snippet": snippet,
+                    })
+
+                suffix = Path(entry_name).suffix.lower()
+                if suffix not in (".docx", ".pdf"):
+                    continue
+                extracted = tmp_root / f"entry_{idx}{suffix}"
+                extracted.write_bytes(zf.read(info))
+                vol_stem = Path(entry_name).stem
+                if suffix == ".docx":
+                    leaks.extend(
+                        scan_docx_file_for_dark_bid_leaks(
+                            extracted,
+                            probes,
+                            artifact_name=entry_name,
+                            volume_title=vol_stem,
+                        )
+                    )
+                elif suffix == ".pdf":
+                    leaks.extend(
+                        scan_pdf_file_for_dark_bid_leaks(
+                            extracted,
+                            probes,
+                            artifact_name=entry_name,
+                            volume_title=vol_stem,
+                        )
+                    )
+    return leaks
+
+
+def format_dark_bid_leak_error(
+    leaks: Sequence[dict[str, Any]],
+    *,
+    export_version: str = "",
+) -> str:
+    """格式化暗标泄密阻断错误信息，精确定位章节/分册/位置与命中词。"""
+    items = list(leaks or [])
+    parts: list[str] = []
+    for item in items[:5]:
+        ch = str(item.get("chapter_title") or item.get("volume_title") or item.get("artifact_name") or "未知位置")
+        loc = str(item.get("location") or "").strip()
+        label = str(item.get("field_label") or "敏感身份信息")
+        matched = str(item.get("matched_text") or "").strip()
+        loc_tag = f"（{loc}）" if loc and loc not in ch else ""
+        word_tag = f"「{matched}」" if matched else ""
+        parts.append(f"{ch}{loc_tag}命中{label}{word_tag}")
+    suffix = f" 等共 {len(items)} 处" if len(items) > 5 else ""
+    ver_tag = f" [版本:{export_version}]" if export_version else ""
+    return (
+        f"导出已拦截：暗标合规门禁检测到敏感身份信息泄露（{'；'.join(parts)}{suffix}）。"
+        f"请清除正文/标题中的投标人身份标识后重新导出。{ver_tag}"
+    )
 
 
 def find_referenced_expired_assets(
@@ -2108,6 +2953,16 @@ def extract_project_known_meta(
     bid_date = str(cover.get("bid_date") or "").strip() or datetime.now().strftime("%Y年%m月%d日")
     meta["bid_date"] = bid_date
 
+    # 供暗标防泄密探针提取封面已配置的投标人身份信息（带下划线前缀，不干扰正文自动填充判定）
+    for cov_k, meta_k in (
+        ("bidder_name", "_cover_bidder_name"),
+        ("legal_rep", "_cover_legal_rep"),
+        ("authorized_rep", "_cover_authorized_rep"),
+    ):
+        cv = str(cover.get(cov_k) or "").strip()
+        if cv:
+            meta[meta_k] = cv
+
     return meta
 
 
@@ -2464,8 +3319,11 @@ def build_export_readiness_report(
     assets: list[CompanyAsset],
     project_meta: dict[str, Any] | None = None,
     today: date | None = None,
+    all_chapters: Sequence[Any] | None = None,
+    extra_dark_bid_profiles: Sequence[CompanyProfile] | None = None,
+    project: Any | None = None,
 ) -> dict[str, Any]:
-    """构建导出前就绪度与风险检查报告（POST /api/company/projects/{id}/export-check）。"""
+    """构建导出前就绪度与风险检查报告（供 /api/company/projects/{id}/export-check 与 /api/generate/{id}/export/readiness 共用）。"""
     field_map = resolve_profile_field_map(profile)
 
     # 统一归一化为 (title, content) 二元组供现有占位符/证照/暗标检查复用，同时保留完整三元组给精准定位扫描
@@ -2594,12 +3452,40 @@ def build_export_readiness_report(
                     "referenced": is_ref,
                 })
 
-    literal_leaks = scan_dark_bid_literal_leaks(normalized_title_content, profile) if is_dark_bid else []
+    version_chapters: Sequence[Any] = all_chapters if all_chapters is not None else chapters
+    export_version = compute_export_version(
+        project_id=str(project_id),
+        template=template,
+        chapters=version_chapters,
+        profile=profile,
+        extra_profiles=extra_dark_bid_profiles if is_dark_bid else None,
+        project=project,
+        project_meta=project_meta,
+    )
+
+    chapter_readiness: dict[str, Any] | None = (
+        evaluate_chapters_export_readiness(all_chapters) if all_chapters is not None else None
+    )
+
+    dark_scan_source: Sequence[Any] = all_chapters if all_chapters is not None else chapters
+    literal_leaks = (
+        scan_dark_bid_literal_leaks(
+            dark_scan_source,
+            profile,
+            extra_profiles=extra_dark_bid_profiles,
+            project=project,
+            project_meta=project_meta,
+        )
+        if is_dark_bid
+        else []
+    )
     dark_bid_guard = {
         "active": bool(is_dark_bid),
         "blocked_placeholder_count": placeholder_raw_hits if is_dark_bid else 0,
         "blocked_cert_count": cert_raw_hits if is_dark_bid else 0,
         "literal_leaks": literal_leaks,
+        "blocking": bool(is_dark_bid and len(literal_leaks) > 0),
+        "export_version": export_version,
     }
 
     pending_manual_items = scan_pending_manual_items(
@@ -2613,23 +3499,37 @@ def build_export_readiness_report(
     has_blocking_expired = (
         False if is_dark_bid else any(item["referenced"] for item in expired_certificates)
     )
+    chapters_ready = True if chapter_readiness is None else bool(chapter_readiness["can_formal_export"])
+    blocking_reasons: list[str] = []
+    if chapter_readiness is not None and not chapter_readiness["can_formal_export"]:
+        blocking_reasons.append(chapter_readiness["blocking_reason"])
+    if is_dark_bid and literal_leaks:
+        blocking_reasons.append(format_dark_bid_leak_error(literal_leaks, export_version=export_version))
+    if has_blocking_expired:
+        blocking_reasons.append("标书正文引用了已过期证照，请更新证照或勾选允许导出草稿")
+
     if is_dark_bid:
-        can_export_cleanly = len(literal_leaks) == 0
+        can_formal_export = chapters_ready and len(literal_leaks) == 0
+        can_export_cleanly = can_formal_export
     else:
+        can_formal_export = chapters_ready and (not has_blocking_expired)
         can_export_cleanly = (
-            (not has_blocking_expired)
+            can_formal_export
             and len(missing_profile_fields) == 0
             and len(missing_certificates) == 0
         )
 
-    return {
+    report: dict[str, Any] = {
         "project_id": str(project_id),
         "template": template,
         "is_dark_bid": bool(is_dark_bid),
+        "export_version": export_version,
         "profile_id": str(profile.id) if profile is not None else None,
         "profile_name": str(profile.name or "") if profile is not None else "",
         "can_export_cleanly": can_export_cleanly,
+        "can_formal_export": can_formal_export,
         "has_blocking_expired_certs": has_blocking_expired,
+        "blocking_reasons": blocking_reasons,
         "referenced_placeholders": referenced_placeholders_order,
         "missing_profile_fields": missing_profile_fields,
         "referenced_cert_slots": referenced_cert_slots_order,
@@ -2640,3 +3540,15 @@ def build_export_readiness_report(
         "pending_manual_items": pending_manual_items,
         "pending_manual_count": len(pending_manual_items),
     }
+    if chapter_readiness is not None:
+        report.update({
+            "completed_chapters": chapter_readiness["completed_chapters"],
+            "total_chapters": chapter_readiness["total_chapters"],
+            "progress_ratio": chapter_readiness["progress_ratio"],
+            "can_draft_export": chapter_readiness["can_draft_export"],
+            "partial_chapters_count": chapter_readiness["partial_chapters_count"],
+            "empty_chapters_count": chapter_readiness["empty_chapters_count"],
+            "unready_chapters": chapter_readiness["unready_chapters"],
+            "chapter_readiness": chapter_readiness,
+        })
+    return report

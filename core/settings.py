@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -10,6 +12,7 @@ from urllib.parse import urlparse
 from pydantic_settings import BaseSettings
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_LOOPBACK_HOST = "127.0.0.1"
 
 LLM_PROTOCOLS: tuple[str, ...] = ("openai", "openai_responses", "anthropic")
 EMBEDDING_PROTOCOLS: tuple[str, ...] = ("openai",)
@@ -128,9 +131,75 @@ def get_bundle_root() -> Path:
     return REPO_ROOT
 
 
+def normalize_bind_host(host: str | None) -> str:
+    """规范化监听地址文本；对带方括号的 IPv6 字面量（如 [::1]、[::]）去掉外层方括号。"""
+    raw = (host or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        inner = raw[1:-1].strip()
+        try:
+            ip = ipaddress.ip_address(inner)
+            if ip.version == 6:
+                return inner
+        except ValueError:
+            return raw
+    return raw
+
+
+def is_loopback_host(host: str | None) -> bool:
+    """判断监听地址是否严格属于本机回环地址（127.0.0.1 / 127.0.0.0/8 / localhost / ::1 / [::1]）。"""
+    raw = (host or "").strip().lower()
+    if not raw:
+        return False
+    if raw.rstrip(".") == "localhost":
+        return True
+    if raw.startswith("[") and raw.endswith("]"):
+        inner = raw[1:-1].strip()
+        if not inner:
+            return False
+        try:
+            ip = ipaddress.ip_address(inner)
+        except ValueError:
+            return False
+        if ip.version != 6:
+            return False
+    else:
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            return False
+    if ip.is_loopback:
+        return True
+    ipv4_mapped = getattr(ip, "ipv4_mapped", None)
+    return bool(ipv4_mapped and ipv4_mapped.is_loopback)
+
+
+def extract_cli_bind_host(argv: Sequence[str] | None = None) -> str | None:
+    """从进程命令行参数（如 uvicorn --host 0.0.0.0）提取显式监听地址。"""
+    args = list(sys.argv[1:] if argv is None else argv)
+    found: str | None = None
+    idx = 0
+    while idx < len(args):
+        token = str(args[idx])
+        if token == "--":
+            break
+        if token == "--host":
+            if idx + 1 < len(args):
+                candidate = str(args[idx + 1]).strip()
+                # uvicorn 将空串 --host "" 视为绑定全部网卡（INADDR_ANY / 0.0.0.0）
+                found = candidate if candidate else "0.0.0.0"
+            idx += 2
+            continue
+        if token.startswith("--host="):
+            candidate = token.split("=", 1)[1].strip()
+            found = candidate if candidate else "0.0.0.0"
+        idx += 1
+    return found
+
+
 class Settings(BaseSettings):
     debug: bool = True
 
+    host: str = ""
     db_type: str = "sqlite"
     auth_enabled: str = "auto"
     session_ttl_seconds: int = 86400
@@ -226,6 +295,40 @@ class Settings(BaseSettings):
         if raw in ("false", "0", "no", "off"):
             return False
         return self.effective_db_type() != "sqlite"
+
+    def resolve_bind_host(self, cli_host: str | None = None) -> str:
+        """解析实际监听地址（优先级：显式 CLI 参数 > BMP_HOST > 默认 127.0.0.1）。
+
+        免登录模式下未显式指定监听地址时默认一律绑定本机回环地址 127.0.0.1；
+        开启鉴权模式下未显式指定监听地址时同样默认回环绑定，需对外监听请显式指定 --host 或 BMP_HOST。
+        """
+        if cli_host is not None:
+            candidate = normalize_bind_host(str(cli_host))
+            if candidate:
+                return candidate
+        configured = normalize_bind_host(self.host)
+        if configured:
+            return configured
+        return DEFAULT_LOOPBACK_HOST
+
+    def validate_network_exposure(self, bind_host: str | None = None) -> str:
+        """校验监听地址与鉴权策略是否安全一致，返回最终规范化的监听地址。
+
+        - 本机回环地址（127.0.0.1 / localhost / ::1 / [::1] 等）始终允许；
+        - 非回环地址（0.0.0.0 / :: / 局域网网卡 IP 等）必须开启鉴权（is_auth_required() == True），
+          否则拒绝启动并给出清晰修复提示（改绑 127.0.0.1 或开启 BMP_AUTH_ENABLED=true）。
+        """
+        resolved_host = self.resolve_bind_host(bind_host)
+        if not is_loopback_host(resolved_host) and not self.is_auth_required():
+            db_type = self.effective_db_type()
+            auth_setting = (self.auth_enabled or "auto").strip() or "auto"
+            raise ValueError(
+                f"安全拦截：当前处于免登录模式（db_type={db_type}, BMP_AUTH_ENABLED={auth_setting}），"
+                f"禁止监听非回环地址 {resolved_host}。"
+                "请将监听地址改为本机回环地址（例如 --host 127.0.0.1 或 BMP_HOST=127.0.0.1），"
+                "或开启登录鉴权（设置 BMP_AUTH_ENABLED=true，或使用 PostgreSQL 团队模式且不关闭鉴权）后再对外监听。"
+            )
+        return resolved_host
 
     def get_session_ttl_seconds(self) -> int:
         """返回合法范围内的会话有效期（最少 5 分钟，最多 30 天，默认 24 小时）。"""

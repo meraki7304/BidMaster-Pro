@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import uuid
 from pathlib import Path
+from typing import Sequence
 
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,11 +14,21 @@ from services.middleware.rbac_middleware import get_current_user, load_project_w
 from services.models import Project, Document, DocumentType, Analysis, ProjectStatus, User
 from services.llm_factory import get_agent_llm, get_llm_gateway
 from services.interpret.persistence import (
+    StaleTenderVersionError,
     _merge_clean_dimensions,
+    compute_bytes_sha256,
+    get_analysis_history,
+    get_analysis_tender_version,
     has_valid_clean_dimensions,
     has_valid_interpret_analysis,
     has_valid_key_points,
+    is_analysis_current_for_version,
+    load_project_fresh,
+    load_project_tender_docs,
+    record_tender_change_and_invalidate,
+    resolve_current_tender_version,
     upsert_analysis,
+    verify_tender_version,
 )
 from core.settings import get_settings
 from core.skill_engine.base import SkillContext
@@ -52,6 +63,76 @@ INTERPRET_TASK_TYPES = {
 _PROJECT_TASKS: dict[str, dict[str, str]] = {}
 
 
+def _unlink_project_files(file_paths: Sequence[str | Path | None]) -> None:
+    """事务提交后安全清理项目目录下的旧物理文件（限制在 projects_dir 内防越权删文件）。"""
+    projects_root = get_settings().get_projects_dir().resolve()
+    for raw_path in file_paths:
+        if not raw_path:
+            continue
+        try:
+            fp = Path(raw_path).resolve()
+            if projects_root in fp.parents and fp.is_file():
+                fp.unlink(missing_ok=True)
+        except Exception as exc:
+            logger.warning("[文档清理] 清理磁盘文件失败(%s): %s", raw_path, exc)
+
+
+def _cancel_project_interpret_tasks(project_id: str) -> int:
+    """取消项目所有正在执行的解析/解读/重点提炼/评分矩阵/风险预警/必响应提取任务。"""
+    tm = TaskManager.instance()
+    pid = str(project_id)
+    candidate_ids: set[str] = set()
+
+    for task in tm.list_tasks(
+        project_id=pid,
+        task_types=INTERPRET_TASK_TYPES,
+        active_only=True,
+    ):
+        candidate_ids.add(task.task_id)
+
+    for tid in list(_PROJECT_TASKS.get(pid, {}).values()):
+        task = tm.get_task(tid)
+        if task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            candidate_ids.add(task.task_id)
+
+    cancelled = 0
+    for tid in candidate_ids:
+        if tm.cancel_task(tid):
+            cancelled += 1
+
+    _PROJECT_TASKS.pop(pid, None)
+    return cancelled
+
+
+def _stale_task_result(
+    expected_version: str | None,
+    current_version: str,
+    error: str | None = None,
+) -> dict:
+    return {
+        "success": False,
+        "stale": True,
+        "discarded": True,
+        "data": None,
+        "expected_tender_version": expected_version,
+        "current_tender_version": current_version,
+        "error": error or "招标附件已变更或删除，本次任务结果已过期并丢弃",
+        "warnings": [],
+    }
+
+
+def _task_matches_tender_version(task, current_tender_version: str) -> bool:
+    if task is None:
+        return False
+    meta = getattr(task, "meta", None)
+    if not isinstance(meta, dict):
+        return True
+    task_ver = meta.get("tender_version")
+    if isinstance(task_ver, str) and task_ver.strip():
+        return task_ver.strip() == current_tender_version
+    return True
+
+
 def _running_task(project_id: str, task_type: str):
     tm = TaskManager.instance()
     pid = str(project_id)
@@ -63,35 +144,50 @@ def _running_task(project_id: str, task_type: str):
     return tm.get_active_task(project_id=pid, task_types={task_type})
 
 
-def _find_active_interpret_task(project_id: str):
+def _find_active_interpret_task(project_id: str, *, current_tender_version: str | None = None):
     tm = TaskManager.instance()
     pid = str(project_id)
     active_candidates = []
+    seen: set[str] = set()
     for tid in _PROJECT_TASKS.get(pid, {}).values():
         task = tm.get_task(tid)
         if task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            if current_tender_version and not _task_matches_tender_version(task, current_tender_version):
+                continue
             active_candidates.append(task)
+            seen.add(task.task_id)
+
+    for task in tm.list_tasks(project_id=pid, task_types=INTERPRET_TASK_TYPES, active_only=True):
+        if task.task_id in seen:
+            continue
+        if current_tender_version and not _task_matches_tender_version(task, current_tender_version):
+            continue
+        active_candidates.append(task)
+        seen.add(task.task_id)
+
     if active_candidates:
         active_candidates.sort(key=lambda t: (t.seq, t.created_at), reverse=True)
         return active_candidates[0]
-    return tm.get_active_task(project_id=pid, task_types=INTERPRET_TASK_TYPES)
+    return None
 
 
-def _find_latest_interpret_task(project_id: str):
+def _find_latest_interpret_task(project_id: str, *, current_tender_version: str | None = None):
     tm = TaskManager.instance()
     pid = str(project_id)
     terminal_statuses = (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
     candidates = []
     seen: set[str] = set()
 
-    tm_latest = tm.get_latest_task(
+    for task in tm.list_tasks(
         project_id=pid,
         task_types=INTERPRET_TASK_TYPES,
         terminal_only=True,
-    )
-    if tm_latest is not None:
-        candidates.append(tm_latest)
-        seen.add(tm_latest.task_id)
+        max_age_seconds=1800,
+    ):
+        if current_tender_version and not _task_matches_tender_version(task, current_tender_version):
+            continue
+        candidates.append(task)
+        seen.add(task.task_id)
 
     for tid in _PROJECT_TASKS.get(pid, {}).values():
         if tid in seen:
@@ -102,6 +198,8 @@ def _find_latest_interpret_task(project_id: str):
             and task.status in terminal_statuses
             and (not task.project_id or task.project_id == pid)
         ):
+            if current_tender_version and not _task_matches_tender_version(task, current_tender_version):
+                continue
             candidates.append(task)
             seen.add(task.task_id)
 
@@ -140,13 +238,7 @@ async def get_project_tender_text(db: AsyncSession, project) -> str:
     多文件上传时不再只取第一个（tender_doc_id）；按 type='tender' 过滤，
     避免把合规检查阶段上传的投标文件混入。
     """
-    doc_result = await db.execute(
-        select(Document).where(
-            Document.project_id == project.id,
-            Document.type == "tender",
-        ).order_by(Document.created_at)
-    )
-    docs = doc_result.scalars().all()
+    docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
     texts = [d.parsed_content for d in docs if (d.parsed_content or "").strip()]
     return "\n\n".join(texts)
 
@@ -158,47 +250,136 @@ async def upload_tender_file(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """上传招标文件；若存在同名招标附件则按替换处理，并推进 tender_version、归档且失效旧分析。"""
     project = await load_project_with_access(db, project_id, current_user)
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少选择一个招标文件")
 
-    upload_dir = get_settings().get_projects_dir() / project_id
-    upload_dir.mkdir(parents=True, exist_ok=True)
-
-    uploaded = []
+    # 预先校验全部上传文件并计算内容哈希，避免半途报错留下脏文件
+    prepared_uploads: list[tuple[str, bytes, str]] = []
     for file in files:
-        file_ext = Path(file.filename).suffix.lower() if file.filename else ""
+        orig_name = file.filename or ""
+        file_ext = Path(orig_name).suffix.lower() if orig_name else ""
         if file_ext not in ALLOWED_EXTENSIONS:
             raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file_ext}")
 
         content = await file.read()
         if len(content) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=400, detail=f"文件大小超过限制({MAX_FILE_SIZE // 1024 // 1024}MB)")
+            raise HTTPException(
+                status_code=400,
+                detail=f"文件大小超过限制({MAX_FILE_SIZE // 1024 // 1024}MB)",
+            )
+        prepared_uploads.append((orig_name, content, compute_bytes_sha256(content)))
 
-        safe_name = clean_filename(file.filename)
-        file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-        with open(file_path, "wb") as f:
-            f.write(content)
+    upload_dir = get_settings().get_projects_dir() / str(project.id)
+    upload_dir.mkdir(parents=True, exist_ok=True)
 
-        doc = Document(
-            project_id=project.id,
-            type="tender",
-            file_path=str(file_path),
-            original_name=file.filename,
-            file_size=len(content),
-        )
-        db.add(doc)
-        await db.flush()
+    previous_tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
+    docs_by_name: dict[str, list[Document]] = {}
+    for existing_doc in previous_tender_docs:
+        norm = (existing_doc.original_name or "").strip()
+        if norm:
+            docs_by_name.setdefault(norm, []).append(existing_doc)
 
-        if not project.tender_doc_id:
-            project.tender_doc_id = doc.id
+    newly_written_paths: list[Path] = []
+    old_file_paths_to_unlink: list[str] = []
+    replaced_doc_ids: list[str] = []
+    replaced_names: list[str] = []
+    uploaded_by_id: dict[str, dict] = {}
+    uploaded_order: list[str] = []
+
+    try:
+        for orig_name, content, content_sha256 in prepared_uploads:
+            norm_name = orig_name.strip()
+            matched_old = list(docs_by_name.get(norm_name, [])) if norm_name else []
+            replaced_primary = False
+
+            for old_doc in matched_old:
+                old_id_str = str(old_doc.id)
+                if str(project.tender_doc_id or "") == old_id_str:
+                    project.tender_doc_id = None
+                    replaced_primary = True
+                    await db.flush()
+                if old_doc.file_path:
+                    old_file_paths_to_unlink.append(old_doc.file_path)
+                replaced_doc_ids.append(old_id_str)
+                if old_doc.original_name and old_doc.original_name not in replaced_names:
+                    replaced_names.append(old_doc.original_name)
+                if old_id_str in uploaded_by_id:
+                    uploaded_by_id.pop(old_id_str, None)
+                    uploaded_order = [uid for uid in uploaded_order if uid != old_id_str]
+                await db.delete(old_doc)
+                await db.flush()
+
+            safe_name = clean_filename(orig_name)
+            file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+            with open(file_path, "wb") as f:
+                f.write(content)
+            newly_written_paths.append(file_path)
+
+            doc = Document(
+                project_id=project.id,
+                type=DocumentType.TENDER.value,
+                file_path=str(file_path),
+                original_name=orig_name,
+                file_size=len(content),
+                doc_metadata={"content_sha256": content_sha256},
+            )
+            db.add(doc)
             await db.flush()
 
-        uploaded.append({
-            "document_id": str(doc.id),
-            "file_name": file.filename,
-            "file_size": len(content),
-        })
+            if norm_name:
+                docs_by_name[norm_name] = [doc]
 
-    return {"uploaded": uploaded, "total": len(uploaded)}
+            if not project.tender_doc_id or replaced_primary:
+                project.tender_doc_id = doc.id
+                await db.flush()
+
+            doc_id_str = str(doc.id)
+            uploaded_by_id[doc_id_str] = {
+                "document_id": doc_id_str,
+                "file_name": orig_name,
+                "file_size": len(content),
+                "replaced": bool(matched_old),
+            }
+            uploaded_order.append(doc_id_str)
+
+        current_tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
+        if not project.tender_doc_id and current_tender_docs:
+            project.tender_doc_id = current_tender_docs[-1].id
+            await db.flush()
+
+        uploaded = [uploaded_by_id[uid] for uid in uploaded_order if uid in uploaded_by_id]
+        reason = "replaced" if replaced_doc_ids else "uploaded"
+        changed_files = [item["file_name"] for item in uploaded if item.get("file_name")]
+
+        change_info = await record_tender_change_and_invalidate(
+            db,
+            project,
+            previous_tender_docs=previous_tender_docs,
+            current_tender_docs=current_tender_docs,
+            reason=reason,
+            changed_files=changed_files,
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        _unlink_project_files(newly_written_paths)
+        raise
+
+    cancelled_tasks = _cancel_project_interpret_tasks(str(project.id))
+    _unlink_project_files(old_file_paths_to_unlink)
+
+    return {
+        "uploaded": uploaded,
+        "total": len(uploaded),
+        "replaced_count": len(replaced_doc_ids),
+        "replaced_document_ids": replaced_doc_ids,
+        "tender_version": change_info["tender_version"],
+        "analysis_invalidated": change_info["analysis_invalidated"],
+        "archived_history_id": change_info["archived_history_id"],
+        "cancelled_tasks": cancelled_tasks,
+    }
 
 
 @router.get("/documents/{project_id}")
@@ -208,15 +389,7 @@ async def list_documents(
     current_user: User = Depends(get_current_user),
 ):
     await load_project_with_access(db, project_id, current_user)
-    result = await db.execute(
-        select(Document)
-        .where(
-            Document.project_id == project_id,
-            Document.type == DocumentType.TENDER.value,
-        )
-        .order_by(Document.created_at)
-    )
-    docs = result.scalars().all()
+    docs = await load_project_tender_docs(db, str(project_id), populate_existing=True)
     return {"documents": [
         {
             "id": str(d.id),
@@ -236,7 +409,7 @@ async def delete_document(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """删除招标/项目文档（含磁盘文件清理），并维护 project.tender_doc_id 指向剩余最新 tender 文档或置空。"""
+    """删除招标/项目文档（含磁盘文件清理），删除招标文档时归档并清空当前 Analysis、推进 tender_version 并取消在途任务。"""
     result = await db.execute(select(Document).where(Document.id == document_id))
     doc = result.scalar_one_or_none()
     if not doc:
@@ -244,7 +417,13 @@ async def delete_document(
 
     project = await load_project_with_access(db, str(doc.project_id), current_user)
     doc_id_str = str(doc.id)
+    doc_name = doc.original_name or doc_id_str
     file_path_str = doc.file_path
+    is_tender_doc = str(doc.type or "").lower() == DocumentType.TENDER.value
+
+    previous_tender_docs: list[Document] = []
+    if is_tender_doc:
+        previous_tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
 
     if str(project.tender_doc_id or "") == doc_id_str:
         project.tender_doc_id = None
@@ -269,22 +448,40 @@ async def delete_document(
             project.tender_doc_id = latest_tender.id
             await db.flush()
 
+    change_info: dict | None = None
+    if is_tender_doc:
+        current_tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
+        change_info = await record_tender_change_and_invalidate(
+            db,
+            project,
+            previous_tender_docs=previous_tender_docs,
+            current_tender_docs=current_tender_docs,
+            reason="deleted",
+            changed_files=[doc_name],
+        )
+
     await db.commit()
 
-    if file_path_str:
-        try:
-            projects_root = get_settings().get_projects_dir().resolve()
-            fp = Path(file_path_str).resolve()
-            if projects_root in fp.parents and fp.is_file():
-                fp.unlink(missing_ok=True)
-        except Exception as exc:
-            logger.warning("[文档删除] 清理磁盘文件失败(%s): %s", file_path_str, exc)
+    cancelled_tasks = 0
+    if is_tender_doc:
+        cancelled_tasks = _cancel_project_interpret_tasks(str(project.id))
 
-    return {
+    if file_path_str:
+        _unlink_project_files([file_path_str])
+
+    resp = {
         "success": True,
         "deleted_id": doc_id_str,
         "tender_doc_id": str(project.tender_doc_id) if project.tender_doc_id else None,
     }
+    if change_info is not None:
+        resp.update({
+            "tender_version": change_info["tender_version"],
+            "analysis_invalidated": change_info["analysis_invalidated"],
+            "archived_history_id": change_info["archived_history_id"],
+            "cancelled_tasks": cancelled_tasks,
+        })
+    return resp
 
 
 @router.get("/document/{document_id}")
@@ -317,6 +514,26 @@ async def get_document_content(
     }
 
 
+@router.get("/history/{project_id}")
+async def get_analysis_history_endpoint(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """查询项目因删换招标附件而归档的历史解读与评分矩阵快照（只读，不参与当前生成/核验）。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
+    current_version = resolve_current_tender_version(project, tender_docs)
+    history = get_analysis_history(project)
+    return {
+        "project_id": str(project.id),
+        "tender_version": current_version,
+        "current_tender_version": current_version,
+        "total": len(history),
+        "history": list(reversed(history)),
+    }
+
+
 @router.get("/task/{task_id}")
 async def get_task_status(
     task_id: str,
@@ -341,125 +558,209 @@ def _doc_parse_error_message(file_name: str, error: Exception) -> str:
     return f"{file_name}: 解析失败 {err_text} {hint}".strip()
 
 
-async def _do_parse(task, project_id: str) -> dict:
-    """后台解析：逐个解析项目全部文件，兼容部分失败，空文本/扫描件明确报错。"""
+def _merge_doc_metadata_preserving_hash(old_meta: dict | None, parsed_meta: dict | None) -> dict:
+    merged = dict(parsed_meta) if isinstance(parsed_meta, dict) else {}
+    if isinstance(old_meta, dict):
+        if old_meta.get("content_sha256") and not merged.get("content_sha256"):
+            merged["content_sha256"] = old_meta["content_sha256"]
+        for k, v in old_meta.items():
+            if str(k).startswith("_") and k not in merged:
+                merged[k] = v
+    return merged
+
+
+async def _do_parse(
+    task,
+    project_id: str,
+    expected_tender_version: str | None = None,
+    expected_doc_ids: list[str] | None = None,
+) -> dict:
+    """后台解析：逐个解析项目全部文件，绑定 tender_version 防附件删换后晚到覆写。"""
     import asyncio
 
     from core.doc_engine import get_parser, SectionDetector
 
     session_factory = async_session()
-    async with session_factory() as db:
-        try:
-            result = await db.execute(select(Project).where(Project.id == project_id))
-            project = result.scalar_one_or_none()
-            if not project:
-                return {"success": False, "error": "项目不存在"}
 
-            doc_result = await db.execute(
-                select(Document).where(
-                    Document.project_id == project.id,
-                    Document.type == "tender",
-                ).order_by(Document.created_at)
+    # 1) 短读事务：快照待解析文档列表与 expected_tender_version，释放连接后再执行耗时解析
+    async with session_factory() as read_db:
+        project = await load_project_fresh(read_db, project_id)
+        if not project:
+            return {"success": False, "error": "项目不存在"}
+
+        docs = await load_project_tender_docs(read_db, str(project.id), populate_existing=True)
+        if not docs:
+            if expected_tender_version is not None:
+                return _stale_task_result(
+                    expected_tender_version,
+                    resolve_current_tender_version(project, []),
+                    "招标文件已删除，解析任务已过期并丢弃",
+                )
+            return {"success": False, "error": "招标文件未上传"}
+
+        live_version = resolve_current_tender_version(project, docs)
+        if expected_tender_version is not None and live_version != expected_tender_version:
+            return _stale_task_result(
+                expected_tender_version,
+                live_version,
+                "解析任务启动前招标附件已变更，已放弃执行",
             )
-            docs = doc_result.scalars().all()
-            if not docs:
-                return {"success": False, "error": "招标文件未上传"}
+        target_version = expected_tender_version or live_version
+        target_docs = [
+            (
+                str(d.id),
+                d.original_name or "",
+                d.file_path,
+                dict(d.doc_metadata) if isinstance(d.doc_metadata, dict) else {},
+            )
+            for d in docs
+        ]
+        target_doc_ids = list(expected_doc_ids) if expected_doc_ids else [item[0] for item in target_docs]
+        present_ids = {item[0] for item in target_docs}
+        if any(did not in present_ids for did in target_doc_ids):
+            return _stale_task_result(
+                target_version,
+                live_version,
+                "目标招标附件已删除或替换，解析任务已过期并丢弃",
+            )
 
-            errors: list[str] = []
-            total_text_len = 0
-            tables_count = 0
-            parsed_docs: list[Document] = []
+    # 2) 耗时文件解析阶段（不持有数据库事务/锁）
+    errors: list[str] = []
+    total_text_len = 0
+    tables_count = 0
+    parsed_payloads: dict[str, tuple[str, dict]] = {}
+    ordered_texts: list[str] = []
+    first_doc_metadata: dict = {}
 
-            for i, doc in enumerate(docs):
-                # 响应取消：每文件一个检查点，取消后不再继续解析与写库
-                if task.cancel_event.is_set():
-                    return {"success": False, "error": "任务已取消"}
-                task.progress = (i + 1) / (len(docs) + 1)
-                task.progress_message = f"正在解析文件 {i + 1}/{len(docs)}: {doc.original_name}"
-                file_ext = Path(doc.file_path).suffix
-                try:
-                    parser = get_parser(file_ext)
-                    # pdfplumber/python-docx 是同步阻塞库，放到线程里跑，
-                    # 避免大文件解析期间卡住整个事件循环（包括轮询接口）
-                    parsed = await asyncio.to_thread(parser.parse, doc.file_path)
-                except Exception as e:
-                    errors.append(_doc_parse_error_message(doc.original_name, e))
-                    continue
+    for i, (doc_id, orig_name, file_path, old_meta) in enumerate(target_docs):
+        if task.cancel_event.is_set():
+            return {"success": False, "error": "任务已取消"}
+        task.progress = (i + 1) / (len(target_docs) + 1)
+        task.progress_message = f"正在解析文件 {i + 1}/{len(target_docs)}: {orig_name}"
+        file_ext = Path(file_path).suffix
+        try:
+            parser = get_parser(file_ext)
+            parsed = await asyncio.to_thread(parser.parse, file_path)
+        except Exception as e:
+            errors.append(_doc_parse_error_message(orig_name, e))
+            continue
 
-                if not parsed.text.strip():
-                    errors.append(
-                        f"{doc.original_name}: 未提取到文本，疑似扫描件/图片版PDF，"
-                        "请转换为文字版PDF或Word后重新上传"
+        if not parsed.text.strip():
+            errors.append(
+                f"{orig_name}: 未提取到文本，疑似扫描件/图片版PDF，"
+                "请转换为文字版PDF或Word后重新上传"
+            )
+            continue
+
+        merged_meta = _merge_doc_metadata_preserving_hash(old_meta, parsed.metadata)
+        parsed_payloads[doc_id] = (parsed.text, merged_meta)
+        ordered_texts.append(parsed.text)
+        if not first_doc_metadata:
+            first_doc_metadata = merged_meta
+        total_text_len += len(parsed.text)
+        tables_count += len(parsed.tables)
+
+    if not parsed_payloads:
+        async with session_factory() as check_db:
+            try:
+                await verify_tender_version(
+                    check_db,
+                    project_id,
+                    target_version,
+                    expected_doc_ids=target_doc_ids,
+                    require_tender_docs=True,
+                )
+            except StaleTenderVersionError as stale_exc:
+                return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
+        return {"success": False, "error": "；".join(errors) or "文件解析失败"}
+
+    if task.cancel_event.is_set():
+        return {"success": False, "error": "任务已取消"}
+
+    # 3) 短写事务一：重新校验 tender_version 与目标附件存在性后再回写 parsed_content
+    async with session_factory() as write_db:
+        try:
+            fresh_project, fresh_docs, _ = await verify_tender_version(
+                write_db,
+                project_id,
+                target_version,
+                expected_doc_ids=target_doc_ids,
+                require_tender_docs=True,
+            )
+            docs_by_id = {str(d.id): d for d in fresh_docs}
+            for doc_id, (text_val, meta_val) in parsed_payloads.items():
+                fresh_doc = docs_by_id.get(doc_id)
+                if fresh_doc is None:
+                    raise StaleTenderVersionError(
+                        target_version,
+                        resolve_current_tender_version(fresh_project, fresh_docs),
+                        missing_doc_ids=[doc_id],
                     )
-                    continue
-
-                doc.parsed_content = parsed.text
-                doc.doc_metadata = parsed.metadata
-                total_text_len += len(parsed.text)
-                tables_count += len(parsed.tables)
-                parsed_docs.append(doc)
-
-            if not parsed_docs:
-                await db.rollback()
-                return {"success": False, "error": "；".join(errors) or "文件解析失败"}
-
-            if task.cancel_event.is_set():
-                await db.rollback()
-                return {"success": False, "error": "任务已取消"}
+                fresh_doc.parsed_content = text_val
+                fresh_doc.doc_metadata = meta_val
 
             from services.routers.projects import advance_project_status
 
-            advance_project_status(project, ProjectStatus.INTERPRETING.value)
-            combined = "\n\n".join(d.parsed_content for d in parsed_docs if d.parsed_content)
-            first_doc_metadata = parsed_docs[0].doc_metadata if parsed_docs else {}
-            parsed_docs_count = len(parsed_docs)
-            # 先提交已解析文档并释放 SQLite WAL 写锁，避免在后续章节检测（可能触发 LLM 调用）期间长期持锁
-            await db.commit()
-
-            # 章节检测失败不应连累已解析文本；未配置对话模型时仅使用纯正则检测，避免触发无效 LLM 调用
-            try:
-                gw = get_llm_gateway()
-                has_creds = bool(
-                    getattr(gw, "has_valid_credentials", lambda: True)()
-                )
-                detector = SectionDetector(llm_gateway=gw if has_creds else None)
-                sections = await detector.detect_async(combined)
-            except Exception as e:
-                logger.warning(f"[标书解析] 章节检测失败，已跳过: {e}")
-                sections = []
-
-            if task.cancel_event.is_set():
-                return {"success": False, "error": "任务已取消"}
-
-            # 章节检测结果单独短事务落库
-            analysis_result = await db.execute(
-                select(Analysis).where(Analysis.project_id == project.id)
-            )
-            analysis = analysis_result.scalar_one_or_none()
-            if sections:
-                if analysis:
-                    analysis.sections = sections
-                else:
-                    db.add(Analysis(project_id=project.id, sections=sections))
-            elif analysis is not None:
-                analysis.sections = []
-
-            await db.commit()
-
-            return {
-                "success": True,
-                "project_id": project_id,
-                "text_length": total_text_len,
-                "tables_count": tables_count,
-                "sections_count": len(sections),
-                "sections": sections,
-                "doc_metadata": first_doc_metadata,
-                "documents_parsed": parsed_docs_count,
-                "warnings": errors,
-            }
+            if fresh_project is not None:
+                advance_project_status(fresh_project, ProjectStatus.INTERPRETING.value)
+            await write_db.commit()
+        except StaleTenderVersionError as stale_exc:
+            await write_db.rollback()
+            task.progress_message = "招标附件已变更，旧解析结果已丢弃"
+            return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
         except Exception:
-            await db.rollback()
+            await write_db.rollback()
             raise
+
+    combined = "\n\n".join(ordered_texts)
+    parsed_docs_count = len(parsed_payloads)
+
+    # 4) 章节检测（不持有写锁）
+    try:
+        gw = get_llm_gateway()
+        has_creds = bool(getattr(gw, "has_valid_credentials", lambda: True)())
+        detector = SectionDetector(llm_gateway=gw if has_creds else None)
+        sections = await detector.detect_async(combined)
+    except Exception as e:
+        logger.warning(f"[标书解析] 章节检测失败，已跳过: {e}")
+        sections = []
+
+    if task.cancel_event.is_set():
+        return {"success": False, "error": "任务已取消"}
+
+    # 5) 短写事务二：校验 tender_version 后单独落库章节检测结果
+    async with session_factory() as write_db:
+        try:
+            await upsert_analysis(
+                write_db,
+                project_id,
+                sections=sections if sections else [],
+                merge=False,
+                expected_tender_version=target_version,
+                expected_doc_ids=target_doc_ids,
+                require_tender_docs=True,
+            )
+            await write_db.commit()
+        except StaleTenderVersionError as stale_exc:
+            await write_db.rollback()
+            task.progress_message = "招标附件已变更，旧章节结构已丢弃"
+            return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
+        except Exception:
+            await write_db.rollback()
+            raise
+
+    return {
+        "success": True,
+        "project_id": project_id,
+        "tender_version": target_version,
+        "text_length": total_text_len,
+        "tables_count": tables_count,
+        "sections_count": len(sections),
+        "sections": sections,
+        "doc_metadata": first_doc_metadata,
+        "documents_parsed": parsed_docs_count,
+        "warnings": errors,
+    }
 
 
 @router.post("/parse/{project_id}")
@@ -470,13 +771,8 @@ async def parse_tender_file(
 ):
     project = await load_project_with_access(db, project_id, current_user)
 
-    doc_result = await db.execute(
-        select(Document).where(
-            Document.project_id == project.id,
-            Document.type == "tender",
-        )
-    )
-    if not doc_result.scalars().all():
+    tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
+    if not tender_docs:
         raise HTTPException(status_code=404, detail="招标文件未上传")
 
     if _running_task(project_id, "tender_interpret"):
@@ -492,17 +788,29 @@ async def parse_tender_file(
             "status": running.status.value, "already_running": True,
         }
 
+    expected_version = resolve_current_tender_version(project, tender_docs)
+    expected_doc_ids = [str(d.id) for d in tender_docs]
+
     tm = TaskManager.instance()
     task = await tm.submit(
         "tender_parse",
         _do_parse,
-        project_id,
+        str(project.id),
+        expected_version,
+        expected_doc_ids,
         pass_task=True,
         owner_id=str(current_user.id),
         project_id=str(project.id),
+        meta={"tender_version": expected_version},
     )
     _remember_task(project_id, "tender_parse", task.task_id)
-    return {"task_id": task.task_id, "task_type": "tender_parse", "status": "pending", "already_running": False}
+    return {
+        "task_id": task.task_id,
+        "task_type": "tender_parse",
+        "status": "pending",
+        "already_running": False,
+        "tender_version": expected_version,
+    }
 
 
 def _split_dimensions(raw_dims) -> tuple[dict, dict | None]:
@@ -543,45 +851,66 @@ async def get_analysis(
     project = await load_project_with_access(db, project_id, current_user)
 
     analysis_result = await db.execute(
-        select(Analysis).where(Analysis.project_id == project.id)
+        select(Analysis)
+        .where(Analysis.project_id == project.id)
+        .execution_options(populate_existing=True)
     )
     analysis = analysis_result.scalar_one_or_none()
 
-    tender_doc_result = await db.execute(
-        select(Document).where(
-            Document.project_id == project.id,
-            Document.type == "tender",
-        ).order_by(Document.created_at)
-    )
-    tender_docs = tender_doc_result.scalars().all()
+    tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
     has_documents = len(tender_docs) > 0
     parsed_docs = [d for d in tender_docs if (d.parsed_content or "").strip()]
     has_parsed = len(parsed_docs) > 0
-    clean_dims, key_points = _split_dimensions(analysis.dimensions if analysis else None)
-    has_dims = has_valid_clean_dimensions(clean_dims)
-    has_kp = has_valid_key_points(key_points)
-    # 与 projects.py:_has_interpret_analysis 同源判定：至少 1 个有效非 error 维度或至少 1 条重点提炼
-    has_analysis = analysis is not None and has_valid_interpret_analysis(analysis.dimensions)
+    current_tender_version = resolve_current_tender_version(project, tender_docs)
+    analysis_is_current = is_analysis_current_for_version(
+        analysis,
+        current_tender_version,
+        has_documents=has_documents,
+    )
+
+    if analysis_is_current and analysis is not None:
+        clean_dims, key_points = _split_dimensions(analysis.dimensions)
+        has_dims = has_valid_clean_dimensions(clean_dims)
+        has_kp = has_valid_key_points(key_points)
+        # 与 projects.py:_has_interpret_analysis 同源判定：至少 1 个有效非 error 维度或至少 1 条重点提炼
+        has_analysis = has_valid_interpret_analysis(analysis.dimensions)
+        scoring_matrix = analysis.scoring_matrix if analysis.scoring_matrix else None
+        risk_flags = analysis.risk_flags if analysis.risk_flags else None
+        sections = analysis.sections if analysis.sections else None
+        analysis_payload = {
+            "dimensions": clean_dims if has_dims else None,
+            "key_points": key_points if has_kp else None,
+            "scoring_matrix": scoring_matrix,
+            "risk_flags": risk_flags,
+            "sections": sections,
+            "tender_version": get_analysis_tender_version(analysis),
+        }
+        sections_count = len(sections) if isinstance(sections, list) else 0
+    else:
+        has_analysis = False
+        analysis_payload = None
+        sections_count = 0
 
     pid_str = str(project.id)
-    active_task_obj = _find_active_interpret_task(pid_str)
-    latest_task_obj = None if active_task_obj is not None else _find_latest_interpret_task(pid_str)
+    active_task_obj = _find_active_interpret_task(pid_str, current_tender_version=current_tender_version)
+    latest_task_obj = (
+        None
+        if active_task_obj is not None
+        else _find_latest_interpret_task(pid_str, current_tender_version=current_tender_version)
+    )
+    history_count = len(get_analysis_history(project))
 
     return {
         "has_documents": has_documents,
         "has_parsed": has_parsed,
         "has_analysis": has_analysis,
-        "analysis": {
-            "dimensions": clean_dims if has_dims else None,
-            "key_points": key_points if has_kp else None,
-            "scoring_matrix": analysis.scoring_matrix if analysis else None,
-            "risk_flags": analysis.risk_flags if analysis else None,
-            "sections": analysis.sections if analysis else None,
-        } if analysis else None,
+        "tender_version": current_tender_version,
+        "history_count": history_count,
+        "analysis": analysis_payload,
         "parse_info": {
             "text_length": sum(len(d.parsed_content) for d in parsed_docs),
             "doc_metadata": parsed_docs[0].doc_metadata if parsed_docs else None,
-            "sections_count": len(analysis.sections) if (analysis and analysis.sections) else 0,
+            "sections_count": sections_count,
         } if parsed_docs else None,
         "active_task": active_task_obj.to_dict() if active_task_obj else None,
         "latest_task": latest_task_obj.to_summary_dict() if latest_task_obj else None,
@@ -597,8 +926,14 @@ def _merge_dimensions(old_dims, new_dims) -> dict:
     return _merge_clean_dimensions(old_dims, new_dims)
 
 
-async def _do_interpret(task, project_id: str, replace: bool = False) -> dict:
-    """后台全量解读：15维度提取 + 6大类全量重点提炼 + 评分矩阵与风险预警同步落库。"""
+async def _do_interpret(
+    task,
+    project_id: str,
+    replace: bool = False,
+    expected_tender_version: str | None = None,
+    expected_doc_ids: list[str] | None = None,
+) -> dict:
+    """后台全量解读：15维度提取 + 6大类全量重点提炼 + 评分矩阵与风险预警同步落库（全链路绑定 tender_version）。"""
     import asyncio
 
     from services.interpret.skills.tender_interpret_skill import TenderInterpretSkill
@@ -614,161 +949,215 @@ async def _do_interpret(task, project_id: str, replace: bool = False) -> dict:
     )
 
     session_factory = async_session()
-    async with session_factory() as db:
+
+    # 1) 短读事务：快照文本、LLM 网关及 expected_tender_version
+    async with session_factory() as read_db:
+        project = await load_project_fresh(read_db, project_id)
+        if not project:
+            return {"success": False, "error": "项目不存在"}
+
+        docs = await load_project_tender_docs(read_db, str(project.id), populate_existing=True)
+        live_version = resolve_current_tender_version(project, docs)
+        if expected_tender_version is not None:
+            if not docs or live_version != expected_tender_version:
+                return _stale_task_result(
+                    expected_tender_version,
+                    live_version,
+                    "全量解读启动前招标附件已变更，已放弃执行",
+                )
+        parsed_texts = [d.parsed_content for d in docs if (d.parsed_content or "").strip()]
+        if not parsed_texts:
+            return {"success": False, "error": "请先解析招标文件"}
+
+        target_version = expected_tender_version or live_version
+        target_doc_ids = list(expected_doc_ids) if expected_doc_ids else [str(d.id) for d in docs]
+        present_ids = {str(d.id) for d in docs}
+        if any(did not in present_ids for did in target_doc_ids):
+            return _stale_task_result(
+                target_version,
+                live_version,
+                "目标招标附件已删除或替换，全量解读已过期并丢弃",
+            )
+
+        combined_text = "\n\n".join(parsed_texts)
+        gateway = await get_agent_llm("interpret", read_db, fallback_gateway=get_llm_gateway())
+
+    # 2) 阶段一：15 维度解读（进度 0.0 -> 0.55，不持 DB 写锁/读快照）
+    async def progress_cb_dims(skill_name: str, event: str, data: dict):
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError("任务已取消")
+        if event == "progress" and isinstance(data, dict) and data.get("total"):
+            task.progress = min(0.55, round(0.55 * data["done"] / data["total"], 4))
+            task.progress_message = f"AI解读进行中(1/2)：已完成 {data['done']}/{data['total']} 个维度"
+        elif event == "started":
+            task.progress_message = "AI解读启动中(1/2)：开始15维度全量提取..."
+
+    skill = TenderInterpretSkill()
+    ctx = SkillContext(
+        project_id=project_id,
+        db=None,
+        llm=gateway,
+        parameters={
+            "document_text": combined_text,
+            "cancel_event": task.cancel_event,
+        },
+        progress_callback=progress_cb_dims,
+    )
+    skill_result = await skill.safe_execute(ctx)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError("任务已取消")
+
+    if not skill_result.success:
+        return {"success": False, "error": skill_result.error, "warnings": skill_result.warnings}
+
+    # 3) 阶段二：全量 6 大类重点提炼（进度 0.55 -> 0.92）
+    async def progress_cb_kp(skill_name: str, event: str, data: dict):
+        if task.cancel_event.is_set():
+            raise asyncio.CancelledError("任务已取消")
+        if event == "progress" and isinstance(data, dict) and data.get("total"):
+            task.progress = min(0.92, round(0.55 + 0.37 * data["done"] / data["total"], 4))
+            task.progress_message = f"全量重点提炼进行中(2/2)：已完成 {data['done']}/{data['total']} 大类要点"
+        elif event == "started":
+            task.progress = max(task.progress, 0.55)
+            task.progress_message = "全量重点提炼进行中(2/2)：正在扫描★▲参数与六大类具体要点..."
+
+    kp_skill = KeyPointsExtractSkill()
+    kp_ctx = SkillContext(
+        project_id=project_id,
+        db=None,
+        llm=gateway,
+        parameters={
+            "document_text": combined_text,
+            "cancel_event": task.cancel_event,
+        },
+        progress_callback=progress_cb_kp,
+    )
+    kp_result = await kp_skill.safe_execute(kp_ctx)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError("任务已取消")
+
+    # 4) 在独立读会话预校验版本并读取同版本旧分析用于合并
+    async with session_factory() as check_db:
         try:
-            result = await db.execute(select(Project).where(Project.id == project_id))
-            project = result.scalar_one_or_none()
-            if not project:
-                return {"success": False, "error": "项目不存在"}
-
-            doc_result = await db.execute(
-                select(Document).where(
-                    Document.project_id == project.id,
-                    Document.type == "tender",
-                ).order_by(Document.created_at)
+            _, check_docs, _ = await verify_tender_version(
+                check_db,
+                project_id,
+                target_version,
+                expected_doc_ids=target_doc_ids,
+                require_tender_docs=True,
             )
-            docs = doc_result.scalars().all()
-            parsed_texts = [d.parsed_content for d in docs if (d.parsed_content or "").strip()]
-            if not parsed_texts:
-                return {"success": False, "error": "请先解析招标文件"}
+        except StaleTenderVersionError as stale_exc:
+            task.progress_message = "招标附件已变更，旧解读结果已丢弃"
+            return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
 
-            combined_text = "\n\n".join(parsed_texts)
-            gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
-
-            # 1) 阶段一：15 维度解读（进度 0.0 -> 0.55）
-            async def progress_cb_dims(skill_name: str, event: str, data: dict):
-                if task.cancel_event.is_set():
-                    raise asyncio.CancelledError("任务已取消")
-                if event == "progress" and isinstance(data, dict) and data.get("total"):
-                    task.progress = min(0.55, round(0.55 * data["done"] / data["total"], 4))
-                    task.progress_message = f"AI解读进行中(1/2)：已完成 {data['done']}/{data['total']} 个维度"
-                elif event == "started":
-                    task.progress_message = "AI解读启动中(1/2)：开始15维度全量提取..."
-
-            skill = TenderInterpretSkill()
-            ctx = SkillContext(
-                project_id=project_id,
-                db=db,
-                llm=gateway,
-                parameters={
-                    "document_text": combined_text,
-                    "cancel_event": task.cancel_event,
-                },
-                progress_callback=progress_cb_dims,
-            )
-            skill_result = await skill.safe_execute(ctx)
-
-            if task.cancel_event.is_set():
-                raise asyncio.CancelledError("任务已取消")
-
-            if not skill_result.success:
-                await db.rollback()
-                return {"success": False, "error": skill_result.error, "warnings": skill_result.warnings}
-
-            # 2) 阶段二：全量 6 大类重点提炼（进度 0.55 -> 0.92）
-            async def progress_cb_kp(skill_name: str, event: str, data: dict):
-                if task.cancel_event.is_set():
-                    raise asyncio.CancelledError("任务已取消")
-                if event == "progress" and isinstance(data, dict) and data.get("total"):
-                    task.progress = min(0.92, round(0.55 + 0.37 * data["done"] / data["total"], 4))
-                    task.progress_message = f"全量重点提炼进行中(2/2)：已完成 {data['done']}/{data['total']} 大类要点"
-                elif event == "started":
-                    task.progress = max(task.progress, 0.55)
-                    task.progress_message = "全量重点提炼进行中(2/2)：正在扫描★▲参数与六大类具体要点..."
-
-            kp_skill = KeyPointsExtractSkill()
-            kp_ctx = SkillContext(
-                project_id=project_id,
-                db=db,
-                llm=gateway,
-                parameters={
-                    "document_text": combined_text,
-                    "cancel_event": task.cancel_event,
-                },
-                progress_callback=progress_cb_kp,
-            )
-            kp_result = await kp_skill.safe_execute(kp_ctx)
-
-            if task.cancel_event.is_set():
-                raise asyncio.CancelledError("任务已取消")
-
-            # 3) 非破坏合并（或 replace=True 覆盖）15 维度与 key_points 并落库
-            analysis_result = await db.execute(
+        existing_analysis = (
+            await check_db.execute(
                 select(Analysis)
-                .where(Analysis.project_id == project.id)
+                .where(Analysis.project_id == project_id)
                 .execution_options(populate_existing=True)
             )
-            analysis = analysis_result.scalar_one_or_none()
+        ).scalar_one_or_none()
+        existing_is_same_ver = is_analysis_current_for_version(
+            existing_analysis,
+            target_version,
+            has_documents=bool(check_docs),
+        )
+        if replace or not existing_is_same_ver:
+            old_clean_dims, old_kp = {}, None
+            existing_matrix = None
+            existing_risks = None
+        else:
+            old_clean_dims, old_kp = _split_dimensions(existing_analysis.dimensions if existing_analysis else None)
+            existing_matrix = existing_analysis.scoring_matrix if existing_analysis else None
+            existing_risks = existing_analysis.risk_flags if existing_analysis else None
 
-            if replace:
-                old_clean_dims, old_kp = {}, None
-            else:
-                old_clean_dims, old_kp = _split_dimensions(analysis.dimensions if analysis else None)
-            new_dims = skill_result.data.get("dimensions", {}) if isinstance(skill_result.data, dict) else {}
-            merged_dims = _merge_dimensions(old_clean_dims, new_dims)
+    new_dims = skill_result.data.get("dimensions", {}) if isinstance(skill_result.data, dict) else {}
+    merged_dims = _merge_dimensions(old_clean_dims, new_dims)
 
-            old_valid_kp = old_kp if has_valid_key_points(old_kp) else None
-            new_kp = (
-                kp_result.data
-                if (kp_result.success and isinstance(kp_result.data, dict) and has_valid_key_points(kp_result.data))
-                else None
+    old_valid_kp = old_kp if has_valid_key_points(old_kp) else None
+    new_kp = (
+        kp_result.data
+        if (kp_result.success and isinstance(kp_result.data, dict) and has_valid_key_points(kp_result.data))
+        else None
+    )
+    merged_kp = merge_key_points(old_valid_kp, new_kp) if (old_valid_kp or new_kp) else None
+    if merged_kp and not has_valid_key_points(merged_kp):
+        merged_kp = None
+    if merged_kp and combined_text:
+        merged_kp = await asyncio.to_thread(verify_quotes, merged_kp, combined_text)
+
+    if not has_valid_clean_dimensions(merged_dims) and not has_valid_key_points(merged_kp):
+        first_dim_err = next(
+            (
+                str(v.get("error"))
+                for v in new_dims.values()
+                if isinstance(v, dict) and v.get("error")
+            ),
+            None,
+        )
+        err_msg = (
+            skill_result.error
+            or first_dim_err
+            or kp_result.error
+            or "招标解读未提取到任何有效维度或重点条款，请检查模型配置后重试"
+        )
+        return {
+            "success": False,
+            "error": err_msg,
+            "warnings": list(skill_result.warnings) + list(kp_result.warnings),
+        }
+
+    # 5) 构建评分矩阵（优先用 key_points.scoring_points，其次 dimensions.scoring）
+    task.progress = 0.95
+    task.progress_message = "正在汇总评分矩阵与风险预警..."
+    scoring_matrix = build_matrix_from_key_points(merged_kp) if merged_kp else {}
+    if not _has_scoring_rows(scoring_matrix):
+        scoring_matrix = skill_result.data.get("scoring_matrix") or build_matrix_from_dimensions(merged_dims)
+    if not replace and not _has_scoring_rows(scoring_matrix) and _has_scoring_rows(existing_matrix):
+        scoring_matrix = existing_matrix
+
+    resolved_risk_flags = skill_result.data.get("risk_flags")
+    if not _has_risk_entries(resolved_risk_flags) and not _has_risk_entries(existing_risks):
+        if merged_kp and merged_kp.get("risk_clarification"):
+            resolved_risk_flags = build_risk_flags_from_key_points(merged_kp)
+
+    if task.cancel_event.is_set():
+        raise asyncio.CancelledError("任务已取消")
+
+    # 6) 最终短写事务：重新校验最新 Project & Document 版本后原子落库
+    async with session_factory() as write_db:
+        try:
+            fresh_project, fresh_docs, _ = await verify_tender_version(
+                write_db,
+                project_id,
+                target_version,
+                expected_doc_ids=target_doc_ids,
+                require_tender_docs=True,
             )
-            merged_kp = merge_key_points(old_valid_kp, new_kp) if (old_valid_kp or new_kp) else None
-            if merged_kp and not has_valid_key_points(merged_kp):
-                merged_kp = None
-            if merged_kp and combined_text:
-                merged_kp = await asyncio.to_thread(verify_quotes, merged_kp, combined_text)
-
-            if not has_valid_clean_dimensions(merged_dims) and not has_valid_key_points(merged_kp):
-                await db.rollback()
-                first_dim_err = next(
-                    (
-                        str(v.get("error"))
-                        for v in new_dims.values()
-                        if isinstance(v, dict) and v.get("error")
-                    ),
-                    None,
+            fresh_analysis = (
+                await write_db.execute(
+                    select(Analysis)
+                    .where(Analysis.project_id == project_id)
+                    .execution_options(populate_existing=True)
                 )
-                err_msg = (
-                    skill_result.error
-                    or first_dim_err
-                    or kp_result.error
-                    or "招标解读未提取到任何有效维度或重点条款，请检查模型配置后重试"
-                )
-                return {
-                    "success": False,
-                    "error": err_msg,
-                    "warnings": list(skill_result.warnings) + list(kp_result.warnings),
-                }
+            ).scalar_one_or_none()
+            fresh_same_ver = is_analysis_current_for_version(
+                fresh_analysis,
+                target_version,
+                has_documents=bool(fresh_docs),
+            )
 
             packed_dims = _pack_dimensions(merged_dims, merged_kp)
-            if analysis and isinstance(analysis.dimensions, dict):
-                for k, v in analysis.dimensions.items():
+            if fresh_same_ver and fresh_analysis and isinstance(fresh_analysis.dimensions, dict):
+                for k, v in fresh_analysis.dimensions.items():
                     if str(k).startswith("_") and k != "_key_points" and k not in packed_dims:
                         packed_dims[k] = v
 
-            # 4) 构建评分矩阵（优先用 key_points.scoring_points，其次 dimensions.scoring）
-            task.progress = 0.95
-            task.progress_message = "正在汇总评分矩阵与风险预警..."
-            scoring_matrix = build_matrix_from_key_points(merged_kp) if merged_kp else {}
-            if not _has_scoring_rows(scoring_matrix):
-                scoring_matrix = skill_result.data.get("scoring_matrix") or build_matrix_from_dimensions(merged_dims)
-            if not replace and not _has_scoring_rows(scoring_matrix) and analysis and _has_scoring_rows(analysis.scoring_matrix):
-                scoring_matrix = analysis.scoring_matrix
-
-            # 若现有 risk_flags 为空（或 replace=True 覆盖）且 key_points.risk_clarification 非空，自动生成结构化 risk_flags
-            existing_risks = None if replace else (analysis.risk_flags if analysis else None)
-            resolved_risk_flags = skill_result.data.get("risk_flags")
-            if not _has_risk_entries(resolved_risk_flags) and not _has_risk_entries(existing_risks):
-                if merged_kp and merged_kp.get("risk_clarification"):
-                    resolved_risk_flags = build_risk_flags_from_key_points(merged_kp)
-
-            if task.cancel_event.is_set():
-                raise asyncio.CancelledError("任务已取消")
-
             analysis = await upsert_analysis(
-                db,
-                project.id,
+                write_db,
+                project_id,
                 dimensions=packed_dims,
                 scoring_matrix=scoring_matrix,
                 risk_flags=(
@@ -778,44 +1167,56 @@ async def _do_interpret(task, project_id: str, replace: bool = False) -> dict:
                 ),
                 sections=skill_result.data.get("sections") or None,
                 merge=False,
+                expected_tender_version=target_version,
+                expected_doc_ids=target_doc_ids,
+                require_tender_docs=True,
             )
-            if not replace and not _has_risk_entries(analysis.risk_flags) and _has_risk_entries(existing_risks):
+            if not replace and fresh_same_ver and not _has_risk_entries(analysis.risk_flags) and _has_risk_entries(existing_risks):
                 analysis.risk_flags = existing_risks
-                await db.flush()
+                await write_db.flush()
+
             from services.routers.projects import advance_project_status
 
-            if advance_project_status(project, ProjectStatus.INTERPRETING.value):
-                await db.flush()
-            await db.commit()
+            if fresh_project is not None and advance_project_status(fresh_project, ProjectStatus.INTERPRETING.value):
+                await write_db.flush()
 
-            error_dims = [
-                d for d, v in new_dims.items()
-                if isinstance(v, dict) and "error" in v
-            ]
-            all_warnings = list(skill_result.warnings) + list(kp_result.warnings)
-            if not kp_result.success and kp_result.error:
-                all_warnings.append(f"重点提炼阶段失败，已保留15维度解读结果: {kp_result.error}")
-            if error_dims:
-                all_warnings.append(
-                    f"以下维度本轮提取失败，已保留历史结果（首轮失败则显示为空）: {', '.join(error_dims)}"
-                )
-
-            task.progress = 1.0
-            task.progress_message = "全量招标解读与重点提炼完成"
-
-            return {
-                "success": True,
-                "data": {
-                    "dimensions": merged_dims,
-                    "key_points": merged_kp,
-                    "scoring_matrix": analysis.scoring_matrix,
-                    "risk_flags": analysis.risk_flags,
-                },
-                "warnings": all_warnings,
-            }
+            final_scoring_matrix = analysis.scoring_matrix
+            final_risk_flags = analysis.risk_flags
+            await write_db.commit()
+        except StaleTenderVersionError as stale_exc:
+            await write_db.rollback()
+            task.progress_message = "招标附件已变更，旧解读结果已丢弃"
+            return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
         except Exception:
-            await db.rollback()
+            await write_db.rollback()
             raise
+
+    error_dims = [
+        d for d, v in new_dims.items()
+        if isinstance(v, dict) and "error" in v
+    ]
+    all_warnings = list(skill_result.warnings) + list(kp_result.warnings)
+    if not kp_result.success and kp_result.error:
+        all_warnings.append(f"重点提炼阶段失败，已保留15维度解读结果: {kp_result.error}")
+    if error_dims:
+        all_warnings.append(
+            f"以下维度本轮提取失败，已保留历史结果（首轮失败则显示为空）: {', '.join(error_dims)}"
+        )
+
+    task.progress = 1.0
+    task.progress_message = "全量招标解读与重点提炼完成"
+
+    return {
+        "success": True,
+        "tender_version": target_version,
+        "data": {
+            "dimensions": merged_dims,
+            "key_points": merged_kp,
+            "scoring_matrix": final_scoring_matrix,
+            "risk_flags": final_risk_flags,
+        },
+        "warnings": all_warnings,
+    }
 
 
 @router.post("/interpret/{project_id}")
@@ -827,13 +1228,7 @@ async def interpret_tender(
 ):
     project = await load_project_with_access(db, project_id, current_user)
 
-    doc_result = await db.execute(
-        select(Document).where(
-            Document.project_id == project.id,
-            Document.type == "tender",
-        )
-    )
-    docs = doc_result.scalars().all()
+    docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
     if not any((d.parsed_content or "").strip() for d in docs):
         raise HTTPException(status_code=400, detail="请先解析招标文件")
 
@@ -853,26 +1248,42 @@ async def interpret_tender(
             "status": running.status.value, "already_running": True,
         }
 
+    expected_version = resolve_current_tender_version(project, docs)
+    expected_doc_ids = [str(d.id) for d in docs]
+
     tm = TaskManager.instance()
     task = await tm.submit(
         "tender_interpret",
         _do_interpret,
-        project_id,
+        str(project.id),
         replace,
+        expected_version,
+        expected_doc_ids,
         pass_task=True,
         owner_id=str(current_user.id),
         project_id=str(project.id),
+        meta={"tender_version": expected_version},
     )
     _remember_task(project_id, "tender_interpret", task.task_id)
-    return {"task_id": task.task_id, "task_type": "tender_interpret", "status": "pending", "already_running": False}
+    return {
+        "task_id": task.task_id,
+        "task_type": "tender_interpret",
+        "status": "pending",
+        "already_running": False,
+        "tender_version": expected_version,
+    }
 
 
 async def _execute_key_points(
-    db: AsyncSession,
-    project: Project,
+    db: AsyncSession | None,
+    project: Project | str,
     tender_text: str,
     gateway,
     task=None,
+    *,
+    expected_tender_version: str | None = None,
+    expected_doc_ids: list[str] | None = None,
+    use_fresh_write_session: bool = False,
 ) -> dict:
     import asyncio
 
@@ -883,6 +1294,17 @@ async def _execute_key_points(
         verify_quotes,
     )
     from services.interpret.skills.scoring_matrix_skill import build_matrix_from_key_points
+
+    pid = str(project.id if isinstance(project, Project) else project)
+    target_version = expected_tender_version
+    target_doc_ids = list(expected_doc_ids) if expected_doc_ids else None
+
+    if target_version is None and db is not None:
+        proj_obj = project if isinstance(project, Project) else await load_project_fresh(db, pid)
+        docs_now = await load_project_tender_docs(db, pid, populate_existing=True)
+        target_version = resolve_current_tender_version(proj_obj, docs_now)
+        if target_doc_ids is None:
+            target_doc_ids = [str(d.id) for d in docs_now]
 
     if task is not None:
         if task.cancel_event.is_set():
@@ -905,8 +1327,8 @@ async def _execute_key_points(
 
     skill = KeyPointsExtractSkill()
     ctx = SkillContext(
-        project_id=str(project.id),
-        db=db,
+        project_id=pid,
+        db=None,
         llm=gateway,
         parameters=params,
         progress_callback=_progress_cb if task is not None else None,
@@ -917,7 +1339,6 @@ async def _execute_key_points(
         raise asyncio.CancelledError("任务已取消")
 
     if not skill_result.success:
-        await db.rollback()
         return {
             "success": False,
             "data": None,
@@ -929,14 +1350,63 @@ async def _execute_key_points(
         task.progress = 0.90
         task.progress_message = "正在核验原文引用并合并落库..."
 
-    # 落库前重新 SELECT 最新 Analysis，消除并发 JSON 脏写竞态
-    analysis_result = await db.execute(
-        select(Analysis)
-        .where(Analysis.project_id == project.id)
-        .execution_options(populate_existing=True)
+    # 合并同版本旧重点并在写锁外执行 verify_quotes
+    session_factory = async_session() if use_fresh_write_session else None
+    if use_fresh_write_session:
+        async with session_factory() as check_db:
+            try:
+                _, check_docs, _ = await verify_tender_version(
+                    check_db,
+                    pid,
+                    target_version,
+                    expected_doc_ids=target_doc_ids,
+                    require_tender_docs=True,
+                )
+            except StaleTenderVersionError as stale_exc:
+                return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
+            existing_analysis = (
+                await check_db.execute(
+                    select(Analysis)
+                    .where(Analysis.project_id == pid)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            same_ver = is_analysis_current_for_version(
+                existing_analysis,
+                target_version or "",
+                has_documents=bool(check_docs),
+            )
+    else:
+        assert db is not None
+        try:
+            _, check_docs, _ = await verify_tender_version(
+                db,
+                pid,
+                target_version,
+                expected_doc_ids=target_doc_ids,
+                require_tender_docs=True,
+            )
+        except StaleTenderVersionError as stale_exc:
+            await db.rollback()
+            return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
+        existing_analysis = (
+            await db.execute(
+                select(Analysis)
+                .where(Analysis.project_id == pid)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        same_ver = is_analysis_current_for_version(
+            existing_analysis,
+            target_version or "",
+            has_documents=bool(check_docs),
+        )
+
+    old_clean_dims, old_kp = (
+        _split_dimensions(existing_analysis.dimensions if existing_analysis else None)
+        if same_ver
+        else ({}, None)
     )
-    analysis = analysis_result.scalar_one_or_none()
-    old_clean_dims, old_kp = _split_dimensions(analysis.dimensions if analysis else None)
     old_valid_kp = old_kp if has_valid_key_points(old_kp) else None
     new_valid_kp = skill_result.data if has_valid_key_points(skill_result.data) else None
     merged_kp = merge_key_points(old_valid_kp, new_valid_kp) if (old_valid_kp or new_valid_kp) else None
@@ -944,7 +1414,6 @@ async def _execute_key_points(
         merged_kp = None
 
     if not has_valid_key_points(merged_kp):
-        await db.rollback()
         err_msg = (
             skill_result.error
             or (skill_result.warnings[0] if skill_result.warnings else None)
@@ -963,45 +1432,90 @@ async def _execute_key_points(
     if task is not None and task.cancel_event.is_set():
         raise asyncio.CancelledError("任务已取消")
 
-    # verify_quotes 后再刷新一次最新 Analysis，确保不覆盖并发写入的内部键（如 _mandatory_extract）
-    analysis_result = await db.execute(
-        select(Analysis)
-        .where(Analysis.project_id == project.id)
-        .execution_options(populate_existing=True)
-    )
-    analysis = analysis_result.scalar_one_or_none()
-    fresh_clean_dims, _ = _split_dimensions(analysis.dimensions if analysis else None)
-    clean_old_dims = _merge_dimensions(fresh_clean_dims, None)
-
-    packed_dims = _pack_dimensions(clean_old_dims, merged_kp)
-    if analysis and isinstance(analysis.dimensions, dict):
-        for k, v in analysis.dimensions.items():
-            if str(k).startswith("_") and k != "_key_points" and k not in packed_dims:
-                packed_dims[k] = v
-
     kp_matrix = build_matrix_from_key_points(merged_kp)
     kp_risk_flags = build_risk_flags_from_key_points(merged_kp)
 
-    if analysis:
-        analysis.dimensions = packed_dims
-        if not _has_scoring_rows(analysis.scoring_matrix) and _has_scoring_rows(kp_matrix):
-            analysis.scoring_matrix = kp_matrix
-        if not _has_risk_entries(analysis.risk_flags) and _has_risk_entries(kp_risk_flags):
-            analysis.risk_flags = kp_risk_flags
-    else:
-        analysis = Analysis(
-            project_id=project.id,
-            dimensions=packed_dims,
-            scoring_matrix=kp_matrix,
-            risk_flags=kp_risk_flags,
-            sections=[],
+    async def _persist_in_session(write_db: AsyncSession) -> None:
+        fresh_project, fresh_docs, _ = await verify_tender_version(
+            write_db,
+            pid,
+            target_version,
+            expected_doc_ids=target_doc_ids,
+            require_tender_docs=True,
         )
-        db.add(analysis)
+        analysis = (
+            await write_db.execute(
+                select(Analysis)
+                .where(Analysis.project_id == pid)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        fresh_same_ver = is_analysis_current_for_version(
+            analysis,
+            target_version or "",
+            has_documents=bool(fresh_docs),
+        )
+        fresh_clean_dims, _ = (
+            _split_dimensions(analysis.dimensions if analysis else None)
+            if fresh_same_ver
+            else ({}, None)
+        )
+        clean_old_dims = _merge_dimensions(fresh_clean_dims, None)
+        packed_dims = _pack_dimensions(clean_old_dims, merged_kp)
+        if fresh_same_ver and analysis and isinstance(analysis.dimensions, dict):
+            for k, v in analysis.dimensions.items():
+                if str(k).startswith("_") and k != "_key_points" and k not in packed_dims:
+                    packed_dims[k] = v
 
-    from services.routers.projects import advance_project_status
+        await upsert_analysis(
+            write_db,
+            pid,
+            dimensions=packed_dims,
+            scoring_matrix=(
+                kp_matrix
+                if (
+                    _has_scoring_rows(kp_matrix)
+                    and not (fresh_same_ver and analysis and _has_scoring_rows(analysis.scoring_matrix))
+                )
+                else None
+            ),
+            risk_flags=(
+                kp_risk_flags
+                if (
+                    _has_risk_entries(kp_risk_flags)
+                    and not (fresh_same_ver and analysis and _has_risk_entries(analysis.risk_flags))
+                )
+                else None
+            ),
+            merge=False,
+            expected_tender_version=target_version,
+            expected_doc_ids=target_doc_ids,
+            require_tender_docs=True,
+        )
 
-    advance_project_status(project, ProjectStatus.INTERPRETING.value)
-    await db.commit()
+        from services.routers.projects import advance_project_status
+
+        if fresh_project is not None:
+            advance_project_status(fresh_project, ProjectStatus.INTERPRETING.value)
+        await write_db.commit()
+
+    if use_fresh_write_session:
+        async with session_factory() as write_db:
+            try:
+                await _persist_in_session(write_db)
+            except StaleTenderVersionError as stale_exc:
+                await write_db.rollback()
+                return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
+            except Exception:
+                await write_db.rollback()
+                raise
+    else:
+        assert db is not None
+        try:
+            await _persist_in_session(db)
+        except StaleTenderVersionError as stale_exc:
+            await db.rollback()
+            return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
 
     if task is not None:
         task.progress = 1.0
@@ -1009,30 +1523,49 @@ async def _execute_key_points(
 
     return {
         "success": True,
+        "tender_version": target_version,
         "data": merged_kp,
         "error": None,
         "warnings": list(skill_result.warnings),
     }
 
 
-async def _do_extract_key_points(task, project_id: str) -> dict:
+async def _do_extract_key_points(
+    task,
+    project_id: str,
+    expected_tender_version: str | None = None,
+    expected_doc_ids: list[str] | None = None,
+) -> dict:
     session_factory = async_session()
-    async with session_factory() as db:
-        try:
-            result = await db.execute(select(Project).where(Project.id == project_id))
-            project = result.scalar_one_or_none()
-            if not project:
-                return {"success": False, "data": None, "error": "项目不存在", "warnings": []}
+    async with session_factory() as read_db:
+        project = await load_project_fresh(read_db, project_id)
+        if not project:
+            return {"success": False, "data": None, "error": "项目不存在", "warnings": []}
 
-            tender_text = await get_project_tender_text(db, project)
-            if not tender_text:
-                return {"success": False, "data": None, "error": "请先解析招标文件", "warnings": []}
+        docs = await load_project_tender_docs(read_db, str(project.id), populate_existing=True)
+        live_version = resolve_current_tender_version(project, docs)
+        if expected_tender_version is not None and (not docs or live_version != expected_tender_version):
+            return _stale_task_result(expected_tender_version, live_version)
 
-            gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
-            return await _execute_key_points(db, project, tender_text, gateway, task=task)
-        except Exception:
-            await db.rollback()
-            raise
+        texts = [d.parsed_content for d in docs if (d.parsed_content or "").strip()]
+        tender_text = "\n\n".join(texts)
+        if not tender_text:
+            return {"success": False, "data": None, "error": "请先解析招标文件", "warnings": []}
+
+        target_version = expected_tender_version or live_version
+        target_doc_ids = list(expected_doc_ids) if expected_doc_ids else [str(d.id) for d in docs]
+        gateway = await get_agent_llm("interpret", read_db, fallback_gateway=get_llm_gateway())
+
+    return await _execute_key_points(
+        None,
+        project_id,
+        tender_text,
+        gateway,
+        task=task,
+        expected_tender_version=target_version,
+        expected_doc_ids=target_doc_ids,
+        use_fresh_write_session=True,
+    )
 
 
 @router.post("/key-points/{project_id}")
@@ -1046,10 +1579,13 @@ async def extract_key_points(
     project = await load_project_with_access(db, project_id, current_user)
     pid_str = str(project.id)
 
-    tender_text = await get_project_tender_text(db, project)
+    docs = await load_project_tender_docs(db, pid_str, populate_existing=True)
+    tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
     if not tender_text:
         raise HTTPException(status_code=400, detail="请先解析招标文件")
 
+    expected_version = resolve_current_tender_version(project, docs)
+    expected_doc_ids = [str(d.id) for d in docs]
     gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
 
     if async_mode:
@@ -1067,9 +1603,12 @@ async def extract_key_points(
             "interpret_key_points",
             _do_extract_key_points,
             pid_str,
+            expected_version,
+            expected_doc_ids,
             pass_task=True,
             owner_id=str(current_user.id),
             project_id=pid_str,
+            meta={"tender_version": expected_version},
         )
         _remember_task(pid_str, "interpret_key_points", task.task_id)
         return {
@@ -1077,23 +1616,48 @@ async def extract_key_points(
             "task_type": "interpret_key_points",
             "status": "pending",
             "already_running": False,
+            "tender_version": expected_version,
         }
 
-    return await _execute_key_points(db, project, tender_text, gateway, task=None)
+    return await _execute_key_points(
+        None,
+        pid_str,
+        tender_text,
+        gateway,
+        task=None,
+        expected_tender_version=expected_version,
+        expected_doc_ids=expected_doc_ids,
+        use_fresh_write_session=True,
+    )
 
 
 async def _execute_scoring_matrix(
-    db: AsyncSession,
-    project: Project,
+    db: AsyncSession | None,
+    project: Project | str,
     tender_text: str,
     clean_dims: dict,
     key_points: dict | None,
     gateway,
     task=None,
+    *,
+    expected_tender_version: str | None = None,
+    expected_doc_ids: list[str] | None = None,
+    use_fresh_write_session: bool = False,
 ) -> dict:
     import asyncio
 
     from services.interpret.skills.scoring_matrix_skill import ScoringMatrixSkill
+
+    pid = str(project.id if isinstance(project, Project) else project)
+    target_version = expected_tender_version
+    target_doc_ids = list(expected_doc_ids) if expected_doc_ids else None
+
+    if target_version is None and db is not None:
+        proj_obj = project if isinstance(project, Project) else await load_project_fresh(db, pid)
+        docs_now = await load_project_tender_docs(db, pid, populate_existing=True)
+        target_version = resolve_current_tender_version(proj_obj, docs_now)
+        if target_doc_ids is None:
+            target_doc_ids = [str(d.id) for d in docs_now]
 
     if task is not None:
         if task.cancel_event.is_set():
@@ -1103,8 +1667,8 @@ async def _execute_scoring_matrix(
 
     skill = ScoringMatrixSkill()
     ctx = SkillContext(
-        project_id=str(project.id),
-        db=db,
+        project_id=pid,
+        db=None,
         llm=gateway,
         parameters={
             "scoring_data": clean_dims.get("scoring", {}),
@@ -1117,29 +1681,70 @@ async def _execute_scoring_matrix(
     if task is not None and task.cancel_event.is_set():
         raise asyncio.CancelledError("任务已取消")
 
-    if skill_result.success and isinstance(skill_result.data, dict):
+    async def _persist_matrix(write_db: AsyncSession) -> None:
+        _, fresh_docs, _ = await verify_tender_version(
+            write_db,
+            pid,
+            target_version,
+            expected_doc_ids=target_doc_ids,
+            require_tender_docs=True,
+        )
+        if not (skill_result.success and isinstance(skill_result.data, dict)):
+            return
+
         if task is not None:
             task.progress = 0.9
             task.progress_message = "正在保存评分矩阵..."
 
-        # 落库前重新 SELECT 最新 Analysis，避免使用 LLM 调用前的旧实例覆盖其他列
-        analysis_result = await db.execute(
-            select(Analysis)
-            .where(Analysis.project_id == project.id)
-            .execution_options(populate_existing=True)
+        analysis = (
+            await write_db.execute(
+                select(Analysis)
+                .where(Analysis.project_id == pid)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        fresh_same_ver = is_analysis_current_for_version(
+            analysis,
+            target_version or "",
+            has_documents=bool(fresh_docs),
         )
-        analysis = analysis_result.scalar_one_or_none()
         new_has_rows = _has_scoring_rows(skill_result.data)
-        existing_has_rows = bool(analysis and _has_scoring_rows(analysis.scoring_matrix))
-        if new_has_rows:
-            if analysis:
-                analysis.scoring_matrix = skill_result.data
-            else:
-                db.add(Analysis(project_id=project.id, scoring_matrix=skill_result.data))
-            await db.commit()
-        elif not existing_has_rows and analysis is not None and not analysis.scoring_matrix:
-            analysis.scoring_matrix = skill_result.data
-            await db.commit()
+        existing_has_rows = bool(fresh_same_ver and analysis and _has_scoring_rows(analysis.scoring_matrix))
+
+        if new_has_rows or (not existing_has_rows and (analysis is None or not analysis.scoring_matrix)):
+            await upsert_analysis(
+                write_db,
+                pid,
+                scoring_matrix=skill_result.data,
+                merge=True,
+                expected_tender_version=target_version,
+                expected_doc_ids=target_doc_ids,
+                require_tender_docs=True,
+            )
+            await write_db.commit()
+
+    if use_fresh_write_session:
+        session_factory = async_session()
+        async with session_factory() as write_db:
+            try:
+                await _persist_matrix(write_db)
+            except StaleTenderVersionError as stale_exc:
+                await write_db.rollback()
+                if task is not None:
+                    task.progress_message = "招标附件已变更，旧评分矩阵结果已丢弃"
+                return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
+            except Exception:
+                await write_db.rollback()
+                raise
+    else:
+        assert db is not None
+        try:
+            await _persist_matrix(db)
+        except StaleTenderVersionError as stale_exc:
+            await db.rollback()
+            if task is not None:
+                task.progress_message = "招标附件已变更，旧评分矩阵结果已丢弃"
+            return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
 
     if task is not None:
         task.progress = 1.0
@@ -1147,40 +1752,67 @@ async def _execute_scoring_matrix(
 
     return {
         "success": skill_result.success,
+        "tender_version": target_version,
         "data": skill_result.data,
         "error": skill_result.error,
         "warnings": list(skill_result.warnings),
     }
 
 
-async def _do_build_scoring_matrix(task, project_id: str) -> dict:
+async def _do_build_scoring_matrix(
+    task,
+    project_id: str,
+    expected_tender_version: str | None = None,
+    expected_doc_ids: list[str] | None = None,
+) -> dict:
     session_factory = async_session()
-    async with session_factory() as db:
-        try:
-            result = await db.execute(select(Project).where(Project.id == project_id))
-            project = result.scalar_one_or_none()
-            if not project:
-                return {"success": False, "data": None, "error": "项目不存在", "warnings": []}
+    async with session_factory() as read_db:
+        project = await load_project_fresh(read_db, project_id)
+        if not project:
+            return {"success": False, "data": None, "error": "项目不存在", "warnings": []}
 
-            task.progress = 0.1
-            task.progress_message = "正在读取评分细则与招标文本..."
+        task.progress = 0.1
+        task.progress_message = "正在读取评分细则与招标文本..."
 
-            analysis_result = await db.execute(
-                select(Analysis).where(Analysis.project_id == project.id)
+        docs = await load_project_tender_docs(read_db, str(project.id), populate_existing=True)
+        live_version = resolve_current_tender_version(project, docs)
+        if expected_tender_version is not None and (not docs or live_version != expected_tender_version):
+            return _stale_task_result(expected_tender_version, live_version)
+        if not docs:
+            return {"success": False, "data": None, "error": "请先上传招标文件", "warnings": []}
+
+        target_version = expected_tender_version or live_version
+        target_doc_ids = list(expected_doc_ids) if expected_doc_ids else [str(d.id) for d in docs]
+
+        analysis = (
+            await read_db.execute(
+                select(Analysis)
+                .where(Analysis.project_id == project.id)
+                .execution_options(populate_existing=True)
             )
-            analysis = analysis_result.scalar_one_or_none()
-            tender_text = await get_project_tender_text(db, project)
+        ).scalar_one_or_none()
+        tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
+        if is_analysis_current_for_version(analysis, target_version, has_documents=True):
             clean_dims, key_points = _split_dimensions(analysis.dimensions if analysis else None)
-            if not tender_text and not clean_dims and not key_points:
-                return {"success": False, "data": None, "error": "请先完成招标解读", "warnings": []}
+        else:
+            clean_dims, key_points = {}, None
+        if not tender_text and not clean_dims and not key_points:
+            return {"success": False, "data": None, "error": "请先完成招标解读", "warnings": []}
 
-            gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
-            return await _execute_scoring_matrix(
-                db, project, tender_text, clean_dims, key_points, gateway, task=task
-            )
-        except Exception:
-            await db.rollback()
-            raise
+        gateway = await get_agent_llm("interpret", read_db, fallback_gateway=get_llm_gateway())
+
+    return await _execute_scoring_matrix(
+        None,
+        project_id,
+        tender_text,
+        clean_dims,
+        key_points,
+        gateway,
+        task=task,
+        expected_tender_version=target_version,
+        expected_doc_ids=target_doc_ids,
+        use_fresh_write_session=True,
+    )
 
 
 @router.post("/scoring-matrix/{project_id}")
@@ -1193,12 +1825,24 @@ async def build_scoring_matrix(
     project = await load_project_with_access(db, project_id, current_user)
     pid_str = str(project.id)
 
+    docs = await load_project_tender_docs(db, pid_str, populate_existing=True)
+    if not docs:
+        raise HTTPException(status_code=400, detail="请先上传招标文件")
+
+    expected_version = resolve_current_tender_version(project, docs)
+    expected_doc_ids = [str(d.id) for d in docs]
+
     analysis_result = await db.execute(
-        select(Analysis).where(Analysis.project_id == project.id)
+        select(Analysis)
+        .where(Analysis.project_id == project.id)
+        .execution_options(populate_existing=True)
     )
     analysis = analysis_result.scalar_one_or_none()
-    tender_text = await get_project_tender_text(db, project)
-    clean_dims, key_points = _split_dimensions(analysis.dimensions if analysis else None)
+    tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
+    if is_analysis_current_for_version(analysis, expected_version, has_documents=True):
+        clean_dims, key_points = _split_dimensions(analysis.dimensions if analysis else None)
+    else:
+        clean_dims, key_points = {}, None
 
     if not tender_text and not clean_dims and not key_points:
         raise HTTPException(status_code=400, detail="请先完成招标解读")
@@ -1220,9 +1864,12 @@ async def build_scoring_matrix(
             "interpret_scoring_matrix",
             _do_build_scoring_matrix,
             pid_str,
+            expected_version,
+            expected_doc_ids,
             pass_task=True,
             owner_id=str(current_user.id),
             project_id=pid_str,
+            meta={"tender_version": expected_version},
         )
         _remember_task(pid_str, "interpret_scoring_matrix", task.task_id)
         return {
@@ -1230,23 +1877,48 @@ async def build_scoring_matrix(
             "task_type": "interpret_scoring_matrix",
             "status": "pending",
             "already_running": False,
+            "tender_version": expected_version,
         }
 
     return await _execute_scoring_matrix(
-        db, project, tender_text, clean_dims, key_points, gateway, task=None
+        None,
+        pid_str,
+        tender_text,
+        clean_dims,
+        key_points,
+        gateway,
+        task=None,
+        expected_tender_version=expected_version,
+        expected_doc_ids=expected_doc_ids,
+        use_fresh_write_session=True,
     )
 
 
 async def _execute_risk_alert(
-    db: AsyncSession,
-    project: Project,
+    db: AsyncSession | None,
+    project: Project | str,
     tender_text: str,
     gateway,
     task=None,
+    *,
+    expected_tender_version: str | None = None,
+    expected_doc_ids: list[str] | None = None,
+    use_fresh_write_session: bool = False,
 ) -> dict:
     import asyncio
 
     from services.interpret.skills.risk_alert_skill import RiskAlertSkill
+
+    pid = str(project.id if isinstance(project, Project) else project)
+    target_version = expected_tender_version
+    target_doc_ids = list(expected_doc_ids) if expected_doc_ids else None
+
+    if target_version is None and db is not None:
+        proj_obj = project if isinstance(project, Project) else await load_project_fresh(db, pid)
+        docs_now = await load_project_tender_docs(db, pid, populate_existing=True)
+        target_version = resolve_current_tender_version(proj_obj, docs_now)
+        if target_doc_ids is None:
+            target_doc_ids = [str(d.id) for d in docs_now]
 
     if task is not None:
         if task.cancel_event.is_set():
@@ -1256,8 +1928,8 @@ async def _execute_risk_alert(
 
     skill = RiskAlertSkill()
     ctx = SkillContext(
-        project_id=str(project.id),
-        db=db,
+        project_id=pid,
+        db=None,
         llm=gateway,
         parameters={"tender_text": tender_text},
     )
@@ -1266,29 +1938,69 @@ async def _execute_risk_alert(
     if task is not None and task.cancel_event.is_set():
         raise asyncio.CancelledError("任务已取消")
 
-    # 风险预警结果落库前重新 SELECT 最新 Analysis 并显式 commit；空结果不覆盖已有有效风险记录
-    if skill_result.success and isinstance(skill_result.data, dict):
+    async def _persist_risk(write_db: AsyncSession) -> None:
+        _, fresh_docs, _ = await verify_tender_version(
+            write_db,
+            pid,
+            target_version,
+            expected_doc_ids=target_doc_ids,
+            require_tender_docs=True,
+        )
+        if not (skill_result.success and isinstance(skill_result.data, dict)):
+            return
+
         if task is not None:
             task.progress = 0.9
             task.progress_message = "正在保存风险预警结果..."
 
-        analysis_result = await db.execute(
-            select(Analysis)
-            .where(Analysis.project_id == project.id)
-            .execution_options(populate_existing=True)
+        analysis = (
+            await write_db.execute(
+                select(Analysis)
+                .where(Analysis.project_id == pid)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        fresh_same_ver = is_analysis_current_for_version(
+            analysis,
+            target_version or "",
+            has_documents=bool(fresh_docs),
         )
-        analysis = analysis_result.scalar_one_or_none()
         new_has_risks = _has_risk_entries(skill_result.data)
-        existing_has_risks = bool(analysis and _has_risk_entries(analysis.risk_flags))
-        if new_has_risks:
-            if analysis:
-                analysis.risk_flags = skill_result.data
-            else:
-                db.add(Analysis(project_id=project.id, risk_flags=skill_result.data))
-            await db.commit()
-        elif not existing_has_risks and analysis is not None and not analysis.risk_flags:
-            analysis.risk_flags = skill_result.data
-            await db.commit()
+        existing_has_risks = bool(fresh_same_ver and analysis and _has_risk_entries(analysis.risk_flags))
+        if new_has_risks or (not existing_has_risks and (analysis is None or not analysis.risk_flags)):
+            await upsert_analysis(
+                write_db,
+                pid,
+                risk_flags=skill_result.data,
+                merge=True,
+                expected_tender_version=target_version,
+                expected_doc_ids=target_doc_ids,
+                require_tender_docs=True,
+            )
+            await write_db.commit()
+
+    if use_fresh_write_session:
+        session_factory = async_session()
+        async with session_factory() as write_db:
+            try:
+                await _persist_risk(write_db)
+            except StaleTenderVersionError as stale_exc:
+                await write_db.rollback()
+                if task is not None:
+                    task.progress_message = "招标附件已变更，旧风险预警结果已丢弃"
+                return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
+            except Exception:
+                await write_db.rollback()
+                raise
+    else:
+        assert db is not None
+        try:
+            await _persist_risk(db)
+        except StaleTenderVersionError as stale_exc:
+            await db.rollback()
+            if task is not None:
+                task.progress_message = "招标附件已变更，旧风险预警结果已丢弃"
+            return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
 
     if task is not None:
         task.progress = 1.0
@@ -1296,33 +2008,51 @@ async def _execute_risk_alert(
 
     return {
         "success": skill_result.success,
+        "tender_version": target_version,
         "data": skill_result.data,
         "error": skill_result.error,
         "warnings": list(skill_result.warnings),
     }
 
 
-async def _do_risk_alert(task, project_id: str) -> dict:
+async def _do_risk_alert(
+    task,
+    project_id: str,
+    expected_tender_version: str | None = None,
+    expected_doc_ids: list[str] | None = None,
+) -> dict:
     session_factory = async_session()
-    async with session_factory() as db:
-        try:
-            result = await db.execute(select(Project).where(Project.id == project_id))
-            project = result.scalar_one_or_none()
-            if not project:
-                return {"success": False, "data": None, "error": "项目不存在", "warnings": []}
+    async with session_factory() as read_db:
+        project = await load_project_fresh(read_db, project_id)
+        if not project:
+            return {"success": False, "data": None, "error": "项目不存在", "warnings": []}
 
-            task.progress = 0.1
-            task.progress_message = "正在读取招标文本准备深度风险扫描..."
+        task.progress = 0.1
+        task.progress_message = "正在读取招标文本准备深度风险扫描..."
 
-            tender_text = await get_project_tender_text(db, project)
-            if not tender_text:
-                return {"success": False, "data": None, "error": "请先解析招标文件", "warnings": []}
+        docs = await load_project_tender_docs(read_db, str(project.id), populate_existing=True)
+        live_version = resolve_current_tender_version(project, docs)
+        if expected_tender_version is not None and (not docs or live_version != expected_tender_version):
+            return _stale_task_result(expected_tender_version, live_version)
 
-            gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
-            return await _execute_risk_alert(db, project, tender_text, gateway, task=task)
-        except Exception:
-            await db.rollback()
-            raise
+        tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
+        if not tender_text:
+            return {"success": False, "data": None, "error": "请先解析招标文件", "warnings": []}
+
+        target_version = expected_tender_version or live_version
+        target_doc_ids = list(expected_doc_ids) if expected_doc_ids else [str(d.id) for d in docs]
+        gateway = await get_agent_llm("interpret", read_db, fallback_gateway=get_llm_gateway())
+
+    return await _execute_risk_alert(
+        None,
+        project_id,
+        tender_text,
+        gateway,
+        task=task,
+        expected_tender_version=target_version,
+        expected_doc_ids=target_doc_ids,
+        use_fresh_write_session=True,
+    )
 
 
 @router.post("/risk-alert/{project_id}")
@@ -1335,22 +2065,15 @@ async def risk_alert(
     project = await load_project_with_access(db, project_id, current_user)
     pid_str = str(project.id)
 
-    tender_text = await get_project_tender_text(db, project)
+    docs = await load_project_tender_docs(db, pid_str, populate_existing=True)
+    tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
     if not tender_text:
-        tender_doc_exists = (
-            await db.execute(
-                select(Document.id)
-                .where(
-                    Document.project_id == project.id,
-                    Document.type == DocumentType.TENDER.value,
-                )
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if tender_doc_exists is not None:
+        if docs:
             raise HTTPException(status_code=400, detail="请先解析招标文件")
         raise HTTPException(status_code=400, detail="请先上传招标文件")
 
+    expected_version = resolve_current_tender_version(project, docs)
+    expected_doc_ids = [str(d.id) for d in docs]
     gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
 
     if async_mode:
@@ -1368,9 +2091,12 @@ async def risk_alert(
             "interpret_risk_alert",
             _do_risk_alert,
             pid_str,
+            expected_version,
+            expected_doc_ids,
             pass_task=True,
             owner_id=str(current_user.id),
             project_id=pid_str,
+            meta={"tender_version": expected_version},
         )
         _remember_task(pid_str, "interpret_risk_alert", task.task_id)
         return {
@@ -1378,9 +2104,19 @@ async def risk_alert(
             "task_type": "interpret_risk_alert",
             "status": "pending",
             "already_running": False,
+            "tender_version": expected_version,
         }
 
-    return await _execute_risk_alert(db, project, tender_text, gateway, task=None)
+    return await _execute_risk_alert(
+        None,
+        pid_str,
+        tender_text,
+        gateway,
+        task=None,
+        expected_tender_version=expected_version,
+        expected_doc_ids=expected_doc_ids,
+        use_fresh_write_session=True,
+    )
 
 
 @router.post("/export/{project_id}")
@@ -1393,11 +2129,22 @@ async def export_interpret(
     from fastapi.responses import PlainTextResponse
 
     project = await load_project_with_access(db, project_id, current_user)
+    tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
+    current_version = resolve_current_tender_version(project, tender_docs)
 
     analysis_result = await db.execute(
-        select(Analysis).where(Analysis.project_id == project.id)
+        select(Analysis)
+        .where(Analysis.project_id == project.id)
+        .execution_options(populate_existing=True)
     )
     analysis = analysis_result.scalar_one_or_none()
+    if not is_analysis_current_for_version(
+        analysis,
+        current_version,
+        has_documents=len(tender_docs) > 0,
+    ):
+        raise HTTPException(status_code=400, detail="请先完成招标解读")
+
     clean_dims, key_points = _split_dimensions(analysis.dimensions if analysis else None)
     if not analysis or (
         not has_valid_clean_dimensions(clean_dims)

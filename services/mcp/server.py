@@ -46,8 +46,11 @@ def _format_mcp_error(exc: Exception) -> str:
     from fastapi import HTTPException
 
     from core.exceptions import LLMGatewayError
+    from services.check.bid_source import BidSourceError
     from services.llm_factory import AgentDisabledError
 
+    if isinstance(exc, BidSourceError):
+        return json.dumps(exc.to_dict(), ensure_ascii=False)
     if isinstance(exc, AgentDisabledError):
         return json.dumps(
             {"error": str(exc), "code": "AGENT_DISABLED", "agent": exc.agent_key},
@@ -150,32 +153,45 @@ async def _build_mcp_usage_fields(
     }
 
 
-async def _load_project_tender_and_bid(db, project_id: str) -> tuple[str, str]:
+async def _load_project_tender_text(db, project_id: str) -> str:
     from sqlalchemy import select
 
-    from services.models import Chapter, Document
+    from services.models import Document
 
     doc_res = await db.execute(
-        select(Document).where(Document.project_id == project_id)
+        select(Document)
+        .where(Document.project_id == project_id, Document.type == "tender")
+        .order_by(Document.created_at.asc())
     )
     tender_docs = [
         d.parsed_content
         for d in doc_res.scalars().all()
-        if getattr(d, "type", "") == "tender" and d.parsed_content
+        if d.parsed_content and d.parsed_content.strip()
     ]
-    tender_text = "\n\n".join(tender_docs)
+    return "\n\n".join(tender_docs)
 
-    ch_res = await db.execute(
-        select(Chapter)
-        .where(Chapter.project_id == project_id)
-        .order_by(Chapter.sort_order.asc())
-    )
-    bid_parts = [
-        f"# {c.title}\n{c.content}"
-        for c in ch_res.scalars().all()
-        if (c.content or "").strip()
-    ]
-    bid_text = "\n\n".join(bid_parts)
+
+async def _load_project_check_context(db, project_id: str) -> tuple[str, str, dict[str, Any]]:
+    """与 HTTP 路由共用选稿解析逻辑（services.check.bid_source），严禁静默切回章节或忽略外部定稿。"""
+    from fastapi import HTTPException
+    from sqlalchemy import select
+
+    from services.check.bid_source import resolve_project_bid_source
+    from services.models import Project
+
+    project = (
+        await db.execute(select(Project).where(Project.id == project_id).limit(1))
+    ).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+
+    tender_text = await _load_project_tender_text(db, project_id)
+    resolved = await resolve_project_bid_source(db, project, persist_auto=True)
+    return tender_text, resolved.bid_text, resolved.to_snapshot()
+
+
+async def _load_project_tender_and_bid(db, project_id: str) -> tuple[str, str]:
+    tender_text, bid_text, _ = await _load_project_check_context(db, project_id)
     return tender_text, bid_text
 
 
@@ -205,7 +221,7 @@ async def interpret_tender(project_id: str) -> str:
             db, action="interpret_tender", scene="mcp", project_id=project_id
         )
         with usage_scope(**mcp_ctx):
-            tender_text, _ = await _load_project_tender_and_bid(db, project_id)
+            tender_text = await _load_project_tender_text(db, project_id)
             if not tender_text.strip():
                 return json.dumps({"error": "项目尚未上传或解析招标文件"}, ensure_ascii=False)
 
@@ -315,7 +331,7 @@ async def generate_outline(project_id: str, mode: str = "aligned") -> str:
             db, action="generate_outline", scene="mcp", project_id=project_id
         )
         with usage_scope(**mcp_ctx):
-            tender_text, _ = await _load_project_tender_and_bid(db, project_id)
+            tender_text = await _load_project_tender_text(db, project_id)
             if not tender_text.strip():
                 return json.dumps({"error": "项目尚未上传或解析招标文件"}, ensure_ascii=False)
 
@@ -367,23 +383,31 @@ async def generate_outline(project_id: str, mode: str = "aligned") -> str:
 @mcp.tool()
 @_mcp_safe_async_tool
 async def run_compliance_check(project_id: str) -> str:
-    """直接调用合规检查 Skill 并落库，返回真实结构化检查结果。"""
+    """直接调用合规检查 Skill 并落库（严格使用项目绑定选稿来源，写入选稿快照与评估状态）。"""
     from core.skill_engine.base import SkillContext
+    from core.usage_context import usage_scope
+    from services.check.evaluation import (
+        EVAL_UNEVALUATED,
+        RISK_UNRATED,
+        infer_entry_evaluation_status,
+        make_unevaluated_result,
+    )
     from services.check.persistence import save_check_report
     from services.check.skills.compliance_check_skill import ComplianceCheckSkill
     from services.database import async_session
     from services.llm_factory import get_agent_llm, get_llm_gateway
-
-    from core.usage_context import usage_scope
 
     async with async_session()() as db:
         mcp_ctx = await _build_mcp_usage_fields(
             db, action="run_compliance_check", scene="mcp", project_id=project_id
         )
         with usage_scope(**mcp_ctx):
-            tender_text, bid_text = await _load_project_tender_and_bid(db, project_id)
+            tender_text, bid_text, bid_source = await _load_project_check_context(db, project_id)
             if not tender_text.strip() or not bid_text.strip():
-                return json.dumps({"error": "招标文件或投标文件正文为空，无法执行合规检查"}, ensure_ascii=False)
+                return json.dumps(
+                    {"success": False, "error": "招标文件或投标文件正文为空，无法执行合规检查"},
+                    ensure_ascii=False,
+                )
 
             llm = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
             res = await ComplianceCheckSkill().safe_execute(
@@ -395,18 +419,51 @@ async def run_compliance_check(project_id: str) -> str:
                 )
             )
             if not res.success:
-                return json.dumps({"error": res.error or "合规检查失败"}, ensure_ascii=False)
+                err_msg = str(res.error or "合规检查失败")
+                failed_data = make_unevaluated_result(
+                    f"合规检查执行失败：{err_msg}",
+                    execution_failed=True,
+                    error=err_msg,
+                    bid_source=bid_source,
+                )
+                report = await save_check_report(
+                    db, project_id, "compliance", failed_data, bid_source=bid_source
+                )
+                await db.commit()
+                return json.dumps(
+                    {
+                        "success": False,
+                        "project_id": project_id,
+                        "report_id": str(report.id),
+                        "error": err_msg,
+                        "bid_source": bid_source,
+                        "evaluation_status": EVAL_UNEVALUATED,
+                        "risk_level": RISK_UNRATED,
+                        "can_release": False,
+                        "gate_passed": False,
+                        "data": dict(report.results or failed_data),
+                    },
+                    ensure_ascii=False,
+                )
 
-            data = res.data if isinstance(res.data, dict) else {"result": res.data}
-            report = await save_check_report(db, project_id, "compliance", data)
+            data = dict(res.data) if isinstance(res.data, dict) else {"result": res.data}
+            data["bid_source"] = dict(bid_source)
+            report = await save_check_report(
+                db, project_id, "compliance", data, bid_source=bid_source
+            )
             await db.commit()
+            saved_data = dict(report.results or data)
 
             payload = {
                 "success": True,
                 "project_id": project_id,
                 "report_id": str(report.id),
                 "risk_level": report.risk_level,
-                "data": data,
+                "evaluation_status": infer_entry_evaluation_status(saved_data),
+                "can_release": bool(saved_data.get("can_release", False)),
+                "gate_passed": bool(saved_data.get("gate_passed", False)),
+                "bid_source": bid_source,
+                "data": saved_data,
             }
     return json.dumps(payload, ensure_ascii=False)
 
@@ -414,10 +471,10 @@ async def run_compliance_check(project_id: str) -> str:
 @mcp.tool()
 @_mcp_safe_async_tool
 async def run_full_check(project_id: str) -> str:
-    """直接调用终审聚合检查 Skill 并落库，返回真实结构化结果（含 selfcheck 与 risk_score）。"""
+    """直接调用终审聚合检查 Skill 并落库（严格使用绑定选稿来源，不拿历史报告补缺）。"""
     from core.skill_engine.base import SkillContext
     from core.usage_context import usage_scope
-    from services.check.persistence import load_latest_reports
+    from services.check.evaluation import EVAL_UNEVALUATED, RISK_UNRATED
     from services.check.skills.full_check_skill import FullCheckSkill
     from services.database import async_session
     from services.llm_factory import get_agent_llm, get_llm_gateway
@@ -430,11 +487,13 @@ async def run_full_check(project_id: str) -> str:
             db, action="run_full_check", scene="mcp", project_id=project_id
         )
         with usage_scope(**mcp_ctx):
-            tender_text, bid_text = await _load_project_tender_and_bid(db, project_id)
+            tender_text, bid_text, bid_source = await _load_project_check_context(db, project_id)
             if not tender_text.strip() or not bid_text.strip():
-                return json.dumps({"error": "招标文件或投标文件正文为空，无法执行全面检查"}, ensure_ascii=False)
+                return json.dumps(
+                    {"success": False, "error": "招标文件或投标文件正文为空，无法执行全面检查"},
+                    ensure_ascii=False,
+                )
 
-            existing = await load_latest_reports(db, project_id)
             llm = await get_agent_llm("final_check", db, fallback_gateway=get_llm_gateway())
             res = await FullCheckSkill().safe_execute(
                 SkillContext(
@@ -444,21 +503,41 @@ async def run_full_check(project_id: str) -> str:
                     parameters={
                         "tender_text": tender_text,
                         "bid_text": bid_text,
-                        "check_results": existing,
+                        "bid_source": bid_source,
                     },
                 )
             )
-            if not res.success:
-                return json.dumps({"error": res.error or "全面检查失败"}, ensure_ascii=False)
-
-            data = res.data if isinstance(res.data, dict) else {}
-            # FullCheckSkill.execute 默认 persist_reports=True 已在内部落库各子项/selfcheck/risk_score，
-            # 此处直接 commit 即可，避免重复写入 CheckReport
+            # FullCheckSkill.execute 默认 persist_reports=True 已在内部落库本轮各子项/selfcheck/risk_score，
+            # 无论全部失败还是部分/全部完成，统一提交本轮真实状态。
             await db.commit()
+
+            data = dict(res.data) if isinstance(res.data, dict) else {}
+            if not res.success:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "project_id": project_id,
+                        "error": res.error or "全面检查失败",
+                        "bid_source": bid_source,
+                        "evaluation_status": data.get("evaluation_status", EVAL_UNEVALUATED),
+                        "risk_level": data.get("risk_level", RISK_UNRATED),
+                        "can_release": False,
+                        "gate_passed": False,
+                        "coverage_complete": False,
+                        "data": data,
+                    },
+                    ensure_ascii=False,
+                )
 
             payload = {
                 "success": True,
                 "project_id": project_id,
+                "bid_source": bid_source,
+                "evaluation_status": data.get("evaluation_status", EVAL_UNEVALUATED),
+                "risk_level": data.get("risk_level", RISK_UNRATED),
+                "can_release": bool(data.get("can_release", False)),
+                "gate_passed": bool(data.get("gate_passed", False)),
+                "coverage_complete": bool(data.get("coverage_complete", False)),
                 "data": data,
             }
     return json.dumps(payload, ensure_ascii=False)
@@ -467,34 +546,55 @@ async def run_full_check(project_id: str) -> str:
 @mcp.tool()
 @_mcp_safe_async_tool
 async def run_selfcheck(project_id: str) -> str:
-    """直接调用 20 项自查清单 Skill 并落库，返回真实结构化结果。"""
+    """直接调用 20 项自查清单 Skill 并落库（严格校验当前选稿来源并仅消费同版本报告）。"""
     from core.skill_engine.base import SkillContext
+    from services.check.evaluation import EVAL_UNEVALUATED, RISK_UNRATED
     from services.check.persistence import load_latest_reports, save_check_report
     from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
     from services.database import async_session
 
     async with async_session()() as db:
-        existing = await load_latest_reports(db, project_id)
+        _, _, bid_source = await _load_project_check_context(db, project_id)
+        current_reports = await load_latest_reports(
+            db,
+            project_id,
+            bid_source_version=bid_source.get("version"),
+            content_sha256=bid_source.get("content_sha256"),
+        )
+        historical_reports = await load_latest_reports(db, project_id)
         res = await SelfcheckListSkill().safe_execute(
             SkillContext(
                 project_id=project_id,
                 db=db,
                 llm=None,
-                parameters={"check_results": existing},
+                parameters={"check_results": current_reports},
             )
         )
         if not res.success:
-            return json.dumps({"error": res.error or "自查清单执行失败"}, ensure_ascii=False)
+            return json.dumps(
+                {"success": False, "error": res.error or "自查清单执行失败", "bid_source": bid_source},
+                ensure_ascii=False,
+            )
 
-        data = res.data if isinstance(res.data, dict) else {}
-        report = await save_check_report(db, project_id, "selfcheck", data)
+        data = dict(res.data) if isinstance(res.data, dict) else {}
+        data["bid_source"] = dict(bid_source)
+        report = await save_check_report(
+            db, project_id, "selfcheck", data, bid_source=bid_source
+        )
         await db.commit()
+        saved_data = dict(report.results or data)
 
         payload = {
             "success": True,
             "project_id": project_id,
             "report_id": str(report.id),
-            "data": data,
+            "bid_source": bid_source,
+            "evaluation_status": saved_data.get("evaluation_status", EVAL_UNEVALUATED),
+            "risk_level": report.risk_level or RISK_UNRATED,
+            "can_release": bool(saved_data.get("can_release", False)),
+            "gate_passed": bool(saved_data.get("gate_passed", False)),
+            "historical_reports": historical_reports,
+            "data": saved_data,
         }
     return json.dumps(payload, ensure_ascii=False)
 

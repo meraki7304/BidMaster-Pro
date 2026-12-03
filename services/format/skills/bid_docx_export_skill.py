@@ -6,16 +6,44 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from core.settings import get_settings
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 
 logger = logging.getLogger(__name__)
+
+
+def generate_export_id() -> str:
+    """为每次导出批次生成唯一隔离目录标识，避免新导出覆盖旧产物。"""
+    return f"exp_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+
+
+def build_export_download_url(project_id: str, export_id: str, filename: str | None = None) -> str:
+    """构造按 export_id 隔离的稳定下载 URL。"""
+    base = f"/api/format/exports/{quote(str(project_id), safe='')}/{quote(str(export_id), safe='')}/download"
+    if filename:
+        return f"{base}?filename={quote(str(filename), safe='')}"
+    return base
+
+
+def write_export_manifest(export_dir: Path, payload: dict[str, Any]) -> None:
+    """在导出批次目录内写入 manifest.json，供按 export_id 下载与元数据回溯。"""
+    try:
+        manifest_path = export_dir / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        logger.debug(f"[导出] 写入 manifest.json 失败: {exc}")
 
 _RE_DUP_PREFIX = re.compile(
     r"^(?:第[一二三四五六七八九十百千万\d]+[章节篇部分]\s*|[一二三四五六七八九十]+、\s*|\d+(?:\.\d+)*[\.．、\s]+)"
@@ -2835,6 +2863,8 @@ def _insert_cover(
     *,
     volume_title: str | None = None,
     extra_lines: list[tuple[str, str]] | None = None,
+    is_draft: bool = False,
+    draft_notice: str = "",
 ) -> None:
     """插入标准中国投标文件正式封面（项目名称保留全篇唯一 Title 样式，其余段使用 BidCover 样式）。
 
@@ -2844,7 +2874,7 @@ def _insert_cover(
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.shared import Pt
+    from docx.shared import Pt, RGBColor
 
     cover_style = _ensure_cover_style(doc)
     copy_type = str(cover.get("copy_type") or "正本").strip() or "正本"
@@ -2856,21 +2886,35 @@ def _insert_cover(
     bid_date = str(cover.get("bid_date") or "").strip() or datetime.now().strftime("%Y年%m月%d日")
     clean_vol = _normalize_export_text((volume_title or "").strip())
 
-    # 1. 右上角框注“正本/副本”
+    # 1. 右上角框注“正本/副本”（草稿导出醒目标注「草稿」）
     p_copy = doc.add_paragraph(style=cover_style)
     p_copy.alignment = WD_ALIGN_PARAGRAPH.RIGHT
     p_copy.paragraph_format.first_line_indent = Pt(0)
     p_copy.paragraph_format.space_before = Pt(0)
-    p_copy.paragraph_format.space_after = Pt(36)
-    r_copy = p_copy.add_run(f" {copy_type} ")
-    _style_run(r_copy, "黑体", 16, bold=True)
+    p_copy.paragraph_format.space_after = Pt(18 if is_draft else 36)
+    badge_text = f" 草稿·{copy_type} " if is_draft else f" {copy_type} "
+    r_copy = p_copy.add_run(badge_text)
+    _style_run(r_copy, "黑体", 16, bold=True, color=RGBColor(0xB9, 0x1C, 0x1C) if is_draft else None)
     rPr = r_copy._element.get_or_add_rPr()
     bdr = OxmlElement("w:bdr")
     bdr.set(qn("w:val"), "single")
     bdr.set(qn("w:sz"), "8")
     bdr.set(qn("w:space"), "2")
-    bdr.set(qn("w:color"), "000000")
+    bdr.set(qn("w:color"), "B91C1C" if is_draft else "000000")
     rPr.append(bdr)
+
+    if is_draft:
+        p_draft = doc.add_paragraph(style=cover_style)
+        p_draft.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p_draft.paragraph_format.first_line_indent = Pt(0)
+        p_draft.paragraph_format.space_before = Pt(4)
+        p_draft.paragraph_format.space_after = Pt(16)
+        draft_banner = (
+            f"【内部审阅草稿 · {draft_notice} · 严禁正式投递】"
+            if draft_notice
+            else "【内部审阅草稿 · 未完稿 · 严禁正式投递】"
+        )
+        _style_run(p_draft.add_run(draft_banner), "黑体", 14, bold=True, color=RGBColor(0xB9, 0x1C, 0x1C))
 
     # 2. 项目名称（保持全篇唯一 Title 样式段，供 DocxFormatSkill 识别 heading_level_shift=1）
     base_title = _normalize_export_text((project_name or "投标文件").strip()) or "投标文件"
@@ -2943,6 +2987,7 @@ def _configure_three_section_headers_footers(
     *,
     has_toc: bool,
     volume_title: str | None = None,
+    is_draft: bool = False,
 ) -> None:
     """全部节创建完成后统一配置封面/目录/正文三节页眉页脚与页码格式。"""
     from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -2987,6 +3032,8 @@ def _configure_three_section_headers_footers(
     clean_vol = _normalize_export_text((volume_title or "").strip())
     base_hdr = _normalize_export_text((project_name or "投标文件").strip()) or "投标文件"
     header_text = f"{base_hdr} — {clean_vol}" if clean_vol else base_hdr
+    if is_draft:
+        header_text = f"【草稿 · 严禁正式投递】{header_text}"
 
     hp = sec_body.header.paragraphs[0] if sec_body.header.paragraphs else sec_body.header.add_paragraph()
     hp.clear()
@@ -4417,6 +4464,8 @@ def build_bid_document(
     assembly_report: dict[str, Any] | None = None,
     volume_title: str | None = None,
     cover_extra_lines: list[tuple[str, str]] | None = None,
+    is_draft: bool = False,
+    draft_notice: str = "",
 ):
     """把（章标题, 章正文）列表组装为 Word 文档对象。纯函数，不依赖 DB。
 
@@ -4455,14 +4504,25 @@ def build_bid_document(
     _neutralize_builtin_styles(doc)
     _enable_update_fields_on_open(doc)
 
-    # 暗标模式强制无封面、无企业档案注入、无证照嵌入
+    # 暗标模式强制无封面、无企业档案注入、无证照嵌入，并提前清理核心文档属性
     if is_dark_bid:
         cover = None
         effective_profile = None
         effective_assets: list[Any] = []
+        try:
+            cp = doc.core_properties
+            for attr in ("author", "last_modified_by", "comments", "subject", "keywords", "category", "title"):
+                setattr(cp, attr, "")
+        except Exception:
+            pass
     else:
         effective_profile = company_profile
         effective_assets = list(company_assets or [])
+        if is_draft:
+            try:
+                doc.core_properties.comments = "草稿版本（仅供内部审阅，严禁正式投递）"
+            except Exception:
+                pass
 
     field_map = resolve_profile_field_map(effective_profile)
     effective_wm_text = (
@@ -4507,6 +4567,8 @@ def build_bid_document(
             cover_for_render,
             volume_title=clean_volume_title or None,
             extra_lines=cover_extra_lines,
+            is_draft=is_draft,
+            draft_notice=draft_notice,
         )
         if has_toc:
             doc.add_section(WD_SECTION.NEW_PAGE)
@@ -4519,13 +4581,39 @@ def build_bid_document(
         title_para = doc.add_paragraph(style="Title")
         title_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
         title_para.paragraph_format.space_before = Pt(12)
-        title_para.paragraph_format.space_after = Pt(24)
+        title_para.paragraph_format.space_after = Pt(10 if is_draft else 24)
         title_para.paragraph_format.keep_together = True
         title_run = title_para.add_run(doc_display_title)
         _style_run(title_run, "宋体", 22, bold=True)
 
+        if is_draft:
+            draft_p = doc.add_paragraph()
+            draft_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            draft_p.paragraph_format.first_line_indent = Pt(0)
+            draft_p.paragraph_format.space_before = Pt(2)
+            draft_p.paragraph_format.space_after = Pt(16)
+            banner_txt = (
+                f"【草稿版本 · {draft_notice} · 仅供内部审阅，严禁正式投递】"
+                if draft_notice
+                else "【草稿版本 · 仅供内部审阅，严禁正式投递】"
+            )
+            _style_run(draft_p.add_run(banner_txt), "黑体", 12, bold=True, color=RGBColor(0xB9, 0x1C, 0x1C))
+
         if has_toc:
             _insert_toc_block(doc, chapters)
+
+    if is_draft:
+        body_draft_p = doc.add_paragraph()
+        body_draft_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        body_draft_p.paragraph_format.first_line_indent = Pt(0)
+        body_draft_p.paragraph_format.space_before = Pt(4)
+        body_draft_p.paragraph_format.space_after = Pt(12)
+        body_notice = (
+            f"【草稿标识】本文件为内部审阅草稿（{draft_notice}），严禁直接作为正式投标文件递交。"
+            if draft_notice
+            else "【草稿标识】本文件为内部审阅草稿，严禁直接作为正式投标文件递交。"
+        )
+        _style_run(body_draft_p.add_run(body_notice), "黑体", 12, bold=True, color=RGBColor(0xB9, 0x1C, 0x1C))
 
     with tempfile.TemporaryDirectory(prefix="bid_cert_wm_") as wm_tmp_dir:
         wm_tmp_root = Path(wm_tmp_dir)
@@ -5068,12 +5156,25 @@ def build_bid_document(
             project_name or "投标文件",
             has_toc=has_toc,
             volume_title=clean_volume_title or None,
+            is_draft=is_draft,
         )
+    elif is_draft and not is_dark_bid:
+        # 单节草稿文档亦在页眉写入草稿标识
+        try:
+            sec0 = doc.sections[0]
+            hp0 = sec0.header.paragraphs[0] if sec0.header.paragraphs else sec0.header.add_paragraph()
+            hp0.clear()
+            hp0.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            base_hdr0 = _normalize_export_text((project_name or "投标文件").strip()) or "投标文件"
+            _style_run(hp0.add_run(f"【草稿 · 严禁正式投递】{base_hdr0}"), "宋体", 9)
+        except Exception:
+            pass
 
     if assembly_report is not None:
         assembly_report.clear()
         assembly_report.update({
             "is_dark_bid": bool(is_dark_bid),
+            "is_draft": bool(is_draft),
             "profile_id": str(effective_profile.id) if effective_profile is not None else None,
             "profile_name": str(getattr(effective_profile, "name", "") or "") if effective_profile is not None else "",
             "watermark_enabled": bool(enable_watermark and effective_wm_text and not is_dark_bid),
@@ -5581,6 +5682,8 @@ def build_volume_document(
     enable_watermark: bool = False,
     watermark_text: str = "",
     assembly_report: dict[str, Any] | None = None,
+    is_draft: bool = False,
+    draft_notice: str = "",
 ) -> tuple[Any, dict[str, Any]]:
     """构建单个顶层分册的完全独立 Word 文档（专属封面 + 仅本册目录 + 顺次提升子节 + 独立页码从 1 起算）。"""
     from services.company_vault import resolve_profile_field_map
@@ -5618,6 +5721,8 @@ def build_volume_document(
         assembly_report=assembly_report,
         volume_title=volume_title,
         cover_extra_lines=split_info.get("cover_extra_lines") or None,
+        is_draft=is_draft,
+        draft_notice=draft_notice,
     )
     return doc, split_info
 
@@ -5636,11 +5741,16 @@ async def export_project_volumes(
     enable_watermark: bool | None = None,
     watermark_text: str | None = None,
     allow_expired_certs: bool = False,
+    is_draft: bool = False,
+    export_id: str | None = None,
+    expected_export_version: str | None = None,
+    user_id: str | None = None,
     llm: Any = None,
 ) -> dict[str, Any]:
     """按顶层目录将项目拆分为多个完全独立的 .docx（及可选 .pdf）分册文件，并打包为分册标书包 .zip。
 
-    所有产物均落在 `exports/{project_id}/` 目录下，天然兼容 `GET /api/format/download?path=...` 鉴权下载。
+    所有产物均落在隔离批次目录 `exports/{project_id}/{export_id}/` 下，
+    天然兼容 `GET /api/format/exports/{project_id}/{export_id}/download` 与 `GET /api/format/download?path=...`。
     """
     import shutil
     import tempfile
@@ -5649,9 +5759,19 @@ async def export_project_volumes(
     from sqlalchemy import select
 
     from services.company_vault import (
+        ExportBlockedError,
+        build_dark_bid_identity_probes,
+        compute_export_version,
+        evaluate_chapters_export_readiness,
         find_referenced_expired_assets,
+        format_dark_bid_leak_error,
         load_profile_assets,
         resolve_company_profile_for_project,
+        resolve_dark_bid_identity_profiles,
+        scan_dark_bid_literal_leaks,
+        scan_docx_file_for_dark_bid_leaks,
+        scan_pdf_file_for_dark_bid_leaks,
+        scan_zip_file_for_dark_bid_leaks,
     )
     from services.format.skills.docx_format_skill import DocxFormatSkill
     from services.format.watermark import default_watermark_text
@@ -5687,10 +5807,109 @@ async def export_project_volumes(
         .where(Chapter.project_id == pid)
         .order_by(Chapter.sort_order)
     )
-    all_chapters = ch_res.scalars().all()
-    chapters = [c for c in all_chapters if c.content and c.content.strip()]
-    if not chapters:
-        raise ValueError("没有已生成正文的章节，请先生成正文再导出")
+    all_chapters = list(ch_res.scalars().all())
+    chapter_readiness = evaluate_chapters_export_readiness(all_chapters)
+
+    # 无论是否暗标均解析企业档案：暗标用于敏感身份词防泄密扫描与版本摘要，非暗标用于占位符与证照组装
+    dark_primary_profile = None
+    dark_all_profiles: list[Any] = []
+    company_profile = None
+    company_assets: list[Any] = []
+    if is_dark_bid:
+        dark_primary_profile, dark_all_profiles = await resolve_dark_bid_identity_profiles(
+            db,
+            project,
+            explicit_profile_id=company_profile_id,
+            user_id=user_id,
+        )
+        version_profile = await resolve_company_profile_for_project(
+            db,
+            project,
+            explicit_profile_id=company_profile_id,
+        ) or dark_primary_profile
+    else:
+        company_profile = await resolve_company_profile_for_project(
+            db,
+            project,
+            explicit_profile_id=company_profile_id,
+        )
+        version_profile = company_profile
+        if company_profile is not None:
+            company_assets = await load_profile_assets(db, company_profile.id)
+
+    export_version = compute_export_version(
+        project_id=pid,
+        template=effective_template,
+        chapters=all_chapters,
+        profile=version_profile,
+        project=project,
+        cover=cover_override,
+    )
+
+    if expected_export_version and str(expected_export_version).strip() != export_version:
+        raise ExportBlockedError(
+            "导出已拦截：当前标书内容、模板或企业档案已变更，与预检版本摘要不一致，请重新执行导出前预检。",
+            code="EXPORT_VERSION_MISMATCH",
+            status_code=409,
+            payload={
+                "export_version": export_version,
+                "expected_export_version": str(expected_export_version).strip(),
+            },
+        )
+
+    # A3：正式分册导出强制要求全部章节就绪；显式草稿导出允许导出当前有正文的章节
+    if not is_draft:
+        if not chapter_readiness["can_formal_export"]:
+            err_code = "EXPORT_CHAPTERS_UNREADY" if chapter_readiness["can_draft_export"] else "EXPORT_NO_CONTENT"
+            raise ExportBlockedError(
+                chapter_readiness["blocking_reason"],
+                code=err_code,
+                status_code=400,
+                payload={
+                    **chapter_readiness,
+                    "export_version": export_version,
+                },
+            )
+        ready_id_set = set(chapter_readiness["ready_chapter_ids"])
+        chapters = [c for c in all_chapters if str(c.id) in ready_id_set]
+    else:
+        if not chapter_readiness["can_draft_export"]:
+            raise ExportBlockedError(
+                chapter_readiness["blocking_reason"],
+                code="EXPORT_NO_CONTENT",
+                status_code=400,
+                payload={
+                    **chapter_readiness,
+                    "export_version": export_version,
+                },
+            )
+        chapters = [c for c in all_chapters if c.content and c.content.strip()]
+
+    # A4：暗标导出前强制扫描待导出章节与标题，命中企业身份信息立即阻断
+    dark_probes: list[tuple[str, str]] = []
+    if is_dark_bid:
+        dark_probes = build_dark_bid_identity_probes(
+            dark_primary_profile,
+            extra_profiles=dark_all_profiles,
+            project=project,
+            cover=cover_override,
+        )
+        pre_leaks = scan_dark_bid_literal_leaks(
+            chapters,
+            dark_primary_profile,
+            probes=dark_probes,
+        )
+        if pre_leaks:
+            raise ExportBlockedError(
+                format_dark_bid_leak_error(pre_leaks, export_version=export_version),
+                code="DARK_BID_IDENTITY_LEAK",
+                status_code=400,
+                payload={
+                    "export_version": export_version,
+                    "leaks": pre_leaks,
+                    "dark_bid_leaks": pre_leaks,
+                },
+            )
 
     # 读取大纲树以辅助精准定位分册子目录
     outline_children_map: dict[str, list[dict[str, Any]]] = {}
@@ -5703,29 +5922,22 @@ async def export_project_volumes(
         logger.debug(f"[分册导出] 读取大纲树忽略: {ol_err}")
 
     chapter_pairs = [(c.title or "", c.content or "") for c in chapters]
-    company_profile = None
-    company_assets: list[Any] = []
     effective_wm_enabled = False
     effective_wm_text = ""
 
     if not is_dark_bid:
-        company_profile = await resolve_company_profile_for_project(
-            db,
-            project,
-            explicit_profile_id=company_profile_id,
-        )
-        if company_profile is not None:
-            company_assets = await load_profile_assets(db, company_profile.id)
-
-        if company_assets and not allow_expired_certs:
+        if company_assets and not allow_expired_certs and not is_draft:
             expired_refs = find_referenced_expired_assets(chapter_pairs, company_assets)
             if expired_refs:
                 desc = "、".join(
                     f"{item['title']}(到期日:{item['expires_at']})"
                     for item in expired_refs[:5]
                 )
-                raise ValueError(
-                    f"导出已拦截：标书引用的证照已过期（{desc}），请先更新证照或勾选允许导出草稿"
+                raise ExportBlockedError(
+                    f"导出已拦截：标书引用的证照已过期（{desc}），请先更新证照或勾选允许导出草稿",
+                    code="EXPIRED_CERTIFICATES_BLOCKED",
+                    status_code=400,
+                    payload={"expired_certificates": expired_refs, "export_version": export_version},
                 )
 
         saved_wm = (
@@ -5765,149 +5977,314 @@ async def export_project_volumes(
             cover=base_cover,
         )
 
+    # A8：按独立 export_id 隔离落盘，严禁覆盖前序导出包
     settings = get_settings()
-    export_dir = (settings.get_exports_dir() / str(project.id)).resolve()
+    effective_export_id = str(export_id or "").strip() or generate_export_id()
+    export_dir = (settings.get_exports_dir() / str(project.id) / effective_export_id).resolve()
     export_dir.mkdir(parents=True, exist_ok=True)
     ill_dir = settings.get_projects_dir() / pid / "illustrations"
 
     safe_project_name = re.sub(r'[\\/:*?"<>|]', "_", (project.name or "投标文件")).strip()[:50] or "投标文件"
+    draft_suffix = "_草稿" if is_draft else ""
+    draft_prefix = "【草稿】" if is_draft else ""
+    draft_notice = (
+        f"当前章节完整度 {chapter_readiness['progress_ratio']}"
+        if (is_draft and not chapter_readiness["can_formal_export"])
+        else ("内部审阅草稿" if is_draft else "")
+    )
 
     volumes_out: list[dict[str, Any]] = []
     zip_entries: list[tuple[Path, str]] = []
     warnings: list[str] = []
+    missing_items: list[dict[str, Any]] = []
 
-    with tempfile.TemporaryDirectory(prefix="bid_vol_build_") as tmp_dir:
-        tmp_root = Path(tmp_dir)
+    try:
+        with tempfile.TemporaryDirectory(prefix="bid_vol_build_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
 
-        for vol_idx, ch in enumerate(chapters, start=1):
-            vol_title = _normalize_export_text((ch.title or f"第{vol_idx}分册").strip()) or f"第{vol_idx}分册"
-            safe_vol_title = re.sub(r'[\\/:*?"<>|]', "_", vol_title).strip()[:40] or f"分册{vol_idx}"
-            vol_filename = f"{vol_idx:02d}_{safe_vol_title}.docx"
-            vol_final_path = (export_dir / vol_filename).resolve()
+            for vol_idx, ch in enumerate(chapters, start=1):
+                vol_title = _normalize_export_text((ch.title or f"第{vol_idx}分册").strip()) or f"第{vol_idx}分册"
+                safe_vol_title = re.sub(r'[\\/:*?"<>|]', "_", vol_title).strip()[:40] or f"分册{vol_idx}"
+                vol_filename = f"{vol_idx:02d}_{safe_vol_title}{draft_suffix}.docx"
+                vol_final_path = (export_dir / vol_filename).resolve()
 
-            # 匹配本分册对应的大纲子节点
-            ch_children = (
-                outline_children_map.get(f"title:{_normalize_title_for_cmp(vol_title)}")
-                or (outline_children_map.get(f"id:{ch.outline_id}") if ch.outline_id else None)
-            )
-            ch_img = ill_dir / f"{ch.id}.png" if ill_dir.exists() else None
-            if ch_img is not None and not ch_img.exists():
-                ch_img = None
+                # 匹配本分册对应的大纲子节点
+                ch_children = (
+                    outline_children_map.get(f"title:{_normalize_title_for_cmp(vol_title)}")
+                    or (outline_children_map.get(f"id:{ch.outline_id}") if ch.outline_id else None)
+                )
+                ch_img = ill_dir / f"{ch.id}.png" if ill_dir.exists() else None
+                if ch_img is not None and not ch_img.exists():
+                    ch_img = None
 
-            vol_report: dict[str, Any] = {}
-            doc, split_info = build_volume_document(
-                project.name or "投标文件",
-                vol_title,
-                ch.content or "",
-                outline_children=ch_children,
-                chapter_image=ch_img,
-                include_toc=include_toc,
-                cover=base_cover,
-                company_profile=company_profile,
-                company_assets=company_assets,
-                project_context=project_context,
-                is_dark_bid=is_dark_bid,
-                enable_watermark=effective_wm_enabled,
-                watermark_text=effective_wm_text,
-                assembly_report=vol_report,
-            )
+                vol_report: dict[str, Any] = {}
+                doc, split_info = build_volume_document(
+                    project.name or "投标文件",
+                    vol_title,
+                    ch.content or "",
+                    outline_children=ch_children,
+                    chapter_image=ch_img,
+                    include_toc=include_toc,
+                    cover=base_cover,
+                    company_profile=company_profile,
+                    company_assets=company_assets,
+                    project_context=project_context,
+                    is_dark_bid=is_dark_bid,
+                    enable_watermark=effective_wm_enabled,
+                    watermark_text=effective_wm_text,
+                    assembly_report=vol_report,
+                    is_draft=is_draft,
+                    draft_notice=draft_notice,
+                )
 
-            raw_tmp_path = tmp_root / f"vol_{vol_idx:02d}.docx"
-            doc.save(str(raw_tmp_path))
+                raw_tmp_path = tmp_root / f"vol_{vol_idx:02d}.docx"
+                doc.save(str(raw_tmp_path))
 
-            built_path = raw_tmp_path
-            if effective_template and effective_template != "none":
-                try:
-                    fmt_ctx = SkillContext(
-                        project_id=pid,
-                        db=db,
-                        llm=llm,
-                        parameters={
-                            "file_path": str(raw_tmp_path),
-                            "template": effective_template,
-                            "mode": "format",
-                            "config": {"heading_level_shift": 1},
-                        },
-                    )
-                    fmt_res = await DocxFormatSkill().safe_execute(fmt_ctx)
-                    fmt_out = (fmt_res.data or {}).get("output_path", "") if fmt_res.success else ""
-                    if fmt_out and Path(fmt_out).exists():
-                        built_path = Path(fmt_out)
-                        if not include_toc:
-                            from docx import Document as _DocxDocument
-
-                            fdoc = _DocxDocument(str(built_path))
-                            populate_docx_index_tables(fdoc, config=tpl_cfg or None)
-                            fdoc.save(str(built_path))
-                    else:
-                        warnings.append(f"分册《{vol_title}》模板排版回退为原始导出")
-                except Exception as fmt_err:
-                    logger.warning(f"[分册导出] 分册《{vol_title}》模板排版失败: {fmt_err}")
-                    warnings.append(f"分册《{vol_title}》模板排版失败：{fmt_err}")
-
-            shutil.copy2(built_path, vol_final_path)
-            zip_entries.append((vol_final_path, vol_filename))
-
-            pdf_path_str: str | None = None
-            if include_pdf:
-                try:
-                    from services.format.skills.pdf_export_skill import PdfExportSkill
-
-                    pdf_res = await PdfExportSkill().safe_execute(
-                        SkillContext(
+                built_path = raw_tmp_path
+                if effective_template and effective_template != "none":
+                    try:
+                        fmt_ctx = SkillContext(
                             project_id=pid,
-                            db=None,
-                            llm=None,
+                            db=db,
+                            llm=llm,
                             parameters={
-                                "input_path": str(vol_final_path),
-                                "output_dir": str(export_dir),
+                                "file_path": str(raw_tmp_path),
                                 "template": effective_template,
+                                "mode": "format",
+                                "config": {"heading_level_shift": 1},
                             },
                         )
+                        fmt_res = await DocxFormatSkill().safe_execute(fmt_ctx)
+                        fmt_out = (fmt_res.data or {}).get("output_path", "") if fmt_res.success else ""
+                        if fmt_out and Path(fmt_out).exists():
+                            built_path = Path(fmt_out)
+                            if not include_toc:
+                                from docx import Document as _DocxDocument
+
+                                fdoc = _DocxDocument(str(built_path))
+                                populate_docx_index_tables(fdoc, config=tpl_cfg or None)
+                                fdoc.save(str(built_path))
+                        else:
+                            warnings.append(f"分册《{vol_title}》模板排版回退为原始导出")
+                    except Exception as fmt_err:
+                        logger.warning(f"[分册导出] 分册《{vol_title}》模板排版失败: {fmt_err}")
+                        warnings.append(f"分册《{vol_title}》模板排版失败：{fmt_err}")
+
+                shutil.copy2(built_path, vol_final_path)
+
+                # A4：暗标分册 .docx 生成后立即扫描最终文件本身
+                if is_dark_bid and dark_probes:
+                    vol_docx_leaks = scan_docx_file_for_dark_bid_leaks(
+                        vol_final_path,
+                        dark_probes,
+                        artifact_name=vol_filename,
+                        volume_title=vol_title,
                     )
-                    out_pdf = (pdf_res.data or {}).get("output_path", "") if pdf_res.success else ""
-                    if out_pdf and Path(out_pdf).is_file():
-                        resolved_pdf = Path(out_pdf).resolve()
-                        pdf_path_str = str(resolved_pdf)
-                        zip_entries.append((resolved_pdf, resolved_pdf.name))
-                    else:
-                        warnings.append(f"分册《{vol_title}》PDF 转换失败，仅保留 Word")
-                except Exception as pdf_err:
-                    logger.warning(f"[分册导出] 分册《{vol_title}》PDF 转换异常: {pdf_err}")
-                    warnings.append(f"分册《{vol_title}》PDF 转换异常，仅保留 Word")
+                    if vol_docx_leaks:
+                        raise ExportBlockedError(
+                            format_dark_bid_leak_error(vol_docx_leaks, export_version=export_version),
+                            code="DARK_BID_IDENTITY_LEAK",
+                            status_code=400,
+                            payload={
+                                "export_version": export_version,
+                                "leaks": vol_docx_leaks,
+                                "dark_bid_leaks": vol_docx_leaks,
+                            },
+                        )
 
-            word_count = (
-                int(ch.word_count)
-                if (ch.word_count is not None and int(ch.word_count) > 0)
-                else len(re.sub(r"\s+", "", ch.content or ""))
-            )
+                zip_entries.append((vol_final_path, vol_filename))
 
-            volumes_out.append({
-                "volume_index": vol_idx,
-                "chapter_id": str(ch.id),
-                "title": vol_title,
-                "docx_path": str(vol_final_path),
-                "filename": vol_filename,
-                "pdf_path": pdf_path_str,
-                "sub_section_count": int(split_info["sub_section_count"]),
-                "word_count": word_count,
-            })
+                requested_formats = ["docx", "pdf"] if include_pdf else ["docx"]
+                actual_formats = ["docx"]
+                missing_formats: list[str] = []
+                pdf_path_str: str | None = None
+                pdf_filename_str: str | None = None
+                pdf_download_url: str | None = None
+                pdf_status = "not_requested"
+                pdf_error: str | None = None
 
-    zip_filename = f"{safe_project_name}_分册标书包.zip"
-    zip_path = (export_dir / zip_filename).resolve()
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for src, arcname in zip_entries:
-            zf.write(src, arcname)
+                if include_pdf:
+                    try:
+                        from services.format.skills.pdf_export_skill import PdfExportSkill
+
+                        pdf_res = await PdfExportSkill().safe_execute(
+                            SkillContext(
+                                project_id=pid,
+                                db=None,
+                                llm=None,
+                                parameters={
+                                    "input_path": str(vol_final_path),
+                                    "output_dir": str(export_dir),
+                                    "template": effective_template,
+                                    "is_dark_bid": is_dark_bid,
+                                    "dark_bid_probes": dark_probes if is_dark_bid else None,
+                                    "export_version": export_version,
+                                },
+                            )
+                        )
+                        if (
+                            not pdf_res.success
+                            and isinstance(pdf_res.data, dict)
+                            and pdf_res.data.get("code") == "DARK_BID_IDENTITY_LEAK"
+                        ):
+                            raise ExportBlockedError(
+                                str(pdf_res.error or "暗标 PDF 检测到身份信息泄露"),
+                                code="DARK_BID_IDENTITY_LEAK",
+                                status_code=400,
+                                payload=dict(pdf_res.data),
+                            )
+
+                        out_pdf = (pdf_res.data or {}).get("output_path", "") if pdf_res.success else ""
+                        if out_pdf and Path(out_pdf).is_file():
+                            resolved_pdf = Path(out_pdf).resolve()
+                            if is_dark_bid and dark_probes:
+                                vol_pdf_leaks = scan_pdf_file_for_dark_bid_leaks(
+                                    resolved_pdf,
+                                    dark_probes,
+                                    artifact_name=resolved_pdf.name,
+                                    volume_title=vol_title,
+                                )
+                                if vol_pdf_leaks:
+                                    raise ExportBlockedError(
+                                        format_dark_bid_leak_error(vol_pdf_leaks, export_version=export_version),
+                                        code="DARK_BID_IDENTITY_LEAK",
+                                        status_code=400,
+                                        payload={
+                                            "export_version": export_version,
+                                            "leaks": vol_pdf_leaks,
+                                            "dark_bid_leaks": vol_pdf_leaks,
+                                        },
+                                    )
+                            pdf_path_str = str(resolved_pdf)
+                            pdf_filename_str = resolved_pdf.name
+                            pdf_download_url = build_export_download_url(pid, effective_export_id, resolved_pdf.name)
+                            pdf_status = "completed"
+                            actual_formats.append("pdf")
+                            zip_entries.append((resolved_pdf, resolved_pdf.name))
+                        else:
+                            pdf_error = str(pdf_res.error or "PDF转换未产出有效文件")
+                            pdf_status = "failed"
+                            missing_formats.append("pdf")
+                            missing_items.append({
+                                "volume_index": vol_idx,
+                                "chapter_id": str(ch.id),
+                                "volume_title": vol_title,
+                                "format": "pdf",
+                                "reason": pdf_error,
+                            })
+                            warnings.append(f"第 {vol_idx:02d} 册《{vol_title}》PDF 转换失败：{pdf_error}（当前仅包含 Word）")
+                    except ExportBlockedError:
+                        raise
+                    except Exception as pdf_err:
+                        logger.warning(f"[分册导出] 分册《{vol_title}》PDF 转换异常: {pdf_err}")
+                        pdf_error = str(pdf_err) or "PDF转换异常"
+                        pdf_status = "failed"
+                        missing_formats.append("pdf")
+                        missing_items.append({
+                            "volume_index": vol_idx,
+                            "chapter_id": str(ch.id),
+                            "volume_title": vol_title,
+                            "format": "pdf",
+                            "reason": pdf_error,
+                        })
+                        warnings.append(f"第 {vol_idx:02d} 册《{vol_title}》PDF 转换异常：{pdf_error}（当前仅包含 Word）")
+
+                word_count = (
+                    int(ch.word_count)
+                    if (ch.word_count is not None and int(ch.word_count) > 0)
+                    else len(re.sub(r"\s+", "", ch.content or ""))
+                )
+
+                volumes_out.append({
+                    "volume_index": vol_idx,
+                    "chapter_id": str(ch.id),
+                    "title": vol_title,
+                    "docx_path": str(vol_final_path),
+                    "docx_download_url": build_export_download_url(pid, effective_export_id, vol_filename),
+                    "filename": vol_filename,
+                    "pdf_path": pdf_path_str,
+                    "pdf_filename": pdf_filename_str,
+                    "pdf_download_url": pdf_download_url,
+                    "requested_formats": requested_formats,
+                    "actual_formats": actual_formats,
+                    "missing_formats": missing_formats,
+                    "pdf_status": pdf_status,
+                    "pdf_error": pdf_error,
+                    "sub_section_count": int(split_info["sub_section_count"]),
+                    "word_count": word_count,
+                })
+
+        zip_filename = f"{draft_prefix}{safe_project_name}_分册标书包{draft_suffix}.zip"
+        zip_path = (export_dir / zip_filename).resolve()
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for src, arcname in zip_entries:
+                zf.write(src, arcname)
+
+        # A4：暗标分册 ZIP 总包完成后逐一校验 ZIP 内全部条目
+        if is_dark_bid and dark_probes:
+            zip_leaks = scan_zip_file_for_dark_bid_leaks(zip_path, dark_probes)
+            if zip_leaks:
+                raise ExportBlockedError(
+                    format_dark_bid_leak_error(zip_leaks, export_version=export_version),
+                    code="DARK_BID_IDENTITY_LEAK",
+                    status_code=400,
+                    payload={
+                        "export_version": export_version,
+                        "leaks": zip_leaks,
+                        "dark_bid_leaks": zip_leaks,
+                    },
+                )
+    except ExportBlockedError:
+        shutil.rmtree(export_dir, ignore_errors=True)
+        raise
+
+    all_completed = len(missing_items) == 0
+    export_status = "completed" if all_completed else "partial"
+    download_url = build_export_download_url(pid, effective_export_id)
+    files_meta = [{"name": arc, "size": src.stat().st_size} for src, arc in zip_entries]
+    total_size = zip_path.stat().st_size
+
+    write_export_manifest(
+        export_dir,
+        {
+            "export_id": effective_export_id,
+            "project_id": str(project.id),
+            "export_type": "volumes",
+            "export_version": export_version,
+            "is_draft": bool(is_draft),
+            "template": effective_template,
+            "include_pdf": bool(include_pdf),
+            "primary_file": zip_filename,
+            "download_filename": zip_filename,
+            "status": export_status,
+            "all_completed": all_completed,
+            "missing_items": missing_items,
+            "warnings": warnings,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        },
+    )
 
     return {
         "project_id": str(project.id),
+        "export_id": effective_export_id,
+        "export_version": export_version,
+        "is_draft": bool(is_draft),
         "template": effective_template,
+        "include_pdf": bool(include_pdf),
+        "status": export_status,
+        "all_completed": all_completed,
         "zip_path": str(zip_path),
         "zip_filename": zip_filename,
+        "download_url": download_url,
         "volumes": volumes_out,
+        "missing_items": missing_items,
+        "completed_chapters": chapter_readiness["completed_chapters"],
+        "total_chapters": chapter_readiness["total_chapters"],
+        "progress_ratio": chapter_readiness["progress_ratio"],
+        "unready_chapters": chapter_readiness["unready_chapters"],
         "generated_chapters": f"{len(chapters)}/{len(all_chapters)}",
-        "files": [{"name": arc, "size": src.stat().st_size} for src, arc in zip_entries],
-        "total_size": zip_path.stat().st_size,
+        "files": files_meta,
+        "total_size": total_size,
         "warnings": warnings,
     }
 
@@ -5920,6 +6297,7 @@ class BidDocxExportSkill(Skill):
     triggers = ["导出Word", "导出word", "导出docx", "Word导出", "导出投标文件"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
+        import shutil
         import time as _time
 
         from sqlalchemy import select
@@ -5932,6 +6310,11 @@ class BidDocxExportSkill(Skill):
         raw_include_cover = ctx.parameters.get("include_cover")
         copy_type = str(ctx.parameters.get("copy_type") or "").strip() or None
         cover_override = ctx.parameters.get("cover") if isinstance(ctx.parameters.get("cover"), dict) else None
+        is_draft = bool(ctx.parameters.get("is_draft", False))
+        explicit_export_id = str(ctx.parameters.get("export_id") or "").strip() or None
+        expected_export_version = str(ctx.parameters.get("expected_export_version") or "").strip() or None
+        user_id = str(ctx.parameters.get("user_id") or "").strip() or None
+        internal_format_check = bool(ctx.parameters.get("_internal_format_check", False))
 
         if not ctx.db:
             return SkillResult(success=False, error="缺少数据库上下文，无法查询章节")
@@ -5964,43 +6347,152 @@ class BidDocxExportSkill(Skill):
             .where(Chapter.project_id == project_id)
             .order_by(Chapter.sort_order)
         )
-        all_chapters = chapter_result.scalars().all()
-        chapters = [c for c in all_chapters if c.content and c.content.strip()]
-        if not chapters:
-            return SkillResult(success=False, error="没有已生成正文的章节，请先生成正文再导出")
+        all_chapters = list(chapter_result.scalars().all())
+
+        from services.company_vault import (
+            build_dark_bid_identity_probes,
+            compute_export_version,
+            evaluate_chapters_export_readiness,
+            find_referenced_expired_assets,
+            format_dark_bid_leak_error,
+            load_profile_assets,
+            resolve_company_profile_for_project,
+            resolve_dark_bid_identity_profiles,
+            scan_dark_bid_literal_leaks,
+            scan_docx_file_for_dark_bid_leaks,
+        )
+        from services.format.watermark import default_watermark_text
+
+        chapter_readiness = evaluate_chapters_export_readiness(all_chapters)
+
+        explicit_profile_id = str(ctx.parameters.get("company_profile_id") or "").strip() or None
+        allow_expired_certs = bool(ctx.parameters.get("allow_expired_certs", False))
+
+        # 无论是否暗标均解析企业档案（暗标用于敏感身份词防泄密门禁与版本摘要）
+        dark_primary_profile = None
+        dark_all_profiles: list[Any] = []
+        company_profile = None
+        company_assets: list[Any] = []
+        enable_watermark = False
+        watermark_text = ""
+
+        if is_dark_bid:
+            dark_primary_profile, dark_all_profiles = await resolve_dark_bid_identity_profiles(
+                ctx.db,
+                project,
+                explicit_profile_id=explicit_profile_id,
+                user_id=user_id,
+            )
+            version_profile = await resolve_company_profile_for_project(
+                ctx.db,
+                project,
+                explicit_profile_id=explicit_profile_id,
+            ) or dark_primary_profile
+        else:
+            company_profile = await resolve_company_profile_for_project(
+                ctx.db,
+                project,
+                explicit_profile_id=explicit_profile_id,
+            )
+            version_profile = company_profile
+            if company_profile is not None:
+                company_assets = await load_profile_assets(ctx.db, company_profile.id)
+
+        export_version = compute_export_version(
+            project_id=project_id,
+            template=template,
+            chapters=all_chapters,
+            profile=version_profile,
+            project=project,
+            cover=cover_override,
+        )
+
+        if expected_export_version and expected_export_version != export_version:
+            return SkillResult(
+                success=False,
+                error="导出已拦截：当前标书内容、模板或企业档案已变更，与预检版本摘要不一致，请重新执行导出前预检。",
+                data={
+                    "blocked": True,
+                    "code": "EXPORT_VERSION_MISMATCH",
+                    "status_code": 409,
+                    "export_version": export_version,
+                    "expected_export_version": expected_export_version,
+                },
+            )
+
+        # A3：正式导出强制校验全部章节就绪；草稿导出或内部版式预览允许导出已有正文章节
+        if not is_draft and not internal_format_check:
+            if not chapter_readiness["can_formal_export"]:
+                err_code = "EXPORT_CHAPTERS_UNREADY" if chapter_readiness["can_draft_export"] else "EXPORT_NO_CONTENT"
+                return SkillResult(
+                    success=False,
+                    error=chapter_readiness["blocking_reason"],
+                    data={
+                        "blocked": True,
+                        "code": err_code,
+                        "status_code": 400,
+                        "block_reason": "incomplete_chapters",
+                        "export_version": export_version,
+                        **chapter_readiness,
+                    },
+                )
+            ready_id_set = set(chapter_readiness["ready_chapter_ids"])
+            chapters = [c for c in all_chapters if str(c.id) in ready_id_set]
+        else:
+            if not chapter_readiness["can_draft_export"]:
+                return SkillResult(
+                    success=False,
+                    error=chapter_readiness["blocking_reason"],
+                    data={
+                        "blocked": True,
+                        "code": "EXPORT_NO_CONTENT",
+                        "status_code": 400,
+                        "block_reason": "no_content",
+                        "export_version": export_version,
+                        **chapter_readiness,
+                    },
+                )
+            chapters = [c for c in all_chapters if c.content and c.content.strip()]
 
         try:
             import docx  # noqa: F401
         except ImportError:
             return SkillResult(success=False, error="服务器缺少 python-docx 库，无法导出 Word")
 
-        from services.company_vault import (
-            find_referenced_expired_assets,
-            load_profile_assets,
-            resolve_company_profile_for_project,
-        )
-        from services.format.watermark import default_watermark_text
+        # A4：暗标导出前强制扫描章节与标题，命中敏感身份词立即阻断
+        dark_probes: list[tuple[str, str]] = []
+        if is_dark_bid and not internal_format_check:
+            dark_probes = build_dark_bid_identity_probes(
+                dark_primary_profile,
+                extra_profiles=dark_all_profiles,
+                project=project,
+                cover=cover_override,
+            )
+            pre_leaks = scan_dark_bid_literal_leaks(
+                chapters,
+                dark_primary_profile,
+                probes=dark_probes,
+            )
+            if pre_leaks:
+                return SkillResult(
+                    success=False,
+                    error=format_dark_bid_leak_error(pre_leaks, export_version=export_version),
+                    data={
+                        "blocked": True,
+                        "code": "DARK_BID_IDENTITY_LEAK",
+                        "status_code": 400,
+                        "block_reason": "dark_bid_identity_leak",
+                        "export_version": export_version,
+                        "leaks": pre_leaks,
+                        "dark_bid_leaks": pre_leaks,
+                    },
+                )
 
         chapter_pairs = [(c.title or "", c.content or "") for c in chapters]
-        explicit_profile_id = str(ctx.parameters.get("company_profile_id") or "").strip() or None
-        allow_expired_certs = bool(ctx.parameters.get("allow_expired_certs", False))
-
-        company_profile = None
-        company_assets: list[Any] = []
-        enable_watermark = False
-        watermark_text = ""
 
         if not is_dark_bid:
-            company_profile = await resolve_company_profile_for_project(
-                ctx.db,
-                project,
-                explicit_profile_id=explicit_profile_id,
-            )
-            if company_profile is not None:
-                company_assets = await load_profile_assets(ctx.db, company_profile.id)
-
-            # 过期证照导出硬拦截（除非用户显式勾选 allow_expired_certs 导出草稿）
-            if company_assets and not allow_expired_certs:
+            # 过期证照导出硬拦截（除非用户显式勾选 allow_expired_certs 或显式草稿导出）
+            if company_assets and not allow_expired_certs and not is_draft:
                 expired_refs = find_referenced_expired_assets(chapter_pairs, company_assets)
                 if expired_refs:
                     desc = "、".join(
@@ -6010,6 +6502,14 @@ class BidDocxExportSkill(Skill):
                     return SkillResult(
                         success=False,
                         error=f"导出已拦截：标书引用的证照已过期（{desc}），请先更新证照或勾选允许导出草稿",
+                        data={
+                            "blocked": True,
+                            "code": "EXPIRED_CERTIFICATES_BLOCKED",
+                            "status_code": 400,
+                            "block_reason": "expired_certificates",
+                            "export_version": export_version,
+                            "expired_certificates": expired_refs,
+                        },
                     )
 
             saved_wm = (
@@ -6060,6 +6560,12 @@ class BidDocxExportSkill(Skill):
                 cover=cover_data,
             )
 
+        draft_notice = (
+            f"当前章节完整度 {chapter_readiness['progress_ratio']}"
+            if (is_draft and not chapter_readiness["can_formal_export"])
+            else ("内部审阅草稿" if is_draft else "")
+        )
+
         assembly_report: dict[str, Any] = {}
         doc = build_bid_document(
             project.name or "投标文件",
@@ -6074,12 +6580,18 @@ class BidDocxExportSkill(Skill):
             enable_watermark=enable_watermark,
             watermark_text=watermark_text,
             assembly_report=assembly_report,
+            is_draft=is_draft,
+            draft_notice=draft_notice,
         )
 
-        export_dir = settings.get_exports_dir() / str(project.id)
+        effective_export_id = explicit_export_id or generate_export_id()
+        export_dir = (settings.get_exports_dir() / str(project.id) / effective_export_id).resolve()
         export_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = re.sub(r'[\\/:*?"<>|]', "_", (project.name or "投标文件"))[:50]
-        file_path = export_dir / f"{safe_name}_{_time.strftime('%Y%m%d_%H%M%S')}.docx"
+        safe_name = re.sub(r'[\\/:*?"<>|]', "_", (project.name or "投标文件"))[:50] or "投标文件"
+        draft_suffix = "_草稿" if is_draft else ""
+        draft_prefix = "【草稿】" if is_draft else ""
+        download_filename = f"{draft_prefix}{safe_name}{draft_suffix}.docx"
+        file_path = export_dir / f"{safe_name}{draft_suffix}_{_time.strftime('%Y%m%d_%H%M%S')}.docx"
         doc.save(str(file_path))
 
         # 按所选模板直接排版（模板 YAML 由 DocxFormatSkill 按 template 参数加载）
@@ -6118,12 +6630,60 @@ class BidDocxExportSkill(Skill):
                 logger.warning(f"[导出Word] 模板排版失败 template={template}: {e}")
                 format_warning = f"排版失败：{e}，已回退为原始导出"
 
+        # A4：暗标产物生成后直接扫描最终 .docx 文件（段落、嵌套表、页眉页脚、文档属性、底层XML），命中立即销毁并阻断
+        if is_dark_bid and dark_probes and not internal_format_check:
+            file_leaks = scan_docx_file_for_dark_bid_leaks(
+                final_path,
+                dark_probes,
+                artifact_name=download_filename,
+            )
+            if file_leaks:
+                shutil.rmtree(export_dir, ignore_errors=True)
+                return SkillResult(
+                    success=False,
+                    error=format_dark_bid_leak_error(file_leaks, export_version=export_version),
+                    data={
+                        "blocked": True,
+                        "code": "DARK_BID_IDENTITY_LEAK",
+                        "status_code": 400,
+                        "block_reason": "dark_bid_identity_leak",
+                        "export_version": export_version,
+                        "leaks": file_leaks,
+                        "dark_bid_leaks": file_leaks,
+                    },
+                )
+
+        write_export_manifest(
+            export_dir,
+            {
+                "export_id": effective_export_id,
+                "project_id": str(project.id),
+                "export_type": "docx",
+                "export_version": export_version,
+                "is_draft": bool(is_draft),
+                "template": template,
+                "primary_file": final_path.name,
+                "download_filename": download_filename,
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+            },
+        )
+
         return SkillResult(
             success=True,
             data={
                 "output_path": str(final_path),
                 "raw_path": str(file_path),
-                "filename": f"{safe_name}.docx",
+                "filename": download_filename,
+                "export_id": effective_export_id,
+                "export_version": export_version,
+                "is_draft": bool(is_draft),
+                "is_dark_bid": bool(is_dark_bid),
+                "download_url": build_export_download_url(project_id, effective_export_id),
+                "completed_chapters": chapter_readiness["completed_chapters"],
+                "total_chapters": chapter_readiness["total_chapters"],
+                "progress_ratio": chapter_readiness["progress_ratio"],
+                "can_formal_export": chapter_readiness["can_formal_export"],
+                "unready_chapters": chapter_readiness["unready_chapters"],
                 "generated_chapters": f"{len(chapters)}/{len(all_chapters)}",
                 "embedded_illustrations": assembly_report.get("embedded_illustrations", 0),
                 "embedded_certificates": assembly_report.get("embedded_certificates", 0),

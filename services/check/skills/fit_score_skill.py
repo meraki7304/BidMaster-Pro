@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import EVAL_EVALUATED, make_unevaluated_result
 from services.check.skills._passage_matcher import (
     coerce_score,
     match_bid_passages_for_items,
@@ -143,7 +144,14 @@ class FitScoreSkill(Skill):
         ]
 
         raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-        result = raw_result if isinstance(raw_result, dict) else {}
+        if not isinstance(raw_result, dict) or not raw_result:
+            reason = "贴合度评分：模型返回空结果或非预期 JSON 结构，未完成有效评估"
+            uneval = make_unevaluated_result(reason)
+            uneval["fit_score"] = None
+            uneval["generic_phrases_found"] = list(detected_generic)
+            uneval["generic_phrase_count"] = len(detected_generic)
+            return SkillResult(success=True, data=uneval, warnings=[reason])
+        result = dict(raw_result)
 
         # 合并确定性套话与模型识别套话
         llm_phrases = result.get("generic_phrases_found")
@@ -156,21 +164,40 @@ class FitScoreSkill(Skill):
         result["generic_phrases_found"] = merged_phrases
         result["generic_phrase_count"] = len(merged_phrases)
 
-        fit_score = coerce_score(result.get("fit_score", 0))
-        if fit_score == 0 and isinstance(result.get("dimensions"), dict):
-            dims = result["dimensions"]
-            weights = {
-                "content_fit": 0.4,
-                "technical_targeting": 0.3,
-                "scoring_coverage": 0.2,
-                "disqualification_response": 0.1,
-            }
+        raw_score_val = result.get("fit_score")
+        has_explicit_score = (
+            raw_score_val is not None
+            and not isinstance(raw_score_val, bool)
+            and str(raw_score_val).strip() != ""
+        )
+        dims = result.get("dimensions") if isinstance(result.get("dimensions"), dict) else {}
+        weights = {
+            "content_fit": 0.4,
+            "technical_targeting": 0.3,
+            "scoring_coverage": 0.2,
+            "disqualification_response": 0.1,
+        }
+        valid_dim_keys = [
+            k for k in weights
+            if isinstance(dims.get(k), dict)
+            and dims[k].get("score") is not None
+            and not isinstance(dims[k].get("score"), bool)
+        ]
+
+        if not has_explicit_score and not valid_dim_keys:
+            reason = "贴合度评分：模型输出缺少 fit_score 与分维度评分字段，未完成有效评估"
+            uneval = make_unevaluated_result(reason, base=result)
+            uneval["fit_score"] = None
+            return SkillResult(success=True, data=uneval, warnings=[reason])
+
+        fit_score = coerce_score(raw_score_val) if has_explicit_score else 0.0
+        if (not has_explicit_score or fit_score == 0) and valid_dim_keys:
+            w_sum = sum(weights[k] for k in valid_dim_keys)
             weighted = sum(
-                coerce_score((dims.get(k) or {}).get("score", 0)) * w
-                for k, w in weights.items()
-                if isinstance(dims.get(k), dict)
+                coerce_score(dims[k].get("score", 0)) * (weights[k] / w_sum)
+                for k in valid_dim_keys
             )
-            if weighted > 0:
+            if weighted > 0 or not has_explicit_score:
                 fit_score = round(weighted, 1)
         result["fit_score"] = round(min(100.0, max(0.0, fit_score)), 1)
 
@@ -183,6 +210,18 @@ class FitScoreSkill(Skill):
         else:
             result["risk_level"] = "low"
             result["has_critical_issues"] = False
+
+        evidence_count = max(len(valid_dim_keys), 1)
+        result["evaluation_status"] = EVAL_EVALUATED
+        result["can_release"] = not result["has_critical_issues"]
+        result["gate_passed"] = not result["has_critical_issues"]
+        result["evidence_count"] = evidence_count
+        result["coverage"] = {
+            "evaluation_status": EVAL_EVALUATED,
+            "evidence_count": evidence_count,
+            "evaluated": True,
+            "complete": True,
+        }
 
         warnings = [f"投标文件贴合度偏低({result['fit_score']}分)，存在较大失分或模板痕迹风险"] if result["has_critical_issues"] else []
         return SkillResult(success=True, data=result, warnings=warnings)

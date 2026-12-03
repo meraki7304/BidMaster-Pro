@@ -3,6 +3,12 @@ from __future__ import annotations
 import re
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import (
+    EVAL_EVALUATED,
+    EVAL_NOT_APPLICABLE,
+    make_not_applicable_result,
+    make_unevaluated_result,
+)
 from services.check.skills._passage_matcher import (
     extract_starred_lines,
     match_bid_passages_for_items,
@@ -170,7 +176,12 @@ class MandatoryReqCheckSkill(Skill):
         ]
 
         raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-        result = raw_result if isinstance(raw_result, dict) else {}
+        if not isinstance(raw_result, dict) or not raw_result:
+            reason = "★▲参数对照：模型返回空结果或非预期 JSON 结构，未完成有效评估"
+            uneval = make_unevaluated_result(reason, list_field="items")
+            uneval["deterministic_starred_count"] = len(deterministic_hits)
+            return SkillResult(success=True, data=uneval, warnings=[reason])
+        result = dict(raw_result)
 
         raw_items = result.get("items")
         items: list[dict] = []
@@ -178,9 +189,12 @@ class MandatoryReqCheckSkill(Skill):
             for idx, item in enumerate(raw_items, start=1):
                 if not isinstance(item, dict):
                     continue
-                req = str(item.get("requirement") or "")
+                req = str(item.get("requirement") or "").strip()
+                raw_status = str(item.get("status") or "").strip().lower()
+                if not req or not raw_status:
+                    continue
                 marker = str(item.get("marker") or ("★" if "★" in req else "▲" if "▲" in req else ""))
-                status = str(item.get("status") or "partial").strip().lower()
+                status = raw_status
                 if status not in ("compliant", "non_compliant", "partial", "vague"):
                     status = "compliant" if status in ("pass", "answered") else "non_compliant"
                 quality = str(item.get("response_quality") or "")
@@ -218,6 +232,33 @@ class MandatoryReqCheckSkill(Skill):
                     "suggestion": str(item.get("suggestion") or ""),
                 })
 
+        if not items:
+            na_declared = (
+                str(result.get("evaluation_status") or "").strip().lower() == EVAL_NOT_APPLICABLE
+                or result.get("applicable") is False
+            )
+            na_reason = str(
+                result.get("not_applicable_reason") or result.get("reason") or ""
+            ).strip()
+            if na_declared and len(na_reason) >= 4 and len(deterministic_hits) == 0 and len(checklist) == 0:
+                na_data = make_not_applicable_result(na_reason, base=result, list_field="items")
+                na_data["deterministic_starred_count"] = 0
+                return SkillResult(success=True, data=na_data, warnings=[])
+
+            reason = (
+                "★▲参数对照：模型输出缺少核心核查列表字段 items，未完成有效评估"
+                if not isinstance(raw_items, list)
+                else "★▲参数对照：输入非空但未产出有效参数对照条目，标记为未评估"
+            )
+            uneval = make_unevaluated_result(reason, base=result, list_field="items")
+            uneval["deterministic_starred_count"] = len(deterministic_hits)
+            uneval["total_mandatory"] = 0
+            uneval["fully_responded"] = 0
+            uneval["negative_deviation"] = 0
+            uneval["vague_response"] = 0
+            uneval["missing"] = 0
+            return SkillResult(success=True, data=uneval, warnings=[reason])
+
         result["items"] = items
         result["deterministic_starred_count"] = len(deterministic_hits)
 
@@ -236,27 +277,28 @@ class MandatoryReqCheckSkill(Skill):
             if i["status"] != "compliant" and (i["severity"] == "critical" or i["marker"] == "★")
         ]
 
-        if items:
-            result["total_mandatory"] = len(items)
-            result["fully_responded"] = fully
-            result["negative_deviation"] = neg_dev
-            result["vague_response"] = vague_cnt
-            result["missing"] = missing_cnt
-            result["has_critical_issues"] = len(critical) > 0 or (neg_dev + missing_cnt) > 0
-            if result["has_critical_issues"]:
-                result["risk_level"] = "high"
-            elif vague_cnt > 0:
-                result["risk_level"] = "medium"
-            else:
-                result["risk_level"] = "low"
+        result["total_mandatory"] = len(items)
+        result["fully_responded"] = fully
+        result["negative_deviation"] = neg_dev
+        result["vague_response"] = vague_cnt
+        result["missing"] = missing_cnt
+        result["has_critical_issues"] = len(critical) > 0 or (neg_dev + missing_cnt) > 0
+        if result["has_critical_issues"]:
+            result["risk_level"] = "high"
+        elif vague_cnt > 0:
+            result["risk_level"] = "medium"
         else:
-            result.setdefault("total_mandatory", 0)
-            result.setdefault("fully_responded", 0)
-            result.setdefault("negative_deviation", 0)
-            result.setdefault("vague_response", 0)
-            result.setdefault("missing", 0)
-            result["has_critical_issues"] = bool(result.get("has_critical_issues", False))
-            result.setdefault("risk_level", "high" if result["has_critical_issues"] else "low")
+            result["risk_level"] = "low"
+        result["evaluation_status"] = EVAL_EVALUATED
+        result["can_release"] = not result["has_critical_issues"]
+        result["gate_passed"] = not result["has_critical_issues"]
+        result["evidence_count"] = len(items)
+        result["coverage"] = {
+            "evaluation_status": EVAL_EVALUATED,
+            "evidence_count": len(items),
+            "evaluated": True,
+            "complete": True,
+        }
 
         warnings: list[str] = []
         if critical:

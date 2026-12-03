@@ -5,6 +5,7 @@ import logging
 import re
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import EVAL_EVALUATED
 
 logger = logging.getLogger(__name__)
 
@@ -380,17 +381,55 @@ class DuplicateCheckSkill(Skill):
                 "template_traces": llm_analysis.get("template_traces", {"found": False, "items": []}),
                 "paraphrase_detected": llm_analysis.get("paraphrase_detected", {"found": False, "items": []}),
                 "algorithm_scores": external_sim.get("algorithm_scores", {}),
+                "evaluation_status": EVAL_EVALUATED,
                 "overall_risk": overall_risk,
                 "risk_level": overall_risk,
                 "duplicate_score": duplicate_score,
                 "has_critical_issues": has_critical,
+                "can_release": not has_critical,
+                "gate_passed": not has_critical,
+                "evidence_count": max(
+                    len(internal_dup.get("sections") or [])
+                    + len(external_sim.get("similar_sections") or []),
+                    1,
+                ),
+                "coverage": {
+                    "evaluation_status": EVAL_EVALUATED,
+                    "evidence_count": max(
+                        len(internal_dup.get("sections") or [])
+                        + len(external_sim.get("similar_sections") or []),
+                        1,
+                    ),
+                    "evaluated": True,
+                    "complete": True,
+                },
                 "whitelist_summary": whitelist_summary,
                 "method": "algorithm+llm",
             }
         else:
+            algo_risk = algo_result.get("overall_risk", overall_risk)
+            algo_critical = bool(algo_result.get("has_critical_issues", algo_risk == "high"))
             combined = {
                 **algo_result,
-                "risk_level": algo_result.get("overall_risk", overall_risk),
+                "evaluation_status": EVAL_EVALUATED,
+                "risk_level": algo_risk,
+                "can_release": not algo_critical,
+                "gate_passed": not algo_critical,
+                "evidence_count": max(
+                    len(internal_dup.get("sections") or [])
+                    + len(external_sim.get("similar_sections") or []),
+                    1,
+                ),
+                "coverage": {
+                    "evaluation_status": EVAL_EVALUATED,
+                    "evidence_count": max(
+                        len(internal_dup.get("sections") or [])
+                        + len(external_sim.get("similar_sections") or []),
+                        1,
+                    ),
+                    "evaluated": True,
+                    "complete": True,
+                },
                 "whitelist_summary": whitelist_summary,
             }
 

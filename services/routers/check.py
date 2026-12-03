@@ -20,6 +20,15 @@ from sqlalchemy.orm.attributes import flag_modified
 from core.settings import get_settings
 from core.skill_engine.base import SkillContext
 from core.task_manager import AsyncTask, TaskManager, ensure_task_access
+from services.check.bid_source import (
+    BidSourceError,
+    bind_uploaded_bid_document,
+    inspect_project_bid_source,
+    make_ephemeral_upload_snapshot,
+    normalize_bid_source_snapshot,
+    resolve_project_bid_source,
+    set_project_bid_source,
+)
 from services.check.check_registry import (
     CHECK_SKILL_MAP,
     CHECK_TYPE_TO_ROUTE_KEY,
@@ -32,8 +41,17 @@ from services.check.check_registry import (
     build_skill_params,
     instantiate_check_skill,
 )
+from services.check.evaluation import (
+    EVAL_EVALUATED,
+    EVAL_UNEVALUATED,
+    RISK_UNRATED,
+    build_aggregate_check_verdict,
+    infer_entry_evaluation_status,
+    make_unevaluated_result,
+)
 from services.check.persistence import (
     _derive_summary,
+    derive_risk_level,
     load_latest_reports,
     normalize_check_type,
     save_check_report,
@@ -131,6 +149,19 @@ class DuplicateCheckRequest(BaseModel):
     reference_texts: list[str] = Field(default_factory=list)
 
 
+class BidSourceUpdateRequest(BaseModel):
+    source: str = Field(..., description="审查定稿来源：upload 或 chapters")
+    document_id: str | None = Field(default=None, description="source=upload 时指定外部定稿文档 ID")
+
+
+def _raise_bid_source_http_error(exc: BidSourceError) -> None:
+    raise HTTPException(
+        status_code=exc.status_code,
+        detail=exc.message,
+        headers={"X-Error-Code": exc.code},
+    ) from exc
+
+
 async def _load_analysis_context(db: AsyncSession, project_id: str | None) -> dict:
     """加载并规范化项目 Analysis 上下文（兼容 _key_points、旧 15 维度及无 Analysis 场景）。"""
     if not project_id:
@@ -153,56 +184,35 @@ def _clean_filename(filename: str) -> str:
     return name or f"upload_{uuid.uuid4().hex[:8]}"
 
 
-async def _get_tender_and_bid_text(project_id: str, db: AsyncSession, current_user: User):
+async def _get_tender_and_bid_context(
+    project_id: str,
+    db: AsyncSession,
+    current_user: User,
+    *,
+    require_bid: bool = True,
+) -> tuple[Project, str, str, dict[str, Any] | None]:
+    """加载项目招标正文与严格绑定的投标定稿正文及选稿快照（严禁按时间戳静默切换或回退）。"""
     project = await load_project_with_access(db, project_id, current_user)
 
     from services.routers.interpret import get_project_tender_text
 
     tender_text = await get_project_tender_text(db, project)
 
-    bid_docs = await db.execute(
-        select(Document)
-        .where(
-            Document.project_id == project.id,
-            Document.type == "bid",
-        )
-        .order_by(Document.created_at.desc())
-    )
-    bid_doc = bid_docs.scalars().first()
-    bid_doc_text = bid_doc.parsed_content if bid_doc and bid_doc.parsed_content else ""
+    try:
+        resolved = await resolve_project_bid_source(db, project, persist_auto=True)
+    except BidSourceError as exc:
+        if not require_bid and exc.code == "BID_SOURCE_EMPTY":
+            return project, tender_text, "", None
+        _raise_bid_source_http_error(exc)
+        raise  # pragma: no cover
 
-    chapter_result = await db.execute(
-        select(Chapter)
-        .where(Chapter.project_id == project.id)
-        .order_by(Chapter.sort_order.asc())
-    )
-    chapters = chapter_result.scalars().all()
-    non_empty_chapters = [ch for ch in chapters if ch.content and ch.content.strip()]
-    chapters_text = "\n\n".join(
-        f"## {ch.title}\n{ch.content or ''}" for ch in non_empty_chapters
-    )
+    return project, tender_text, resolved.bid_text, resolved.to_snapshot()
 
-    bid_text = bid_doc_text
-    if non_empty_chapters:
-        if not bid_doc_text:
-            bid_text = chapters_text
-        else:
-            ch_timestamps = [
-                (ch.updated_at or ch.created_at)
-                for ch in non_empty_chapters
-                if (ch.updated_at or ch.created_at) is not None
-            ]
-            latest_ch_ts = max(ch_timestamps) if ch_timestamps else None
-            bid_doc_ts = bid_doc.created_at if bid_doc else None
-            if latest_ch_ts is not None:
-                if bid_doc_ts is None:
-                    bid_text = chapters_text
-                else:
-                    lhs = latest_ch_ts.replace(tzinfo=None) if getattr(latest_ch_ts, "tzinfo", None) else latest_ch_ts
-                    rhs = bid_doc_ts.replace(tzinfo=None) if getattr(bid_doc_ts, "tzinfo", None) else bid_doc_ts
-                    if lhs > rhs:
-                        bid_text = chapters_text
 
+async def _get_tender_and_bid_text(project_id: str, db: AsyncSession, current_user: User):
+    project, tender_text, bid_text, _ = await _get_tender_and_bid_context(
+        project_id, db, current_user, require_bid=True
+    )
     return project, tender_text, bid_text
 
 
@@ -251,8 +261,9 @@ async def _run_single_check_background(
     gateway: Any,
     update_project_status: bool = False,
     extra_params: dict[str, Any] | None = None,
+    bid_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """异步执行站内单项检查，使用独立数据库会话并分阶段回写进度。"""
+    """异步执行站内单项检查，使用独立数据库会话并分阶段回写进度（写入选稿快照与评估门禁状态）。"""
     label = _CHECK_KEY_LABELS.get(check_key, check_key)
     if task.cancel_event.is_set():
         return {"cancelled": True, "success": False, "check_type": check_key}
@@ -275,6 +286,7 @@ async def _run_single_check_background(
                 "error": f"不支持的检查类型: {check_key}",
                 "warnings": [],
                 "check_type": check_key,
+                "bid_source": bid_source,
             }
 
         params = build_skill_params(check_key, tender_text, bid_text, analysis_ctx)
@@ -292,17 +304,46 @@ async def _run_single_check_background(
             llm=gateway,
             parameters=params,
         )
-        skill_result = await skill.safe_execute(ctx)
+        try:
+            skill_result = await skill.safe_execute(ctx)
+        except Exception as exc:
+            err_msg = "执行超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            failed_data = make_unevaluated_result(
+                f"【{label}】执行异常：{err_msg}",
+                execution_failed=True,
+                error=err_msg,
+                bid_source=bid_source,
+            )
+            saved = await save_check_report(bg_db, project_id_arg, check_key, failed_data, bid_source=bid_source)
+            await bg_db.commit()
+            return {
+                "success": False,
+                "data": failed_data,
+                "error": err_msg,
+                "warnings": [failed_data["unevaluated_reason"]],
+                "report_id": str(saved.id),
+                "check_type": check_key,
+                "bid_source": bid_source,
+                "evaluation_status": EVAL_UNEVALUATED,
+                "risk_level": RISK_UNRATED,
+                "can_release": False,
+                "gate_passed": False,
+            }
 
         if task.cancel_event.is_set():
             return {"cancelled": True, "success": False, "check_type": check_key}
 
         report_id: str | None = None
+        resp_data: dict[str, Any] | None = None
         if skill_result.success and isinstance(skill_result.data, dict):
             task.progress = 0.92
             task.progress_message = f"正在写入审查报告（{label}）..."
-            saved = await save_check_report(bg_db, project_id_arg, check_key, skill_result.data)
+            resp_data = dict(skill_result.data)
+            if bid_source is not None:
+                resp_data["bid_source"] = dict(bid_source)
+            saved = await save_check_report(bg_db, project_id_arg, check_key, resp_data, bid_source=bid_source)
             report_id = str(saved.id)
+            resp_data = dict(saved.results or resp_data)
             if update_project_status:
                 proj = (
                     await bg_db.execute(select(Project).where(Project.id == project_id_arg))
@@ -310,15 +351,39 @@ async def _run_single_check_background(
                 if proj:
                     await _advance_project_to_checking_if_ready(bg_db, proj)
             await bg_db.commit()
+            eval_status = infer_entry_evaluation_status(resp_data)
+            risk_level = saved.risk_level or derive_risk_level(resp_data, normalize_check_type(check_key))
+            can_release = bool(resp_data.get("can_release", False))
+            gate_passed = bool(resp_data.get("gate_passed", can_release))
+        else:
+            err_msg = str(skill_result.error or f"【{label}】执行失败")
+            resp_data = make_unevaluated_result(
+                f"【{label}】执行失败：{err_msg}",
+                execution_failed=True,
+                error=err_msg,
+                bid_source=bid_source,
+            )
+            saved = await save_check_report(bg_db, project_id_arg, check_key, resp_data, bid_source=bid_source)
+            report_id = str(saved.id)
+            await bg_db.commit()
+            eval_status = EVAL_UNEVALUATED
+            risk_level = RISK_UNRATED
+            can_release = False
+            gate_passed = False
 
     task.progress_message = f"【{label}】审查完成"
     return {
         "success": skill_result.success,
-        "data": skill_result.data,
+        "data": resp_data,
         "error": skill_result.error,
         "warnings": skill_result.warnings,
         "report_id": report_id,
         "check_type": check_key,
+        "bid_source": bid_source,
+        "evaluation_status": eval_status,
+        "risk_level": risk_level,
+        "can_release": can_release,
+        "gate_passed": gate_passed,
     }
 
 
@@ -326,16 +391,26 @@ async def _run_risk_score_background(
     task: AsyncTask,
     *,
     project_id_arg: str,
+    bid_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """异步执行综合风险评分，分阶段回写进度并落库。"""
+    """异步执行综合风险评分：仅消费当前定稿版本报告，严禁旧稿结果顶替。"""
     if task.cancel_event.is_set():
         return {"cancelled": True, "success": False, "check_type": "riskScore"}
 
     task.progress = 0.20
-    task.progress_message = "正在加载项目历史专项审查报告..."
+    task.progress_message = "正在加载当前定稿专项审查报告..."
 
     async with async_session()() as bg_db:
-        latest_reports = await load_latest_reports(bg_db, project_id_arg)
+        if bid_source is not None:
+            current_reports = await load_latest_reports(
+                bg_db,
+                project_id_arg,
+                bid_source_version=bid_source.get("version"),
+                content_sha256=bid_source.get("content_sha256"),
+            )
+        else:
+            current_reports = await load_latest_reports(bg_db, project_id_arg)
+        historical_reports = await load_latest_reports(bg_db, project_id_arg)
         if task.cancel_event.is_set():
             return {"cancelled": True, "success": False, "check_type": "riskScore"}
 
@@ -348,7 +423,10 @@ async def _run_risk_score_background(
             project_id=project_id_arg,
             db=bg_db,
             llm=None,
-            parameters={"check_results": latest_reports},
+            parameters={
+                "check_results": current_reports,
+                "allow_empty_unevaluated": True,
+            },
         )
         skill_result = await skill.safe_execute(ctx)
 
@@ -356,20 +434,30 @@ async def _run_risk_score_background(
             return {"cancelled": True, "success": False, "check_type": "riskScore"}
 
         report_id: str | None = None
-        if skill_result.success and isinstance(skill_result.data, dict):
+        resp_data = dict(skill_result.data) if skill_result.success and isinstance(skill_result.data, dict) else None
+        if resp_data is not None:
+            if bid_source is not None:
+                resp_data["bid_source"] = dict(bid_source)
             task.progress = 0.92
             task.progress_message = "正在写入综合风险评分报告..."
-            saved = await save_check_report(bg_db, project_id_arg, CheckType.RISK_SCORE, skill_result.data)
+            saved = await save_check_report(bg_db, project_id_arg, CheckType.RISK_SCORE, resp_data, bid_source=bid_source)
             report_id = str(saved.id)
+            resp_data = dict(saved.results or resp_data)
             await bg_db.commit()
 
     task.progress_message = "综合风险评分完成"
     return {
         "success": skill_result.success,
-        "data": skill_result.data,
+        "data": resp_data,
         "error": skill_result.error,
         "report_id": report_id,
         "check_type": "riskScore",
+        "bid_source": bid_source,
+        "historical_reports": historical_reports,
+        "evaluation_status": (resp_data or {}).get("evaluation_status", EVAL_UNEVALUATED),
+        "risk_level": (resp_data or {}).get("risk_level", RISK_UNRATED),
+        "can_release": bool((resp_data or {}).get("can_release", False)),
+        "gate_passed": bool((resp_data or {}).get("gate_passed", False)),
     }
 
 
@@ -383,19 +471,34 @@ async def _run_selfcheck_rerun_background(
     manual_confirmed_ids: list[str],
     update_manual_config: bool,
     gateway: Any,
+    bid_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """异步补跑废标自查缺失项，每补跑一项立即短事务提交并实时更新进度与子项名称。"""
+    """异步补跑废标自查缺失/未评估项，仅消费当前定稿版本报告并写入选稿快照。"""
     if task.cancel_event.is_set():
         return {"cancelled": True, "success": False, "check_type": "selfcheck"}
 
     task.progress = 0.10
-    task.progress_message = "正在加载项目历史审查报告与上下文..."
+    task.progress_message = "正在加载当前定稿审查报告与上下文..."
 
     async with async_session()() as bg_db:
-        latest_reports = await load_latest_reports(bg_db, project_id_arg)
+        if bid_source is not None:
+            current_reports = await load_latest_reports(
+                bg_db,
+                project_id_arg,
+                bid_source_version=bid_source.get("version"),
+                content_sha256=bid_source.get("content_sha256"),
+            )
+        else:
+            current_reports = await load_latest_reports(bg_db, project_id_arg)
+        historical_reports = await load_latest_reports(bg_db, project_id_arg)
         analysis_ctx = await _load_analysis_context(bg_db, project_id_arg)
 
-        run_list = [t for t in missing_types if t not in latest_reports]
+        run_list = [
+            t
+            for t in missing_types
+            if t not in current_reports
+            or infer_entry_evaluation_status((current_reports.get(t) or {}).get("results")) == EVAL_UNEVALUATED
+        ]
         total_missing = len(run_list)
 
         if run_list and bid_text and bid_text.strip() and gateway is not None:
@@ -425,17 +528,44 @@ async def _run_selfcheck_rerun_background(
                         )
                     )
                     if res.success and isinstance(res.data, dict):
-                        saved_sub = await save_check_report(bg_db, project_id_arg, ct_val, res.data)
+                        sub_payload = dict(res.data)
+                        if bid_source is not None:
+                            sub_payload["bid_source"] = dict(bid_source)
+                        saved_sub = await save_check_report(bg_db, project_id_arg, ct_val, sub_payload, bid_source=bid_source)
                         await bg_db.commit()
-                        latest_reports[ct_val] = {
+                        current_reports[ct_val] = {
                             "id": str(saved_sub.id),
-                            "results": res.data,
+                            "results": dict(saved_sub.results or sub_payload),
+                            "risk_level": saved_sub.risk_level,
+                            "created_at": saved_sub.created_at.isoformat() if saved_sub.created_at else None,
+                        }
+                    else:
+                        err_msg = str(res.error or f"{sub_label}补跑失败")
+                        failed_sub = make_unevaluated_result(
+                            f"{sub_label}补跑失败：{err_msg}",
+                            execution_failed=True,
+                            error=err_msg,
+                            bid_source=bid_source,
+                        )
+                        saved_sub = await save_check_report(bg_db, project_id_arg, ct_val, failed_sub, bid_source=bid_source)
+                        await bg_db.commit()
+                        current_reports[ct_val] = {
+                            "id": str(saved_sub.id),
+                            "results": dict(saved_sub.results or failed_sub),
                             "risk_level": saved_sub.risk_level,
                             "created_at": saved_sub.created_at.isoformat() if saved_sub.created_at else None,
                         }
                 except Exception as exc:
                     logger.warning("废标自查补跑子项 %s 异常: %s", ct_val, exc)
                     await bg_db.rollback()
+                    err_msg = "执行超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+                    failed_sub = make_unevaluated_result(
+                        f"{sub_label}补跑异常：{err_msg}",
+                        execution_failed=True,
+                        error=err_msg,
+                        bid_source=bid_source,
+                    )
+                    current_reports[ct_val] = failed_sub
 
         if task.cancel_event.is_set():
             return {"cancelled": True, "success": False, "check_type": "selfcheck"}
@@ -462,26 +592,36 @@ async def _run_selfcheck_rerun_background(
                 db=bg_db,
                 llm=None,
                 parameters={
-                    "check_results": latest_reports,
+                    "check_results": current_reports,
                     "manual_confirmed_ids": manual_confirmed_ids,
                 },
             )
         )
 
         report_id: str | None = None
-        if skill_result.success and isinstance(skill_result.data, dict):
-            saved = await save_check_report(bg_db, project_id_arg, CheckType.SELFCHECK, skill_result.data)
+        resp_data = dict(skill_result.data) if skill_result.success and isinstance(skill_result.data, dict) else None
+        if resp_data is not None:
+            if bid_source is not None:
+                resp_data["bid_source"] = dict(bid_source)
+            saved = await save_check_report(bg_db, project_id_arg, CheckType.SELFCHECK, resp_data, bid_source=bid_source)
             report_id = str(saved.id)
+            resp_data = dict(saved.results or resp_data)
         await bg_db.commit()
 
     task.progress_message = "废标自查补跑完成"
     return {
         "success": skill_result.success,
-        "data": skill_result.data,
+        "data": resp_data,
         "error": skill_result.error,
         "warnings": skill_result.warnings,
         "report_id": report_id,
         "check_type": "selfcheck",
+        "bid_source": bid_source,
+        "historical_reports": historical_reports,
+        "evaluation_status": (resp_data or {}).get("evaluation_status", EVAL_UNEVALUATED),
+        "risk_level": (resp_data or {}).get("risk_level", RISK_UNRATED),
+        "can_release": bool((resp_data or {}).get("can_release", False)),
+        "gate_passed": bool((resp_data or {}).get("gate_passed", False)),
     }
 
 
@@ -498,12 +638,14 @@ async def _run_upload_single_check_background(
     bid_filename: str | None,
     tender_filename: str | None,
     pending_bid_doc_meta: tuple[Path, bytes] | None,
+    bid_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """异步执行外部上传单项检查（含 riskScore / selfcheck 前置核心子集与其余 18 项）。"""
     label = _CHECK_KEY_LABELS.get(check_type, check_type)
     if task.cancel_event.is_set():
         return {"cancelled": True, "success": False, "source": "upload", "check_type": check_type}
 
+    effective_bid_source = bid_source or make_ephemeral_upload_snapshot(bid_text, filename=bid_filename)
     pending_sub_reports: list[tuple[str, dict[str, Any]]] = []
     if check_type in ("riskScore", "selfcheck"):
         check_results: dict[str, Any] = {}
@@ -527,18 +669,41 @@ async def _run_upload_single_check_background(
             if sub_skill is None:
                 continue
             sub_params = build_skill_params(sub_ct, tender_text, bid_text, analysis_ctx)
-            sub_res = await sub_skill.safe_execute(
-                SkillContext(
-                    project_id=project_id_arg or "",
-                    db=None,
-                    llm=gateway,
-                    parameters=sub_params,
+            norm_key = normalize_check_type(sub_ct).value
+            try:
+                sub_res = await sub_skill.safe_execute(
+                    SkillContext(
+                        project_id=project_id_arg or "",
+                        db=None,
+                        llm=gateway,
+                        parameters=sub_params,
+                    )
                 )
-            )
-            if sub_res.success and isinstance(sub_res.data, dict):
-                norm_key = normalize_check_type(sub_ct).value
-                check_results[norm_key] = sub_res.data
-                pending_sub_reports.append((sub_ct, sub_res.data))
+                if sub_res.success and isinstance(sub_res.data, dict):
+                    sub_payload = dict(sub_res.data)
+                    sub_payload["bid_source"] = dict(effective_bid_source)
+                    check_results[norm_key] = sub_payload
+                    pending_sub_reports.append((sub_ct, sub_payload))
+                else:
+                    err_msg = str(sub_res.error or f"{sub_label}执行失败")
+                    failed_sub = make_unevaluated_result(
+                        f"{sub_label}执行失败：{err_msg}",
+                        execution_failed=True,
+                        error=err_msg,
+                        bid_source=effective_bid_source,
+                    )
+                    check_results[norm_key] = failed_sub
+                    pending_sub_reports.append((sub_ct, failed_sub))
+            except Exception as exc:
+                err_msg = "执行超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+                failed_sub = make_unevaluated_result(
+                    f"{sub_label}执行异常：{err_msg}",
+                    execution_failed=True,
+                    error=err_msg,
+                    bid_source=effective_bid_source,
+                )
+                check_results[norm_key] = failed_sub
+                pending_sub_reports.append((sub_ct, failed_sub))
 
         if task.cancel_event.is_set():
             return {"cancelled": True, "success": False, "source": "upload", "check_type": check_type}
@@ -549,7 +714,11 @@ async def _run_upload_single_check_background(
             from services.check.skills.risk_score_skill import RiskScoreSkill
 
             skill = RiskScoreSkill()
-            params = {"check_results": check_results}
+            params = {
+                "check_results": check_results,
+                "mandatory_check_types": [normalize_check_type(c).value for c in subset],
+                "allow_empty_unevaluated": True,
+            }
         else:
             from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
 
@@ -576,6 +745,7 @@ async def _run_upload_single_check_background(
                 "bid_filename": bid_filename,
                 "tender_filename": tender_filename,
                 "check_type": check_type,
+                "bid_source": effective_bid_source,
             }
         task.progress = 0.40
         task.progress_message = f"正在提取对应条款与核查规则（{label}）..."
@@ -591,6 +761,7 @@ async def _run_upload_single_check_background(
     if task.cancel_event.is_set():
         return {"cancelled": True, "success": False, "source": "upload", "check_type": check_type}
 
+    resp_data = dict(skill_result.data) if skill_result.success and isinstance(skill_result.data, dict) else None
     if project_id_arg:
         task.progress = 0.94
         task.progress_message = f"正在保存审查报告（{label}）..."
@@ -603,28 +774,35 @@ async def _run_upload_single_check_background(
                     file_path, raw = pending_bid_doc_meta
                     file_path.parent.mkdir(parents=True, exist_ok=True)
                     file_path.write_bytes(raw)
-                    bg_db.add(
-                        Document(
-                            project_id=proj.id,
-                            type=DocumentType.BID.value,
-                            file_path=str(file_path),
-                            original_name=bid_filename,
-                            file_size=len(raw),
-                            parsed_content=bid_text,
-                        )
+                    new_doc = Document(
+                        project_id=proj.id,
+                        type=DocumentType.BID.value,
+                        file_path=str(file_path),
+                        original_name=bid_filename,
+                        file_size=len(raw),
+                        parsed_content=bid_text,
+                    )
+                    bg_db.add(new_doc)
+                    await bg_db.flush()
+                    effective_bid_source = bind_uploaded_bid_document(
+                        proj, new_doc, bid_text=bid_text, explicit=True
                     )
                 for sub_ct, sub_data in pending_sub_reports:
                     if sub_ct in UPLOAD_CHECK_TYPE_MAP:
-                        await save_check_report(bg_db, proj.id, sub_ct, sub_data)
-                if skill_result.success and isinstance(skill_result.data, dict) and check_type in UPLOAD_CHECK_TYPE_MAP:
-                    await save_check_report(bg_db, proj.id, check_type, skill_result.data)
+                        await save_check_report(bg_db, proj.id, sub_ct, sub_data, bid_source=effective_bid_source)
+                if resp_data is not None and check_type in UPLOAD_CHECK_TYPE_MAP:
+                    resp_data["bid_source"] = dict(effective_bid_source)
+                    saved = await save_check_report(bg_db, proj.id, check_type, resp_data, bid_source=effective_bid_source)
+                    resp_data = dict(saved.results or resp_data)
                     await _advance_project_to_checking_if_ready(bg_db, proj)
                 await bg_db.commit()
+    elif resp_data is not None:
+        resp_data["bid_source"] = dict(effective_bid_source)
 
     task.progress_message = f"【{label}】审查完成"
     return {
         "success": skill_result.success,
-        "data": skill_result.data,
+        "data": resp_data,
         "error": skill_result.error,
         "warnings": skill_result.warnings,
         "source": "upload",
@@ -632,6 +810,7 @@ async def _run_upload_single_check_background(
         "bid_filename": bid_filename,
         "tender_filename": tender_filename,
         "check_type": check_type,
+        "bid_source": effective_bid_source,
     }
 
 
@@ -647,7 +826,9 @@ async def _execute_and_persist_single_check(
     extra_params: dict[str, Any] | None = None,
     async_mode: bool = False,
 ) -> dict[str, Any]:
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
+    project, tender_text, bid_text, bid_source = await _get_tender_and_bid_context(
+        project_id, db, current_user, require_bid=require_bid
+    )
     _require_texts(tender_text, bid_text, require_tender=require_tender, require_bid=require_bid)
 
     gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
@@ -674,6 +855,7 @@ async def _execute_and_persist_single_check(
                 "status": running.status.value,
                 "already_running": True,
                 "check_type": check_key,
+                "bid_source": bid_source,
             }
 
         label = _CHECK_KEY_LABELS.get(check_key, check_key)
@@ -691,6 +873,7 @@ async def _execute_and_persist_single_check(
             gateway=gateway,
             update_project_status=update_project_status,
             extra_params=extra_params,
+            bid_source=bid_source,
         )
         _record_task_owner(task.task_id, str(current_user.id))
         return {
@@ -699,6 +882,7 @@ async def _execute_and_persist_single_check(
             "status": "pending",
             "already_running": False,
             "check_type": check_key,
+            "bid_source": bid_source,
         }
 
     analysis_ctx = await _load_analysis_context(db, project.id)
@@ -712,19 +896,73 @@ async def _execute_and_persist_single_check(
         llm=gateway,
         parameters=params,
     )
-    skill_result = await skill.safe_execute(ctx)
+    label = _CHECK_KEY_LABELS.get(check_key, check_key)
+    try:
+        skill_result = await skill.safe_execute(ctx)
+    except Exception as exc:
+        err_msg = "执行超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+        failed_data = make_unevaluated_result(
+            f"【{label}】执行异常：{err_msg}",
+            execution_failed=True,
+            error=err_msg,
+            bid_source=bid_source,
+        )
+        saved = await save_check_report(db, project.id, check_key, failed_data, bid_source=bid_source)
+        return {
+            "success": False,
+            "data": dict(saved.results or failed_data),
+            "error": err_msg,
+            "warnings": [failed_data["unevaluated_reason"]],
+            "report_id": str(saved.id),
+            "bid_source": bid_source,
+            "evaluation_status": EVAL_UNEVALUATED,
+            "risk_level": RISK_UNRATED,
+            "can_release": False,
+            "gate_passed": False,
+        }
 
+    report_id: str | None = None
     if skill_result.success and isinstance(skill_result.data, dict):
-        await save_check_report(db, project.id, check_key, skill_result.data)
+        resp_data = dict(skill_result.data)
+        if bid_source is not None:
+            resp_data["bid_source"] = dict(bid_source)
+        saved = await save_check_report(db, project.id, check_key, resp_data, bid_source=bid_source)
+        report_id = str(saved.id)
+        resp_data = dict(saved.results or resp_data)
         if update_project_status:
             if await _advance_project_to_checking_if_ready(db, project):
                 await db.flush()
+        eval_status = infer_entry_evaluation_status(resp_data)
+        risk_level = saved.risk_level or derive_risk_level(resp_data, normalize_check_type(check_key))
+        can_release = bool(resp_data.get("can_release", False))
+        gate_passed = bool(resp_data.get("gate_passed", can_release))
+    else:
+        err_msg = str(skill_result.error or f"【{label}】执行失败")
+        resp_data = make_unevaluated_result(
+            f"【{label}】执行失败：{err_msg}",
+            execution_failed=True,
+            error=err_msg,
+            bid_source=bid_source,
+        )
+        saved = await save_check_report(db, project.id, check_key, resp_data, bid_source=bid_source)
+        report_id = str(saved.id)
+        resp_data = dict(saved.results or resp_data)
+        eval_status = EVAL_UNEVALUATED
+        risk_level = RISK_UNRATED
+        can_release = False
+        gate_passed = False
 
     return {
         "success": skill_result.success,
-        "data": skill_result.data,
+        "data": resp_data,
         "error": skill_result.error,
         "warnings": skill_result.warnings,
+        "report_id": report_id,
+        "bid_source": bid_source,
+        "evaluation_status": eval_status,
+        "risk_level": risk_level,
+        "can_release": can_release,
+        "gate_passed": gate_passed,
     }
 
 
@@ -742,8 +980,9 @@ async def _run_full_check_background(
     source: str = "project",
     bid_filename: str | None = None,
     tender_filename: str | None = None,
+    bid_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """异步执行 15 项全面检查，单项完成后即刻短事务提交（释放 SQLite WAL 写锁），末段汇总自查/风评与预警。"""
+    """异步执行 15 项全面检查：仅消费本轮实际产出汇总自查/风评与放行门禁，严禁历史报告顶替本轮缺项。"""
     from core.llm_gateway.gateway import is_fatal_llm_error
     from services.check.skills.risk_score_skill import RiskScoreSkill
     from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
@@ -751,8 +990,14 @@ async def _run_full_check_background(
     if project_id is None:
         project_id = task.project_id
 
+    effective_bid_source = normalize_bid_source_snapshot(bid_source)
+    if effective_bid_source is None and source == "upload":
+        effective_bid_source = make_ephemeral_upload_snapshot(bid_text, filename=bid_filename)
+
     all_results: dict[str, dict[str, Any]] = {}
     in_memory_reports: dict[str, dict[str, Any]] = {}
+    historical_reports: dict[str, Any] = {}
+    skipped_types: list[str] = []
     total = len(FULL_CHECK_TYPES)
     attempted_count = 0
     succeeded_count = 0
@@ -760,19 +1005,26 @@ async def _run_full_check_background(
     fatal_error: str | None = None
 
     async with async_session()() as bg_db:
+        if project_id:
+            # 历史结果仅隔离放在 historical_reports 展示，绝不并入本轮计算或补缺！
+            historical_reports = await load_latest_reports(bg_db, project_id)
+
         for idx, ct in enumerate(FULL_CHECK_TYPES, 1):
             if task.cancel_event.is_set():
                 return {"cancelled": True, "data": all_results}
             task.progress = round((idx - 1) / (total + 2), 3)
             task.progress_message = f"正在执行 ({idx}/{total})：{_CHECK_KEY_LABELS.get(ct, ct)}"
+            norm_key = normalize_check_type(ct).value
 
             try:
                 skill = instantiate_check_skill(ct)
                 if skill is None:
                     continue
                 if not tender_text.strip() and ct not in ("consistency", "duplicate", "aiTextCheck"):
+                    skipped_types.append(norm_key)
                     all_results[ct] = {
                         "success": False,
+                        "skipped": True,
                         "data": None,
                         "error": "未提供招标文件，已跳过该比对项",
                     }
@@ -787,58 +1039,219 @@ async def _run_full_check_background(
                     parameters=params,
                 )
                 result = await skill.safe_execute(ctx)
-                all_results[ct] = {
-                    "success": result.success,
-                    "data": result.data,
-                    "error": result.error,
-                }
                 if result.success and isinstance(result.data, dict):
                     succeeded_count += 1
-                    norm_key = normalize_check_type(ct).value
+                    data_copy = dict(result.data)
+                    if effective_bid_source is not None:
+                        data_copy["bid_source"] = dict(effective_bid_source)
+                    ev_st = infer_entry_evaluation_status(data_copy)
+                    data_copy.setdefault("evaluation_status", ev_st)
+                    r_lvl = derive_risk_level(data_copy, normalize_check_type(ct))
+                    data_copy["risk_level"] = r_lvl
                     if project_id:
-                        saved = await save_check_report(bg_db, project_id, ct, result.data)
+                        saved = await save_check_report(
+                            bg_db, project_id, ct, data_copy, bid_source=effective_bid_source
+                        )
                         # 单项落库后立即 commit，避免 WAL 写锁跨越后续 LLM 长调用
                         await bg_db.commit()
+                        saved_results = dict(saved.results or data_copy)
                         in_memory_reports[norm_key] = {
                             "id": str(saved.id),
-                            "results": result.data,
+                            "results": saved_results,
                             "risk_level": saved.risk_level,
+                            "evaluation_status": infer_entry_evaluation_status(saved_results),
                             "created_at": saved.created_at.isoformat() if saved.created_at else None,
                         }
+                        all_results[ct] = {
+                            "success": True,
+                            "data": saved_results,
+                            "error": result.error,
+                            "report_id": str(saved.id),
+                            "evaluation_status": infer_entry_evaluation_status(saved_results),
+                            "risk_level": saved.risk_level,
+                            "can_release": bool(saved_results.get("can_release", False)),
+                            "gate_passed": bool(saved_results.get("gate_passed", False)),
+                        }
                     else:
-                        in_memory_reports[norm_key] = result.data
-                elif not result.success:
+                        in_memory_reports[norm_key] = data_copy
+                        all_results[ct] = {
+                            "success": True,
+                            "data": data_copy,
+                            "error": result.error,
+                            "evaluation_status": ev_st,
+                            "risk_level": r_lvl,
+                            "can_release": bool(data_copy.get("can_release", False)),
+                            "gate_passed": bool(data_copy.get("gate_passed", False)),
+                        }
+                else:
                     err_str = str(result.error or "检查子项执行失败")
+                    failed_data = make_unevaluated_result(
+                        f"{_CHECK_KEY_LABELS.get(ct, ct)}执行失败：{err_str}",
+                        execution_failed=True,
+                        error=err_str,
+                        bid_source=effective_bid_source,
+                    )
+                    all_results[ct] = {
+                        "success": False,
+                        "data": failed_data,
+                        "error": err_str,
+                        "evaluation_status": EVAL_UNEVALUATED,
+                        "risk_level": RISK_UNRATED,
+                        "can_release": False,
+                        "gate_passed": False,
+                    }
+                    in_memory_reports[norm_key] = failed_data
                     if first_error is None:
                         first_error = err_str
                     if is_fatal_llm_error(err_str):
                         fatal_error = err_str
                         logger.warning("全面检查触发致命模型配置/鉴权错误，提前终止剩余子项: %s", err_str)
                         break
+                    if project_id:
+                        saved_fail = await save_check_report(
+                            bg_db, project_id, ct, failed_data, bid_source=effective_bid_source
+                        )
+                        await bg_db.commit()
+                        all_results[ct]["report_id"] = str(saved_fail.id)
+                        in_memory_reports[norm_key] = {
+                            "id": str(saved_fail.id),
+                            "results": dict(saved_fail.results or failed_data),
+                            "risk_level": saved_fail.risk_level,
+                            "evaluation_status": EVAL_UNEVALUATED,
+                            "created_at": saved_fail.created_at.isoformat() if saved_fail.created_at else None,
+                        }
             except Exception as exc:
                 logger.warning("全面检查子项 %s 异常: %s", ct, exc)
                 await bg_db.rollback()
-                err_str = str(exc)
-                all_results[ct] = {"success": False, "data": None, "error": err_str}
+                err_str = "执行超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+                failed_data = make_unevaluated_result(
+                    f"{_CHECK_KEY_LABELS.get(ct, ct)}执行异常：{err_str}",
+                    execution_failed=True,
+                    error=err_str,
+                    bid_source=effective_bid_source,
+                )
+                all_results[ct] = {
+                    "success": False,
+                    "data": failed_data,
+                    "error": err_str,
+                    "evaluation_status": EVAL_UNEVALUATED,
+                    "risk_level": RISK_UNRATED,
+                    "can_release": False,
+                    "gate_passed": False,
+                }
+                in_memory_reports[norm_key] = failed_data
                 if first_error is None:
                     first_error = err_str
                 if is_fatal_llm_error(exc):
                     fatal_error = err_str
                     logger.warning("全面检查子项 %s 触发致命模型错误，提前终止剩余子项: %s", ct, err_str)
                     break
+                if project_id:
+                    try:
+                        saved_fail = await save_check_report(
+                            bg_db, project_id, ct, failed_data, bid_source=effective_bid_source
+                        )
+                        await bg_db.commit()
+                        all_results[ct]["report_id"] = str(saved_fail.id)
+                        in_memory_reports[norm_key] = {
+                            "id": str(saved_fail.id),
+                            "results": dict(saved_fail.results or failed_data),
+                            "risk_level": saved_fail.risk_level,
+                            "evaluation_status": EVAL_UNEVALUATED,
+                            "created_at": saved_fail.created_at.isoformat() if saved_fail.created_at else None,
+                        }
+                    except Exception:
+                        await bg_db.rollback()
+
+        mandatory_norm_types = (
+            [normalize_check_type(c).value for c in FULL_CHECK_TYPES]
+            if tender_text.strip()
+            else ["consistency", "duplicate", "ai_text"]
+        )
+
+        # 仅消费本轮 in_memory_reports 执行自查清单与风险评分（彻底移除历史报告合并！）
+        selfcheck_skill = SelfcheckListSkill()
+        sc_res = await selfcheck_skill.safe_execute(
+            SkillContext(
+                project_id=project_id or "",
+                db=bg_db,
+                llm=gateway,
+                parameters={
+                    "check_results": in_memory_reports,
+                    "manual_confirmed_ids": manual_confirmed_ids,
+                    "mandatory_check_types": mandatory_norm_types,
+                },
+            )
+        )
+        selfcheck_data = dict(sc_res.data) if sc_res.success and isinstance(sc_res.data, dict) else {}
+
+        risk_skill = RiskScoreSkill()
+        rs_res = await risk_skill.safe_execute(
+            SkillContext(
+                project_id=project_id or "",
+                db=bg_db,
+                llm=gateway,
+                parameters={
+                    "check_results": in_memory_reports,
+                    "mandatory_check_types": mandatory_norm_types,
+                    "allow_empty_unevaluated": True,
+                },
+            )
+        )
+        risk_score_data = dict(rs_res.data) if rs_res.success and isinstance(rs_res.data, dict) else {}
+
+        verdict = build_aggregate_check_verdict(
+            check_entries=all_results,
+            mandatory_types=mandatory_norm_types,
+            selfcheck_data=selfcheck_data,
+            risk_score_data=risk_score_data,
+            skipped_types=skipped_types,
+        )
+
+        for target_summary in (selfcheck_data, risk_score_data):
+            if target_summary:
+                if effective_bid_source is not None:
+                    target_summary["bid_source"] = dict(effective_bid_source)
+                target_summary["coverage_complete"] = verdict["coverage_complete"]
+                target_summary["evaluated_count"] = verdict["evaluated_count"]
+                target_summary["unevaluated_count"] = verdict["unevaluated_count"]
+                target_summary["not_applicable_count"] = verdict["not_applicable_count"]
+                target_summary["failed_checks"] = list(verdict["failed_checks"])
+                target_summary["missing_mandatory_checks"] = list(verdict["missing_mandatory_checks"])
+                target_summary["can_release"] = verdict["can_release"]
+                target_summary["gate_passed"] = verdict["gate_passed"]
+                if not verdict["coverage_complete"] and target_summary.get("risk_level") == "low":
+                    target_summary["risk_level"] = verdict["risk_level"]
 
         if attempted_count > 0 and succeeded_count == 0:
             err_msg = fatal_error or first_error or "全面检查全部子项执行失败，请检查模型配置后重试"
+            summary_report_id: str | None = None
+            if project_id and not fatal_error:
+                if selfcheck_data:
+                    saved_sc = await save_check_report(
+                        bg_db, project_id, CheckType.SELFCHECK, selfcheck_data, bid_source=effective_bid_source
+                    )
+                    summary_report_id = str(saved_sc.id)
+                if risk_score_data:
+                    saved_rs = await save_check_report(
+                        bg_db, project_id, CheckType.RISK_SCORE, risk_score_data, bid_source=effective_bid_source
+                    )
+                    summary_report_id = str(saved_rs.id)
+                await bg_db.commit()
+
             task.progress = 1.0
             task.progress_message = f"全面检查失败：{err_msg}"
             fail_payload: dict[str, Any] = {
                 "success": False,
                 "error": err_msg,
                 "data": all_results,
-                "has_critical": False,
-                "selfcheck": {},
-                "risk_score": {},
-                "report_id": None,
+                "has_critical": verdict["has_critical_issues"],
+                "selfcheck": selfcheck_data,
+                "risk_score": risk_score_data,
+                "historical_reports": historical_reports,
+                "bid_source": effective_bid_source,
+                "report_id": summary_report_id,
+                **verdict,
             }
             if source == "upload":
                 fail_payload.update({
@@ -849,67 +1262,24 @@ async def _run_full_check_background(
                 })
             return fail_payload
 
-        # 聚合最新报告执行自查清单与风险评分（纯内存确定性计算，不占写锁）
-        task.progress = round(total / (total + 2), 3)
-        task.progress_message = "正在生成废标自查清单..."
-
-        if project_id:
-            latest_reports = await load_latest_reports(bg_db, project_id)
-            latest_reports.update(in_memory_reports)
-        else:
-            latest_reports = in_memory_reports
-
-        selfcheck_skill = SelfcheckListSkill()
-        sc_res = await selfcheck_skill.safe_execute(
-            SkillContext(
-                project_id=project_id or "",
-                db=bg_db,
-                llm=gateway,
-                parameters={
-                    "check_results": latest_reports,
-                    "manual_confirmed_ids": manual_confirmed_ids,
-                },
-            )
-        )
-        selfcheck_data = sc_res.data if sc_res.success and isinstance(sc_res.data, dict) else {}
-
         task.progress = round((total + 1) / (total + 2), 3)
-        task.progress_message = "正在计算 5 维综合风险评分..."
+        task.progress_message = "正在保存自查清单与综合风险评分..."
 
-        risk_skill = RiskScoreSkill()
-        rs_res = await risk_skill.safe_execute(
-            SkillContext(
-                project_id=project_id or "",
-                db=bg_db,
-                llm=gateway,
-                parameters={"check_results": latest_reports},
-            )
-        )
-        risk_score_data = rs_res.data if rs_res.success and isinstance(rs_res.data, dict) else {}
-
-        has_critical = (
-            any(
-                isinstance(r.get("data"), dict)
-                and (
-                    r["data"].get("has_critical_issues")
-                    or r["data"].get("risk_level") == "high"
-                    or r["data"].get("disqualification_risk")
-                )
-                for r in all_results.values()
-                if r.get("success")
-            )
-            or bool(risk_score_data.get("veto"))
-            or risk_score_data.get("risk_level") == "high"
-        )
-
-        summary_report_id: str | None = None
+        has_critical = verdict["has_critical_issues"]
+        summary_report_id = None
         if project_id:
             if selfcheck_data:
-                saved_sc = await save_check_report(bg_db, project_id, CheckType.SELFCHECK, selfcheck_data)
+                saved_sc = await save_check_report(
+                    bg_db, project_id, CheckType.SELFCHECK, selfcheck_data, bid_source=effective_bid_source
+                )
                 summary_report_id = str(saved_sc.id)
+                selfcheck_data = dict(saved_sc.results or selfcheck_data)
             if risk_score_data:
-                saved_rs = await save_check_report(bg_db, project_id, CheckType.RISK_SCORE, risk_score_data)
+                saved_rs = await save_check_report(
+                    bg_db, project_id, CheckType.RISK_SCORE, risk_score_data, bid_source=effective_bid_source
+                )
                 summary_report_id = str(saved_rs.id)
+                risk_score_data = dict(saved_rs.results or risk_score_data)
             if summary_report_id is None:
                 for rep_entry in in_memory_reports.values():
                     if isinstance(rep_entry, dict) and rep_entry.get("id"):
@@ -947,7 +1317,10 @@ async def _run_full_check_background(
         "has_critical": has_critical,
         "selfcheck": selfcheck_data,
         "risk_score": risk_score_data,
+        "historical_reports": historical_reports,
+        "bid_source": effective_bid_source,
         "report_id": summary_report_id,
+        **verdict,
     }
     if source == "upload":
         payload.update({
@@ -960,6 +1333,45 @@ async def _run_full_check_background(
 
 
 # ── 静态路由（置于 /{project_id} 之前）────────────────────────────────────────
+
+
+@router.get("/bid-source/{project_id}")
+async def get_check_bid_source(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """查询项目当前审查定稿来源配置、有效状态及可用候选来源（只读）。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    return await inspect_project_bid_source(db, project)
+
+
+@router.put("/bid-source/{project_id}")
+async def update_check_bid_source(
+    project_id: str,
+    body: BidSourceUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """显式切换项目审查定稿来源（站内章节或指定外部上传定稿），并固定正文摘要与版本。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    try:
+        resolved = await set_project_bid_source(
+            db,
+            project,
+            source=body.source,
+            document_id=body.document_id,
+        )
+    except BidSourceError as exc:
+        _raise_bid_source_http_error(exc)
+        raise  # pragma: no cover
+
+    inspected = await inspect_project_bid_source(db, project)
+    return {
+        "success": True,
+        "bid_source": resolved.to_snapshot(),
+        **inspected,
+    }
 
 
 @router.get("/task/{task_id}")
@@ -1075,8 +1487,10 @@ async def run_selfcheck(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """废标自查清单（C3.2）：默认读最新历史报告不重跑 LLM，支持人工确认项持久化与可选补跑缺失项（支持 async_mode）。"""
-    project = await load_project_with_access(db, project_id, current_user)
+    """废标自查清单（C3.2 + A1/A2）：严格按当前定稿版本过滤报告，绝不混入旧稿结果，支持补跑缺失/未评估项。"""
+    project, tender_text, bid_text, bid_source = await _get_tender_and_bid_context(
+        project_id, db, current_user, require_bid=True
+    )
     rerun_missing = bool(body.rerun_missing) if body else False
 
     cfg = dict(project.config or {})
@@ -1092,7 +1506,20 @@ async def run_selfcheck(
             if str(x).strip()
         ]
 
-    latest_reports = await load_latest_reports(db, project.id)
+    current_reports = await load_latest_reports(
+        db,
+        project.id,
+        bid_source_version=(bid_source or {}).get("version"),
+        content_sha256=(bid_source or {}).get("content_sha256"),
+    )
+    historical_reports = await load_latest_reports(db, project.id)
+
+    missing_types = [
+        t
+        for t in REQUIRED_AUTO_CHECK_TYPES
+        if t not in current_reports
+        or infer_entry_evaluation_status((current_reports.get(t) or {}).get("results")) == EVAL_UNEVALUATED
+    ]
 
     if async_mode and rerun_missing:
         tm = TaskManager.instance()
@@ -1107,16 +1534,12 @@ async def run_selfcheck(
                 "status": running.status.value,
                 "already_running": True,
                 "check_type": "selfcheck",
+                "bid_source": bid_source,
             }
 
-        missing_types = [t for t in REQUIRED_AUTO_CHECK_TYPES if t not in latest_reports]
-        tender_text = ""
-        bid_text = ""
         gateway = None
-        if missing_types:
-            _, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
-            if bid_text and bid_text.strip():
-                gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+        if missing_types and bid_text and bid_text.strip():
+            gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
 
         task = await tm.submit(
             "selfcheck_rerun",
@@ -1132,6 +1555,7 @@ async def run_selfcheck(
             manual_confirmed_ids=manual_confirmed_ids,
             update_manual_config=update_manual_config,
             gateway=gateway,
+            bid_source=bid_source,
         )
         _record_task_owner(task.task_id, str(current_user.id))
         return {
@@ -1140,33 +1564,54 @@ async def run_selfcheck(
             "status": "pending",
             "already_running": False,
             "check_type": "selfcheck",
+            "bid_source": bid_source,
         }
 
-    # 先跑完全部缺失项 LLM（不提前 flush 占写锁），再集中落库
+    # 先跑完全部缺失/未评估项 LLM（不提前 flush 占写锁），再集中落库
     pending_new_reports: list[tuple[str, dict[str, Any]]] = []
-    if rerun_missing:
-        missing_types = [t for t in REQUIRED_AUTO_CHECK_TYPES if t not in latest_reports]
-        if missing_types:
-            _, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
-            if bid_text and bid_text.strip():
-                gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
-                analysis_ctx = await _load_analysis_context(db, project.id)
-                for ct_val in missing_types:
-                    route_key = CHECK_TYPE_TO_ROUTE_KEY.get(ct_val)
-                    if not route_key:
-                        continue
-                    if ct_val != CheckType.CONSISTENCY.value and not (tender_text and tender_text.strip()):
-                        continue
-                    skill = instantiate_check_skill(route_key)
-                    if skill is None:
-                        continue
-                    params = build_skill_params(route_key, tender_text, bid_text, analysis_ctx)
-                    res = await skill.safe_execute(
-                        SkillContext(project_id=project_id, db=db, llm=gateway, parameters=params)
+    if rerun_missing and missing_types and bid_text and bid_text.strip():
+        gateway = await get_agent_llm("check", db, fallback_gateway=get_llm_gateway())
+        analysis_ctx = await _load_analysis_context(db, project.id)
+        for ct_val in missing_types:
+            route_key = CHECK_TYPE_TO_ROUTE_KEY.get(ct_val)
+            if not route_key:
+                continue
+            if ct_val != CheckType.CONSISTENCY.value and not (tender_text and tender_text.strip()):
+                continue
+            skill = instantiate_check_skill(route_key)
+            if skill is None:
+                continue
+            params = build_skill_params(route_key, tender_text, bid_text, analysis_ctx)
+            try:
+                res = await skill.safe_execute(
+                    SkillContext(project_id=project_id, db=db, llm=gateway, parameters=params)
+                )
+                if res.success and isinstance(res.data, dict):
+                    sub_payload = dict(res.data)
+                    if bid_source is not None:
+                        sub_payload["bid_source"] = dict(bid_source)
+                    pending_new_reports.append((ct_val, sub_payload))
+                    current_reports[ct_val] = sub_payload
+                else:
+                    err_msg = str(res.error or f"{ct_val} 补跑失败")
+                    failed_sub = make_unevaluated_result(
+                        f"{ct_val} 补跑失败：{err_msg}",
+                        execution_failed=True,
+                        error=err_msg,
+                        bid_source=bid_source,
                     )
-                    if res.success and isinstance(res.data, dict):
-                        pending_new_reports.append((ct_val, res.data))
-                        latest_reports[ct_val] = res.data
+                    pending_new_reports.append((ct_val, failed_sub))
+                    current_reports[ct_val] = failed_sub
+            except Exception as exc:
+                err_msg = "执行超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+                failed_sub = make_unevaluated_result(
+                    f"{ct_val} 补跑异常：{err_msg}",
+                    execution_failed=True,
+                    error=err_msg,
+                    bid_source=bid_source,
+                )
+                pending_new_reports.append((ct_val, failed_sub))
+                current_reports[ct_val] = failed_sub
 
     # 集中写库：先落新补跑报告与人工确认项，再计算自查清单并落 SELFCHECK 报告
     if update_manual_config:
@@ -1176,10 +1621,10 @@ async def run_selfcheck(
 
     if pending_new_reports:
         for ct_val, data in pending_new_reports:
-            saved = await save_check_report(db, project.id, ct_val, data)
-            latest_reports[ct_val] = {
+            saved = await save_check_report(db, project.id, ct_val, data, bid_source=bid_source)
+            current_reports[ct_val] = {
                 "id": str(saved.id),
-                "results": data,
+                "results": dict(saved.results or data),
                 "risk_level": saved.risk_level,
                 "created_at": saved.created_at.isoformat() if saved.created_at else None,
             }
@@ -1192,22 +1637,35 @@ async def run_selfcheck(
         db=db,
         llm=None,
         parameters={
-            "check_results": latest_reports,
+            "check_results": current_reports,
             "manual_confirmed_ids": manual_confirmed_ids,
         },
     )
     skill_result = await skill.safe_execute(ctx)
 
-    if skill_result.success and isinstance(skill_result.data, dict):
-        await save_check_report(db, project.id, CheckType.SELFCHECK, skill_result.data)
+    report_id: str | None = None
+    resp_data = dict(skill_result.data) if skill_result.success and isinstance(skill_result.data, dict) else None
+    if resp_data is not None:
+        if bid_source is not None:
+            resp_data["bid_source"] = dict(bid_source)
+        saved_sc = await save_check_report(db, project.id, CheckType.SELFCHECK, resp_data, bid_source=bid_source)
+        report_id = str(saved_sc.id)
+        resp_data = dict(saved_sc.results or resp_data)
     elif update_manual_config:
         await db.flush()
 
     return {
         "success": skill_result.success,
-        "data": skill_result.data,
+        "data": resp_data,
         "error": skill_result.error,
         "warnings": skill_result.warnings,
+        "report_id": report_id,
+        "bid_source": bid_source,
+        "historical_reports": historical_reports,
+        "evaluation_status": (resp_data or {}).get("evaluation_status", EVAL_UNEVALUATED),
+        "risk_level": (resp_data or {}).get("risk_level", RISK_UNRATED),
+        "can_release": bool((resp_data or {}).get("can_release", False)),
+        "gate_passed": bool((resp_data or {}).get("gate_passed", False)),
     }
 
 
@@ -1217,8 +1675,10 @@ async def full_check(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """全面检查（C3.1）：改为 TaskManager 异步后台任务，15 项检查按 C1 使用 check Agent 配置，支持同项目幂等复用。"""
-    project, tender_text, bid_text = await _get_tender_and_bid_text(project_id, db, current_user)
+    """全面检查（C3.1 + A1/A2）：严格使用绑定定稿来源，异步执行 15 项检查并隔离历史报告。"""
+    project, tender_text, bid_text, bid_source = await _get_tender_and_bid_context(
+        project_id, db, current_user, require_bid=True
+    )
     _require_texts(tender_text, bid_text, require_tender=True, require_bid=True)
 
     # 按 C1 契约：check.py 的 15 项全面检查使用 "check" Agent 配置（停用时直接抛 409）
@@ -1233,6 +1693,7 @@ async def full_check(
             "task_id": running.task_id,
             "status": running.status.value,
             "already_running": True,
+            "bid_source": bid_source,
         }
 
     analysis_ctx = await _load_analysis_context(db, project.id)
@@ -1257,6 +1718,7 @@ async def full_check(
         manual_confirmed_ids=manual_confirmed_ids,
         gateway=gateway,
         source="project",
+        bid_source=bid_source,
     )
     _record_task_owner(task.task_id, str(current_user.id))
 
@@ -1264,57 +1726,85 @@ async def full_check(
         "task_id": task.task_id,
         "status": "pending",
         "already_running": False,
+        "bid_source": bid_source,
     }
 
 
-def _serialize_report_summary(report: CheckReport) -> Any:
-    """序列化检查报告 summary，对历史 selfcheck 记录动态回填投递门禁字段。"""
+def _serialize_report_summary(report: CheckReport) -> dict[str, Any]:
+    """序列化检查报告 summary，统一补全评估状态、放行门禁、覆盖统计与选稿快照。"""
     report_type = report.type.value if isinstance(report.type, CheckType) else str(report.type)
-    summary = dict(report.summary) if isinstance(report.summary, dict) else report.summary
-    if report_type == CheckType.SELFCHECK.value and isinstance(report.results, dict):
-        if not isinstance(summary, dict):
-            summary = {}
-        if "can_submit" not in summary:
-            derived = _derive_summary(report.results)
-            if derived:
-                merged = dict(derived)
-                merged.update(summary)
-                summary = merged
-            else:
-                failed = int(report.results.get("failed_items", summary.get("failed", 0)) or 0)
-                pending = int(report.results.get("pending_items", summary.get("pending", 0)) or 0)
-                summary["can_submit"] = (
-                    report.results["can_submit"]
-                    if isinstance(report.results.get("can_submit"), bool)
-                    else (failed == 0 and pending == 0)
-                )
-                summary.setdefault("blocking_reasons", list(report.results.get("blocking_reasons") or []))
-                summary.setdefault(
-                    "manual_confirm_required",
-                    list(report.results.get("manual_confirm_required") or []),
-                )
-                if "all_passed" not in summary and isinstance(report.results.get("all_passed"), bool):
-                    summary["all_passed"] = report.results["all_passed"]
+    try:
+        ct_enum = normalize_check_type(report_type)
+    except ValueError:
+        ct_enum = None
+
+    summary = dict(report.summary) if isinstance(report.summary, dict) else {}
+    results_payload = report.results if isinstance(report.results, dict) else {}
+
+    if results_payload:
+        derived = _derive_summary(results_payload, ct_enum)
+        for k, v in derived.items():
+            summary.setdefault(k, v)
+        if report_type == CheckType.SELFCHECK.value and "can_submit" not in summary:
+            failed = int(results_payload.get("failed_items", summary.get("failed", 0)) or 0)
+            pending = int(results_payload.get("pending_items", summary.get("pending", 0)) or 0)
+            summary["can_submit"] = (
+                results_payload["can_submit"]
+                if isinstance(results_payload.get("can_submit"), bool)
+                else (failed == 0 and pending == 0)
+            )
+            summary.setdefault("blocking_reasons", list(results_payload.get("blocking_reasons") or []))
+            summary.setdefault(
+                "manual_confirm_required",
+                list(results_payload.get("manual_confirm_required") or []),
+            )
+    else:
+        summary.setdefault("evaluation_status", EVAL_UNEVALUATED)
+        summary.setdefault("risk_level", report.risk_level or RISK_UNRATED)
+        summary.setdefault("can_release", False)
+        summary.setdefault("gate_passed", False)
     return summary
 
 
 def _serialize_report_detail(report: CheckReport) -> dict[str, Any]:
-    """序列化单份检查报告的完整详情（含完整 results JSON 正文与前端路由键）。"""
+    """序列化单份检查报告的完整详情（含完整 results JSON 正文、选稿快照、评估与放行门禁字段）。"""
     report_type = report.type.value if isinstance(report.type, CheckType) else str(report.type)
+    try:
+        ct_enum = normalize_check_type(report_type)
+    except ValueError:
+        ct_enum = None
     results_payload = report.results if isinstance(report.results, dict) else {}
+    summary = _serialize_report_summary(report)
     if report_type == CheckType.SELFCHECK.value:
         route_key = "selfcheck"
     elif report_type == CheckType.RISK_SCORE.value:
         route_key = "riskScore"
     else:
         route_key = CHECK_TYPE_TO_ROUTE_KEY.get(report_type, report_type)
+
+    risk_level = (
+        derive_risk_level(results_payload, ct_enum)
+        if results_payload
+        else (report.risk_level or RISK_UNRATED)
+    )
+    eval_status = summary.get("evaluation_status") or infer_entry_evaluation_status(results_payload)
+    can_release = bool(summary.get("can_release", False))
+    gate_passed = bool(summary.get("gate_passed", can_release))
+    bid_source = normalize_bid_source_snapshot(
+        results_payload.get("bid_source") or summary.get("bid_source")
+    )
     return {
         "id": str(report.id),
         "project_id": str(report.project_id),
         "type": report_type,
         "route_key": route_key,
-        "risk_level": report.risk_level,
-        "summary": _serialize_report_summary(report),
+        "risk_level": risk_level,
+        "evaluation_status": eval_status,
+        "can_release": can_release,
+        "gate_passed": gate_passed,
+        "coverage_complete": summary.get("coverage_complete"),
+        "bid_source": bid_source,
+        "summary": summary,
         "results": results_payload,
         "created_at": report.created_at.isoformat() if report.created_at else None,
     }
@@ -1336,20 +1826,75 @@ async def list_check_reports(
     )
     reports = reports_result.scalars().all()
 
+    bid_source_info = await inspect_project_bid_source(db, project)
+    effective_src = bid_source_info.get("effective") if bid_source_info.get("status") == "valid" else None
+
+    serialized_reports: list[dict[str, Any]] = []
+    latest_by_type: dict[str, dict[str, Any]] = {}
+    latest_current_report: CheckReport | None = None
+    for r in reports:
+        raw_type = r.type.value if isinstance(r.type, CheckType) else str(r.type)
+        try:
+            ct_enum = normalize_check_type(raw_type)
+        except ValueError:
+            ct_enum = None
+        results_dict = r.results if isinstance(r.results, dict) else {}
+        summary = _serialize_report_summary(r)
+        risk_level = (
+            derive_risk_level(results_dict, ct_enum)
+            if results_dict
+            else (r.risk_level or RISK_UNRATED)
+        )
+        eval_status = summary.get("evaluation_status") or infer_entry_evaluation_status(results_dict)
+        can_release = bool(summary.get("can_release", False))
+        gate_passed = bool(summary.get("gate_passed", can_release))
+        bid_source = normalize_bid_source_snapshot(
+            results_dict.get("bid_source") or summary.get("bid_source")
+        )
+        item = {
+            "id": str(r.id),
+            "type": raw_type,
+            "risk_level": risk_level,
+            "evaluation_status": eval_status,
+            "can_release": can_release,
+            "gate_passed": gate_passed,
+            "coverage_complete": summary.get("coverage_complete"),
+            "bid_source": bid_source,
+            "summary": summary,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        serialized_reports.append(item)
+        if (
+            effective_src is not None
+            and bid_source is not None
+            and bid_source.get("content_sha256") == effective_src.get("content_sha256")
+        ):
+            if latest_current_report is None:
+                latest_current_report = r
+            if raw_type not in latest_by_type:
+                latest_by_type[raw_type] = item
+
     resp: dict[str, Any] = {
-        "reports": [
-            {
-                "id": str(r.id),
-                "type": r.type.value if isinstance(r.type, CheckType) else r.type,
-                "risk_level": r.risk_level,
-                "summary": _serialize_report_summary(r),
-                "created_at": r.created_at.isoformat() if r.created_at else None,
-            }
-            for r in reports
-        ]
+        "reports": serialized_reports,
+        "current_bid_source": bid_source_info,
+        "latest_by_type": latest_by_type,
     }
     if include_latest_detail:
-        latest_detail = _serialize_report_detail(reports[0]) if reports else None
+        if effective_src is not None:
+            latest_detail = (
+                _serialize_report_detail(latest_current_report)
+                if latest_current_report is not None
+                else None
+            )
+        elif bid_source_info.get("status") == "empty" and reports:
+            first_res = reports[0].results if isinstance(reports[0].results, dict) else {}
+            first_sum = reports[0].summary if isinstance(reports[0].summary, dict) else {}
+            first_src = normalize_bid_source_snapshot(
+                first_res.get("bid_source") or first_sum.get("bid_source")
+            )
+            latest_detail = _serialize_report_detail(reports[0]) if first_src is None else None
+        else:
+            latest_detail = None
         resp["latest_report_detail"] = latest_detail
         resp["latest_detail"] = latest_detail
     return resp
@@ -1667,11 +2212,16 @@ async def upload_bid_file(
     db.add(doc)
     await db.flush()
 
+    # A1：上传外部投标定稿后自动将项目审查来源固定到该外部定稿（绑定 document_id 与正文摘要）
+    bid_source = bind_uploaded_bid_document(project, doc, bid_text=bid_text, explicit=True)
+    await db.flush()
+
     return {
         "document_id": str(doc.id),
         "file_name": file.filename,
         "file_size": len(raw),
         "text_length": len(bid_text),
+        "bid_source": bid_source,
     }
 
 
@@ -1681,7 +2231,11 @@ async def clear_bid_documents(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """清理项目下外部上传的投标成稿（type='bid'）及对应磁盘文件，恢复检查站内生成章节。"""
+    """清理项目下外部上传的投标成稿（type='bid'）及对应磁盘文件。
+
+    A1 约束：删除已选定的外部定稿后严禁静默切回站内章节，保留原绑定记录使其在审查时显式报错，
+    提示用户通过 PUT /api/check/bid-source/{project_id} 重新选择审查定稿来源。
+    """
     project = await load_project_with_access(db, project_id, current_user)
     bid_docs = (
         await db.execute(
@@ -1707,7 +2261,19 @@ async def clear_bid_documents(
 
     if deleted > 0:
         await db.commit()
-    return {"success": True, "deleted": deleted}
+
+    stored_src = (project.config or {}).get("check_bid_source") if isinstance(project.config, dict) else None
+    source_invalidated = isinstance(stored_src, dict) and stored_src.get("source") == "upload"
+    return {
+        "success": True,
+        "deleted": deleted,
+        "source_invalidated": source_invalidated,
+        "message": (
+            f"已删除 {deleted} 份外部定稿；原审查来源已失效，请显式重新选择审查定稿来源（系统不会静默回退至站内章节）"
+            if source_invalidated
+            else f"已删除 {deleted} 份外部定稿"
+        ),
+    }
 
 
 @router.post("/upload-check")
@@ -1753,26 +2319,38 @@ async def upload_and_check(
         file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{_clean_filename(bid_file.filename or 'bid_file')}"
         pending_bid_doc_meta = (file_path, raw)
 
-    def _stage_bid_document() -> None:
+    effective_bid_source: dict[str, Any] = make_ephemeral_upload_snapshot(
+        bid_text, filename=bid_file.filename
+    )
+
+    async def _stage_bid_document() -> dict[str, Any]:
+        nonlocal effective_bid_source
         if linked_project and pending_bid_doc_meta is not None:
             file_path, raw = pending_bid_doc_meta
             file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_bytes(raw)
-            db.add(Document(
+            doc = Document(
                 project_id=linked_project.id,
                 type=DocumentType.BID.value,
                 file_path=str(file_path),
                 original_name=bid_file.filename,
                 file_size=len(raw),
                 parsed_content=bid_text,
-            ))
+            )
+            db.add(doc)
+            await db.flush()
+            effective_bid_source = bind_uploaded_bid_document(
+                linked_project, doc, bid_text=bid_text, explicit=True
+            )
+            await db.flush()
+        return effective_bid_source
 
     async def _persist_report(ct: str, check_data: dict[str, Any]):
         if not linked_project or not isinstance(check_data, dict):
             return
         if ct not in UPLOAD_CHECK_TYPE_MAP:
             return
-        await save_check_report(db, linked_project.id, ct, check_data)
+        await save_check_report(db, linked_project.id, ct, check_data, bid_source=effective_bid_source)
         await _advance_project_to_checking_if_ready(db, linked_project)
 
     # 1) fullCheck -> 异步 TaskManager 后台任务（按 C1 使用 check Agent 配置，支持同用户/同项目幂等复用）
@@ -1803,7 +2381,7 @@ async def upload_and_check(
             }
 
         if linked_project and pending_bid_doc_meta is not None:
-            _stage_bid_document()
+            await _stage_bid_document()
             await db.commit()
 
         task_type_name = "full_check" if linked_project else "upload_full_check"
@@ -1830,6 +2408,7 @@ async def upload_and_check(
             source="upload",
             bid_filename=bid_file.filename,
             tender_filename=tender_file.filename if tender_file else None,
+            bid_source=effective_bid_source,
         )
         _record_task_owner(task.task_id, str(current_user.id))
         return {
@@ -1840,6 +2419,7 @@ async def upload_and_check(
             "project_id": project_id or None,
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
+            "bid_source": effective_bid_source,
         }
 
     # 1.5) 其余检查项开启 async_mode=True 时，走 TaskManager 异步执行并分阶段回写进度
@@ -1917,6 +2497,7 @@ async def upload_and_check(
             bid_filename=bid_file.filename,
             tender_filename=tender_file.filename if tender_file else None,
             pending_bid_doc_meta=pending_bid_doc_meta,
+            bid_source=effective_bid_source,
         )
         _record_task_owner(task.task_id, str(current_user.id))
         return {
@@ -1929,6 +2510,7 @@ async def upload_and_check(
             "project_id": str(linked_project.id) if linked_project else None,
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
+            "bid_source": effective_bid_source,
         }
 
     # 2) riskScore / selfcheck：先跑完全部 LLM 子集，再集中写库（避免长事务占写锁）
@@ -1951,24 +2533,48 @@ async def upload_and_check(
             if sub_skill is None:
                 continue
             sub_params = build_skill_params(sub_ct, tender_text, bid_text, analysis_ctx)
-            sub_res = await sub_skill.safe_execute(
-                SkillContext(
-                    project_id=project_id or "",
-                    db=db,
-                    llm=gateway,
-                    parameters=sub_params,
+            norm_key = normalize_check_type(sub_ct).value
+            try:
+                sub_res = await sub_skill.safe_execute(
+                    SkillContext(
+                        project_id=project_id or "",
+                        db=db,
+                        llm=gateway,
+                        parameters=sub_params,
+                    )
                 )
-            )
-            if sub_res.success and isinstance(sub_res.data, dict):
-                norm_key = normalize_check_type(sub_ct).value
-                check_results[norm_key] = sub_res.data
-                pending_sub_reports.append((sub_ct, sub_res.data))
+                if sub_res.success and isinstance(sub_res.data, dict):
+                    sub_payload = dict(sub_res.data)
+                    check_results[norm_key] = sub_payload
+                    pending_sub_reports.append((sub_ct, sub_payload))
+                else:
+                    err_msg = str(sub_res.error or f"{sub_ct} 执行失败")
+                    failed_sub = make_unevaluated_result(
+                        f"{sub_ct} 执行失败：{err_msg}",
+                        execution_failed=True,
+                        error=err_msg,
+                    )
+                    check_results[norm_key] = failed_sub
+                    pending_sub_reports.append((sub_ct, failed_sub))
+            except Exception as exc:
+                err_msg = "执行超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+                failed_sub = make_unevaluated_result(
+                    f"{sub_ct} 执行异常：{err_msg}",
+                    execution_failed=True,
+                    error=err_msg,
+                )
+                check_results[norm_key] = failed_sub
+                pending_sub_reports.append((sub_ct, failed_sub))
 
         if check_type == "riskScore":
             from services.check.skills.risk_score_skill import RiskScoreSkill
 
             skill = RiskScoreSkill()
-            params = {"check_results": check_results}
+            params = {
+                "check_results": check_results,
+                "mandatory_check_types": [normalize_check_type(c).value for c in subset],
+                "allow_empty_unevaluated": True,
+            }
         else:
             from services.check.skills.selfcheck_list_skill import SelfcheckListSkill
 
@@ -1983,23 +2589,27 @@ async def upload_and_check(
         )
 
         # 所有 LLM 结束后集中写 Document + 子项报告 + 汇总报告
-        _stage_bid_document()
+        await _stage_bid_document()
         for sub_ct, sub_data in pending_sub_reports:
+            sub_data["bid_source"] = dict(effective_bid_source)
             await _persist_report(sub_ct, sub_data)
-        if skill_result.success and isinstance(skill_result.data, dict):
-            await _persist_report(check_type, skill_result.data)
+        resp_data = dict(skill_result.data) if skill_result.success and isinstance(skill_result.data, dict) else skill_result.data
+        if isinstance(resp_data, dict):
+            resp_data["bid_source"] = dict(effective_bid_source)
+            await _persist_report(check_type, resp_data)
         elif linked_project and pending_bid_doc_meta is not None:
             await db.flush()
 
         return {
             "success": skill_result.success,
-            "data": skill_result.data,
+            "data": resp_data,
             "error": skill_result.error,
             "warnings": skill_result.warnings,
             "source": "upload",
             "project_id": project_id or None,
             "bid_filename": bid_file.filename,
             "tender_filename": tender_file.filename if tender_file else None,
+            "bid_source": effective_bid_source,
         }
 
     # 3) 其余单项上传检查：先调 LLM，结束后再集中写库
@@ -2015,21 +2625,24 @@ async def upload_and_check(
     ctx = SkillContext(project_id=project_id or "", db=db, llm=gateway, parameters=params)
     skill_result = await skill.safe_execute(ctx)
 
-    _stage_bid_document()
-    if skill_result.success and isinstance(skill_result.data, dict):
-        await _persist_report(check_type, skill_result.data)
+    await _stage_bid_document()
+    resp_data = dict(skill_result.data) if skill_result.success and isinstance(skill_result.data, dict) else skill_result.data
+    if isinstance(resp_data, dict):
+        resp_data["bid_source"] = dict(effective_bid_source)
+        await _persist_report(check_type, resp_data)
     elif linked_project and pending_bid_doc_meta is not None:
         await db.flush()
 
     return {
         "success": skill_result.success,
-        "data": skill_result.data,
+        "data": resp_data,
         "error": skill_result.error,
         "warnings": skill_result.warnings,
         "source": "upload",
         "project_id": project_id or None,
         "bid_filename": bid_file.filename,
         "tender_filename": tender_file.filename if tender_file else None,
+        "bid_source": effective_bid_source,
     }
 
 
@@ -2156,13 +2769,19 @@ async def export_check_report(
 
     from services.check.skills.check_report_export_skill import CheckReportExportSkill
 
+    export_payload = dict(report.results) if isinstance(report.results, dict) else {}
+    if "bid_source" not in export_payload and isinstance(report.summary, dict) and report.summary.get("bid_source"):
+        export_payload["bid_source"] = report.summary["bid_source"]
+    if "risk_level" not in export_payload and report.risk_level:
+        export_payload["risk_level"] = report.risk_level
+
     skill = CheckReportExportSkill()
     ctx = SkillContext(
         project_id=project_id,
         db=db,
         llm=None,
         parameters={
-            "report_data": report.results or {},
+            "report_data": export_payload,
             "format": fmt,
             "project_name": project_name,
             "return_bytes": True,
@@ -2233,8 +2852,10 @@ async def check_risk_score(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """综合风险评分（C3.3）：按 created_at 严格取每类最新报告并计算 5 维动态风险分（支持 async_mode）。"""
-    project = await load_project_with_access(db, project_id, current_user)
+    """综合风险评分（C3.3 + A1/A2）：严格校验当前定稿来源并仅消费同版本报告，严禁旧稿报告混入。"""
+    project, _, _, bid_source = await _get_tender_and_bid_context(
+        project_id, db, current_user, require_bid=True
+    )
 
     if async_mode:
         tm = TaskManager.instance()
@@ -2255,6 +2876,7 @@ async def check_risk_score(
                 "status": running.status.value,
                 "already_running": True,
                 "check_type": "riskScore",
+                "bid_source": bid_source,
             }
         task = await tm.submit(
             "single_check",
@@ -2264,6 +2886,7 @@ async def check_risk_score(
             project_id=str(project.id),
             meta={"mode": "project", "check_type": "riskScore", "label": "综合风险评分"},
             project_id_arg=str(project.id),
+            bid_source=bid_source,
         )
         _record_task_owner(task.task_id, str(current_user.id))
         return {
@@ -2272,9 +2895,16 @@ async def check_risk_score(
             "status": "pending",
             "already_running": False,
             "check_type": "riskScore",
+            "bid_source": bid_source,
         }
 
-    latest_reports = await load_latest_reports(db, project.id)
+    current_reports = await load_latest_reports(
+        db,
+        project.id,
+        bid_source_version=(bid_source or {}).get("version"),
+        content_sha256=(bid_source or {}).get("content_sha256"),
+    )
+    historical_reports = await load_latest_reports(db, project.id)
 
     from services.check.skills.risk_score_skill import RiskScoreSkill
 
@@ -2283,17 +2913,33 @@ async def check_risk_score(
         project_id=project_id,
         db=db,
         llm=None,
-        parameters={"check_results": latest_reports},
+        parameters={
+            "check_results": current_reports,
+            "allow_empty_unevaluated": True,
+        },
     )
     skill_result = await skill.safe_execute(ctx)
 
-    if skill_result.success and isinstance(skill_result.data, dict):
-        await save_check_report(db, project.id, CheckType.RISK_SCORE, skill_result.data)
+    report_id: str | None = None
+    resp_data = dict(skill_result.data) if skill_result.success and isinstance(skill_result.data, dict) else None
+    if resp_data is not None:
+        if bid_source is not None:
+            resp_data["bid_source"] = dict(bid_source)
+        saved = await save_check_report(db, project.id, CheckType.RISK_SCORE, resp_data, bid_source=bid_source)
+        report_id = str(saved.id)
+        resp_data = dict(saved.results or resp_data)
 
     return {
         "success": skill_result.success,
-        "data": skill_result.data,
+        "data": resp_data,
         "error": skill_result.error,
+        "report_id": report_id,
+        "bid_source": bid_source,
+        "historical_reports": historical_reports,
+        "evaluation_status": (resp_data or {}).get("evaluation_status", EVAL_UNEVALUATED),
+        "risk_level": (resp_data or {}).get("risk_level", RISK_UNRATED),
+        "can_release": bool((resp_data or {}).get("can_release", False)),
+        "gate_passed": bool((resp_data or {}).get("gate_passed", False)),
     }
 
 

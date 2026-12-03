@@ -1,11 +1,22 @@
-"""风险评分 Skill（C3.3：5 大业务风控维度 + 动态权重归一化 + 一票否决）。"""
+"""风险评分 Skill（C3.3 + A2：5 大业务风控维度动态加权评分、一票否决与未评估覆盖门禁）。"""
 
 from __future__ import annotations
 
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import (
+    EVAL_EVALUATED,
+    EVAL_NOT_APPLICABLE,
+    EVAL_UNEVALUATED,
+    RISK_HIGH,
+    RISK_LOW,
+    RISK_MEDIUM,
+    RISK_UNRATED,
+    infer_entry_evaluation_status,
+)
 from services.check.persistence import derive_risk_level, max_risk_level, normalize_check_type
+from services.check.skills.selfcheck_list_skill import REQUIRED_AUTO_CHECK_TYPES
 from services.models import CheckType
 
 # 5 大业务风控维度配置（权重和 = 1.00）
@@ -106,29 +117,34 @@ _EXCLUDED_META_TYPES: set[str] = {
 }
 
 
-def _unwrap_report_entry(raw_val: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """解包多种调用方格式：原始报告 dict / load_latest_reports 条目 / full-check 条目。"""
+def _unwrap_report_entry(raw_val: Any) -> tuple[dict[str, Any] | None, str | None, bool, str]:
+    """解包多种调用方格式，保留执行失败与未评估信号。"""
     if not isinstance(raw_val, dict) or not raw_val:
-        return None, None
+        return None, None, False, ""
 
     # full-check 包装: {"success": bool, "data": {...}, "error": ...}
     if "success" in raw_val and "data" in raw_val:
-        if not raw_val.get("success"):
-            return None, None
-        inner = raw_val.get("data")
-        if not isinstance(inner, dict) or not inner:
-            return None, None
-        return inner, inner.get("risk_level")
+        inner = raw_val.get("data") if isinstance(raw_val.get("data"), dict) else {}
+        if not raw_val.get("success") or inner.get("execution_failed") is True:
+            err = str(raw_val.get("error") or inner.get("error") or "执行失败")
+            return inner, RISK_UNRATED, True, err
+        if not inner:
+            return {}, RISK_UNRATED, False, ""
+        return inner, inner.get("risk_level"), False, ""
 
     # load_latest_reports 包装: {"id": ..., "results": {...}, "risk_level": ..., "created_at": ...}
     if "results" in raw_val and isinstance(raw_val.get("results"), dict):
         inner = raw_val["results"]
+        if inner.get("execution_failed") is True:
+            return inner, RISK_UNRATED, True, str(inner.get("error") or "执行失败")
         explicit_level = raw_val.get("risk_level") or inner.get("risk_level")
         if not inner and not explicit_level:
-            return None, None
-        return inner, explicit_level
+            return None, None, False, ""
+        return inner, explicit_level, False, ""
 
-    return raw_val, raw_val.get("risk_level") or raw_val.get("overall_risk")
+    if raw_val.get("execution_failed") is True:
+        return raw_val, RISK_UNRATED, True, str(raw_val.get("error") or "执行失败")
+    return raw_val, raw_val.get("risk_level") or raw_val.get("overall_risk"), False, ""
 
 
 def _score_legacy_payload(legacy_key: str, data: dict[str, Any]) -> float:
@@ -170,14 +186,10 @@ def _score_standard_report(
     data: dict[str, Any],
     explicit_level: str | None = None,
 ) -> tuple[float, str]:
-    """将单份检查报告折算为风险分（high/critical=85, medium=50, low=15）及风险等级。
-
-    取 explicit_level 与 derive_risk_level(data) 中更严重的一个，避免旧代码默认 risk_level='low' 掩盖真实失败项。
-    """
+    """将已有效评估的单份检查报告折算为风险分（high/critical=85, medium=50, low=15）及风险等级。"""
     derived = derive_risk_level(data, check_type)
     level = max_risk_level(explicit_level, derived)
 
-    # 针对 fit_score 无显式高/中风险信号时按契合度得分补充判断
     if (
         check_type == CheckType.FIT_SCORE
         and not explicit_level
@@ -187,9 +199,9 @@ def _score_standard_report(
         fit_val = data.get("total_score", data.get("fit_score", data.get("overall_score")))
         if isinstance(fit_val, (int, float)):
             if fit_val < 60:
-                level = "high"
+                level = RISK_HIGH
             elif fit_val < 75:
-                level = "medium"
+                level = RISK_MEDIUM
 
     return _LEVEL_TO_SCORE.get(level, 15.0), level
 
@@ -198,26 +210,44 @@ class RiskScoreSkill(Skill):
     name = "risk_score"
     description = "风险评分(C-08): 5大业务风控维度动态加权评分与一票否决"
     category = "check"
-    version = "2.0.0"
+    version = "2.1.0"
     triggers = ["风险评分", "风险打分", "综合风险"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         raw_results = ctx.parameters.get("check_results")
-        if not isinstance(raw_results, dict) or not raw_results:
+        allow_empty_unevaluated = bool(ctx.parameters.get("allow_empty_unevaluated", False))
+        raw_mandatory = ctx.parameters.get("mandatory_check_types")
+
+        if not isinstance(raw_results, dict):
+            raw_results = {}
+        if not raw_results and not allow_empty_unevaluated:
             return SkillResult(success=False, error="检查结果数据为空，无法进行风险评分")
 
-        # 1. 归一化全部标准检查结果 + 兼容旧 6 键
-        normalized_reports: dict[str, tuple[CheckType, dict[str, Any], str | None]] = {}
+        mandatory_types: list[str] = []
+        if isinstance(raw_mandatory, (list, tuple, set)):
+            for mt in raw_mandatory:
+                try:
+                    nv = normalize_check_type(str(mt)).value
+                except ValueError:
+                    nv = str(mt)
+                if nv not in mandatory_types:
+                    mandatory_types.append(nv)
+
+        # 1. 归一化全部标准检查结果并严格区分 evaluated / unevaluated / not_applicable
+        evaluated_reports: dict[str, tuple[CheckType, dict[str, Any], str | None]] = {}
+        unevaluated_types: list[str] = []
+        not_applicable_types: list[str] = []
+        failed_checks: list[str] = []
         legacy_entries: list[tuple[str, str, dict[str, Any]]] = []
 
         for raw_key, raw_val in raw_results.items():
             if not isinstance(raw_key, str):
                 continue
-            payload, explicit_level = _unwrap_report_entry(raw_val)
-            if payload is None:
+            payload, explicit_level, exec_failed, _ = _unwrap_report_entry(raw_val)
+            if payload is None and not exec_failed:
                 continue
 
-            if raw_key in _LEGACY_KEY_TO_DIMENSION:
+            if raw_key in _LEGACY_KEY_TO_DIMENSION and payload is not None and not exec_failed:
                 legacy_entries.append((raw_key, _LEGACY_KEY_TO_DIMENSION[raw_key], payload))
                 continue
 
@@ -228,28 +258,50 @@ class RiskScoreSkill(Skill):
 
             if ct.value in _EXCLUDED_META_TYPES:
                 continue
-            normalized_reports[ct.value] = (ct, payload, explicit_level)
 
-        # 2. 按 5 大业务维度聚合并记录一票否决原因
+            if exec_failed:
+                if ct.value not in failed_checks:
+                    failed_checks.append(ct.value)
+                if ct.value not in unevaluated_types:
+                    unevaluated_types.append(ct.value)
+                continue
+
+            ev_status = infer_entry_evaluation_status(payload)
+            if ev_status == EVAL_NOT_APPLICABLE:
+                if ct.value not in not_applicable_types:
+                    not_applicable_types.append(ct.value)
+                continue
+            if ev_status == EVAL_UNEVALUATED:
+                if ct.value not in unevaluated_types:
+                    unevaluated_types.append(ct.value)
+                continue
+
+            evaluated_reports[ct.value] = (ct, payload or {}, explicit_level)
+
+        # 默认必检项：标准模式使用 REQUIRED_AUTO_CHECK_TYPES；纯旧版 6 键测试不强加现代必检项
+        is_pure_legacy = bool(legacy_entries) and not evaluated_reports and not unevaluated_types and not not_applicable_types
+        if not mandatory_types and not is_pure_legacy:
+            mandatory_types = list(REQUIRED_AUTO_CHECK_TYPES)
+
+        # 2. 按 5 大业务维度聚合并记录一票否决原因（仅使用已有效评估的报告）
         veto = False
         veto_reasons: list[str] = []
         assessed_scores_by_dim: dict[str, list[tuple[str, float, str]]] = {
             dim_id: [] for dim_id in RISK_DIMENSIONS
         }
 
-        for type_val, (ct, payload, explicit_level) in normalized_reports.items():
+        for type_val, (ct, payload, explicit_level) in evaluated_reports.items():
             score, level = _score_standard_report(ct, payload, explicit_level)
             for dim_id, cfg in RISK_DIMENSIONS.items():
                 if type_val in cfg["source_types"]:
                     assessed_scores_by_dim[dim_id].append((type_val, score, level))
                     break
 
-            # 检查一票否决条件（disqualification / mandatory 为 high 或 critical）
             if type_val in VETO_CHECK_TYPES:
                 raw_lvl = str(explicit_level or payload.get("risk_level") or level).strip().lower()
                 if (
                     raw_lvl in ("high", "critical")
-                    or level == "high"
+                    or level == RISK_HIGH
                     or bool(payload.get("has_critical_issues"))
                     or bool(payload.get("disqualification_risk"))
                 ):
@@ -257,7 +309,6 @@ class RiskScoreSkill(Skill):
                     label = VETO_CHECK_TYPES[type_val]
                     veto_reasons.append(f"【{label}】存在高风险/废标项，触发一票否决")
 
-        # 合并旧 6 键兜底数据（仅在该维度或对应源类型需要补充时并入）
         for legacy_key, target_dim, payload in legacy_entries:
             l_score = _score_legacy_payload(legacy_key, payload)
             l_level = self._determine_risk_level(l_score)
@@ -266,10 +317,92 @@ class RiskScoreSkill(Skill):
         assessed_dims = [
             dim_id for dim_id, items in assessed_scores_by_dim.items() if items
         ]
+
+        missing_mandatory_checks = [
+            mt
+            for mt in mandatory_types
+            if mt not in evaluated_reports and mt not in not_applicable_types
+        ]
+        all_unevaluated = list(unevaluated_types)
+        for mt in missing_mandatory_checks:
+            if mt not in all_unevaluated:
+                all_unevaluated.append(mt)
+
+        all_source_types: list[str] = [
+            st for cfg in RISK_DIMENSIONS.values() for st in cfg["source_types"]
+        ]
+        present_types = set(evaluated_reports.keys()) | set(not_applicable_types)
+        missing_types = [st for st in all_source_types if st not in present_types]
+        missing_dimensions = [
+            dim_id for dim_id in RISK_DIMENSIONS if dim_id not in assessed_dims
+        ]
+
+        # 全部检查均未完成有效评估（如模型返回 {}、全部超时或仅本轮失败）
         if not assessed_dims:
+            if not unevaluated_types and not failed_checks and not not_applicable_types and not allow_empty_unevaluated:
+                return SkillResult(
+                    success=False,
+                    error="未找到可识别的有效检查报告，请至少先完成一项专项检查",
+                )
+            empty_dims = {
+                dim_id: {
+                    "score": None,
+                    "weight": cfg["weight"],
+                    "effective_weight": 0.0,
+                    "weighted_score": 0.0,
+                    "status": "not_assessed",
+                    "source_types": [],
+                    "worst_source": None,
+                    "risk_level": "not_assessed",
+                    "label": cfg["label"],
+                    "description": DIMENSION_DESCRIPTIONS[dim_id],
+                    "detail": f"未评估：尚未完成{cfg['label']}有效检查",
+                }
+                for dim_id, cfg in RISK_DIMENSIONS.items()
+            }
+            conclusion = (
+                f"全部必检项均未完成有效评估或执行失败（{', '.join(all_unevaluated or missing_mandatory_checks)}），"
+                "无法计算风险分或给出低风险/放行结论"
+            )
             return SkillResult(
-                success=False,
-                error="未找到可识别的有效检查报告，请至少先完成一项专项检查",
+                success=True,
+                data={
+                    "composite_score": None,
+                    "risk_level": RISK_UNRATED,
+                    "evaluation_status": EVAL_UNEVALUATED,
+                    "veto": False,
+                    "veto_reasons": [],
+                    "has_critical_issues": False,
+                    "can_release": False,
+                    "gate_passed": False,
+                    "coverage_complete": False,
+                    "evaluated_count": 0,
+                    "unevaluated_count": len(all_unevaluated),
+                    "not_applicable_count": len(not_applicable_types),
+                    "failed_checks": failed_checks,
+                    "missing_mandatory_checks": missing_mandatory_checks,
+                    "dimensions": empty_dims,
+                    "coverage": {
+                        "assessed": 0,
+                        "total": len(RISK_DIMENSIONS),
+                        "assessed_dimensions": [],
+                        "missing_dimensions": list(RISK_DIMENSIONS.keys()),
+                        "missing_types": missing_types,
+                        "evaluated_count": 0,
+                        "unevaluated_count": len(all_unevaluated),
+                        "not_applicable_count": len(not_applicable_types),
+                        "failed_checks": failed_checks,
+                        "missing_mandatory_checks": missing_mandatory_checks,
+                        "coverage_complete": False,
+                    },
+                    "summary": {
+                        "highest_risk": None,
+                        "lowest_risk": None,
+                        "critical_dimensions": [],
+                    },
+                    "conclusion": conclusion,
+                    "recommendations": [conclusion],
+                },
             )
 
         # 3. 已评估维度权重动态归一化 + 取各维度最差项
@@ -316,21 +449,44 @@ class RiskScoreSkill(Skill):
                 }
 
         composite_score = round(weighted_total, 2)
+        evaluated_count = len(evaluated_reports) + (len(legacy_entries) if is_pure_legacy else 0)
+        unevaluated_count = len(all_unevaluated)
+        not_applicable_count = len(not_applicable_types)
+
+        required_dimensions = [
+            dim_id
+            for dim_id, cfg in RISK_DIMENSIONS.items()
+            if any(
+                st in mandatory_types and st not in not_applicable_types
+                for st in cfg["source_types"]
+            )
+        ]
+        missing_required_dimensions = [
+            dim_id for dim_id in required_dimensions if dim_id not in assessed_dims
+        ]
+
+        coverage_complete = (
+            len(missing_mandatory_checks) == 0
+            and len(failed_checks) == 0
+            and unevaluated_count == 0
+            and (is_pure_legacy or len(missing_required_dimensions) == 0)
+        )
+
         if veto:
             composite_score = max(composite_score, 80.0)
-            risk_level = "high"
+            risk_level = RISK_HIGH
+        elif composite_score >= 70:
+            risk_level = RISK_HIGH
+        elif not coverage_complete:
+            # A2 硬约束：必检项/维度未覆盖完整或存在失败/未评估子项时，严禁评为 low
+            risk_level = RISK_UNRATED
         else:
             risk_level = self._determine_risk_level(composite_score)
 
-        # 4. 汇总覆盖度与摘要
-        all_source_types: list[str] = [
-            st for cfg in RISK_DIMENSIONS.values() for st in cfg["source_types"]
-        ]
-        present_types = set(normalized_reports.keys())
-        missing_types = [st for st in all_source_types if st not in present_types]
-        missing_dimensions = [
-            dim_id for dim_id in RISK_DIMENSIONS if dim_id not in assessed_dims
-        ]
+        evaluation_status = EVAL_EVALUATED if coverage_complete else EVAL_UNEVALUATED
+        has_critical_issues = veto or risk_level == RISK_HIGH
+        can_release = coverage_complete and not has_critical_issues and risk_level not in (RISK_HIGH, RISK_UNRATED)
+        gate_passed = can_release
 
         assessed_output = {
             k: v for k, v in dimension_output.items() if v["status"] == "assessed"
@@ -342,17 +498,45 @@ class RiskScoreSkill(Skill):
         ]
 
         recommendations = self._generate_recommendations(
-            dimension_output, risk_level, veto, veto_reasons, missing_dimensions
+            dimension_output,
+            risk_level,
+            veto,
+            veto_reasons,
+            missing_dimensions,
+            missing_mandatory_checks=missing_mandatory_checks,
+            failed_checks=failed_checks,
         )
+
+        if has_critical_issues:
+            conclusion = "触发高风险或废标一票否决项，禁止放行，请逐条修复红线问题"
+        elif not coverage_complete:
+            unmet = missing_mandatory_checks or all_unevaluated or missing_dimensions
+            conclusion = (
+                f"尚有必检项或风控维度未完成有效评估（{', '.join(unmet)}），"
+                "禁止评定为低风险或放行，请先补齐未评估检查"
+            )
+        elif risk_level == RISK_MEDIUM:
+            conclusion = "全维度已完成评估，存在中等风险项，建议逐项复核整改后提交"
+        else:
+            conclusion = "全维度已完成评估且整体风险较低，建议完成线下签章与密封核验后提交"
 
         return SkillResult(
             success=True,
             data={
                 "composite_score": composite_score,
                 "risk_level": risk_level,
+                "evaluation_status": evaluation_status,
                 "veto": veto,
                 "veto_reasons": veto_reasons,
-                "has_critical_issues": veto or risk_level == "high",
+                "has_critical_issues": has_critical_issues,
+                "can_release": can_release,
+                "gate_passed": gate_passed,
+                "coverage_complete": coverage_complete,
+                "evaluated_count": evaluated_count,
+                "unevaluated_count": unevaluated_count,
+                "not_applicable_count": not_applicable_count,
+                "failed_checks": failed_checks,
+                "missing_mandatory_checks": missing_mandatory_checks,
                 "dimensions": dimension_output,
                 "coverage": {
                     "assessed": len(assessed_dims),
@@ -360,12 +544,19 @@ class RiskScoreSkill(Skill):
                     "assessed_dimensions": assessed_dims,
                     "missing_dimensions": missing_dimensions,
                     "missing_types": missing_types,
+                    "evaluated_count": evaluated_count,
+                    "unevaluated_count": unevaluated_count,
+                    "not_applicable_count": not_applicable_count,
+                    "failed_checks": failed_checks,
+                    "missing_mandatory_checks": missing_mandatory_checks,
+                    "coverage_complete": coverage_complete,
                 },
                 "summary": {
                     "highest_risk": highest_dim,
                     "lowest_risk": lowest_dim,
                     "critical_dimensions": critical_dimensions,
                 },
+                "conclusion": conclusion,
                 "recommendations": recommendations,
             },
         )
@@ -386,10 +577,10 @@ class RiskScoreSkill(Skill):
 
     def _determine_risk_level(self, composite_score: float) -> str:
         if composite_score >= 70:
-            return "high"
+            return RISK_HIGH
         if composite_score >= 40:
-            return "medium"
-        return "low"
+            return RISK_MEDIUM
+        return RISK_LOW
 
     def _generate_recommendations(
         self,
@@ -398,15 +589,25 @@ class RiskScoreSkill(Skill):
         veto: bool,
         veto_reasons: list[str],
         missing_dimensions: list[str],
+        *,
+        missing_mandatory_checks: list[str] | None = None,
+        failed_checks: list[str] | None = None,
     ) -> list[str]:
         recommendations: list[str] = []
         if veto:
             recommendations.append("触发废标一票否决项，严禁直接提交，必须逐条修复红线缺陷")
             recommendations.extend(veto_reasons)
-        elif risk_level == "high":
+        elif risk_level == RISK_HIGH:
             recommendations.append("综合风险较高，建议全面复核投标文件后再行提交")
-        elif risk_level == "medium":
+        elif risk_level == RISK_UNRATED:
+            recommendations.append("存在必检项未完成有效评估或执行失败，当前无法评定为低风险，严禁直接放行")
+        elif risk_level == RISK_MEDIUM:
             recommendations.append("存在中等风险，建议针对中高风险维度逐项整改")
+
+        if failed_checks:
+            recommendations.append(f"以下检查子项执行失败或超时，需重新执行：{', '.join(failed_checks)}")
+        if missing_mandatory_checks:
+            recommendations.append(f"以下必检项尚未完成有效评估：{', '.join(missing_mandatory_checks)}")
 
         for dim_id, info in dimension_scores.items():
             if info["status"] == "assessed" and info["score"] >= 70:

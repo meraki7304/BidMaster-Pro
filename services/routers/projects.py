@@ -26,6 +26,7 @@ from services.project_ops import (
     build_projects_workflow as _build_projects_workflow,
     delete_project_cascade,
     empty_workflow as _empty_workflow,
+    execute_pending_disk_cleanup,
     restore_project_state,
     status_str,
 )
@@ -339,7 +340,7 @@ async def delete_project(
     owner_id = str(project.user_id)
     proj_status = status_str(project.status)
 
-    delete_res = await delete_project_cascade(db, project)
+    delete_res = await delete_project_cascade(db, project, auto_cleanup_on_commit=False)
 
     await record_audit(
         db,
@@ -361,8 +362,18 @@ async def delete_project(
             "via": "projects_router",
         },
     )
-    await db.flush()
-    return {"success": True, "project_id": project_id, "freed_bytes": delete_res["freed_bytes"]}
+    await db.commit()
+    cleanup_res = await execute_pending_disk_cleanup(
+        db,
+        delete_res["cleanup_id"],
+        drain_due_failed=True,
+    )
+    return {
+        "success": True,
+        "project_id": project_id,
+        "freed_bytes": cleanup_res["freed_bytes"],
+        "cleanup_status": cleanup_res["status"],
+    }
 
 
 @router.post("/{project_id}/gate/{stage}")

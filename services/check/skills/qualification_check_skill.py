@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import validate_checks_list_result
 from services.check.skills._text_window import (
     extract_keyword_windows,
     validate_non_empty_texts,
@@ -76,28 +77,14 @@ class QualificationCheckSkill(Skill):
             },
         ]
 
-        result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-        if not isinstance(result, dict):
-            result = {}
-
-        checks = result.get("checks", [])
-        if not isinstance(checks, list):
-            checks = []
-        failed_checks = [c for c in checks if isinstance(c, dict) and c.get("status") == "fail"]
-        summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
-        failed_count = max(
-            int(summary.get("failed") or 0),
-            int(result.get("non_compliant") or 0),
-            len(failed_checks),
+        raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+        result, warnings = validate_checks_list_result(
+            raw_result,
+            skill_label="资质核查",
+            allow_not_applicable=False,
+            extra_critical_keys=("disqualification_risk",),
         )
-        if failed_count > 0 or bool(result.get("disqualification_risk")):
-            result["has_critical_issues"] = True
-            result["risk_level"] = "high"
-        else:
-            result.setdefault("has_critical_issues", False)
-            result.setdefault("risk_level", "low")
 
-        warnings = [f"资质核查: {failed_count}项不通过"] if failed_count > 0 else []
         return SkillResult(
             success=True,
             data=result,

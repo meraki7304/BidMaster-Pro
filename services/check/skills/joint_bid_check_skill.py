@@ -1,10 +1,22 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import validate_checks_list_result
 from services.check.skills._text_window import (
     extract_keyword_windows,
     validate_non_empty_texts,
 )
+
+
+def _detect_joint_bid_not_applicable(data: dict) -> tuple[bool, str]:
+    info = data.get("consortium_info")
+    if isinstance(info, dict) and info.get("is_consortium_bid") is False:
+        reason = str(data.get("not_applicable_reason") or data.get("reason") or "").strip()
+        if len(reason) >= 4:
+            return True, reason
+        if info.get("allowed_by_tender") is False:
+            return True, "招标文件不接受联合体投标且本项目为独立投标人投标，联合体协议核查不适用"
+    return False, ""
 
 _JOINT_KEYWORDS = (
     "联合体", "联合投标", "牵头人", "成员方", "分工", "份额",
@@ -86,14 +98,12 @@ class JointBidCheckSkill(Skill):
             },
         ]
 
-        result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+        raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+        result, warnings = validate_checks_list_result(
+            raw_result,
+            skill_label="联合投标协议核查",
+            allow_not_applicable=True,
+            not_applicable_detector=_detect_joint_bid_not_applicable,
+        )
 
-        failed = [c for c in result.get("checks", []) if isinstance(c, dict) and c.get("status") == "fail"]
-        if failed:
-            result["has_critical_issues"] = True
-            result["risk_level"] = "high"
-        else:
-            result.setdefault("has_critical_issues", False)
-            result.setdefault("risk_level", "low")
-
-        return SkillResult(success=True, data=result)
+        return SkillResult(success=True, data=result, warnings=warnings)

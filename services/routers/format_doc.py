@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sys
 import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -99,6 +100,8 @@ class ExportVolumesPayload(BaseModel):
     enable_watermark: bool | None = None
     watermark_text: str | None = None
     allow_expired_certs: bool = False
+    is_draft: bool = False
+    export_version: str | None = None
 
 
 class PackageProjectPayload(BaseModel):
@@ -110,6 +113,8 @@ class PackageProjectPayload(BaseModel):
     enable_watermark: bool | None = None
     watermark_text: str | None = None
     allow_expired_certs: bool | None = None
+    is_draft: bool | None = None
+    export_version: str | None = None
 
 
 def _get_upload_dir(*, ensure: bool = False) -> Path:
@@ -273,6 +278,110 @@ async def download_formatted_file(
     else:
         media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     return FileResponse(file_path, filename=file_path.name, media_type=media_type)
+
+
+def _clean_export_segment(value: str, label: str) -> str:
+    seg = str(value or "").strip()
+    if not seg or "/" in seg or "\\" in seg or ".." in seg or seg in (".", "..") or "\x00" in seg:
+        raise HTTPException(status_code=400, detail=f"非法{label}")
+    return seg
+
+
+@router.get("/exports/{project_id}/{export_id}/download")
+async def download_export_by_id(
+    project_id: str,
+    export_id: str,
+    filename: str | None = Query(None, description="可选指定该导出批次内的单个文件名；缺省下载主产物/总包ZIP"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """按独立 export_id 下载指定历史导出批次产物，确保多次导出互不覆盖且旧链接长期有效。"""
+    safe_pid = _clean_export_segment(project_id, "项目标识")
+    safe_eid = _clean_export_segment(export_id, "导出批次标识")
+    await load_project_with_access(db, safe_pid, current_user, access="read")
+
+    export_root = _get_export_dir()
+    batch_dir = (export_root / safe_pid / safe_eid).resolve()
+    try:
+        batch_dir.relative_to(export_root)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="非法导出批次路径")
+    if not batch_dir.is_dir():
+        raise HTTPException(status_code=404, detail="导出批次不存在或已过期")
+
+    manifest: dict = {}
+    manifest_file = batch_dir / "manifest.json"
+    if manifest_file.is_file():
+        try:
+            loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except Exception:
+            manifest = {}
+
+    target_file: Path | None = None
+    download_name: str = ""
+    if filename is not None and str(filename).strip():
+        safe_fname = _clean_export_segment(filename, "文件名")
+        if Path(safe_fname).name != safe_fname or safe_fname == "manifest.json":
+            raise HTTPException(status_code=400, detail="非法文件名")
+        cand = (batch_dir / safe_fname).resolve()
+        try:
+            cand.relative_to(batch_dir)
+        except ValueError:
+            raise HTTPException(status_code=403, detail="非法文件路径")
+        if not cand.is_file():
+            raise HTTPException(status_code=404, detail="指定的导出文件不存在")
+        target_file = cand
+        download_name = cand.name
+    else:
+        primary_name = str(manifest.get("primary_file") or "").strip()
+        if primary_name:
+            cand = (batch_dir / Path(primary_name).name).resolve()
+            try:
+                cand.relative_to(batch_dir)
+                if cand.is_file():
+                    target_file = cand
+                    download_name = str(manifest.get("download_filename") or cand.name)
+            except ValueError:
+                target_file = None
+
+        if target_file is None:
+            for ext in (".zip", ".pdf", ".docx"):
+                cands = sorted(
+                    (p for p in batch_dir.iterdir() if p.is_file() and p.suffix.lower() == ext),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if cands:
+                    target_file = cands[0]
+                    download_name = target_file.name
+                    break
+
+    if target_file is None or not target_file.is_file():
+        raise HTTPException(status_code=404, detail="导出文件不存在或已过期")
+
+    suffix = target_file.suffix.lower()
+    if suffix == ".zip":
+        media_type = "application/zip"
+    elif suffix == ".pdf":
+        media_type = "application/pdf"
+    else:
+        media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+    headers: dict[str, str] = {
+        "X-Export-Id": safe_eid,
+        "X-Export-Is-Draft": "true" if manifest.get("is_draft") else "false",
+    }
+    if manifest.get("export_version"):
+        headers["X-Export-Version"] = str(manifest["export_version"])
+
+    return FileResponse(
+        target_file,
+        filename=download_name or target_file.name,
+        media_type=media_type,
+        headers=headers,
+    )
 
 
 def _run_pure_skill_sync(skill, ctx: SkillContext):
@@ -495,6 +604,7 @@ async def _do_project_format_check_task(
         "project_id": target_project_id,
         "template": target_tpl,
         "allow_expired_certs": True,
+        "_internal_format_check": True,
     }
     if copy_type:
         export_params["copy_type"] = copy_type
@@ -1189,6 +1299,7 @@ async def check_project_format(
         "project_id": project_id,
         "template": target_tpl,
         "allow_expired_certs": True,
+        "_internal_format_check": True,
     }
     if copy_type:
         export_params["copy_type"] = copy_type
@@ -1331,8 +1442,10 @@ async def export_project_volumes_route(
 ):
     """按项目顶层章节（如资格文件/商务技术文件/价格文件）拆分为多个独立 .docx 分册并打包为 .zip。
 
-    所有生成的单册文件与总包 .zip 均保存在 exports/{project_id}/ 目录，支持直接通过 GET /api/format/download 下载。
+    所有生成的单册文件与总包 .zip 均保存在独立批次目录 `exports/{project_id}/{export_id}/`，
+    返回带 `export_id` 的独立下载链接、每册实际格式与缺件明细（兼容旧 path 下载）。
     """
+    from services.company_vault import ExportBlockedError
     from services.format.skills.bid_docx_export_skill import (
         export_project_volumes,
         normalize_export_template,
@@ -1357,7 +1470,19 @@ async def export_project_volumes_route(
             enable_watermark=req.enable_watermark,
             watermark_text=req.watermark_text,
             allow_expired_certs=bool(req.allow_expired_certs),
+            is_draft=bool(req.is_draft),
+            expected_export_version=req.export_version,
+            user_id=str(current_user.id),
             llm=get_llm_gateway(),
+        )
+    except ExportBlockedError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": exc.message,
+                "code": exc.code,
+                **exc.payload,
+            },
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -1368,10 +1493,26 @@ async def export_project_volumes_route(
 
     return {
         "project_id": res["project_id"],
+        "export_id": res["export_id"],
+        "export_version": res["export_version"],
+        "is_draft": bool(res.get("is_draft", False)),
         "template": res["template"],
+        "include_pdf": bool(res.get("include_pdf", False)),
+        "status": res["status"],
+        "all_completed": bool(res["all_completed"]),
         "zip_path": res["zip_path"],
         "zip_filename": res["zip_filename"],
+        "download_url": res["download_url"],
         "volumes": res["volumes"],
+        "missing_items": res.get("missing_items") or [],
+        "warnings": res.get("warnings") or [],
+        "completed_chapters": res.get("completed_chapters", 0),
+        "total_chapters": res.get("total_chapters", 0),
+        "progress_ratio": res.get("progress_ratio", ""),
+        "unready_chapters": res.get("unready_chapters") or [],
+        "generated_chapters": res.get("generated_chapters", ""),
+        "files": res.get("files") or [],
+        "total_size": res.get("total_size", 0),
     }
 
 
@@ -1384,6 +1525,8 @@ async def package_project_route(
     split_volumes: bool = Query(False, description="是否按顶层分册拆分为多个独立Word打包"),
     copy_type: str = Query("正本", description="正本/副本标识"),
     allow_expired_certs: bool = Query(False, description="是否允许引用已过期证照导出草稿"),
+    is_draft: bool = Query(False, description="是否显式导出草稿版本"),
+    export_version: str | None = Query(None, description="可选绑定预检版本摘要"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1414,6 +1557,16 @@ async def package_project_route(
         if (payload is not None and payload.allow_expired_certs is not None)
         else bool(allow_expired_certs)
     )
+    effective_is_draft = (
+        bool(payload.is_draft)
+        if (payload is not None and payload.is_draft is not None)
+        else bool(is_draft)
+    )
+    effective_export_version = (
+        payload.export_version
+        if (payload is not None and payload.export_version)
+        else export_version
+    )
 
     pkg_params: dict = {
         "project_id": str(project.id),
@@ -1423,7 +1576,11 @@ async def package_project_route(
         "split_volumes": effective_split_volumes,
         "fresh_export": True,
         "allow_expired_certs": effective_allow_expired,
+        "is_draft": effective_is_draft,
+        "user_id": str(current_user.id),
     }
+    if effective_export_version:
+        pkg_params["expected_export_version"] = effective_export_version
     if payload is not None:
         if payload.company_profile_id is not None:
             pkg_params["company_profile_id"] = payload.company_profile_id
@@ -1442,6 +1599,11 @@ async def package_project_route(
     )
     if not pkg_res.success:
         err = pkg_res.error or "打包导出失败"
+        if isinstance(pkg_res.data, dict) and pkg_res.data.get("blocked"):
+            return JSONResponse(
+                status_code=int(pkg_res.data.get("status_code") or 400),
+                content={"detail": err, **pkg_res.data},
+            )
         if "项目不存在" in err:
             raise HTTPException(status_code=404, detail=err)
         if "没有已生成正文" in err or "导出已拦截" in err:
@@ -1451,13 +1613,29 @@ async def package_project_route(
     data = pkg_res.data or {}
     return {
         "project_id": str(project.id),
+        "export_id": data.get("export_id"),
+        "export_version": data.get("export_version"),
+        "is_draft": bool(data.get("is_draft", effective_is_draft)),
+        "include_pdf": bool(data.get("include_pdf", effective_include_pdf)),
+        "status": data.get("status") or ("completed" if not (data.get("missing_items") or []) else "partial"),
+        "all_completed": bool(data.get("all_completed", not (data.get("missing_items") or []))),
         "template": data.get("template") or effective_template,
         "split_volumes": bool(data.get("split_volumes", effective_split_volumes)),
         "output_path": data.get("output_path"),
         "zip_path": data.get("zip_path") or data.get("output_path"),
+        "download_url": data.get("download_url"),
         "filename": data.get("filename"),
         "zip_filename": data.get("zip_filename") or data.get("filename"),
         "volumes": data.get("volumes") or [],
+        "actual_formats": data.get("actual_formats"),
+        "missing_formats": data.get("missing_formats"),
+        "pdf_status": data.get("pdf_status"),
+        "pdf_error": data.get("pdf_error"),
+        "missing_items": data.get("missing_items") or [],
+        "completed_chapters": data.get("completed_chapters", 0),
+        "total_chapters": data.get("total_chapters", 0),
+        "progress_ratio": data.get("progress_ratio", ""),
+        "unready_chapters": data.get("unready_chapters") or [],
         "files": data.get("files") or [],
         "total_size": data.get("total_size", 0),
         "generated_chapters": data.get("generated_chapters", ""),

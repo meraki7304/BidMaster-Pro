@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import enum
 import sqlalchemy as sql
-from sqlalchemy import Column, String, Integer, Float, Boolean, Text, DateTime, ForeignKey, Enum, JSON, UniqueConstraint, Index
+from sqlalchemy import BigInteger, Column, String, Integer, Float, Boolean, Text, DateTime, ForeignKey, Enum, JSON, UniqueConstraint, Index
 # PostgreSQL 与 SQLite 的 Text 均无长度上限，保留 LONGTEXT 别名便于统一引用
 LONGTEXT = Text()
 from sqlalchemy.orm import DeclarativeBase, relationship
@@ -563,3 +563,22 @@ class AuditLog(Base):
     client_ip = Column(String(64), default="", nullable=False)
     user_agent = Column(String(255), default="", nullable=False)
     detail = Column(JSON, default=dict)
+
+
+class PendingDiskCleanup(Base):
+    """项目级联删除后的待清理磁盘队列（事务内落库、提交后执行、失败可重试）。"""
+
+    __tablename__ = "pending_disk_cleanups"
+    __table_args__ = (
+        Index("ix_pending_disk_cleanups_status_updated", "status", "updated_at"),
+    )
+
+    id = Column(String(36), primary_key=True, default=_uuid_default)
+    project_id = Column(String(36), nullable=False, index=True)
+    targets = Column(JSON, default=list, nullable=False)
+    freed_bytes_estimate = Column(BigInteger, default=0, nullable=False)
+    status = Column(String(20), default="pending", nullable=False, index=True)  # pending / failed
+    attempts = Column(Integer, default=0, nullable=False)
+    last_error = Column(Text, default="", nullable=False)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)

@@ -35,7 +35,7 @@ import {
   ArrowRight,
   Settings,
 } from 'lucide-react';
-import {
+import api, {
   interpretApi,
   generateApi,
   llmApi,
@@ -122,6 +122,30 @@ interface PollInitialSnapshot {
   progress?: number;
   message?: string;
   immediate?: boolean;
+}
+
+interface ArchivedAnalysisEntry {
+  id: string;
+  tender_version: string;
+  archived_at: string;
+  reason: string;
+  reason_label?: string;
+  document_names?: string[];
+  changed_files?: string[];
+  analysis?: {
+    dimensions?: Record<string, unknown> | null;
+    key_points?: TenderKeyPoints | null;
+    scoring_matrix?: ScoringMatrixData | null;
+    risk_flags?: RiskAlertData | null;
+    sections?: Array<{ title: string; level: number }> | null;
+  };
+  summary?: {
+    dimensions_count?: number;
+    scoring_rows_count?: number;
+    scoring_total_score?: number;
+    risks_count?: number;
+    sections_count?: number;
+  };
 }
 
 const STEP_CONFIG: Array<{ key: Step; label: string; icon: typeof Upload }> = [
@@ -1301,6 +1325,8 @@ export default function InterpretPage() {
   } | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [analysisHistory, setAnalysisHistory] = useState<ArchivedAnalysisEntry[]>([]);
+  const [viewingHistoryEntry, setViewingHistoryEntry] = useState<ArchivedAnalysisEntry | null>(null);
 
   const pollCancelRef = useRef(false);
   const pollSessionRef = useRef(0);
@@ -1366,11 +1392,47 @@ export default function InterpretPage() {
     setReplaceInterpret(false);
     setPreviewDoc(null);
     setPreviewLoadingId(null);
+    setAnalysisHistory([]);
+    setViewingHistoryEntry(null);
     setError('');
     setRestoreError('');
     setNotices([]);
     setTaskInfo(null);
   }, []);
+
+  const clearCurrentAnalysisOutputs = useCallback(() => {
+    setParseResult(null);
+    setInterpretResult(null);
+    setDimensions(null);
+    setKeyPoints(null);
+    setMandatoryData(null);
+    setScoringMatrix(null);
+    setRiskFlags(null);
+    setKpLoading(false);
+    setMandatoryLoading(false);
+    setMatrixLoading(false);
+    setRiskLoading(false);
+    setTaskInfo(null);
+  }, []);
+
+  const loadAnalysisHistory = useCallback(
+    async (projectId: string, expectedSeq?: number): Promise<ArchivedAnalysisEntry[]> => {
+      if (!projectId) return [];
+      const reqSeq = expectedSeq ?? projectSeqRef.current;
+      try {
+        const res = await api.get<{ history?: ArchivedAnalysisEntry[] }>(
+          `/interpret/history/${encodeURIComponent(projectId)}`,
+        );
+        if (projectSeqRef.current !== reqSeq) return [];
+        const items = Array.isArray(res.data?.history) ? res.data.history : [];
+        setAnalysisHistory(items);
+        return items;
+      } catch {
+        return [];
+      }
+    },
+    [],
+  );
 
   const loadDocuments = useCallback(
     async (projectId: string, expectedSeq?: number): Promise<DocInfo[]> => {
@@ -2030,6 +2092,7 @@ export default function InterpretPage() {
         const res = await interpretApi.getAnalysis(projectId);
         if (seq !== restoreSeqRef.current || reqSeq !== projectSeqRef.current) return;
         const data = res.data;
+        void loadAnalysisHistory(projectId, reqSeq);
 
         let restoredDocs: DocInfo[] = [];
         if (data.has_documents) {
@@ -2197,7 +2260,7 @@ export default function InterpretPage() {
         }
       }
     },
-    [resumeActiveTask],
+    [loadAnalysisHistory, resumeActiveTask],
   );
 
   useEffect(() => {
@@ -2223,12 +2286,26 @@ export default function InterpretPage() {
     setLoading(true);
     setError('');
     try {
-      await interpretApi.upload(reqProjectId, filesToUpload);
+      const uploadRes = await interpretApi.upload(reqProjectId, filesToUpload);
       if (projectSeqRef.current !== reqSeq) return;
+      pollSessionRef.current += 1;
       setFiles([]);
-      setParseResult(null);
+      clearCurrentAnalysisOutputs();
       await loadDocuments(reqProjectId, reqSeq);
       if (projectSeqRef.current !== reqSeq) return;
+      void loadAnalysisHistory(reqProjectId, reqSeq);
+      const uploadMeta = (uploadRes.data || {}) as {
+        replaced_count?: number;
+        analysis_invalidated?: boolean;
+        archived_history_id?: string | null;
+      };
+      if (uploadMeta.analysis_invalidated || uploadMeta.archived_history_id) {
+        const msg =
+          (uploadMeta.replaced_count || 0) > 0
+            ? '已替换同名招标附件，原解读结果与评分矩阵已失效并归档至只读历史，请重新解析并解读新附件。'
+            : '招标附件已变更，原解读结果与评分矩阵已失效并归档至只读历史，请重新解析并解读。';
+        setNotices([msg]);
+      }
       void refreshProjects().catch(() => undefined);
       setCurrentStep('parse');
     } catch (e: unknown) {
@@ -2250,20 +2327,28 @@ export default function InterpretPage() {
     setDeletingDocId(docId);
     setError('');
     try {
-      await interpretApi.deleteDocument(docId);
+      const delRes = await interpretApi.deleteDocument(docId);
       if (projectSeqRef.current !== reqSeq) return;
+      pollSessionRef.current += 1;
+      clearCurrentAnalysisOutputs();
       const nextDocs = await loadDocuments(reqProjectId, reqSeq);
       if (projectSeqRef.current !== reqSeq) return;
+      void loadAnalysisHistory(reqProjectId, reqSeq);
+      const delMeta = (delRes.data || {}) as {
+        analysis_invalidated?: boolean;
+        archived_history_id?: string | null;
+      };
+      if (delMeta.analysis_invalidated || delMeta.archived_history_id) {
+        setNotices([
+          '已删除招标附件，原解读结果与评分矩阵已立即失效并归档至只读历史（不再用于当前生成与评分覆盖核验）。',
+        ]);
+      }
       if (nextDocs.length === 0) {
-        setParseResult(null);
-        if (!hasInterpretResult) {
-          setCurrentStep('upload');
-        }
+        setCurrentStep('upload');
       } else if (!nextDocs.some((d) => d.parsed)) {
-        setParseResult(null);
-        if (!hasInterpretResult) {
-          setCurrentStep('parse');
-        }
+        setCurrentStep('parse');
+      } else {
+        setCurrentStep('interpret');
       }
       void refreshProjects().catch(() => undefined);
     } catch (e: unknown) {
@@ -2284,13 +2369,15 @@ export default function InterpretPage() {
     const reqProjectId = selectedProjectId;
     const reqReplace = replaceInterpret;
     const myRunToken = ++taskRunSeqRef.current;
-    const prevHasValidResult =
-      Boolean(interpretResult?.success) &&
-      (hasValidDimensions(dimensions) || hasValidKeyPoints(keyPoints));
-    const prevDimensions = dimensions;
-    const prevKeyPoints = keyPoints;
-    const prevScoringMatrix = scoringMatrix;
-    const prevRiskFlags = riskFlags;
+    const hasNewUpload = Boolean(options?.uploadFiles && options.uploadFiles.length > 0);
+    const prevHasValidResult = hasNewUpload
+      ? false
+      : Boolean(interpretResult?.success) &&
+        (hasValidDimensions(dimensions) || hasValidKeyPoints(keyPoints));
+    const prevDimensions = hasNewUpload ? null : dimensions;
+    const prevKeyPoints = hasNewUpload ? null : keyPoints;
+    const prevScoringMatrix = hasNewUpload ? null : scoringMatrix;
+    const prevRiskFlags = hasNewUpload ? null : riskFlags;
 
     setLoading(true);
     setError('');
@@ -2309,9 +2396,10 @@ export default function InterpretPage() {
         await interpretApi.upload(reqProjectId, options.uploadFiles);
         if (projectSeqRef.current !== reqSeq) return;
         setFiles([]);
-        setParseResult(null);
+        clearCurrentAnalysisOutputs();
         await loadDocuments(reqProjectId, reqSeq);
         if (projectSeqRef.current !== reqSeq) return;
+        void loadAnalysisHistory(reqProjectId, reqSeq);
         void refreshProjects().catch(() => undefined);
       } else {
         setCurrentStep('parse');
@@ -6368,9 +6456,181 @@ export default function InterpretPage() {
 
         {!restoring && !restoreError && currentStep === 'done' && renderDoneWorkbench()}
 
+        {!restoring && !restoreError && analysisHistory.length > 0 && (
+          <Collapsible className="mt-5 rounded-md border bg-muted/40 px-2.5 py-2">
+            <CollapsibleTrigger asChild>
+              <Button type="button" variant="ghost" className={DETAILS_TRIGGER_CLASS}>
+                <ChevronRight className="transition-transform" />
+                <Clock className="size-4 text-muted-foreground" />
+                <span>历史归档解读记录（只读 · 共 {analysisHistory.length} 条）</span>
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <div className="mx-1.5 mt-2 mb-1 flex flex-col gap-2 border-t pt-2.5">
+                <p className="m-0 text-xs text-muted-foreground">
+                  以下为删换招标附件前自动归档的历史快照，仅供只读追溯，不参与当前大纲/正文生成与评分覆盖核验。
+                </p>
+                {analysisHistory.map((item) => {
+                  const rowsCount =
+                    item.summary?.scoring_rows_count ??
+                    (Array.isArray(item.analysis?.scoring_matrix?.rows)
+                      ? item.analysis?.scoring_matrix?.rows.length
+                      : 0);
+                  const totalScore =
+                    item.summary?.scoring_total_score ??
+                    item.analysis?.scoring_matrix?.total_score ??
+                    0;
+                  const docsLabel =
+                    item.document_names && item.document_names.length > 0
+                      ? item.document_names.join('、')
+                      : '（无附件名记录）';
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-3 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant="neutral">{item.reason_label || item.reason}</Badge>
+                          <Badge variant="warning" className="font-mono">
+                            {item.tender_version}
+                          </Badge>
+                          <span className="text-muted-foreground tabular-nums">{item.archived_at}</span>
+                        </div>
+                        <div className="truncate text-foreground" title={docsLabel}>
+                          原附件：{docsLabel}
+                        </div>
+                        <div className="flex flex-wrap gap-3 text-muted-foreground tabular-nums">
+                          <span>评分项：{rowsCount} 条（{formatScore(Number(totalScore) || 0)} 分）</span>
+                          <span>维度：{item.summary?.dimensions_count ?? 0} 个</span>
+                          <span>风险：{item.summary?.risks_count ?? 0} 条</span>
+                        </div>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        type="button"
+                        onClick={() => setViewingHistoryEntry(item)}
+                      >
+                        <Eye />
+                        <span>只读查看</span>
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
+        )}
+
         {!resultWorkbenchActive && renderFeedback('bottom')}
       </CardContent>
       </Card>
+
+      <Dialog
+        open={Boolean(viewingHistoryEntry)}
+        onOpenChange={(next) => {
+          if (!next) setViewingHistoryEntry(null);
+        }}
+      >
+        {viewingHistoryEntry && (() => {
+          const histMatrix = normalizeScoringMatrix(viewingHistoryEntry.analysis?.scoring_matrix);
+          const histRisks = normalizeRiskFlags(viewingHistoryEntry.analysis?.risk_flags);
+          return (
+            <DialogContent
+              size="xl"
+              closeLabel="关闭历史快照"
+              className="md:w-[min(920px,94vw)] md:max-h-[85dvh]"
+            >
+              <DialogHeader>
+                <DialogTitle className="flex min-w-0 flex-wrap items-center gap-2">
+                  <Clock className="size-5 shrink-0 text-muted-foreground" />
+                  <span>历史归档解读快照（只读）</span>
+                  <Badge variant="warning" className="font-mono">
+                    {viewingHistoryEntry.tender_version}
+                  </Badge>
+                </DialogTitle>
+              </DialogHeader>
+              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/50 px-4 py-2.5 text-xs text-muted-foreground md:px-5">
+                <Badge variant="neutral">
+                  {viewingHistoryEntry.reason_label || viewingHistoryEntry.reason}
+                </Badge>
+                <span className="tabular-nums">归档时间：{viewingHistoryEntry.archived_at}</span>
+                {viewingHistoryEntry.document_names && viewingHistoryEntry.document_names.length > 0 && (
+                  <span className="truncate">
+                    原附件：{viewingHistoryEntry.document_names.join('、')}
+                  </span>
+                )}
+              </div>
+              <DialogBody className="space-y-4">
+                <Alert variant="warning">
+                  <AlertTriangle />
+                  <AlertDescription>
+                    此记录属于已失效的历史附件版本，仅支持只读查阅，不会参与当前投标大纲、正文生成与评分覆盖核验。
+                  </AlertDescription>
+                </Alert>
+
+                {histMatrix && histMatrix.rows.length > 0 ? (
+                  <div>
+                    <div className="mb-2 flex items-center justify-between text-sm font-semibold text-foreground">
+                      <span>归档评分矩阵（共 {histMatrix.rows.length} 项）</span>
+                      <span className="tabular-nums">总分 {formatScore(histMatrix.total_score)} 分</span>
+                    </div>
+                    <div className="overflow-x-auto rounded-md border">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead className="w-16">序号</TableHead>
+                            <TableHead className="w-28">分类</TableHead>
+                            <TableHead>评分项</TableHead>
+                            <TableHead className="w-20 text-right">分值</TableHead>
+                            <TableHead>评分标准</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {histMatrix.rows.map((row, idx) => (
+                            <TableRow key={`${row.seq ?? idx}-${row.item}`}>
+                              <TableCell className="tabular-nums">{row.seq ?? idx + 1}</TableCell>
+                              <TableCell>{row.category}</TableCell>
+                              <TableCell className="font-medium">{row.item}</TableCell>
+                              <TableCell className="text-right tabular-nums">{formatScore(row.score)}</TableCell>
+                              <TableCell className="whitespace-pre-wrap text-xs text-muted-foreground">
+                                {row.criteria || '—'}
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-sm text-muted-foreground">该历史快照中未包含评分矩阵记录。</p>
+                )}
+
+                {histRisks && histRisks.risks && histRisks.risks.length > 0 && (
+                  <div>
+                    <div className="mb-2 text-sm font-semibold text-foreground">
+                      归档风险预警（共 {histRisks.risks.length} 条）
+                    </div>
+                    <div className="space-y-1.5">
+                      {histRisks.risks.map((risk, idx) => (
+                        <div key={risk.id || idx} className="rounded-md border bg-muted/30 px-3 py-2 text-xs">
+                          <div className="font-medium text-foreground">
+                            {risk.title || risk.category || '风险条款'}
+                          </div>
+                          {risk.content && (
+                            <div className="mt-0.5 text-muted-foreground">{risk.content}</div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </DialogBody>
+            </DialogContent>
+          );
+        })()}
+      </Dialog>
 
       <Dialog
         open={Boolean(previewDoc)}

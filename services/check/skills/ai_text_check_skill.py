@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import EVAL_EVALUATED, make_unevaluated_result
 from services.check.skills._text_window import (
     extract_keyword_windows,
     validate_non_empty_texts,
@@ -68,15 +69,86 @@ class AITextCheckSkill(Skill):
             },
         ]
 
-        result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+        raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+        if not isinstance(raw_result, dict) or not raw_result:
+            reason = "AI文本检查：模型返回空结果或非预期 JSON 结构，未完成有效评估"
+            return SkillResult(
+                success=True,
+                data=make_unevaluated_result(reason, list_field="issues"),
+                warnings=[reason],
+            )
+        result = dict(raw_result)
 
-        issues = result.get("issues", [])
-        high_severity = [i for i in issues if isinstance(i, dict) and i.get("severity") == "high"]
-        if high_severity:
+        raw_issues = result.get("issues")
+        if not isinstance(raw_issues, list):
+            reason = "AI文本检查：模型输出缺少核心列表字段 issues，未完成有效评估"
+            return SkillResult(
+                success=True,
+                data=make_unevaluated_result(reason, base=result, list_field="issues"),
+                warnings=[reason],
+            )
+
+        valid_issues = [
+            i for i in raw_issues
+            if isinstance(i, dict)
+            and any(str(i.get(k) or "").strip() for k in ("description", "original", "type"))
+        ]
+        if len(raw_issues) > 0 and not valid_issues:
+            reason = "AI文本检查：issues 列表项结构无效，未完成有效评估"
+            return SkillResult(
+                success=True,
+                data=make_unevaluated_result(reason, base=result, list_field="issues"),
+                warnings=[reason],
+            )
+
+        overall_quality = str(result.get("overall_quality") or "").strip().lower()
+        by_type = result.get("by_type")
+        total_issues_raw = result.get("total_issues")
+        has_zero_issue_evidence = (
+            overall_quality in ("excellent", "good", "fair", "poor")
+            and (
+                (isinstance(by_type, dict) and any(k in by_type for k in ("spelling", "punctuation", "entity")))
+                or (isinstance(total_issues_raw, (int, float)) and not isinstance(total_issues_raw, bool))
+            )
+        )
+        if not valid_issues and not has_zero_issue_evidence:
+            reason = "AI文本检查：返回 0 条问题但缺少 overall_quality 或 by_type/total_issues 评估证据，标记为未评估"
+            return SkillResult(
+                success=True,
+                data=make_unevaluated_result(reason, base=result, list_field="issues"),
+                warnings=[reason],
+            )
+
+        result["issues"] = valid_issues
+        result["total_issues"] = len(valid_issues)
+        high_severity = [
+            i for i in valid_issues
+            if str(i.get("severity") or "").strip().lower() in ("high", "critical")
+        ]
+        medium_severity = [
+            i for i in valid_issues
+            if str(i.get("severity") or "").strip().lower() == "medium"
+        ]
+        if high_severity or overall_quality == "poor":
             result["has_critical_issues"] = True
             result["risk_level"] = "high"
+        elif medium_severity or overall_quality == "fair":
+            result["has_critical_issues"] = False
+            result["risk_level"] = "medium"
         else:
-            result.setdefault("has_critical_issues", False)
-            result.setdefault("risk_level", "low")
+            result["has_critical_issues"] = False
+            result["risk_level"] = "low"
+
+        evidence_count = max(len(valid_issues), 1)
+        result["evaluation_status"] = EVAL_EVALUATED
+        result["can_release"] = not result["has_critical_issues"]
+        result["gate_passed"] = not result["has_critical_issues"]
+        result["evidence_count"] = evidence_count
+        result["coverage"] = {
+            "evaluation_status": EVAL_EVALUATED,
+            "evidence_count": evidence_count,
+            "evaluated": True,
+            "complete": True,
+        }
 
         return SkillResult(success=True, data=result)

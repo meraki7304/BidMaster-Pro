@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import validate_checks_list_result
 from services.check.skills._text_window import (
     extract_keyword_windows,
     validate_non_empty_texts,
@@ -91,14 +92,11 @@ class PricingLogicCheckSkill(Skill):
             },
         ]
 
-        result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+        raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+        result, warnings = validate_checks_list_result(
+            raw_result,
+            skill_label="报价逻辑闭环检查",
+            allow_not_applicable=False,
+        )
 
-        failed = [c for c in result.get("checks", []) if isinstance(c, dict) and c.get("status") == "fail"]
-        if failed:
-            result["has_critical_issues"] = True
-            result["risk_level"] = "high"
-        else:
-            result.setdefault("has_critical_issues", False)
-            result.setdefault("risk_level", "low")
-
-        return SkillResult(success=True, data=result)
+        return SkillResult(success=True, data=result, warnings=warnings)

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import (
+    EVAL_EVALUATED,
+    make_unevaluated_result,
+)
 from services.check.skills._passage_matcher import (
     extract_starred_lines,
     match_bid_passages_for_items,
@@ -185,7 +189,14 @@ class ComplianceCheckSkill(Skill):
         ]
 
         raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-        result = raw_result if isinstance(raw_result, dict) else {}
+        if not isinstance(raw_result, dict) or not raw_result:
+            reason = "合规性检查：模型返回空结果或非预期 JSON 结构，未完成有效评估"
+            return SkillResult(
+                success=True,
+                data=make_unevaluated_result(reason, list_field="items"),
+                warnings=[reason],
+            )
+        result = dict(raw_result)
 
         raw_items = result.get("items")
         items: list[dict] = []
@@ -193,7 +204,11 @@ class ComplianceCheckSkill(Skill):
             for idx, item in enumerate(raw_items, start=1):
                 if not isinstance(item, dict):
                     continue
-                status = str(item.get("status") or "partial").strip().lower()
+                req_str = str(item.get("requirement") or "").strip()
+                raw_status = str(item.get("status") or "").strip().lower()
+                if not req_str or not raw_status:
+                    continue
+                status = raw_status
                 if status not in ("compliant", "partial", "non_compliant"):
                     status = "compliant" if status in ("pass", "answered", "ok") else "non_compliant"
                 severity = str(item.get("severity") or ("critical" if status == "non_compliant" else "major")).strip().lower()
@@ -202,8 +217,8 @@ class ComplianceCheckSkill(Skill):
                 items.append({
                     "id": str(item.get("id") or f"CP-{idx:03d}"),
                     "category": str(item.get("category") or "合规要求"),
-                    "marker": str(item.get("marker") or ("★" if "★" in str(item.get("requirement", "")) else "▲" if "▲" in str(item.get("requirement", "")) else "")),
-                    "requirement": str(item.get("requirement") or ""),
+                    "marker": str(item.get("marker") or ("★" if "★" in req_str else "▲" if "▲" in req_str else "")),
+                    "requirement": req_str,
                     "source_location": str(item.get("source_location") or item.get("clause_no") or ""),
                     "response": str(item.get("response") or item.get("response_content") or ""),
                     "response_location": str(item.get("response_location") or ""),
@@ -213,33 +228,48 @@ class ComplianceCheckSkill(Skill):
                     "suggestion": str(item.get("suggestion") or ""),
                 })
 
-        result["items"] = items
-        if items:
-            compliant_cnt = sum(1 for i in items if i["status"] == "compliant")
-            partial_cnt = sum(1 for i in items if i["status"] == "partial")
-            non_compliant_cnt = sum(1 for i in items if i["status"] == "non_compliant")
-            result["total_requirements"] = len(items)
-            result["compliant"] = compliant_cnt
-            result["partial"] = partial_cnt
-            result["non_compliant"] = non_compliant_cnt
-            has_critical = non_compliant_cnt > 0 or any(
-                i["status"] != "compliant" and (i["severity"] == "critical" or i["marker"] == "★")
-                for i in items
+        if not items:
+            reason = (
+                "合规性检查：模型输出缺少核心核查列表字段 items，未完成有效评估"
+                if not isinstance(raw_items, list)
+                else "合规性检查：输入非空但未产出有效核查条目，标记为未评估"
             )
-            result["has_critical_issues"] = has_critical
-            if has_critical:
-                result["risk_level"] = "high"
-            elif partial_cnt > 0:
-                result["risk_level"] = "medium"
-            else:
-                result["risk_level"] = "low"
+            uneval = make_unevaluated_result(reason, base=result, list_field="items")
+            uneval["total_requirements"] = 0
+            uneval["compliant"] = 0
+            uneval["partial"] = 0
+            uneval["non_compliant"] = 0
+            return SkillResult(success=True, data=uneval, warnings=[reason])
+
+        result["items"] = items
+        compliant_cnt = sum(1 for i in items if i["status"] == "compliant")
+        partial_cnt = sum(1 for i in items if i["status"] == "partial")
+        non_compliant_cnt = sum(1 for i in items if i["status"] == "non_compliant")
+        result["total_requirements"] = len(items)
+        result["compliant"] = compliant_cnt
+        result["partial"] = partial_cnt
+        result["non_compliant"] = non_compliant_cnt
+        has_critical = non_compliant_cnt > 0 or any(
+            i["status"] != "compliant" and (i["severity"] == "critical" or i["marker"] == "★")
+            for i in items
+        )
+        result["has_critical_issues"] = has_critical
+        if has_critical:
+            result["risk_level"] = "high"
+        elif partial_cnt > 0:
+            result["risk_level"] = "medium"
         else:
-            result.setdefault("total_requirements", 0)
-            result.setdefault("compliant", 0)
-            result.setdefault("partial", 0)
-            result.setdefault("non_compliant", 0)
-            result["has_critical_issues"] = bool(result.get("has_critical_issues", False))
-            result.setdefault("risk_level", "high" if result["has_critical_issues"] else "low")
+            result["risk_level"] = "low"
+        result["evaluation_status"] = EVAL_EVALUATED
+        result["can_release"] = not has_critical
+        result["gate_passed"] = not has_critical
+        result["evidence_count"] = len(items)
+        result["coverage"] = {
+            "evaluation_status": EVAL_EVALUATED,
+            "evidence_count": len(items),
+            "evaluated": True,
+            "complete": True,
+        }
 
         warnings: list[str] = []
         if result.get("non_compliant", 0) > 0:

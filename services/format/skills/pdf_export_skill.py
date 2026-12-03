@@ -122,7 +122,15 @@ class PdfExportSkill(Skill):
         template = normalize_template_name(ctx.parameters.get("template"))
         prefer_engine = str(ctx.parameters.get("prefer_engine", "") or "").strip().lower()
         tpl_cfg = DocxFormatSkill._load_template_config(template) if template and template != "none" else {}
-        strip_metadata = bool(tpl_cfg.get("strip_metadata", False))
+        is_dark_bid = (
+            bool(ctx.parameters.get("is_dark_bid", False))
+            or bool(tpl_cfg.get("strip_metadata", False))
+            or template == "技术标暗标"
+        )
+        strip_metadata = is_dark_bid
+        raw_probes = ctx.parameters.get("dark_bid_probes")
+        dark_bid_probes = list(raw_probes) if isinstance(raw_probes, (list, tuple)) else []
+        export_version = str(ctx.parameters.get("export_version", "") or "").strip()
 
         if not input_path:
             return SkillResult(success=False, error="未提供输入文件路径(input_path)")
@@ -158,6 +166,39 @@ class PdfExportSkill(Skill):
             docx_bookmarks,
             strip_metadata=strip_metadata,
         )
+
+        # 暗标模式下对最终生成的 PDF 文件本身执行逐页正文与元数据防泄密门禁扫描
+        if is_dark_bid and dark_bid_probes:
+            from services.company_vault import (
+                format_dark_bid_leak_error,
+                scan_pdf_file_for_dark_bid_leaks,
+            )
+
+            pdf_leaks = await asyncio.to_thread(
+                scan_pdf_file_for_dark_bid_leaks,
+                output_path,
+                dark_bid_probes,
+                artifact_name=Path(output_path).name,
+            )
+            if pdf_leaks:
+                try:
+                    Path(output_path).unlink(missing_ok=True)
+                except Exception:
+                    pass
+                err_msg = format_dark_bid_leak_error(pdf_leaks, export_version=export_version)
+                return SkillResult(
+                    success=False,
+                    error=err_msg,
+                    data={
+                        "blocked": True,
+                        "code": "DARK_BID_IDENTITY_LEAK",
+                        "block_reason": "dark_bid_identity_leak",
+                        "export_version": export_version,
+                        "leaks": pdf_leaks,
+                        "dark_bid_leaks": pdf_leaks,
+                    },
+                )
+
         bookmark_info = pdf_bookmarks or self._build_bookmark_info(docx_bookmarks)
 
         return SkillResult(
@@ -246,9 +287,10 @@ class PdfExportSkill(Skill):
                     return result
                 warnings.append(f"PyMuPDF转换失败: {result.get('error', '未知错误')}")
 
+        detail_str = "；".join(warnings) if warnings else "无可用PDF转换引擎"
         return {
             "success": False,
-            "error": "所有PDF转换策略均失败(LibreOffice / Word COM / PyMuPDF)",
+            "error": f"所有PDF转换策略均失败({detail_str})",
             "warnings": warnings,
         }
 
@@ -1619,6 +1661,12 @@ class PdfExportSkill(Skill):
                 if any(meta.get(k) for k in ("author", "title", "subject", "keywords", "creator", "producer")):
                     doc.set_metadata({})
                     needs_resave = True
+                try:
+                    if doc.get_xml_metadata():
+                        doc.del_xml_metadata()
+                        needs_resave = True
+                except Exception:
+                    pass
 
             if needs_resave:
                 tmp_out = pdf_path + ".bm_tmp"

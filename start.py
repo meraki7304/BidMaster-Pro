@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import atexit
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -31,6 +32,7 @@ from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
 DESKTOP_DIR = BASE_DIR / "packages" / "desktop"
+DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_SQLITE_PATH = "./data/bidmaster.db"
 DEFAULT_PG_URL = "postgresql+asyncpg://postgres:postgres@localhost:5432/bidmaster"
 BACKEND_READY_TIMEOUT = 25.0
@@ -101,8 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--host",
-        default="0.0.0.0",
-        help="后端服务监听地址（默认 0.0.0.0）",
+        default=None,
+        help="服务监听地址（未指定时默认使用 BMP_HOST 或 127.0.0.1；监听非回环地址需开启登录鉴权）",
     )
     parser.add_argument(
         "--port",
@@ -389,6 +391,152 @@ def check_and_prepare_postgres(env_values: dict[str, str]) -> bool:
         return False
 
 
+def _fallback_normalize_bind_host(host: str | None) -> str:
+    """无 core.settings 依赖时的监听地址规范化兜底。"""
+    raw = (host or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        inner = raw[1:-1].strip()
+        try:
+            ip = ipaddress.ip_address(inner)
+            if ip.version == 6:
+                return inner
+        except ValueError:
+            return raw
+    return raw
+
+
+def _fallback_is_loopback_host(host: str | None) -> bool:
+    """无 core.settings 依赖时的回环地址判定兜底。"""
+    raw = (host or "").strip().lower()
+    if not raw:
+        return False
+    if raw.rstrip(".") == "localhost":
+        return True
+    if raw.startswith("[") and raw.endswith("]"):
+        inner = raw[1:-1].strip()
+        if not inner:
+            return False
+        try:
+            ip = ipaddress.ip_address(inner)
+        except ValueError:
+            return False
+        if ip.version != 6:
+            return False
+    else:
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            return False
+    if ip.is_loopback:
+        return True
+    ipv4_mapped = getattr(ip, "ipv4_mapped", None)
+    return bool(ipv4_mapped and ipv4_mapped.is_loopback)
+
+
+def _fallback_is_auth_required(db_mode: str, auth_enabled: str) -> bool:
+    raw = (auth_enabled or "auto").strip().lower()
+    if raw in ("true", "1", "yes", "on"):
+        return True
+    if raw in ("false", "0", "no", "off"):
+        return False
+    return resolve_db_mode(db_mode) != "sqlite"
+
+
+def _resolve_effective_runtime_auth(
+    *,
+    db_mode: str | None = None,
+    db_resolution: DatabaseResolution | None = None,
+    env_values: dict[str, str] | None = None,
+) -> tuple[str, str, str]:
+    """返回运行期生效的 (db_mode, auth_enabled, configured_host)。"""
+    effective_env_values = (
+        load_env_file_values(get_env_file_path()) if env_values is None else env_values
+    )
+    if db_mode is not None:
+        effective_db_mode = resolve_db_mode(db_mode)
+    elif db_resolution is not None:
+        effective_db_mode = resolve_db_mode(db_resolution.db_mode)
+    else:
+        effective_db_mode = resolve_db_mode(
+            get_config_value("BMP_DB_TYPE", effective_env_values, "sqlite")
+        )
+
+    if db_resolution is not None and "BMP_AUTH_ENABLED" in db_resolution.env_overrides:
+        effective_auth_enabled = (db_resolution.env_overrides["BMP_AUTH_ENABLED"] or "auto").strip() or "auto"
+    else:
+        effective_auth_enabled = get_config_value("BMP_AUTH_ENABLED", effective_env_values, "auto")
+
+    configured_host = get_config_value("BMP_HOST", effective_env_values, "")
+    return effective_db_mode, effective_auth_enabled, configured_host
+
+
+def resolve_and_validate_bind_host(
+    cli_host: str | None = None,
+    *,
+    db_mode: str | None = None,
+    db_resolution: DatabaseResolution | None = None,
+    env_values: dict[str, str] | None = None,
+) -> str:
+    """解析并校验本次启动的监听地址与鉴权一致性。
+
+    优先委托 core.settings.Settings.validate_network_exposure 执行统一规则；
+    在首次运行尚未安装第三方依赖（pydantic_settings）时使用等价内置校验兜底。
+    """
+    effective_db_mode, effective_auth_enabled, configured_host = _resolve_effective_runtime_auth(
+        db_mode=db_mode,
+        db_resolution=db_resolution,
+        env_values=env_values,
+    )
+
+    try:
+        from core.settings import Settings
+
+        settings = Settings(
+            _env_file=None,
+            db_type=effective_db_mode,
+            auth_enabled=effective_auth_enabled,
+            host=configured_host,
+        )
+        return settings.validate_network_exposure(cli_host)
+    except ImportError:
+        pass
+
+    candidate = _fallback_normalize_bind_host(cli_host) if cli_host is not None else ""
+    resolved_host = candidate or _fallback_normalize_bind_host(configured_host) or DEFAULT_BIND_HOST
+    if not _fallback_is_loopback_host(resolved_host) and not _fallback_is_auth_required(
+        effective_db_mode, effective_auth_enabled
+    ):
+        raise ValueError(
+            f"安全拦截：当前处于免登录模式（db_type={effective_db_mode}, BMP_AUTH_ENABLED={effective_auth_enabled}），"
+            f"禁止监听非回环地址 {resolved_host}。"
+            "请将监听地址改为本机回环地址（例如 --host 127.0.0.1 或 BMP_HOST=127.0.0.1），"
+            "或开启登录鉴权（设置 BMP_AUTH_ENABLED=true，或使用 PostgreSQL 团队模式且不关闭鉴权）后再对外监听。"
+        )
+    return resolved_host
+
+
+def _resolve_probe_url_host(bind_host: str) -> str:
+    """将监听地址映射为本机探测/代理可用的 URL 主机部分。"""
+    normalized = _fallback_normalize_bind_host(bind_host)
+    if normalized in ("", "0.0.0.0", "127.0.0.1", "localhost"):
+        return "127.0.0.1"
+    if normalized in ("::", "::1"):
+        return "[::1]"
+    if ":" in normalized:
+        return f"[{normalized}]"
+    return normalized
+
+
+def _format_display_host(bind_host: str) -> str:
+    """格式化终端提示中的 HTTP URL 主机显示文本。"""
+    normalized = _fallback_normalize_bind_host(bind_host)
+    if normalized in ("", "0.0.0.0", "::"):
+        return "localhost"
+    if ":" in normalized:
+        return f"[{normalized}]"
+    return normalized
+
+
 def resolve_database_runtime(
     cli_db: str,
     env_values: dict[str, str],
@@ -398,17 +546,19 @@ def resolve_database_runtime(
     """解析运行期实际使用的数据库模式与子进程环境变量覆盖项。
 
     - 默认 `--db sqlite` 直接走本地 SQLite 单机模式（不探测 PostgreSQL），在不修改用户
-      `.env` 的前提下向后端子进程注入 `BMP_DB_TYPE=sqlite`，并在存在非 SQLite 的
-      `BMP_DATABASE_URL` 时覆盖注入 `BMP_DATABASE_URL=""`。
+      `.env` 的前提下向后端子进程注入 `BMP_DB_TYPE=sqlite` 与当前生效的 `BMP_AUTH_ENABLED`
+      （未显式配置时为 `auto`，即 SQLite 免登录；显式配置 `true` 时保留鉴权），
+      并在存在非 SQLite 的 `BMP_DATABASE_URL` 时覆盖注入 `BMP_DATABASE_URL=""`。
     - 显式传入 `--db postgresql` 时检查 PostgreSQL 连通性并建库，不可达则报错退出。
     """
     target_mode = resolve_db_mode(cli_db)
     sqlite_display = get_config_value("BMP_SQLITE_PATH", env_values, DEFAULT_SQLITE_PATH)
+    auth_enabled = get_config_value("BMP_AUTH_ENABLED", env_values, "auto")
 
     if target_mode == "sqlite":
         env_overrides: dict[str, str] = {
             "BMP_DB_TYPE": "sqlite",
-            "BMP_AUTH_ENABLED": "false",
+            "BMP_AUTH_ENABLED": auth_enabled,
         }
         raw_url = get_config_value("BMP_DATABASE_URL", env_values)
         if raw_url and not raw_url.lower().startswith("sqlite"):
@@ -427,7 +577,10 @@ def resolve_database_runtime(
 
     return DatabaseResolution(
         db_mode="postgresql",
-        env_overrides={"BMP_DB_TYPE": "postgresql"},
+        env_overrides={
+            "BMP_DB_TYPE": "postgresql",
+            "BMP_AUTH_ENABLED": auth_enabled,
+        },
         pg_ready=pg_ok,
         sqlite_display_path=sqlite_display,
     )
@@ -568,15 +721,27 @@ def resolve_desktop_bin(desktop_dir: Path, tool_name: str) -> list[str]:
 def build_launch_plan(
     mode: LaunchMode,
     *,
-    host: str,
+    host: str | None = None,
     port: int,
     vite_port: int,
     reload_enabled: bool,
     db_resolution: DatabaseResolution | None = None,
     desktop_dir: Path = DESKTOP_DIR,
     port_fallback_reason: str | None = None,
+    env_values: dict[str, str] | None = None,
 ) -> list[ProcessSpec]:
-    """按启动模式构建将要拉起的子进程编排清单。"""
+    """按启动模式构建将要拉起的子进程编排清单，并在构建前强制校验监听地址与鉴权安全性。"""
+    resolved_db_mode, resolved_auth_enabled, _ = _resolve_effective_runtime_auth(
+        db_resolution=db_resolution,
+        env_values=env_values,
+    )
+    resolved_host = resolve_and_validate_bind_host(
+        cli_host=host,
+        db_resolution=db_resolution,
+        env_values=env_values,
+    )
+    probe_url_host = _resolve_probe_url_host(resolved_host)
+
     specs: list[ProcessSpec] = []
 
     if mode.start_backend:
@@ -586,7 +751,7 @@ def build_launch_plan(
             "uvicorn",
             "services.main:app",
             "--host",
-            host,
+            resolved_host,
             "--port",
             str(port),
         ]
@@ -596,9 +761,11 @@ def build_launch_plan(
         backend_env: dict[str, str] = {}
         if db_resolution and db_resolution.env_overrides:
             backend_env.update(db_resolution.env_overrides)
+        backend_env.setdefault("BMP_DB_TYPE", resolved_db_mode)
+        backend_env.setdefault("BMP_AUTH_ENABLED", resolved_auth_enabled)
         backend_env.update(
             {
-                "BMP_HOST": host,
+                "BMP_HOST": resolved_host,
                 "BMP_PORT": str(port),
                 "PYTHONUTF8": "1",
                 "PYTHONIOENCODING": "utf-8",
@@ -616,6 +783,8 @@ def build_launch_plan(
 
     if mode.start_vite:
         vite_cmd = resolve_desktop_bin(desktop_dir, "vite") + [
+            "--host",
+            resolved_host,
             "--port",
             str(vite_port),
             "--strictPort",
@@ -627,7 +796,7 @@ def build_launch_plan(
                 cmd=vite_cmd,
                 cwd=desktop_dir,
                 env_overrides={
-                    "BMP_API_PROXY_TARGET": f"http://127.0.0.1:{port}",
+                    "BMP_API_PROXY_TARGET": f"http://{probe_url_host}:{port}",
                 },
             )
         )
@@ -746,17 +915,19 @@ def _is_tcp_port_reachable(port: int, *, timeout: float = 0.25) -> bool:
     return False
 
 
-def _is_port_bindable(port: int, host: str = "127.0.0.1") -> bool:
-    """检查本机 host:port 是否可独占绑定。"""
+def _is_port_bindable(port: int, host: str = DEFAULT_BIND_HOST) -> bool:
+    """检查本机 host:port 是否可独占绑定（兼容 IPv4 与 IPv6）。"""
+    normalized = _fallback_normalize_bind_host(host) or DEFAULT_BIND_HOST
+    family = socket.AF_INET6 if ":" in normalized else socket.AF_INET
     sock: socket.socket | None = None
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock = socket.socket(family, socket.SOCK_STREAM)
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             except OSError:
                 pass
-        sock.bind((host, port))
+        sock.bind((normalized, port))
         return True
     except OSError:
         return False
@@ -768,7 +939,7 @@ def _is_port_bindable(port: int, host: str = "127.0.0.1") -> bool:
                 pass
 
 
-def is_port_available(port: int, host: str = "0.0.0.0") -> bool:
+def is_port_available(port: int, host: str = DEFAULT_BIND_HOST) -> bool:
     """判断本机指定端口是否完全空闲（先做环回连接探测，再做独占绑定校验）。"""
     if port < 1 or port > 65535:
         return False
@@ -776,16 +947,20 @@ def is_port_available(port: int, host: str = "0.0.0.0") -> bool:
         return False
     if not _is_port_bindable(port, "127.0.0.1"):
         return False
-    if host in ("0.0.0.0", ""):
+    normalized = _fallback_normalize_bind_host(host) or DEFAULT_BIND_HOST
+    if normalized == "0.0.0.0":
         if not _is_port_bindable(port, "0.0.0.0"):
             return False
-    elif host not in ("127.0.0.1", "localhost", "::1"):
-        if not _is_port_bindable(port, host):
+    elif normalized in ("::", "::1"):
+        if not _is_port_bindable(port, normalized):
+            return False
+    elif not _fallback_is_loopback_host(normalized):
+        if not _is_port_bindable(port, normalized):
             return False
     return True
 
 
-def find_free_port(start_port: int, *, host: str = "0.0.0.0", max_offsets: int = 50) -> int:
+def find_free_port(start_port: int, *, host: str = DEFAULT_BIND_HOST, max_offsets: int = 50) -> int:
     """从 start_port 起按序查找可用空闲端口，范围内均被占用时回退系统随机端口。"""
     base = start_port if 1024 <= start_port <= 65535 else 8001
     for offset in range(max_offsets):
@@ -802,7 +977,7 @@ def find_free_port(start_port: int, *, host: str = "0.0.0.0", max_offsets: int =
 def resolve_backend_port(
     requested_port: int,
     *,
-    host: str = "0.0.0.0",
+    host: str = DEFAULT_BIND_HOST,
     db_mode: str = "sqlite",
 ) -> tuple[int, str | None]:
     """检测目标后端端口是否被占用（例如本机 Docker PostgreSQL 占用了 8000）；若占用则自动顺延至空闲端口。"""
@@ -838,12 +1013,14 @@ def wait_for_backend_ready(
     port: int,
     proc: subprocess.Popen,
     *,
+    host: str = DEFAULT_BIND_HOST,
     expected_db_type: str | None = None,
     timeout: float = BACKEND_READY_TIMEOUT,
     poll_interval: float = POLL_INTERVAL,
 ) -> dict | None:
-    """轮询 http://127.0.0.1:<port>/api/health 等待后端就绪。"""
-    health_url = f"http://127.0.0.1:{port}/api/health"
+    """轮询后端 /api/health 等待服务就绪。"""
+    probe_host = _resolve_probe_url_host(host)
+    health_url = f"http://{probe_host}:{port}/api/health"
     deadline = time.monotonic() + timeout
     print(f"⏳ 等待后端服务就绪 ({health_url})...")
 
@@ -885,11 +1062,13 @@ def wait_for_vite_ready(
     vite_port: int,
     proc: subprocess.Popen,
     *,
+    host: str = DEFAULT_BIND_HOST,
     timeout: float = VITE_READY_TIMEOUT,
     poll_interval: float = POLL_INTERVAL,
 ) -> bool:
-    """轮询 http://127.0.0.1:<vite_port> 等待 Vite 开发服务器就绪。"""
-    vite_url = f"http://127.0.0.1:{vite_port}"
+    """轮询 Vite 开发服务器地址等待就绪。"""
+    probe_host = _resolve_probe_url_host(host)
+    vite_url = f"http://{probe_host}:{vite_port}"
     deadline = time.monotonic() + timeout
     print(f"⏳ 等待 Vite 前端开发服就绪 ({vite_url})...")
 
@@ -999,28 +1178,39 @@ def _spawn_process(spec: ProcessSpec) -> subprocess.Popen:
 
 
 def start_server(
-    host: str,
+    host: str | None,
     port: int,
     reload_enabled: bool,
     db_override: str | None = None,
 ) -> None:
     """兼容旧接口：仅启动 FastAPI 后端服务。"""
+    env_values = load_env_file_values(get_env_file_path())
     db_resolution = None
     if db_override:
-        overrides = {"BMP_DB_TYPE": db_override}
+        auth_enabled = get_config_value("BMP_AUTH_ENABLED", env_values, "auto")
+        overrides = {
+            "BMP_DB_TYPE": db_override,
+            "BMP_AUTH_ENABLED": auth_enabled,
+        }
         if db_override == "sqlite":
             overrides["BMP_DATABASE_URL"] = ""
         db_resolution = DatabaseResolution(db_mode=db_override, env_overrides=overrides)
     mode = LaunchMode("backend-only", True, False, False)
+    resolved_host = resolve_and_validate_bind_host(
+        cli_host=host,
+        db_resolution=db_resolution,
+        env_values=env_values,
+    )
     specs = build_launch_plan(
         mode,
-        host=host,
+        host=resolved_host,
         port=port,
         vite_port=5173,
         reload_enabled=reload_enabled,
         db_resolution=db_resolution,
+        env_values=env_values,
     )
-    launch_stack(mode, specs, host=host, port=port, vite_port=5173)
+    launch_stack(mode, specs, host=resolved_host, port=port, vite_port=5173)
 
 
 def launch_stack(
@@ -1033,7 +1223,7 @@ def launch_stack(
     expected_db_type: str | None = None,
 ) -> int:
     """按编排顺序拉起全栈/指定子进程，并在窗口关闭或 Ctrl+C 时联动清理进程树。"""
-    display_host = "localhost" if host in ("0.0.0.0", "::") else host
+    display_host = _format_display_host(host)
     spec_map = {spec.name: spec for spec in specs}
     started: list[tuple[str, subprocess.Popen]] = []
     procs: dict[str, subprocess.Popen] = {}
@@ -1070,7 +1260,7 @@ def launch_stack(
         # 1. 启动后端
         if "backend" in spec_map:
             backend_spec = spec_map["backend"]
-            print(f"\n🚀 启动 {backend_spec.label} (port={port})...")
+            print(f"\n🚀 启动 {backend_spec.label} ({host}:{port})...")
             backend_proc = _spawn_process(backend_spec)
             started.append((backend_spec.label, backend_proc))
             procs["backend"] = backend_proc
@@ -1079,6 +1269,7 @@ def launch_stack(
                 health = wait_for_backend_ready(
                     port,
                     backend_proc,
+                    host=host,
                     expected_db_type=expected_db_type,
                 )
                 if health is None:
@@ -1095,12 +1286,12 @@ def launch_stack(
         # 2. 启动 Vite 前端开发服
         if "vite" in spec_map:
             vite_spec = spec_map["vite"]
-            print(f"\n🚀 启动 {vite_spec.label} (port={vite_port})...")
+            print(f"\n🚀 启动 {vite_spec.label} ({host}:{vite_port})...")
             vite_proc = _spawn_process(vite_spec)
             started.append((vite_spec.label, vite_proc))
             procs["vite"] = vite_proc
 
-            if not wait_for_vite_ready(vite_port, vite_proc):
+            if not wait_for_vite_ready(vite_port, vite_proc, host=host):
                 exit_code = 1
                 return exit_code
 
@@ -1124,7 +1315,7 @@ def launch_stack(
             else:
                 print(f"  目标后端: http://127.0.0.1:{port}/api")
             if "vite" in procs:
-                print(f"  前端开发: http://localhost:{vite_port}")
+                print(f"  前端开发: http://{display_host}:{vite_port}")
             if "electron" in procs:
                 print("  桌面端:   Electron 窗口已启动（已注入 BMP_NO_AUTO_BACKEND=1）")
                 print("=" * 56)
@@ -1196,6 +1387,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit(1)
 
     db_resolution: DatabaseResolution | None = None
+    env_values: dict[str, str] = {}
+    resolved_host = DEFAULT_BIND_HOST
 
     if mode.start_backend:
         print()
@@ -1205,6 +1398,27 @@ def main(argv: list[str] | None = None) -> int:
         env_values = load_env_file_values(env_path)
 
         target_db_mode = resolve_db_mode(args.db)
+
+        try:
+            resolved_host = resolve_and_validate_bind_host(
+                cli_host=args.host,
+                db_mode=target_db_mode,
+                env_values=env_values,
+            )
+        except ValueError as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            sys.exit(1)
+
+        effective_db_mode, effective_auth_enabled, _ = _resolve_effective_runtime_auth(
+            db_mode=target_db_mode,
+            env_values=env_values,
+        )
+        auth_label = (
+            "已开启"
+            if _fallback_is_auth_required(effective_db_mode, effective_auth_enabled)
+            else "免登录（仅本机回环）"
+        )
+        print(f"✅ 监听地址: {resolved_host}（鉴权模式: {auth_label}）")
 
         print()
         if not check_dependencies(target_db_mode):
@@ -1237,6 +1451,16 @@ def main(argv: list[str] | None = None) -> int:
         elif db_resolution.db_mode == "postgresql":
             if not db_resolution.pg_ready and not args.dry_run:
                 sys.exit(1)
+    else:
+        try:
+            resolved_host = resolve_and_validate_bind_host(
+                cli_host=args.host,
+                db_mode=resolve_db_mode(args.db),
+                env_values=env_values,
+            )
+        except ValueError as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            sys.exit(1)
 
     if mode.start_vite or mode.start_electron:
         print()
@@ -1252,22 +1476,27 @@ def main(argv: list[str] | None = None) -> int:
     if mode.start_backend and not args.dry_run:
         actual_port, port_fallback_reason = resolve_backend_port(
             args.port,
-            host=args.host,
+            host=resolved_host,
             db_mode=db_resolution.db_mode if db_resolution else "sqlite",
         )
         if port_fallback_reason:
             print(f"\n⚠️ {port_fallback_reason}")
 
-    specs = build_launch_plan(
-        mode,
-        host=args.host,
-        port=actual_port,
-        vite_port=args.vite_port,
-        reload_enabled=not args.no_reload,
-        db_resolution=db_resolution,
-        desktop_dir=DESKTOP_DIR,
-        port_fallback_reason=port_fallback_reason,
-    )
+    try:
+        specs = build_launch_plan(
+            mode,
+            host=resolved_host,
+            port=actual_port,
+            vite_port=args.vite_port,
+            reload_enabled=not args.no_reload,
+            db_resolution=db_resolution,
+            desktop_dir=DESKTOP_DIR,
+            port_fallback_reason=port_fallback_reason,
+            env_values=env_values,
+        )
+    except ValueError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if args.dry_run:
         print_dry_run_plan(mode, specs, db_resolution)
@@ -1281,7 +1510,7 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = launch_stack(
         mode,
         specs,
-        host=args.host,
+        host=resolved_host,
         port=actual_port,
         vite_port=args.vite_port,
         expected_db_type=db_resolution.db_mode if db_resolution else None,

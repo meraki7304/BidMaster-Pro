@@ -14,7 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -1354,6 +1354,10 @@ async def list_chapters(
             )
             chapters = chapter_result.scalars().all()
 
+    from services.company_vault import evaluate_chapters_export_readiness
+
+    chapter_readiness = evaluate_chapters_export_readiness(chapters)
+
     return {
         "success": True,
         "chapters": [
@@ -1371,6 +1375,12 @@ async def list_chapters(
             }
             for ch in chapters
         ],
+        "completed_chapters": chapter_readiness["completed_chapters"],
+        "total_chapters": chapter_readiness["total_chapters"],
+        "progress_ratio": chapter_readiness["progress_ratio"],
+        "can_formal_export": chapter_readiness["can_formal_export"],
+        "can_draft_export": chapter_readiness["can_draft_export"],
+        "unready_chapters": chapter_readiness["unready_chapters"],
     }
 
 
@@ -1472,7 +1482,7 @@ async def save_chapter_content(
             project.status = ProjectStatus.GENERATING.value
         elif not normalized_content:
             await db.flush()
-            await _reconcile_project_status(db, project)
+            await _reconcile_project_status_strict(db, project)
 
     if "supplement" in payload and payload["supplement"] is not None:
         _set_chapter_supplement(project, chapter.id, str(payload["supplement"]))
@@ -2709,7 +2719,7 @@ async def _stream_generate_chapter_impl(
                     bg_chapter.status = "partial"
                     bg_chapter.word_count = wc
                     await bg_db.flush()
-                    await _reconcile_project_status(bg_db, bg_project)
+                    await _reconcile_project_status_strict(bg_db, bg_project)
                     await bg_db.commit()
                     return True, wc
         except Exception:
@@ -4952,25 +4962,219 @@ async def reset_pipeline_gate(
     return {"success": True, "stage": stage, "gates": keeper.list_gates(project_id)}
 
 
+async def _reconcile_project_status_strict(
+    db: AsyncSession,
+    project: Project | None,
+) -> None:
+    """在保留既有状态回退逻辑基础上，确保含 partial/空白/未就绪章节时不会保留或误推进 completed 终态。"""
+    await _reconcile_project_status(db, project)
+    if project is None:
+        return
+    cur_status = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status or "")
+    if cur_status != ProjectStatus.COMPLETED.value:
+        return
+
+    from services.company_vault import evaluate_chapters_export_readiness
+
+    ch_rows = (
+        await db.execute(
+            select(Chapter)
+            .where(Chapter.project_id == project.id)
+            .order_by(Chapter.sort_order)
+        )
+    ).scalars().all()
+    readiness = evaluate_chapters_export_readiness(ch_rows)
+    if not readiness["can_formal_export"]:
+        project.status = (
+            ProjectStatus.GENERATING.value
+            if readiness["completed_chapters"] > 0
+            else ProjectStatus.OUTLINING.value
+        )
+        await db.flush()
+
+
+async def _build_project_export_readiness_payload(
+    db: AsyncSession,
+    project: Project,
+    *,
+    template: str | None = None,
+    company_profile_id: str | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """统一导出前就绪预检：汇总章节完整度（A3）、暗标防泄密与版本摘要（A4）、企业档案与证照核验。"""
+    from services.company_vault import (
+        build_export_readiness_report,
+        extract_project_known_meta,
+        load_profile_assets,
+        resolve_company_profile_for_project,
+        resolve_dark_bid_identity_profiles,
+    )
+    from services.format.skills.bid_docx_export_skill import normalize_export_template
+    from services.format.skills.docx_format_skill import DocxFormatSkill
+
+    effective_template = _resolve_export_template(project, template)
+    norm_tpl = normalize_export_template(effective_template) if effective_template != "none" else "none"
+    tpl_cfg = DocxFormatSkill._load_template_config(norm_tpl) if norm_tpl != "none" else {}
+    is_dark_bid = bool(tpl_cfg.get("strip_metadata", False)) or norm_tpl == "技术标暗标"
+
+    ch_rows = list(
+        (
+            await db.execute(
+                select(Chapter)
+                .where(Chapter.project_id == project.id)
+                .order_by(Chapter.sort_order.asc())
+            )
+        ).scalars().all()
+    )
+    non_empty_chapters = [
+        (str(c.id), str(c.title or ""), str(c.content or ""))
+        for c in ch_rows
+        if c.content and c.content.strip()
+    ]
+
+    profile = await resolve_company_profile_for_project(
+        db, project, explicit_profile_id=company_profile_id
+    )
+    extra_dark_profiles: list[Any] = []
+    if is_dark_bid:
+        dark_primary, dark_all = await resolve_dark_bid_identity_profiles(
+            db,
+            project,
+            explicit_profile_id=company_profile_id,
+            user_id=user_id,
+        )
+        if profile is None:
+            profile = dark_primary
+        extra_dark_profiles = dark_all
+
+    assets = await load_profile_assets(db, profile.id if profile else None)
+
+    analysis_row = (
+        await db.execute(
+            select(Analysis)
+            .where(Analysis.project_id == project.id)
+            .order_by(Analysis.created_at.desc())
+            .limit(1)
+        )
+    ).scalars().first()
+    project_meta = extract_project_known_meta(project, analysis_row)
+
+    return build_export_readiness_report(
+        project_id=str(project.id),
+        template=norm_tpl,
+        is_dark_bid=is_dark_bid,
+        chapters=non_empty_chapters,
+        profile=profile,
+        assets=assets,
+        project_meta=project_meta,
+        all_chapters=ch_rows,
+        extra_dark_bid_profiles=extra_dark_profiles if is_dark_bid else None,
+        project=project,
+    )
+
+
+@router.get("/{project_id}/export/readiness")
+async def get_project_export_readiness(
+    project_id: str,
+    template: str | None = Query(None, description="可选指定导出模板；缺省读取项目配置"),
+    company_profile_id: str | None = Query(None, description="可选指定企业档案ID"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """查询项目导出前完整就绪状态（含章节完整度、未就绪明细、暗标泄密定位与导出版本摘要）。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    return await _build_project_export_readiness_payload(
+        db,
+        project,
+        template=template,
+        company_profile_id=company_profile_id,
+        user_id=str(current_user.id),
+    )
+
+
+@router.post("/{project_id}/export/readiness")
+async def post_project_export_readiness(
+    project_id: str,
+    body: dict | None = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """POST 形式导出前完整就绪预检接口，便于前端携带模板与企业档案参数调用。"""
+    project = await load_project_with_access(db, project_id, current_user)
+    payload = body if isinstance(body, dict) else {}
+    req_tpl = str(payload["template"]).strip() if payload.get("template") is not None else None
+    req_pid = (
+        str(payload["company_profile_id"]).strip()
+        if payload.get("company_profile_id") is not None
+        else None
+    )
+    return await _build_project_export_readiness_payload(
+        db,
+        project,
+        template=req_tpl,
+        company_profile_id=req_pid,
+        user_id=str(current_user.id),
+    )
+
+
 async def _mark_project_completed_on_export(
     db: AsyncSession,
     project: Project,
     current_user: User | None = None,
-) -> None:
-    """导出标书成功后自动推进项目至 completed 终态（仅项目本人导出时推进，管理员跨用户导出审阅不改写状态）。"""
+    *,
+    is_draft: bool = False,
+) -> bool:
+    """正式全量导出标书成功后推进项目至 completed 终态。
+
+    草稿导出（is_draft=True）或存在任意未就绪章节（partial/空白/pending/generating/failed）时严禁推进 completed！
+    仅项目本人导出时推进，管理员跨用户导出审阅不改写状态。
+    """
+    if is_draft:
+        return False
     if current_user is not None:
         if str(project.user_id) != str(current_user.id):
-            return
+            return False
     else:
         from core.usage_context import current_usage_context
 
         ctx = current_usage_context()
         if ctx is not None and ctx.user_id and str(project.user_id) != str(ctx.user_id):
-            return
+            return False
+
+    from services.company_vault import evaluate_chapters_export_readiness
+
+    ch_rows = (
+        await db.execute(
+            select(Chapter)
+            .where(Chapter.project_id == project.id)
+            .order_by(Chapter.sort_order)
+        )
+    ).scalars().all()
+    readiness = evaluate_chapters_export_readiness(ch_rows)
+    if not readiness["can_formal_export"]:
+        return False
+
     cur = project.status.value if isinstance(project.status, ProjectStatus) else str(project.status or "")
     if cur not in (ProjectStatus.COMPLETED.value, ProjectStatus.ARCHIVED.value):
         project.status = ProjectStatus.COMPLETED.value
         await db.commit()
+        return True
+    return False
+
+
+def _build_export_skill_error_response(skill_res, fallback: str):
+    """将 SkillResult 失败统一映射为结构化 HTTP 错误（门禁拦截保留明细 JSONResponse）。"""
+    error = str(skill_res.error or fallback)
+    if isinstance(skill_res.data, dict) and skill_res.data.get("blocked"):
+        return JSONResponse(
+            status_code=int(skill_res.data.get("status_code") or 400),
+            content={"detail": error, **skill_res.data},
+        )
+    if "项目不存在" in error:
+        raise HTTPException(status_code=404, detail=error)
+    if "没有已生成正文" in error or "导出已拦截" in error:
+        raise HTTPException(status_code=400, detail=error)
+    raise HTTPException(status_code=500, detail=error)
 
 
 @router.get("/{project_id}/export/docx")
@@ -4982,6 +5186,8 @@ async def export_bid_docx(
     enable_watermark: bool | None = Query(None, description="是否对嵌入证照叠加动态水印"),
     watermark_text: str | None = Query(None, description="自定义证照动态水印文案"),
     allow_expired_certs: bool = Query(False, description="是否允许引用已过期证照导出草稿"),
+    is_draft: bool = Query(False, description="是否显式导出草稿版本（允许导出已有正文的未完稿章节，绝不推进完成态）"),
+    export_version: str | None = Query(None, description="可选绑定导出前预检版本摘要"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -5004,7 +5210,11 @@ async def export_bid_docx(
         "template": effective_template,
         "copy_type": copy_type,
         "allow_expired_certs": allow_expired_certs,
+        "is_draft": is_draft,
+        "user_id": str(current_user.id),
     }
+    if export_version:
+        export_params["expected_export_version"] = export_version
     if company_profile_id is not None:
         export_params["company_profile_id"] = company_profile_id
     if enable_watermark is not None:
@@ -5021,24 +5231,29 @@ async def export_bid_docx(
         )
     )
     if not result.success:
-        error = result.error or "导出失败"
-        if "项目不存在" in error:
-            raise HTTPException(status_code=404, detail=error)
-        if "没有已生成正文" in error or "导出已拦截" in error:
-            raise HTTPException(status_code=400, detail=error)
-        raise HTTPException(status_code=500, detail=error)
+        return _build_export_skill_error_response(result, "导出失败")
 
-    await _mark_project_completed_on_export(db, project, current_user)
+    await _mark_project_completed_on_export(db, project, current_user, is_draft=is_draft)
 
     data = result.data or {}
-    headers = {"X-Generated-Chapters": data.get("generated_chapters", "")}
+    headers = {
+        "X-Generated-Chapters": str(data.get("generated_chapters", "")),
+        "X-Completed-Chapters": str(data.get("progress_ratio", data.get("generated_chapters", ""))),
+        "X-Export-Is-Draft": "true" if data.get("is_draft", is_draft) else "false",
+    }
+    if data.get("export_id"):
+        headers["X-Export-Id"] = str(data["export_id"])
+    if data.get("export_version"):
+        headers["X-Export-Version"] = str(data["export_version"])
+    if data.get("download_url"):
+        headers["X-Export-Download-Url"] = str(data["download_url"])
     if data.get("format_warning"):
-        headers["X-Format-Warning"] = quote(data["format_warning"])
+        headers["X-Format-Warning"] = quote(str(data["format_warning"]))
 
     return FileResponse(
         data["output_path"],
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        filename=data.get("filename") or "投标文件.docx",
+        filename=data.get("filename") or ("【草稿】投标文件_草稿.docx" if is_draft else "投标文件.docx"),
         headers=headers,
     )
 
@@ -5052,15 +5267,24 @@ async def export_bid_pdf(
     enable_watermark: bool | None = Query(None, description="是否对嵌入证照叠加动态水印"),
     watermark_text: str | None = Query(None, description="自定义证照动态水印文案"),
     allow_expired_certs: bool = Query(False, description="是否允许引用已过期证照导出草稿"),
+    is_draft: bool = Query(False, description="是否显式导出草稿版本"),
+    export_version: str | None = Query(None, description="可选绑定导出前预检版本摘要"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """将项目已生成章节先按模板组装排版为 Word，再高保真转换为带目录书签与页码的 PDF。"""
+    import shutil
     from urllib.parse import quote
 
     from fastapi.responses import FileResponse
 
-    from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
+    from services.company_vault import (
+        build_dark_bid_identity_probes,
+        format_dark_bid_leak_error,
+        resolve_dark_bid_identity_profiles,
+        scan_pdf_file_for_dark_bid_leaks,
+    )
+    from services.format.skills.bid_docx_export_skill import BidDocxExportSkill, write_export_manifest
     from services.format.skills.pdf_export_skill import PdfExportSkill
 
     project = await load_project_with_access(db, project_id, current_user)
@@ -5071,7 +5295,11 @@ async def export_bid_pdf(
         "template": effective_template,
         "copy_type": copy_type,
         "allow_expired_certs": allow_expired_certs,
+        "is_draft": is_draft,
+        "user_id": str(current_user.id),
     }
+    if export_version:
+        export_params["expected_export_version"] = export_version
     if company_profile_id is not None:
         export_params["company_profile_id"] = company_profile_id
     if enable_watermark is not None:
@@ -5088,15 +5316,28 @@ async def export_bid_pdf(
         )
     )
     if not docx_res.success:
-        error = docx_res.error or "生成Word前置文档失败"
-        if "项目不存在" in error:
-            raise HTTPException(status_code=404, detail=error)
-        if "没有已生成正文" in error or "导出已拦截" in error:
-            raise HTTPException(status_code=400, detail=error)
-        raise HTTPException(status_code=500, detail=error)
+        return _build_export_skill_error_response(docx_res, "生成Word前置文档失败")
 
     docx_data = docx_res.data or {}
     docx_out = str(docx_data["output_path"])
+    export_dir = Path(docx_out).parent
+    is_dark_bid = bool(docx_data.get("is_dark_bid", False))
+    actual_export_version = str(docx_data.get("export_version") or "")
+    actual_export_id = str(docx_data.get("export_id") or "")
+
+    dark_probes: list[tuple[str, str]] = []
+    if is_dark_bid:
+        dark_primary, dark_all = await resolve_dark_bid_identity_profiles(
+            db,
+            project,
+            explicit_profile_id=company_profile_id,
+            user_id=str(current_user.id),
+        )
+        dark_probes = build_dark_bid_identity_probes(
+            dark_primary,
+            extra_profiles=dark_all,
+            project=project,
+        )
 
     pdf_res = await PdfExportSkill().safe_execute(
         SkillContext(
@@ -5105,31 +5346,88 @@ async def export_bid_pdf(
             llm=None,
             parameters={
                 "input_path": docx_out,
-                "output_dir": str(Path(docx_out).parent),
+                "output_dir": str(export_dir),
                 "template": effective_template,
+                "is_dark_bid": is_dark_bid,
+                "dark_bid_probes": dark_probes if is_dark_bid else None,
+                "export_version": actual_export_version,
             },
         )
     )
     if not pdf_res.success:
+        if isinstance(pdf_res.data, dict) and pdf_res.data.get("blocked"):
+            shutil.rmtree(export_dir, ignore_errors=True)
+            return JSONResponse(
+                status_code=int(pdf_res.data.get("status_code") or 400),
+                content={"detail": pdf_res.error or "暗标 PDF 检测到敏感身份信息泄露", **pdf_res.data},
+            )
         raise HTTPException(status_code=500, detail=pdf_res.error or "导出PDF失败")
 
-    await _mark_project_completed_on_export(db, project, current_user)
-
     pdf_data = pdf_res.data or {}
-    docx_filename = str(docx_data.get("filename") or "投标文件.docx")
+    pdf_out = str(pdf_data["output_path"])
+    docx_filename = str(docx_data.get("filename") or ("【草稿】投标文件_草稿.docx" if is_draft else "投标文件.docx"))
     pdf_filename = Path(docx_filename).with_suffix(".pdf").name
+
+    # A4：暗标 PDF 最终产物双重门禁检查，命中敏感身份词立即销毁并拦截
+    if is_dark_bid and dark_probes:
+        pdf_leaks = scan_pdf_file_for_dark_bid_leaks(
+            pdf_out,
+            dark_probes,
+            artifact_name=pdf_filename,
+        )
+        if pdf_leaks:
+            shutil.rmtree(export_dir, ignore_errors=True)
+            err_msg = format_dark_bid_leak_error(pdf_leaks, export_version=actual_export_version)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": err_msg,
+                    "blocked": True,
+                    "code": "DARK_BID_IDENTITY_LEAK",
+                    "block_reason": "dark_bid_identity_leak",
+                    "export_version": actual_export_version,
+                    "leaks": pdf_leaks,
+                    "dark_bid_leaks": pdf_leaks,
+                },
+            )
+
+    if actual_export_id:
+        write_export_manifest(
+            export_dir,
+            {
+                "export_id": actual_export_id,
+                "project_id": str(project.id),
+                "export_type": "pdf",
+                "export_version": actual_export_version,
+                "is_draft": bool(is_draft),
+                "template": effective_template,
+                "primary_file": Path(pdf_out).name,
+                "download_filename": pdf_filename,
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+            },
+        )
+
+    await _mark_project_completed_on_export(db, project, current_user, is_draft=is_draft)
 
     headers = {
         "X-Generated-Chapters": str(docx_data.get("generated_chapters", "")),
+        "X-Completed-Chapters": str(docx_data.get("progress_ratio", docx_data.get("generated_chapters", ""))),
+        "X-Export-Is-Draft": "true" if docx_data.get("is_draft", is_draft) else "false",
         "X-Pdf-Pages": str(pdf_data.get("page_count", 0)),
         "X-Pdf-Bookmarks": str(pdf_data.get("bookmark_count", 0)),
         "X-Pdf-Method": str(pdf_data.get("method", "")),
     }
+    if actual_export_id:
+        headers["X-Export-Id"] = actual_export_id
+    if actual_export_version:
+        headers["X-Export-Version"] = actual_export_version
+    if docx_data.get("download_url"):
+        headers["X-Export-Download-Url"] = str(docx_data["download_url"])
     if docx_data.get("format_warning"):
         headers["X-Format-Warning"] = quote(str(docx_data["format_warning"]))
 
     return FileResponse(
-        pdf_data["output_path"],
+        pdf_out,
         media_type="application/pdf",
         filename=pdf_filename,
         headers=headers,
@@ -5146,6 +5444,8 @@ async def export_bid_package(
     enable_watermark: bool | None = Query(None, description="是否对嵌入证照叠加动态水印"),
     watermark_text: str | None = Query(None, description="自定义证照动态水印文案"),
     allow_expired_certs: bool = Query(False, description="是否允许引用已过期证照导出草稿"),
+    is_draft: bool = Query(False, description="是否显式导出草稿版本"),
+    export_version: str | None = Query(None, description="可选绑定导出前预检版本摘要"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -5166,7 +5466,11 @@ async def export_bid_package(
         "include_pdf": include_pdf,
         "fresh_export": True,
         "allow_expired_certs": allow_expired_certs,
+        "is_draft": is_draft,
+        "user_id": str(current_user.id),
     }
+    if export_version:
+        pkg_params["expected_export_version"] = export_version
     if company_profile_id is not None:
         pkg_params["company_profile_id"] = company_profile_id
     if enable_watermark is not None:
@@ -5183,27 +5487,31 @@ async def export_bid_package(
         )
     )
     if not pkg_res.success:
-        error = pkg_res.error or "打包导出失败"
-        if "项目不存在" in error:
-            raise HTTPException(status_code=404, detail=error)
-        if "没有已生成正文" in error or "导出已拦截" in error:
-            raise HTTPException(status_code=400, detail=error)
-        raise HTTPException(status_code=500, detail=error)
+        return _build_export_skill_error_response(pkg_res, "打包导出失败")
 
-    await _mark_project_completed_on_export(db, project, current_user)
+    await _mark_project_completed_on_export(db, project, current_user, is_draft=is_draft)
 
     pkg_data = pkg_res.data or {}
     headers = {
         "X-Generated-Chapters": str(pkg_data.get("generated_chapters", "")),
+        "X-Completed-Chapters": str(pkg_data.get("progress_ratio", pkg_data.get("generated_chapters", ""))),
+        "X-Export-Is-Draft": "true" if pkg_data.get("is_draft", is_draft) else "false",
         "X-Bundle-Files": str(len(pkg_data.get("files") or [])),
+        "X-Export-All-Completed": "true" if pkg_data.get("all_completed", True) else "false",
     }
+    if pkg_data.get("export_id"):
+        headers["X-Export-Id"] = str(pkg_data["export_id"])
+    if pkg_data.get("export_version"):
+        headers["X-Export-Version"] = str(pkg_data["export_version"])
+    if pkg_data.get("download_url"):
+        headers["X-Export-Download-Url"] = str(pkg_data["download_url"])
     if pkg_res.warnings:
         headers["X-Format-Warning"] = quote("；".join(pkg_res.warnings))
 
     return FileResponse(
         pkg_data["output_path"],
         media_type="application/zip",
-        filename=pkg_data.get("filename") or "投标文件.zip",
+        filename=pkg_data.get("filename") or ("【草稿】投标文件_草稿.zip" if is_draft else "投标文件.zip"),
         headers=headers,
     )
 
@@ -5226,10 +5534,22 @@ async def _do_export_project_task(
     enable_watermark: bool | None = None,
     watermark_text: str | None = None,
     allow_expired_certs: bool = False,
+    is_draft: bool = False,
+    expected_export_version: str | None = None,
+    user_id: str | None = None,
 ) -> dict:
-    """后台异步导出 Word / PDF / 完整投标包，分阶段回写进度并保留落盘文件供下载。"""
+    """后台异步导出 Word / PDF / 完整投标包，分阶段回写进度并保留隔离 export_id 落盘文件供下载。"""
+    import shutil
+
+    from services.company_vault import (
+        build_dark_bid_identity_probes,
+        evaluate_chapters_export_readiness,
+        format_dark_bid_leak_error,
+        resolve_dark_bid_identity_profiles,
+        scan_pdf_file_for_dark_bid_leaks,
+    )
     from services.database import async_session
-    from services.format.skills.bid_docx_export_skill import BidDocxExportSkill
+    from services.format.skills.bid_docx_export_skill import BidDocxExportSkill, write_export_manifest
     from services.format.skills.bid_package_skill import BidPackageSkill
     from services.format.skills.pdf_export_skill import PdfExportSkill
 
@@ -5256,15 +5576,28 @@ async def _do_export_project_task(
                     .order_by(Chapter.sort_order)
                 )
             ).scalars().all()
-            if not any(c.content and c.content.strip() for c in ch_rows):
-                return {"success": False, "error": "没有已生成正文的章节，请先生成正文再导出"}
+            readiness = evaluate_chapters_export_readiness(ch_rows)
+            if not is_draft and not readiness["can_formal_export"]:
+                return {
+                    "success": False,
+                    "error": readiness["blocking_reason"],
+                    "code": "EXPORT_CHAPTERS_UNREADY" if readiness["can_draft_export"] else "EXPORT_NO_CONTENT",
+                    "unready_chapters": readiness["unready_chapters"],
+                }
+            if is_draft and not readiness["can_draft_export"]:
+                return {"success": False, "error": readiness["blocking_reason"], "code": "EXPORT_NO_CONTENT"}
 
             if task is not None and task.cancel_event.is_set():
                 return {"success": False, "error": "导出任务已取消"}
 
             common_company_params: dict[str, Any] = {
                 "allow_expired_certs": allow_expired_certs,
+                "is_draft": is_draft,
             }
+            if expected_export_version:
+                common_company_params["expected_export_version"] = expected_export_version
+            if user_id:
+                common_company_params["user_id"] = user_id
             if company_profile_id is not None:
                 common_company_params["company_profile_id"] = company_profile_id
             if enable_watermark is not None:
@@ -5273,6 +5606,11 @@ async def _do_export_project_task(
                 common_company_params["watermark_text"] = watermark_text
 
             warnings: list[str] = []
+            missing_items: list[dict[str, Any]] = []
+            all_completed = True
+            export_id = ""
+            export_version = ""
+            download_url = ""
             out_path: Path
             filename: str
             media_type: str
@@ -5298,7 +5636,7 @@ async def _do_export_project_task(
                     )
                 )
                 if not res.success:
-                    return {"success": False, "error": res.error or "导出 Word 失败"}
+                    return {"success": False, "error": res.error or "导出 Word 失败", **(res.data or {})}
                 if task is not None and task.cancel_event.is_set():
                     return {"success": False, "error": "导出任务已取消"}
                 if task is not None:
@@ -5306,9 +5644,12 @@ async def _do_export_project_task(
                     task.progress_message = "正在核验排版文档并写入导出目录..."
                 data = res.data or {}
                 out_path = Path(str(data["output_path"]))
-                filename = str(data.get("filename") or "投标文件.docx")
+                filename = str(data.get("filename") or ("【草稿】投标文件_草稿.docx" if is_draft else "投标文件.docx"))
                 media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 generated_chapters = str(data.get("generated_chapters", ""))
+                export_id = str(data.get("export_id", ""))
+                export_version = str(data.get("export_version", ""))
+                download_url = str(data.get("download_url", ""))
                 if data.get("format_warning"):
                     warnings.append(str(data["format_warning"]))
 
@@ -5331,14 +5672,33 @@ async def _do_export_project_task(
                     )
                 )
                 if not docx_res.success:
-                    return {"success": False, "error": docx_res.error or "生成 Word 前置文档失败"}
+                    return {"success": False, "error": docx_res.error or "生成 Word 前置文档失败", **(docx_res.data or {})}
                 if task is not None and task.cancel_event.is_set():
                     return {"success": False, "error": "导出任务已取消"}
 
                 docx_data = docx_res.data or {}
                 docx_out = str(docx_data["output_path"])
+                export_dir = Path(docx_out).parent
+                is_dark_bid = bool(docx_data.get("is_dark_bid", False))
+                export_id = str(docx_data.get("export_id", ""))
+                export_version = str(docx_data.get("export_version", ""))
+                download_url = str(docx_data.get("download_url", ""))
                 if docx_data.get("format_warning"):
                     warnings.append(str(docx_data["format_warning"]))
+
+                dark_probes: list[tuple[str, str]] = []
+                if is_dark_bid:
+                    dark_primary, dark_all = await resolve_dark_bid_identity_profiles(
+                        bg_db,
+                        project,
+                        explicit_profile_id=company_profile_id,
+                        user_id=user_id,
+                    )
+                    dark_probes = build_dark_bid_identity_probes(
+                        dark_primary,
+                        extra_profiles=dark_all,
+                        project=project,
+                    )
 
                 if task is not None:
                     task.progress = 0.78
@@ -5351,18 +5711,57 @@ async def _do_export_project_task(
                         llm=None,
                         parameters={
                             "input_path": docx_out,
-                            "output_dir": str(Path(docx_out).parent),
+                            "output_dir": str(export_dir),
                             "template": template,
+                            "is_dark_bid": is_dark_bid,
+                            "dark_bid_probes": dark_probes if is_dark_bid else None,
+                            "export_version": export_version,
                         },
                     )
                 )
                 if not pdf_res.success:
-                    return {"success": False, "error": pdf_res.error or "导出 PDF 失败"}
+                    if isinstance(pdf_res.data, dict) and pdf_res.data.get("blocked"):
+                        shutil.rmtree(export_dir, ignore_errors=True)
+                    return {"success": False, "error": pdf_res.error or "导出 PDF 失败", **(pdf_res.data or {})}
 
                 pdf_data = pdf_res.data or {}
-                docx_filename = str(docx_data.get("filename") or "投标文件.docx")
+                docx_filename = str(docx_data.get("filename") or ("【草稿】投标文件_草稿.docx" if is_draft else "投标文件.docx"))
                 filename = Path(docx_filename).with_suffix(".pdf").name
                 out_path = Path(str(pdf_data["output_path"]))
+
+                if is_dark_bid and dark_probes:
+                    pdf_leaks = scan_pdf_file_for_dark_bid_leaks(
+                        out_path,
+                        dark_probes,
+                        artifact_name=filename,
+                    )
+                    if pdf_leaks:
+                        shutil.rmtree(export_dir, ignore_errors=True)
+                        return {
+                            "success": False,
+                            "error": format_dark_bid_leak_error(pdf_leaks, export_version=export_version),
+                            "blocked": True,
+                            "code": "DARK_BID_IDENTITY_LEAK",
+                            "export_version": export_version,
+                            "leaks": pdf_leaks,
+                        }
+
+                if export_id:
+                    write_export_manifest(
+                        export_dir,
+                        {
+                            "export_id": export_id,
+                            "project_id": str(project.id),
+                            "export_type": "pdf",
+                            "export_version": export_version,
+                            "is_draft": bool(is_draft),
+                            "template": template,
+                            "primary_file": out_path.name,
+                            "download_filename": filename,
+                            "created_at": datetime.now().isoformat(timespec="seconds"),
+                        },
+                    )
+
                 media_type = "application/pdf"
                 generated_chapters = str(docx_data.get("generated_chapters", ""))
                 extra_headers = {
@@ -5392,7 +5791,7 @@ async def _do_export_project_task(
                     )
                 )
                 if not pkg_res.success:
-                    return {"success": False, "error": pkg_res.error or "打包导出失败"}
+                    return {"success": False, "error": pkg_res.error or "打包导出失败", **(pkg_res.data or {})}
                 if task is not None and task.cancel_event.is_set():
                     return {"success": False, "error": "导出任务已取消"}
                 if task is not None:
@@ -5401,11 +5800,17 @@ async def _do_export_project_task(
 
                 pkg_data = pkg_res.data or {}
                 out_path = Path(str(pkg_data["output_path"]))
-                filename = str(pkg_data.get("filename") or "投标文件.zip")
+                filename = str(pkg_data.get("filename") or ("【草稿】投标文件_草稿.zip" if is_draft else "投标文件.zip"))
                 media_type = "application/zip"
                 generated_chapters = str(pkg_data.get("generated_chapters", ""))
+                export_id = str(pkg_data.get("export_id", ""))
+                export_version = str(pkg_data.get("export_version", ""))
+                download_url = str(pkg_data.get("download_url", ""))
+                all_completed = bool(pkg_data.get("all_completed", True))
+                missing_items = list(pkg_data.get("missing_items") or [])
                 extra_headers = {
                     "X-Bundle-Files": str(len(pkg_data.get("files") or [])),
+                    "X-Export-All-Completed": "true" if all_completed else "false",
                 }
                 if pkg_res.warnings:
                     warnings.extend([str(w) for w in pkg_res.warnings if w])
@@ -5415,19 +5820,34 @@ async def _do_export_project_task(
 
             if task is not None:
                 task.progress = 0.95
-                task.progress_message = "正在更新项目完成状态..."
+                task.progress_message = "草稿导出已完成..." if is_draft else "正在更新项目完成状态..."
 
-            await _mark_project_completed_on_export(bg_db, project)
+            await _mark_project_completed_on_export(bg_db, project, is_draft=is_draft)
+
+            extra_headers["X-Export-Is-Draft"] = "true" if is_draft else "false"
+            if export_id:
+                extra_headers["X-Export-Id"] = export_id
+            if export_version:
+                extra_headers["X-Export-Version"] = export_version
 
             if task is not None:
                 task.meta["filename"] = filename
                 task.meta["media_type"] = media_type
+                task.meta["is_draft"] = bool(is_draft)
+                task.meta["export_id"] = export_id
                 task.progress = 1.0
-                task.progress_message = f"导出文件已就绪：{filename}"
+                task.progress_message = f"{'草稿' if is_draft else '导出'}文件已就绪：{filename}"
 
             return {
                 "success": True,
                 "export_type": export_type,
+                "export_id": export_id,
+                "export_version": export_version,
+                "is_draft": bool(is_draft),
+                "download_url": download_url,
+                "status": "completed" if all_completed else "partial",
+                "all_completed": all_completed,
+                "missing_items": missing_items,
                 "filename": filename,
                 "file_path": str(out_path),
                 "media_type": media_type,
@@ -5484,44 +5904,135 @@ async def start_project_export_task(
         else None
     )
     allow_expired_certs = bool(payload.get("allow_expired_certs", False))
+    is_draft = bool(payload.get("is_draft", False))
+    expected_export_version = (
+        str(payload["export_version"]).strip()
+        if ("export_version" in payload and payload["export_version"] is not None and str(payload["export_version"]).strip())
+        else None
+    )
 
-    # 非暗标且未显式允许草稿导出时，提交任务前即快速拦截过期引用证照，直接返回 HTTP 400
-    if not allow_expired_certs:
-        from services.company_vault import (
-            find_referenced_expired_assets,
-            load_profile_assets,
-            resolve_company_profile_for_project,
-        )
-        from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
+    # 提交异步导出任务前即刻执行 A3 章节完整性、A4 暗标敏感身份、版本摘要与过期证照门禁快速拦截
+    from services.company_vault import (
+        build_dark_bid_identity_probes,
+        compute_export_version,
+        evaluate_chapters_export_readiness,
+        find_referenced_expired_assets,
+        format_dark_bid_leak_error,
+        load_profile_assets,
+        resolve_company_profile_for_project,
+        resolve_dark_bid_identity_profiles,
+        scan_dark_bid_literal_leaks,
+    )
+    from services.format.skills.bid_docx_export_skill import normalize_export_template
+    from services.format.skills.docx_format_skill import DocxFormatSkill
 
-        norm_tpl = normalize_template_name(effective_template) if effective_template != "none" else "none"
-        tpl_cfg = DocxFormatSkill._load_template_config(norm_tpl) if norm_tpl != "none" else {}
-        is_dark_bid = bool(tpl_cfg.get("strip_metadata", False)) or norm_tpl == "技术标暗标"
-        if not is_dark_bid:
-            prof = await resolve_company_profile_for_project(
-                db, project, explicit_profile_id=company_profile_id
+    norm_tpl = normalize_export_template(effective_template) if effective_template != "none" else "none"
+    tpl_cfg = DocxFormatSkill._load_template_config(norm_tpl) if norm_tpl != "none" else {}
+    is_dark_bid = bool(tpl_cfg.get("strip_metadata", False)) or norm_tpl == "技术标暗标"
+
+    ch_rows = list(
+        (
+            await db.execute(
+                select(Chapter)
+                .where(Chapter.project_id == project.id)
+                .order_by(Chapter.sort_order)
             )
-            if prof is not None:
-                prof_assets = await load_profile_assets(db, prof.id)
-                if prof_assets:
-                    ch_rows = (
-                        await db.execute(
-                            select(Chapter)
-                            .where(Chapter.project_id == project.id)
-                            .order_by(Chapter.sort_order)
-                        )
-                    ).scalars().all()
-                    ch_pairs = [(c.title or "", c.content or "") for c in ch_rows if c.content and c.content.strip()]
-                    expired_refs = find_referenced_expired_assets(ch_pairs, prof_assets)
-                    if expired_refs:
-                        desc = "、".join(
-                            f"{item['title']}(到期日:{item['expires_at']})"
-                            for item in expired_refs[:5]
-                        )
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"导出已拦截：标书引用的证照已过期（{desc}），请先更新证照或勾选允许导出草稿",
-                        )
+        ).scalars().all()
+    )
+    chapter_readiness = evaluate_chapters_export_readiness(ch_rows)
+
+    prof = await resolve_company_profile_for_project(
+        db, project, explicit_profile_id=company_profile_id
+    )
+    dark_primary = prof
+    dark_all: list[Any] = []
+    if is_dark_bid:
+        dark_primary, dark_all = await resolve_dark_bid_identity_profiles(
+            db,
+            project,
+            explicit_profile_id=company_profile_id,
+            user_id=str(current_user.id),
+        )
+        if prof is None:
+            prof = dark_primary
+
+    actual_export_version = compute_export_version(
+        project_id=str(project.id),
+        template=norm_tpl,
+        chapters=ch_rows,
+        profile=prof,
+        project=project,
+    )
+
+    if expected_export_version and expected_export_version != actual_export_version:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "导出已拦截：当前标书内容、模板或企业档案已变更，与预检版本摘要不一致，请重新执行导出前预检。",
+                "code": "EXPORT_VERSION_MISMATCH",
+                "export_version": actual_export_version,
+                "expected_export_version": expected_export_version,
+            },
+        )
+
+    if not is_draft and not chapter_readiness["can_formal_export"]:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": chapter_readiness["blocking_reason"],
+                "code": "EXPORT_CHAPTERS_UNREADY" if chapter_readiness["can_draft_export"] else "EXPORT_NO_CONTENT",
+                "block_reason": "incomplete_chapters",
+                "export_version": actual_export_version,
+                **chapter_readiness,
+            },
+        )
+    if is_draft and not chapter_readiness["can_draft_export"]:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": chapter_readiness["blocking_reason"],
+                "code": "EXPORT_NO_CONTENT",
+                "block_reason": "no_content",
+                "export_version": actual_export_version,
+                **chapter_readiness,
+            },
+        )
+
+    if is_dark_bid:
+        target_chapters = [c for c in ch_rows if c.content and c.content.strip()]
+        dark_probes = build_dark_bid_identity_probes(
+            dark_primary,
+            extra_profiles=dark_all,
+            project=project,
+        )
+        pre_leaks = scan_dark_bid_literal_leaks(target_chapters, dark_primary, probes=dark_probes)
+        if pre_leaks:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": format_dark_bid_leak_error(pre_leaks, export_version=actual_export_version),
+                    "blocked": True,
+                    "code": "DARK_BID_IDENTITY_LEAK",
+                    "block_reason": "dark_bid_identity_leak",
+                    "export_version": actual_export_version,
+                    "leaks": pre_leaks,
+                    "dark_bid_leaks": pre_leaks,
+                },
+            )
+    elif not allow_expired_certs and not is_draft and prof is not None:
+        prof_assets = await load_profile_assets(db, prof.id)
+        if prof_assets:
+            ch_pairs = [(c.title or "", c.content or "") for c in ch_rows if c.content and c.content.strip()]
+            expired_refs = find_referenced_expired_assets(ch_pairs, prof_assets)
+            if expired_refs:
+                desc = "、".join(
+                    f"{item['title']}(到期日:{item['expires_at']})"
+                    for item in expired_refs[:5]
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"导出已拦截：标书引用的证照已过期（{desc}），请先更新证照或勾选允许导出草稿",
+                )
 
     tm = TaskManager.instance()
     active_exports = tm.list_tasks(
@@ -5530,7 +6041,12 @@ async def start_project_export_task(
         active_only=True,
     )
     running = next(
-        (t for t in active_exports if str(t.meta.get("export_type") or "") == exp_type),
+        (
+            t
+            for t in active_exports
+            if str(t.meta.get("export_type") or "") == exp_type
+            and bool(t.meta.get("is_draft", False)) == is_draft
+        ),
         None,
     )
     if running:
@@ -5539,9 +6055,13 @@ async def start_project_export_task(
             "task_type": "project_export",
             "status": running.status.value,
             "already_running": True,
+            "is_draft": is_draft,
+            "export_version": actual_export_version,
         }
 
     exp_label = _EXPORT_TYPE_LABELS.get(exp_type, exp_type)
+    if is_draft:
+        exp_label = f"{exp_label}（草稿）"
     task = await tm.submit(
         "project_export",
         _do_export_project_task,
@@ -5554,6 +6074,9 @@ async def start_project_export_task(
         enable_watermark,
         watermark_text,
         allow_expired_certs,
+        is_draft,
+        expected_export_version,
+        str(current_user.id),
         pass_task=True,
         owner_id=str(current_user.id),
         project_id=str(project.id),
@@ -5562,6 +6085,8 @@ async def start_project_export_task(
             "export_label": exp_label,
             "template": effective_template,
             "copy_type": copy_type,
+            "is_draft": is_draft,
+            "export_version": actual_export_version,
         },
     )
     return {
@@ -5569,6 +6094,8 @@ async def start_project_export_task(
         "task_type": "project_export",
         "status": task.status.value,
         "already_running": False,
+        "is_draft": is_draft,
+        "export_version": actual_export_version,
     }
 
 
@@ -5622,7 +6149,13 @@ async def download_project_export_task(
 
     filename = str(res.get("filename") or resolved_path.name)
     media_type = str(res.get("media_type") or "application/octet-stream")
-    headers: dict[str, str] = {}
+    headers: dict[str, str] = {
+        "X-Export-Is-Draft": "true" if res.get("is_draft") else "false",
+    }
+    if res.get("export_id"):
+        headers["X-Export-Id"] = str(res["export_id"])
+    if res.get("export_version"):
+        headers["X-Export-Version"] = str(res["export_version"])
     if res.get("generated_chapters"):
         headers["X-Generated-Chapters"] = str(res["generated_chapters"])
     extra_headers = res.get("extra_headers")

@@ -30,6 +30,7 @@ from services.project_ops import (
     build_projects_workflow,
     delete_project_cascade,
     empty_workflow,
+    execute_pending_disk_cleanup,
     restore_project_state,
     status_str,
     summarize_tender,
@@ -875,7 +876,7 @@ async def delete_admin_project(
     owner_name = (owner.name if owner else "") or ""
     proj_status = status_str(project.status)
 
-    delete_res = await delete_project_cascade(db, project)
+    delete_res = await delete_project_cascade(db, project, auto_cleanup_on_commit=False)
 
     await record_audit(
         db,
@@ -898,10 +899,16 @@ async def delete_admin_project(
             "via": "admin_console",
         },
     )
-    await db.flush()
+    await db.commit()
+    cleanup_res = await execute_pending_disk_cleanup(
+        db,
+        delete_res["cleanup_id"],
+        drain_due_failed=True,
+    )
 
     return {
         "success": True,
         "project_id": str(project_id),
-        "freed_bytes": delete_res["freed_bytes"],
+        "freed_bytes": cleanup_res["freed_bytes"],
+        "cleanup_status": cleanup_res["status"],
     }

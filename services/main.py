@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.settings import get_settings
+from core.settings import extract_cli_bind_host, get_settings
 
 # 配置日志
 logging.basicConfig(
@@ -39,6 +39,20 @@ from services.routers import projects, interpret, generate, check, format_doc, s
 from services.routers.admin import admin_router
 
 
+def _resolve_runtime_bind_host(
+    settings,
+    argv: list[str] | tuple[str, ...] | None = None,
+) -> str:
+    """解析当前应用进程实际生效的监听地址（命令行 --host > UVICORN_HOST > BMP_HOST > 127.0.0.1）。"""
+    cli_host = extract_cli_bind_host(argv)
+    if cli_host:
+        return settings.resolve_bind_host(cli_host)
+    uvicorn_host = (os.getenv("UVICORN_HOST") or "").strip()
+    if uvicorn_host:
+        return settings.resolve_bind_host(uvicorn_host)
+    return settings.resolve_bind_host(None)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 把 .env 的非 Settings 键（如 BMP_ADMIN_PASSWORD、BIDMASTER_WEBHOOK_URL 等部署配置）载入进程环境；
@@ -47,6 +61,15 @@ async def lifespan(app: FastAPI):
 
     settings = get_settings()
     load_dotenv(settings.get_env_file_path())
+
+    startup_logger = logging.getLogger(__name__)
+    # 启动兜底校验：禁止免登录模式通过 uvicorn --host / UVICORN_HOST / BMP_HOST 对外监听非回环地址
+    try:
+        runtime_bind_host = _resolve_runtime_bind_host(settings)
+        settings.validate_network_exposure(runtime_bind_host)
+    except ValueError as exc:
+        startup_logger.error("%s", exc)
+        raise
 
     # 启动时确保本地可写持久化数据目录存在
     for data_dir in (
@@ -60,7 +83,6 @@ async def lifespan(app: FastAPI):
         data_dir.mkdir(parents=True, exist_ok=True)
 
     # 外网认证安全配置自检提示
-    startup_logger = logging.getLogger(__name__)
     if settings.feishu_enabled:
         if not settings.is_auth_required():
             startup_logger.info("当前为免登录单机模式，已配置的飞书登录仅在团队服务端鉴权模式生效")

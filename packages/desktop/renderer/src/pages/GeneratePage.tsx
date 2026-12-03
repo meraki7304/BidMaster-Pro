@@ -955,21 +955,78 @@ function collectOutlineTitles(nodes: OutlineNode[]): Set<string> {
   return titles;
 }
 
-/** 递归确保大纲节点均具备唯一 id 与规范的 children/level，避免持久化回载后 id 缺失导致编辑冲突 */
+let outlineNodeIdSeq = 0;
+
+/** 生成在 usedIds 集合内绝对唯一的稳定大纲节点 ID（用于新建章节/子章节及无 ID 历史节点临时 UI ID） */
+function generateUniqueOutlineNodeId(prefix: string, usedIds?: Set<string>): string {
+  const safePrefix = (prefix || 'node').replace(/[^a-zA-Z0-9_-]/g, '_');
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const uuidPart =
+      typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+        : `${Date.now().toString(36)}_${(++outlineNodeIdSeq).toString(36)}_${Math.random()
+            .toString(36)
+            .slice(2, 8)}`;
+    const cand = `${safePrefix}_${uuidPart}`;
+    if (!usedIds || !usedIds.has(cand)) {
+      usedIds?.add(cand);
+      return cand;
+    }
+  }
+  const fallback = `${safePrefix}_${Date.now().toString(36)}_${(++outlineNodeIdSeq).toString(36)}`;
+  usedIds?.add(fallback);
+  return fallback;
+}
+
+function collectOutlineNodeIds(nodes: OutlineNode[], target: Set<string> = new Set()): Set<string> {
+  const walk = (list: OutlineNode[]) => {
+    for (const node of list) {
+      const nid = typeof node.id === 'string' ? node.id.trim() : '';
+      if (nid) target.add(nid);
+      if (Array.isArray(node.children) && node.children.length > 0) walk(node.children);
+    }
+  };
+  walk(nodes);
+  return target;
+}
+
+function containsOutlineNodeId(nodes: OutlineNode[], nodeId: string): boolean {
+  for (const node of nodes) {
+    if (node.id === nodeId) return true;
+    if (Array.isArray(node.children) && node.children.length > 0 && containsOutlineNodeId(node.children, nodeId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeRawOutlineNodeId(rawId: unknown): string {
+  if (typeof rawId !== 'string') return '';
+  const trimmed = rawId.trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  if (lower === 'null' || lower === 'none' || lower === 'undefined') return '';
+  return trimmed;
+}
+
+/** 递归确保大纲节点均具备唯一 id 与规范的 children/level；缺失或重复 id 时记录到 syntheticIds，保存时交由后端补齐稳定 ID */
 function normalizeOutlineNodes(
   rawNodes: OutlineNode[],
   prefix: string = 'node',
   depth: number = 1,
+  syntheticIds?: Set<string>,
 ): OutlineNode[] {
   const seenIds = new Set<string>();
   const walk = (list: OutlineNode[], level: number, pathPrefix: string): OutlineNode[] => {
     return list.map((node, idx) => {
-      const candidate = typeof node.id === 'string' && node.id.trim() ? node.id.trim() : '';
+      const candidate = normalizeRawOutlineNodeId(node.id);
       let safeId = candidate;
       if (!safeId || seenIds.has(safeId)) {
-        safeId = `${pathPrefix}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+        safeId = generateUniqueOutlineNodeId(`${pathPrefix}_${idx}`, seenIds);
+        syntheticIds?.add(safeId);
+      } else {
+        seenIds.add(safeId);
       }
-      seenIds.add(safeId);
       const children = Array.isArray(node.children)
         ? walk(node.children, level + 1, `${pathPrefix}_${idx}`)
         : [];
@@ -983,6 +1040,21 @@ function normalizeOutlineNodes(
     });
   };
   return walk(rawNodes, depth, prefix);
+}
+
+/** 构造提交后端保存的大纲节点树：保留全部真实/新建节点 id，仅将无 ID 历史节点的前端临时 UI id 置空以触发后端平滑迁移 */
+function prepareOutlineNodesForSave(
+  nodes: OutlineNode[],
+  syntheticIds: ReadonlySet<string>,
+): OutlineNode[] {
+  if (syntheticIds.size === 0) return nodes;
+  const walk = (list: OutlineNode[]): OutlineNode[] =>
+    list.map((node) => ({
+      ...node,
+      id: syntheticIds.has(node.id) ? '' : node.id,
+      children: Array.isArray(node.children) ? walk(node.children) : [],
+    }));
+  return walk(nodes);
 }
 
 function parseCoverageRate(coverage: Record<string, unknown> | null): number | null {
@@ -1426,12 +1498,16 @@ export default function GeneratePage() {
     totalItems: number;
   } | null>(null);
   const [outlineDirty, setOutlineDirty] = useState(false);
+  const outlineDirtyRef = useRef(outlineDirty);
+  outlineDirtyRef.current = outlineDirty;
   // 点击「AI 生成目录」后到真正提交前的探测阶段（查询运行中任务 / 已有目录），防止连点重复提交
   const [outlineGenChecking, setOutlineGenChecking] = useState(false);
   const outlineGenCheckingRef = useRef(false);
   const [outlineSaving, setOutlineSaving] = useState(false);
   const [outlineSaveMsg, setOutlineSaveMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [editingNode, setEditingNode] = useState<string | null>(null);
+  const editingNodeRef = useRef<string | null>(editingNode);
+  editingNodeRef.current = editingNode;
   const [editText, setEditText] = useState<string>('');
 
   // Standard directory template drawer inside Tab 1
@@ -1460,7 +1536,8 @@ export default function GeneratePage() {
   const [outlineRewriteRunning, setOutlineRewriteRunning] = useState<boolean>(false);
   const outlineBottomAddRef = useRef<HTMLButtonElement | null>(null);
   const chapterNodeIdMapRef = useRef<Record<string, string>>({});
-  const savedOutlineNodeIdByTitleRef = useRef<Record<string, string>>({});
+  const syntheticOutlineNodeIdsRef = useRef<Set<string>>(new Set());
+  const usedOutlineNodeIdsRef = useRef<Set<string>>(new Set());
 
   // Live Score Coverage inside Tab 1
   const [scoreCoverage, setScoreCoverage] = useState<Record<string, unknown> | null>(null);
@@ -2024,44 +2101,80 @@ export default function GeneratePage() {
     });
   }, []);
 
-  const syncSavedOutlineNodeMap = useCallback((nodes: OutlineNode[]) => {
-    const byTitle: Record<string, string> = {};
-    for (const node of nodes) {
-      const t = (node.title || '').trim();
-      const nid = (node.id || '').trim();
-      if (t && nid && !byTitle[t]) {
-        byTitle[t] = nid;
-      }
+  const allocateOutlineNodeId = useCallback((prefix: string, currentNodes?: OutlineNode[]): string => {
+    const used = usedOutlineNodeIdsRef.current;
+    for (const oldNid of Object.values(chapterNodeIdMapRef.current)) {
+      const cleaned = oldNid.trim();
+      if (cleaned) used.add(cleaned);
     }
-    savedOutlineNodeIdByTitleRef.current = byTitle;
+    if (currentNodes && currentNodes.length > 0) {
+      collectOutlineNodeIds(currentNodes, used);
+    }
+    return generateUniqueOutlineNodeId(prefix, used);
   }, []);
 
-  const refreshChapterNodeIdMap = useCallback(async (projectId: string, expectedSeq: number) => {
-    if (!projectId) return;
-    try {
-      const res = await generateApi.getOutline(projectId);
-      if (expectedSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
-      const rawScoreMapping = (res.data as { score_mapping?: Record<string, unknown> })?.score_mapping;
-      const chaptersMeta =
-        rawScoreMapping &&
-        typeof rawScoreMapping === 'object' &&
-        rawScoreMapping.chapters &&
-        typeof rawScoreMapping.chapters === 'object' &&
-        !Array.isArray(rawScoreMapping.chapters)
-          ? (rawScoreMapping.chapters as Record<string, { node_id?: unknown }>)
-          : null;
-      if (chaptersMeta) {
-        const nextMap: Record<string, string> = {};
-        for (const [cid, meta] of Object.entries(chaptersMeta)) {
-          const nid = typeof meta?.node_id === 'string' ? meta.node_id.trim() : '';
-          if (nid) nextMap[cid] = nid;
+  const refreshChapterNodeIdMap = useCallback(
+    async (
+      projectId: string,
+      expectedSeq: number,
+      options?: { syncPersistedNodes?: boolean },
+    ): Promise<OutlineNode[] | null> => {
+      if (!projectId) return null;
+      try {
+        const res = await generateApi.getOutline(projectId);
+        if (expectedSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return null;
+        const rawScoreMapping = (res.data as { score_mapping?: Record<string, unknown> })?.score_mapping;
+        const chaptersMeta =
+          rawScoreMapping &&
+          typeof rawScoreMapping === 'object' &&
+          rawScoreMapping.chapters &&
+          typeof rawScoreMapping.chapters === 'object' &&
+          !Array.isArray(rawScoreMapping.chapters)
+            ? (rawScoreMapping.chapters as Record<string, { node_id?: unknown }>)
+            : null;
+        if (chaptersMeta) {
+          const nextMap: Record<string, string> = {};
+          for (const [cid, meta] of Object.entries(chaptersMeta)) {
+            const nid = normalizeRawOutlineNodeId(meta?.node_id);
+            if (nid) {
+              nextMap[cid] = nid;
+              usedOutlineNodeIdsRef.current.add(nid);
+            }
+          }
+          chapterNodeIdMapRef.current = nextMap;
         }
-        chapterNodeIdMapRef.current = nextMap;
+        if (
+          options?.syncPersistedNodes &&
+          !outlineDirtyRef.current &&
+          !editingNodeRef.current &&
+          res.data?.has_outline &&
+          res.data.outline
+        ) {
+          const persistedOutline = res.data.outline as unknown;
+          const rawNodes = Array.isArray(persistedOutline)
+            ? (persistedOutline as OutlineNode[])
+            : persistedOutline && typeof persistedOutline === 'object'
+              ? (((persistedOutline as Record<string, unknown>).chapters ||
+                  (persistedOutline as Record<string, unknown>).sections ||
+                  []) as OutlineNode[])
+              : [];
+          if (rawNodes.length > 0) {
+            const nextSyntheticIds = new Set<string>();
+            const normalized = normalizeOutlineNodes(rawNodes, 'ol', 1, nextSyntheticIds);
+            syntheticOutlineNodeIdsRef.current = nextSyntheticIds;
+            collectOutlineNodeIds(normalized, usedOutlineNodeIdsRef.current);
+            setOutlineNodes(normalized);
+            return normalized;
+          }
+        }
+        return null;
+      } catch {
+        // 忽略静默元信息刷新失败
+        return null;
       }
-    } catch {
-      // 忽略静默元信息刷新失败
-    }
-  }, []);
+    },
+    [],
+  );
 
   const evaluateCoverage = useCallback(
     async (
@@ -2196,8 +2309,9 @@ export default function GeneratePage() {
       });
 
       let parsedNodes: OutlineNode[] = [];
+      const nextSyntheticIds = new Set<string>();
       if (Array.isArray(outline)) {
-        parsedNodes = normalizeOutlineNodes(outline as OutlineNode[], 'ol');
+        parsedNodes = normalizeOutlineNodes(outline as OutlineNode[], 'ol', 1, nextSyntheticIds);
       } else if (outline && typeof outline === 'object') {
         const outlineObj = outline as Record<string, unknown>;
         const rawNodes = (outlineObj.chapters || outlineObj.sections || []) as OutlineNode[];
@@ -2215,18 +2329,19 @@ export default function GeneratePage() {
               score_mapping: nodeScoreMap[node.id] || node.score_mapping || undefined,
               children: node.children ? assignScoreMapping(node.children) : [],
             }));
-          parsedNodes = normalizeOutlineNodes(assignScoreMapping(rawNodes), 'ol');
+          parsedNodes = normalizeOutlineNodes(assignScoreMapping(rawNodes), 'ol', 1, nextSyntheticIds);
         } else {
-          parsedNodes = normalizeOutlineNodes(rawNodes, 'ol');
+          parsedNodes = normalizeOutlineNodes(rawNodes, 'ol', 1, nextSyntheticIds);
         }
       }
 
+      syntheticOutlineNodeIdsRef.current = nextSyntheticIds;
+      collectOutlineNodeIds(parsedNodes, usedOutlineNodeIdsRef.current);
       setOutlineNodes(parsedNodes);
       setOutlineDirty(false);
       setOutlineCoverageStale(false);
       if (parsedNodes.length > 0) {
         setHasSavedOutline(true);
-        syncSavedOutlineNodeMap(parsedNodes);
       }
       void loadChapters(projectId);
       if (triggerCoverage) {
@@ -2234,7 +2349,7 @@ export default function GeneratePage() {
       }
       setLoading(false);
     },
-    [loadChapters, evaluateCoverage, syncSavedOutlineNodeMap],
+    [loadChapters, evaluateCoverage],
   );
 
   const loadOutline = useCallback(
@@ -2256,8 +2371,11 @@ export default function GeneratePage() {
         if (chaptersMeta) {
           const nextMap: Record<string, string> = {};
           for (const [cid, meta] of Object.entries(chaptersMeta)) {
-            const nid = typeof meta?.node_id === 'string' ? meta.node_id.trim() : '';
-            if (nid) nextMap[cid] = nid;
+            const nid = normalizeRawOutlineNodeId(meta?.node_id);
+            if (nid) {
+              nextMap[cid] = nid;
+              usedOutlineNodeIdsRef.current.add(nid);
+            }
           }
           chapterNodeIdMapRef.current = nextMap;
         } else {
@@ -4199,7 +4317,8 @@ export default function GeneratePage() {
     completedExpandByChapterRef.current = {};
     selectedChapterIdRef.current = '';
     chapterNodeIdMapRef.current = {};
-    savedOutlineNodeIdByTitleRef.current = {};
+    syntheticOutlineNodeIdsRef.current = new Set();
+    usedOutlineNodeIdsRef.current = new Set();
     setPipelineRunning(false);
     setPipelineTaskId(null);
     setPipelineResumeStage(null);
@@ -4899,8 +5018,11 @@ export default function GeneratePage() {
   };
 
   /**
-   * 模拟后端 sync_chapters_from_outline 的两阶段匹配规则（先按标题队列匹配，再按 node_id 匹配），
-   * 返回在保存 targetNodes 后因既不匹配新 node.id 也不匹配新 title 而将被永久删除的已生成正文/草稿章节。
+   * 模拟后端 sync_chapters_from_outline 的稳定节点 ID 绝对优先规则：
+   * 1. 带真实 node.id 的新节点仅允许与 chapterNodeIdMapRef 中同 old_nid 的既有章节匹配；
+   *    有 old_nid 的既有章节绝不降级标题匹配，带新 id 的节点绝不继承旧章节；
+   * 2. 仅当既有章节确实无 old_nid 且目标节点也无真实 id（历史无 ID 节点）时才按标题队列保守匹配；
+   * 返回保存 targetNodes 后将被永久删除的已生成正文/草稿章节。
    */
   const findChaptersLostByOutline = useCallback(
     (targetNodes: OutlineNode[], matchByNodeId: boolean = true): ChapterInfo[] => {
@@ -4909,49 +5031,62 @@ export default function GeneratePage() {
       );
       if (withContent.length === 0) return [];
 
-      const nodeTitlePool = new Map<string, OutlineNode[]>();
-      for (const node of targetNodes) {
-        const t = (node.title || '').trim();
-        const list = nodeTitlePool.get(t) || [];
-        list.push(node);
-        nodeTitlePool.set(t, list);
+      const savedMap = chapterNodeIdMapRef.current;
+      const syntheticIds = syntheticOutlineNodeIdsRef.current;
+
+      const remainingByNodeId = new Map<string, ChapterInfo[]>();
+      const legacyWithoutIdByTitle = new Map<string, ChapterInfo[]>();
+      for (const ch of chapters) {
+        const oldNid = normalizeRawOutlineNodeId(savedMap[ch.id]);
+        if (oldNid) {
+          const list = remainingByNodeId.get(oldNid) || [];
+          list.push(ch);
+          remainingByNodeId.set(oldNid, list);
+        } else {
+          const t = (ch.title || '').trim();
+          const list = legacyWithoutIdByTitle.get(t) || [];
+          list.push(ch);
+          legacyWithoutIdByTitle.set(t, list);
+        }
       }
 
       const matchedChapterIds = new Set<string>();
-      const matchedNodes = new Set<OutlineNode>();
-      for (const ch of chapters) {
-        const t = (ch.title || '').trim();
-        const pool = nodeTitlePool.get(t);
-        if (pool && pool.length > 0) {
-          const matchedNode = pool.shift()!;
-          matchedNodes.add(matchedNode);
-          matchedChapterIds.add(ch.id);
-        }
-      }
+      const matchedNodeIndexes = new Set<number>();
 
-      if (matchByNodeId) {
-        const remainingNodeIds = new Set<string>();
-        for (const node of targetNodes) {
-          if (!matchedNodes.has(node)) {
-            const nid = (node.id || '').trim();
-            if (nid) remainingNodeIds.add(nid);
-          }
-        }
-        if (remainingNodeIds.size > 0) {
-          const savedMap = chapterNodeIdMapRef.current;
-          const titleFallbackMap = savedOutlineNodeIdByTitleRef.current;
-          for (const ch of chapters) {
-            if (matchedChapterIds.has(ch.id)) continue;
-            const mappedNodeId =
-              savedMap[ch.id] ||
-              titleFallbackMap[(ch.title || '').trim()] ||
-              ch.id;
-            if (mappedNodeId && remainingNodeIds.has(mappedNodeId)) {
-              matchedChapterIds.add(ch.id);
-              remainingNodeIds.delete(mappedNodeId);
+      // 第一遍：稳定节点 ID 绝对优先
+      if (matchByNodeId && remainingByNodeId.size > 0) {
+        targetNodes.forEach((node, idx) => {
+          const rawNid = syntheticIds.has(node.id) ? '' : normalizeRawOutlineNodeId(node.id);
+          if (!rawNid) return;
+          const queue = remainingByNodeId.get(rawNid);
+          while (queue && queue.length > 0) {
+            const cand = queue.shift()!;
+            if (!matchedChapterIds.has(cand.id)) {
+              matchedChapterIds.add(cand.id);
+              matchedNodeIndexes.add(idx);
+              break;
             }
           }
-        }
+        });
+      }
+
+      // 第二遍：仅对双无 ID 历史节点做保守标题兼容匹配
+      if (legacyWithoutIdByTitle.size > 0) {
+        targetNodes.forEach((node, idx) => {
+          if (matchedNodeIndexes.has(idx)) return;
+          const rawNid = syntheticIds.has(node.id) ? '' : normalizeRawOutlineNodeId(node.id);
+          if (rawNid) return;
+          const t = (node.title || '').trim();
+          const queue = legacyWithoutIdByTitle.get(t);
+          while (queue && queue.length > 0) {
+            const cand = queue.shift()!;
+            if (!matchedChapterIds.has(cand.id)) {
+              matchedChapterIds.add(cand.id);
+              matchedNodeIndexes.add(idx);
+              break;
+            }
+          }
+        });
       }
 
       return withContent.filter((ch) => !matchedChapterIds.has(ch.id));
@@ -4967,17 +5102,15 @@ export default function GeneratePage() {
     const roots: OutlineNode[] = [];
     let lastLevel1: OutlineNode | null = null;
     let lastLevel2: OutlineNode | null = null;
-    const ts = Date.now();
     const toNode = (s: Record<string, unknown>, idx: number, fallbackLevel: number): OutlineNode => {
       const level = Number(s.level ?? fallbackLevel);
       const rawChildren = Array.isArray(s.children)
         ? (s.children as Array<Record<string, unknown>>)
         : [];
+      const rawIdPrefix =
+        typeof s.id === 'string' && s.id.trim() ? `tpl_${s.id.trim()}` : `tpl_${structureType}`;
       const node: OutlineNode = {
-        id:
-          typeof s.id === 'string' && s.id.trim()
-            ? `${s.id.trim()}_${ts}_${idx}`
-            : `tpl_${structureType}_${ts}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        id: allocateOutlineNodeId(rawIdPrefix, outlineNodes),
         title: String(s.title ?? '').trim() || `标准章节 ${idx + 1}`,
         level,
         children: rawChildren.map((child, childIdx) => toNode(child, childIdx, level + 1)),
@@ -5021,21 +5154,27 @@ export default function GeneratePage() {
     setStructureLoadingKey(`${structureType}:replace`);
     setError('');
     try {
+      const hadSyntheticIds = syntheticOutlineNodeIdsRef.current.size > 0;
+      const payloadNodes = prepareOutlineNodesForSave(nextNodes, syntheticOutlineNodeIdsRef.current);
       setOutlineNodes(nextNodes);
       setOutlineDirty(true);
       setOutlineResult(null);
       setOutlineBasis(null);
       setOutlineCoverageStale(true);
-      await generateApi.saveOutline(projectId, nextNodes);
+      await generateApi.saveOutline(projectId, payloadNodes);
       if (isStale()) return;
       setOutlineDirty(false);
+      outlineDirtyRef.current = false;
       setHasSavedOutline(true);
-      syncSavedOutlineNodeMap(nextNodes);
+      collectOutlineNodeIds(nextNodes, usedOutlineNodeIdsRef.current);
       await loadChapters(projectId);
       if (isStale()) return;
-      void refreshChapterNodeIdMap(projectId, reqSeq);
+      const persistedNodes = await refreshChapterNodeIdMap(projectId, reqSeq, {
+        syncPersistedNodes: hadSyntheticIds,
+      });
+      if (isStale()) return;
       void loadPipelineGates(projectId);
-      await evaluateCoverage(projectId, nextNodes, false, true);
+      await evaluateCoverage(projectId, persistedNodes ?? nextNodes, false, true);
       if (isStale()) return;
 
       setOutlineSaveMsg({
@@ -5151,20 +5290,26 @@ export default function GeneratePage() {
       } else {
         nextNodes = templateRoots;
       }
+      const hadSyntheticIds = syntheticOutlineNodeIdsRef.current.size > 0;
+      const payloadNodes = prepareOutlineNodesForSave(nextNodes, syntheticOutlineNodeIdsRef.current);
       setOutlineNodes(nextNodes);
       setOutlineDirty(true);
       clearOutlineResultCoverage();
       setOutlineCoverageStale(true);
-      await generateApi.saveOutline(projectId, nextNodes);
+      await generateApi.saveOutline(projectId, payloadNodes);
       if (isStale()) return;
       setOutlineDirty(false);
+      outlineDirtyRef.current = false;
       setHasSavedOutline(true);
-      syncSavedOutlineNodeMap(nextNodes);
+      collectOutlineNodeIds(nextNodes, usedOutlineNodeIdsRef.current);
       await loadChapters(projectId);
       if (isStale()) return;
-      void refreshChapterNodeIdMap(projectId, reqSeq);
+      const persistedNodes = await refreshChapterNodeIdMap(projectId, reqSeq, {
+        syncPersistedNodes: hadSyntheticIds,
+      });
+      if (isStale()) return;
       void loadPipelineGates(projectId);
-      await evaluateCoverage(projectId, nextNodes, false, true);
+      await evaluateCoverage(projectId, persistedNodes ?? nextNodes, false, true);
       if (isStale()) return;
       setOutlineSaveMsg({
         type: 'success',
@@ -5218,7 +5363,7 @@ export default function GeneratePage() {
 
     const prevRate = parseCoverageRate(scoreCoverage);
     const newNode: OutlineNode = {
-      id: `cov_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      id: allocateOutlineNodeId('cov', outlineNodes),
       title: cleanTitle,
       level: 1,
       children: [],
@@ -5226,13 +5371,15 @@ export default function GeneratePage() {
       status: 'pending',
     };
     const updatedNodes = [...outlineNodes, newNode];
+    const hadSyntheticIds = syntheticOutlineNodeIdsRef.current.size > 0;
+    const payloadNodes = prepareOutlineNodesForSave(updatedNodes, syntheticOutlineNodeIdsRef.current);
     setOutlineNodes(updatedNodes);
     setOutlineDirty(true);
     setCoverageSyncing(true);
     setCoverageFeedbackMsg('');
     setError('');
     try {
-      const nextPayload = await evaluateCoverage(projectId, updatedNodes, true, false, true);
+      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true);
       if (isStale()) return;
       if (!nextPayload) {
         setOutlineDirty(true);
@@ -5241,11 +5388,15 @@ export default function GeneratePage() {
       }
       clearOutlineResultCoverage();
       setOutlineDirty(false);
+      outlineDirtyRef.current = false;
       setHasSavedOutline(true);
-      syncSavedOutlineNodeMap(updatedNodes);
+      collectOutlineNodeIds(updatedNodes, usedOutlineNodeIdsRef.current);
       await loadChapters(projectId);
       if (isStale()) return;
-      void refreshChapterNodeIdMap(projectId, reqSeq);
+      await refreshChapterNodeIdMap(projectId, reqSeq, {
+        syncPersistedNodes: hadSyntheticIds,
+      });
+      if (isStale()) return;
       void loadPipelineGates(projectId);
       const nextRate = parseCoverageRate(nextPayload);
       const rateDelta =
@@ -5276,14 +5427,13 @@ export default function GeneratePage() {
       reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
     const existing = collectOutlineTitles(outlineNodes);
     const toAdd: OutlineNode[] = [];
-    const baseTs = Date.now();
-    items.forEach((item, idx) => {
+    items.forEach((item) => {
       const cleanTitle = item.title.trim();
       const key = cleanTitle.toLowerCase();
       if (!cleanTitle || existing.has(key)) return;
       existing.add(key);
       toAdd.push({
-        id: `cov_${baseTs}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        id: allocateOutlineNodeId('cov', outlineNodes),
         title: cleanTitle,
         level: 1,
         children: [],
@@ -5299,13 +5449,15 @@ export default function GeneratePage() {
 
     const prevRate = parseCoverageRate(scoreCoverage);
     const updatedNodes = [...outlineNodes, ...toAdd];
+    const hadSyntheticIds = syntheticOutlineNodeIdsRef.current.size > 0;
+    const payloadNodes = prepareOutlineNodesForSave(updatedNodes, syntheticOutlineNodeIdsRef.current);
     setOutlineNodes(updatedNodes);
     setOutlineDirty(true);
     setCoverageSyncing(true);
     setCoverageFeedbackMsg('');
     setError('');
     try {
-      const nextPayload = await evaluateCoverage(projectId, updatedNodes, true, false, true);
+      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true);
       if (isStale()) return;
       if (!nextPayload) {
         setOutlineDirty(true);
@@ -5314,11 +5466,15 @@ export default function GeneratePage() {
       }
       clearOutlineResultCoverage();
       setOutlineDirty(false);
+      outlineDirtyRef.current = false;
       setHasSavedOutline(true);
-      syncSavedOutlineNodeMap(updatedNodes);
+      collectOutlineNodeIds(updatedNodes, usedOutlineNodeIdsRef.current);
       await loadChapters(projectId);
       if (isStale()) return;
-      void refreshChapterNodeIdMap(projectId, reqSeq);
+      await refreshChapterNodeIdMap(projectId, reqSeq, {
+        syncPersistedNodes: hadSyntheticIds,
+      });
+      if (isStale()) return;
       void loadPipelineGates(projectId);
       const nextRate = parseCoverageRate(nextPayload);
       const rateDelta =
@@ -5364,19 +5520,28 @@ export default function GeneratePage() {
     setOutlineSaving(true);
     setError('');
     try {
-      await generateApi.saveOutline(projectId, nodesToSave);
+      const hadSyntheticIds = syntheticOutlineNodeIdsRef.current.size > 0;
+      const payloadNodes = prepareOutlineNodesForSave(
+        nodesToSave,
+        syntheticOutlineNodeIdsRef.current,
+      );
+      await generateApi.saveOutline(projectId, payloadNodes);
       if (isStale()) return;
       clearOutlineResultCoverage();
       setOutlineCoverageStale(true);
       setOutlineDirty(false);
+      outlineDirtyRef.current = false;
       setHasSavedOutline(true);
-      syncSavedOutlineNodeMap(nodesToSave);
+      collectOutlineNodeIds(nodesToSave, usedOutlineNodeIdsRef.current);
       setOutlineSaveMsg({ type: 'success', text: '目录已保存，章节列表与评分覆盖诊断已同步' });
       await loadChapters(projectId);
       if (isStale()) return;
-      void refreshChapterNodeIdMap(projectId, reqSeq);
+      const persistedNodes = await refreshChapterNodeIdMap(projectId, reqSeq, {
+        syncPersistedNodes: hadSyntheticIds,
+      });
+      if (isStale()) return;
       void loadPipelineGates(projectId);
-      await evaluateCoverage(projectId, nodesToSave, false, true);
+      await evaluateCoverage(projectId, persistedNodes ?? nodesToSave, false, true);
     } catch (e: unknown) {
       if (isStale()) return;
       setOutlineSaveMsg({ type: 'error', text: getApiErrorMessage(e, '目录保存失败') });
@@ -5406,7 +5571,8 @@ export default function GeneratePage() {
   };
 
   const handleAddRootOutlineNode = () => {
-    const newId = `new_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    const baseNodes = flushInlineOutlineEdit();
+    const newId = allocateOutlineNodeId('new', baseNodes);
     const newNode: OutlineNode = {
       id: newId,
       title: '新章节',
@@ -5414,7 +5580,7 @@ export default function GeneratePage() {
       children: [],
       status: 'pending',
     };
-    setOutlineNodes((prev) => [...prev, newNode]);
+    setOutlineNodes([...baseNodes, newNode]);
     setOutlineDirty(true);
     setEditingNode(newId);
     setEditText('新章节');
@@ -6354,7 +6520,8 @@ export default function GeneratePage() {
   const handleOutlineDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
-    const next = reorderOutlineSiblings(outlineNodes, String(active.id), String(over.id));
+    const baseNodes = flushInlineOutlineEdit();
+    const next = reorderOutlineSiblings(baseNodes, String(active.id), String(over.id));
     if (next) {
       setOutlineNodes(next);
       setOutlineDirty(true);
@@ -6388,7 +6555,8 @@ export default function GeneratePage() {
   }, [outlineNodes]);
 
   const handleMoveOutlineNode = (nodeId: string, offset: -1 | 1) => {
-    const next = moveOutlineNodeByOffset(outlineNodes, nodeId, offset);
+    const baseNodes = flushInlineOutlineEdit();
+    const next = moveOutlineNodeByOffset(baseNodes, nodeId, offset);
     if (next) {
       setOutlineNodes(next);
       setOutlineDirty(true);
@@ -6430,7 +6598,8 @@ export default function GeneratePage() {
   };
 
   const addOutlineChildNode = (node: OutlineNode) => {
-    const childId = `new_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    const baseNodes = flushInlineOutlineEdit();
+    const childId = allocateOutlineNodeId('new', baseNodes);
     const child: OutlineNode = {
       id: childId,
       title: '新子章节',
@@ -6439,13 +6608,22 @@ export default function GeneratePage() {
       status: 'pending',
     };
     setCollapsedOutlineIds((prev) => ({ ...prev, [node.id]: false }));
-    setOutlineNodes((prev) => addChildNode(prev, node.id, child));
+    setOutlineNodes(addChildNode(baseNodes, node.id, child));
     setOutlineDirty(true);
     setEditingNode(childId);
     setEditText('新子章节');
   };
 
   const deleteOutlineNode = (node: OutlineNode) => {
+    const removedIds = collectOutlineNodeIds([node]);
+    removedIds.forEach((rid) => {
+      usedOutlineNodeIdsRef.current.add(rid);
+      syntheticOutlineNodeIdsRef.current.delete(rid);
+    });
+    if (editingNode && containsOutlineNodeId([node], editingNode)) {
+      setEditingNode(null);
+      setEditText('');
+    }
     const next = removeNode(outlineNodes, node.id);
     setOutlineNodes(next);
     if (next.length === 0) {

@@ -1,10 +1,19 @@
-"""废标自查清单 Skill（C3.2：支持双键消费、人工确认四态、can_submit 与覆盖度）。"""
+"""废标自查清单 Skill（C3.2 + A2：支持双键消费、评估覆盖统计、未评估阻断与放行门禁）。"""
 
 from __future__ import annotations
 
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import (
+    EVAL_EVALUATED,
+    EVAL_NOT_APPLICABLE,
+    EVAL_UNEVALUATED,
+    RISK_HIGH,
+    RISK_LOW,
+    RISK_UNRATED,
+    infer_entry_evaluation_status,
+)
 from services.check.persistence import derive_risk_level, normalize_check_type
 from services.models import CheckType
 
@@ -71,45 +80,67 @@ REQUIRED_AUTO_CHECK_TYPES: list[str] = list(
 
 
 def _unwrap_check_entry(raw_val: Any) -> dict[str, Any] | None:
-    """兼容 load_latest_reports 条目、full-check 包装条目与原始 skill data 字典。"""
+    """兼容 load_latest_reports 条目、full-check 包装条目与原始 skill data 字典（保留失败与未评估态）。"""
     if not isinstance(raw_val, dict) or not raw_val:
         return None
 
     # load_latest_reports 格式: {"id", "results", "risk_level", "created_at"}
     if "results" in raw_val and isinstance(raw_val.get("results"), dict):
+        data = raw_val["results"]
+        exec_failed = bool(data.get("execution_failed"))
+        eval_status = infer_entry_evaluation_status(data)
         return {
-            "data": raw_val["results"],
+            "data": data,
             "source_report_id": raw_val.get("id"),
             "checked_at": raw_val.get("created_at"),
-            "risk_level": raw_val.get("risk_level"),
+            "risk_level": raw_val.get("risk_level") or data.get("risk_level"),
+            "evaluation_status": eval_status,
+            "execution_failed": exec_failed,
+            "error": str(data.get("error") or ""),
         }
 
     # full-check 包装格式: {"success", "data", "error"}
     if "success" in raw_val and "data" in raw_val:
-        if not raw_val.get("success") or not isinstance(raw_val.get("data"), dict):
-            return None
+        inner = raw_val.get("data") if isinstance(raw_val.get("data"), dict) else {}
+        exec_failed = (not bool(raw_val.get("success"))) or bool(inner.get("execution_failed"))
+        eval_status = EVAL_UNEVALUATED if exec_failed else infer_entry_evaluation_status(inner)
         return {
-            "data": raw_val["data"],
+            "data": inner,
             "source_report_id": raw_val.get("report_id"),
             "checked_at": raw_val.get("checked_at"),
-            "risk_level": raw_val["data"].get("risk_level"),
+            "risk_level": inner.get("risk_level") if not exec_failed else RISK_UNRATED,
+            "evaluation_status": eval_status,
+            "execution_failed": exec_failed,
+            "error": str(raw_val.get("error") or inner.get("error") or ""),
         }
 
+    exec_failed = bool(raw_val.get("execution_failed"))
+    eval_status = EVAL_UNEVALUATED if exec_failed else infer_entry_evaluation_status(raw_val)
     return {
         "data": raw_val,
         "source_report_id": None,
         "checked_at": None,
         "risk_level": raw_val.get("risk_level") or raw_val.get("overall_risk"),
+        "evaluation_status": eval_status,
+        "execution_failed": exec_failed,
+        "error": str(raw_val.get("error") or ""),
     }
 
 
 def _is_check_passed(skill_result: dict[str, Any], explicit_risk: str | None = None) -> bool:
-    if not skill_result:
+    if not isinstance(skill_result, dict) or not skill_result:
+        return False
+    eval_status = infer_entry_evaluation_status(skill_result)
+    if eval_status == EVAL_UNEVALUATED:
+        return False
+    if eval_status == EVAL_NOT_APPLICABLE:
+        return True
+    if skill_result.get("execution_failed") is True:
         return False
     if skill_result.get("has_critical_issues") or skill_result.get("disqualification_risk"):
         return False
     risk_level = (explicit_risk or skill_result.get("risk_level") or "").strip().lower()
-    if risk_level in ("high", "critical"):
+    if risk_level in ("high", "critical", "unrated", "unknown", "not_assessed"):
         return False
     summary = skill_result.get("summary")
     if isinstance(summary, dict):
@@ -161,7 +192,7 @@ class SelfcheckListSkill(Skill):
     name = "selfcheck_list"
     description = "废标自查清单(综合预防)"
     category = "check"
-    version = "2.0.0"
+    version = "2.1.0"
     triggers = ["自查", "废标自查", "提交前检查"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
@@ -173,6 +204,17 @@ class SelfcheckListSkill(Skill):
         manual_confirmed_ids: set[str] = {
             str(item_id).strip() for item_id in manual_confirmed_raw if str(item_id).strip()
         }
+
+        raw_mandatory = ctx.parameters.get("mandatory_check_types")
+        mandatory_types: list[str] = list(REQUIRED_AUTO_CHECK_TYPES)
+        if isinstance(raw_mandatory, (list, tuple, set)):
+            for mt in raw_mandatory:
+                try:
+                    norm_mt = normalize_check_type(str(mt)).value
+                except ValueError:
+                    norm_mt = str(mt)
+                if norm_mt not in mandatory_types:
+                    mandatory_types.append(norm_mt)
 
         # 归一化索引：同时支持 skill 名、CheckType.value、camelCase
         by_type: dict[str, dict[str, Any]] = {}
@@ -198,6 +240,7 @@ class SelfcheckListSkill(Skill):
         failed_items = 0
         pending_items = 0
         manual_items = 0
+        not_applicable_items = 0
 
         for category_def in SELFCHECK_ITEMS:
             cat_items: list[dict[str, Any]] = []
@@ -209,6 +252,7 @@ class SelfcheckListSkill(Skill):
 
                 source_report_id = entry["source_report_id"] if entry else None
                 checked_at = entry["checked_at"] if entry else None
+                item_eval_status = EVAL_EVALUATED
 
                 if is_manual:
                     if item_id in manual_confirmed_ids:
@@ -221,17 +265,40 @@ class SelfcheckListSkill(Skill):
                         manual_items += 1
                         manual_confirm_required.append(item_id)
                 elif entry is not None:
-                    passed = _is_check_passed(entry["data"], entry.get("risk_level"))
-                    if passed:
-                        status = "pass"
-                        passed_items += 1
+                    ev_st = entry.get("evaluation_status", EVAL_UNEVALUATED)
+                    if entry.get("execution_failed"):
+                        status = "pending"
+                        item_eval_status = EVAL_UNEVALUATED
+                        pending_items += 1
+                        err_msg = entry.get("error") or "执行失败或超时"
+                        evidence = f"专项检查（{check_type}）执行失败：{err_msg}"
+                        blocking_reasons.append(f"{item_id} {item['content']}（检查执行失败：{check_type}）")
+                    elif ev_st == EVAL_UNEVALUATED:
+                        status = "pending"
+                        item_eval_status = EVAL_UNEVALUATED
+                        pending_items += 1
+                        reason = str(entry["data"].get("unevaluated_reason") or "未产出有效核查证据")
+                        evidence = f"专项检查（{check_type}）未完成有效评估：{reason}"
+                        blocking_reasons.append(f"{item_id} {item['content']}（未完成评估：{check_type}）")
+                    elif ev_st == EVAL_NOT_APPLICABLE:
+                        status = "not_applicable"
+                        item_eval_status = EVAL_NOT_APPLICABLE
+                        not_applicable_items += 1
+                        na_reason = str(entry["data"].get("not_applicable_reason") or "业务场景不适用")
+                        evidence = f"不适用：{na_reason}"
                     else:
-                        status = "fail"
-                        failed_items += 1
-                        blocking_reasons.append(f"{item_id} {item['content']}（未通过）")
-                    evidence = _extract_evidence(entry["data"], passed)
+                        passed = _is_check_passed(entry["data"], entry.get("risk_level"))
+                        if passed:
+                            status = "pass"
+                            passed_items += 1
+                        else:
+                            status = "fail"
+                            failed_items += 1
+                            blocking_reasons.append(f"{item_id} {item['content']}（未通过）")
+                        evidence = _extract_evidence(entry["data"], passed)
                 else:
                     status = "pending"
+                    item_eval_status = EVAL_UNEVALUATED
                     pending_items += 1
                     evidence = f"尚未执行 {check_type} 专项检查"
                     blocking_reasons.append(f"{item_id} {item['content']}（待检查：{check_type}）")
@@ -240,6 +307,7 @@ class SelfcheckListSkill(Skill):
                     "id": item_id,
                     "content": item["content"],
                     "status": status,
+                    "evaluation_status": item_eval_status,
                     "check_type": check_type,
                     "check_skill": item["check_skill"],
                     "source_report_id": source_report_id,
@@ -251,13 +319,84 @@ class SelfcheckListSkill(Skill):
                 "items": cat_items,
             })
 
-        total_items = sum(len(c["items"]) for c in categories)
-        # C3.2 定义：can_submit = 无 fail 且自动项无 pending（manual 项不阻断提交）
-        can_submit = failed_items == 0 and pending_items == 0
-        all_passed = passed_items == total_items
+        # 统计覆盖与必检项（含额外传入的 mandatory_check_types）
+        evaluated_types: list[str] = []
+        not_applicable_types: list[str] = []
+        unevaluated_types: list[str] = []
+        failed_checks: list[str] = []
+        extra_high_risk = False
 
-        checked_types = sorted(by_type.keys())
-        missing_types = [t for t in REQUIRED_AUTO_CHECK_TYPES if t not in by_type]
+        for ct_key, entry in by_type.items():
+            ev_st = entry.get("evaluation_status", EVAL_UNEVALUATED)
+            if entry.get("execution_failed"):
+                failed_checks.append(ct_key)
+                unevaluated_types.append(ct_key)
+            elif ev_st == EVAL_NOT_APPLICABLE:
+                not_applicable_types.append(ct_key)
+            elif ev_st == EVAL_EVALUATED:
+                evaluated_types.append(ct_key)
+                if ct_key in mandatory_types and not _is_check_passed(entry["data"], entry.get("risk_level")):
+                    if ct_key not in REQUIRED_AUTO_CHECK_TYPES:
+                        extra_high_risk = True
+                        blocking_reasons.append(f"必检项 {ct_key} 未通过评估")
+            else:
+                unevaluated_types.append(ct_key)
+
+        missing_mandatory_checks: list[str] = []
+        for mt in mandatory_types:
+            if mt not in evaluated_types and mt not in not_applicable_types:
+                missing_mandatory_checks.append(mt)
+                if mt not in REQUIRED_AUTO_CHECK_TYPES:
+                    if mt in failed_checks:
+                        blocking_reasons.append(f"必检项 {mt} 执行失败或超时")
+                    else:
+                        blocking_reasons.append(f"必检项 {mt} 未完成有效评估")
+                if mt not in unevaluated_types:
+                    unevaluated_types.append(mt)
+
+        evaluated_count = len(evaluated_types)
+        not_applicable_count = len(not_applicable_types)
+        unevaluated_count = len(unevaluated_types)
+        coverage_complete = (
+            len(missing_mandatory_checks) == 0
+            and len(failed_checks) == 0
+            and unevaluated_count == 0
+        )
+
+        total_items = sum(len(c["items"]) for c in categories)
+        # C3.2 + A2：can_submit = 无 fail、自动项无 pending、且全部必检项完成有效评估（manual 项不阻断提交）
+        can_submit = (
+            failed_items == 0
+            and pending_items == 0
+            and not extra_high_risk
+            and coverage_complete
+        )
+        can_release = can_submit
+        gate_passed = can_submit
+        all_passed = (passed_items + not_applicable_items) == total_items and failed_items == 0 and pending_items == 0 and manual_items == 0
+
+        checked_types = sorted(evaluated_types + not_applicable_types)
+        missing_types = [t for t in REQUIRED_AUTO_CHECK_TYPES if t not in evaluated_types and t not in not_applicable_types]
+
+        has_critical_issues = failed_items > 0 or extra_high_risk
+        if has_critical_issues:
+            risk_level = RISK_HIGH
+        elif not coverage_complete or pending_items > 0:
+            risk_level = RISK_UNRATED
+        else:
+            risk_level = RISK_LOW
+
+        evaluation_status = EVAL_EVALUATED if coverage_complete else EVAL_UNEVALUATED
+
+        if has_critical_issues:
+            conclusion = "存在废标阻断/不通过项，禁止放行，请先逐项整改"
+        elif not coverage_complete or pending_items > 0:
+            conclusion = (
+                f"尚有必检项未完成有效评估（{', '.join(missing_mandatory_checks or unevaluated_types)}），"
+                "禁止放行或评定为低风险，请先补齐必检项"
+            )
+        else:
+            conclusion = "全部自动必检项已完成评估且通过，完成线下人工核验后可提交"
 
         return SkillResult(
             success=True,
@@ -268,15 +407,34 @@ class SelfcheckListSkill(Skill):
                 "failed_items": failed_items,
                 "pending_items": pending_items,
                 "manual_items": manual_items,
+                "not_applicable_items": not_applicable_items,
                 "all_passed": all_passed,
                 "can_submit": can_submit,
+                "can_release": can_release,
+                "gate_passed": gate_passed,
+                "evaluation_status": evaluation_status,
+                "coverage_complete": coverage_complete,
+                "evaluated_count": evaluated_count,
+                "unevaluated_count": unevaluated_count,
+                "not_applicable_count": not_applicable_count,
+                "failed_checks": failed_checks,
+                "missing_mandatory_checks": missing_mandatory_checks,
                 "blocking_reasons": blocking_reasons,
                 "manual_confirm_required": manual_confirm_required,
                 "coverage": {
                     "checked_types": checked_types,
                     "missing_types": missing_types,
+                    "unevaluated_types": unevaluated_types,
+                    "not_applicable_types": not_applicable_types,
+                    "evaluated_count": evaluated_count,
+                    "unevaluated_count": unevaluated_count,
+                    "not_applicable_count": not_applicable_count,
+                    "failed_checks": failed_checks,
+                    "missing_mandatory_checks": missing_mandatory_checks,
+                    "coverage_complete": coverage_complete,
                 },
-                "risk_level": "low" if can_submit else "high",
-                "has_critical_issues": failed_items > 0,
+                "risk_level": risk_level,
+                "has_critical_issues": has_critical_issues,
+                "conclusion": conclusion,
             },
         )

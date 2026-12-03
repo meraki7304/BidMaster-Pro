@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import validate_checks_list_result
 from services.check.skills._text_window import (
     extract_keyword_windows,
     validate_non_empty_texts,
@@ -68,20 +69,15 @@ class ValidityCheckSkill(Skill):
             },
         ]
 
-        result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-        if not isinstance(result, dict):
-            result = {}
-        checks = result.get("checks", []) if isinstance(result.get("checks"), list) else []
-        failed = [c for c in checks if isinstance(c, dict) and c.get("status") == "fail"]
-        if failed:
-            result["has_critical_issues"] = True
-            result["risk_level"] = "high"
-        else:
-            result.setdefault("has_critical_issues", False)
-            result.setdefault("risk_level", "low")
+        raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
+        result, warnings = validate_checks_list_result(
+            raw_result,
+            skill_label="有效期核查",
+            allow_not_applicable=False,
+        )
 
         return SkillResult(
             success=True,
             data=result,
-            warnings=[f"有效期核查: {len(failed)}项不通过"] if failed else [],
+            warnings=warnings,
         )

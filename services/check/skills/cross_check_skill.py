@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.evaluation import EVAL_EVALUATED, make_unevaluated_result
 from services.check.skills._passage_matcher import (
     coerce_score,
     match_bid_passages_for_items,
@@ -136,7 +137,14 @@ class CrossCheckSkill(Skill):
         ]
 
         raw_result = await ctx.llm.collect_json(messages=messages, temperature=0.1)
-        result = raw_result if isinstance(raw_result, dict) else {}
+        if not isinstance(raw_result, dict) or not raw_result:
+            reason = "评分项交叉比对：模型返回空结果或非预期 JSON 结构，未完成有效评估"
+            return SkillResult(
+                success=True,
+                data=make_unevaluated_result(reason, list_field="items"),
+                warnings=[reason],
+            )
+        result = dict(raw_result)
 
         raw_items = result.get("items")
         items: list[dict] = []
@@ -144,7 +152,11 @@ class CrossCheckSkill(Skill):
             for idx, item in enumerate(raw_items, start=1):
                 if not isinstance(item, dict):
                     continue
-                resp_status = str(item.get("response_status") or item.get("status") or "partial").strip().lower()
+                scoring_name = str(item.get("scoring_item") or item.get("item") or item.get("name") or "").strip()
+                raw_resp = str(item.get("response_status") or item.get("status") or "").strip().lower()
+                if not scoring_name or not raw_resp:
+                    continue
+                resp_status = raw_resp
                 if resp_status in ("compliant", "pass", "full"):
                     resp_status = "answered"
                 elif resp_status in ("non_compliant", "fail", "unanswered", "absent"):
@@ -160,7 +172,7 @@ class CrossCheckSkill(Skill):
                 items.append({
                     "seq": item.get("seq", idx),
                     "category": str(item.get("category") or "未分类"),
-                    "scoring_item": str(item.get("scoring_item") or item.get("item") or item.get("name") or ""),
+                    "scoring_item": scoring_name,
                     "score": score,
                     "source_location": str(item.get("source_location") or item.get("clause_no") or ""),
                     "scoring_criteria": str(item.get("scoring_criteria") or item.get("criteria") or ""),
@@ -173,46 +185,61 @@ class CrossCheckSkill(Skill):
                     "suggestion": str(item.get("suggestion") or ""),
                 })
 
-        result["items"] = items
-        if items:
-            answered_cnt = sum(1 for i in items if i["response_status"] == "answered")
-            partial_cnt = sum(1 for i in items if i["response_status"] == "partial")
-            missing_cnt = sum(1 for i in items if i["response_status"] == "missing")
-            total_cnt = len(items)
-            total_score = round(sum(i["score"] for i in items), 2)
-            missing_score = round(sum(i["score"] for i in items if i["response_status"] == "missing"), 2)
-            partial_score = round(sum(i["score"] * 0.5 for i in items if i["response_status"] == "partial"), 2)
-            max_obtainable = round(max(0.0, total_score - missing_score), 2)
-            cov_pct = round((answered_cnt + partial_cnt * 0.5) / max(total_cnt, 1) * 100, 1)
+        if not items:
+            reason = (
+                "评分项交叉比对：模型输出缺少核心核查列表字段 items，未完成有效评估"
+                if not isinstance(raw_items, list)
+                else "评分项交叉比对：输入非空但未产出有效评分比对条目，标记为未评估"
+            )
+            uneval = make_unevaluated_result(reason, base=result, list_field="items")
+            uneval["total_items"] = 0
+            uneval["answered"] = 0
+            uneval["partial"] = 0
+            uneval["missing"] = 0
+            uneval["coverage_rate"] = "0.0%"
+            uneval["has_missing_items"] = False
+            return SkillResult(success=True, data=uneval, warnings=[reason])
 
-            result["total_items"] = total_cnt
-            result["answered"] = answered_cnt
-            result["partial"] = partial_cnt
-            result["missing"] = missing_cnt
-            result["coverage_rate"] = f"{cov_pct}%"
-            result["has_missing_items"] = missing_cnt > 0
-            result["risk_assessment"] = {
-                "total_score": total_score,
-                "missing_score": missing_score,
-                "partial_score": partial_score,
-                "max_obtainable_score": max_obtainable,
-            }
-            result["has_critical_issues"] = missing_cnt > 0 or missing_score >= 10.0
-            if result["has_critical_issues"]:
-                result["risk_level"] = "high"
-            elif partial_cnt > 0:
-                result["risk_level"] = "medium"
-            else:
-                result["risk_level"] = "low"
+        result["items"] = items
+        answered_cnt = sum(1 for i in items if i["response_status"] == "answered")
+        partial_cnt = sum(1 for i in items if i["response_status"] == "partial")
+        missing_cnt = sum(1 for i in items if i["response_status"] == "missing")
+        total_cnt = len(items)
+        total_score = round(sum(i["score"] for i in items), 2)
+        missing_score = round(sum(i["score"] for i in items if i["response_status"] == "missing"), 2)
+        partial_score = round(sum(i["score"] * 0.5 for i in items if i["response_status"] == "partial"), 2)
+        max_obtainable = round(max(0.0, total_score - missing_score), 2)
+        cov_pct = round((answered_cnt + partial_cnt * 0.5) / max(total_cnt, 1) * 100, 1)
+
+        result["total_items"] = total_cnt
+        result["answered"] = answered_cnt
+        result["partial"] = partial_cnt
+        result["missing"] = missing_cnt
+        result["coverage_rate"] = f"{cov_pct}%"
+        result["has_missing_items"] = missing_cnt > 0
+        result["risk_assessment"] = {
+            "total_score": total_score,
+            "missing_score": missing_score,
+            "partial_score": partial_score,
+            "max_obtainable_score": max_obtainable,
+        }
+        result["has_critical_issues"] = missing_cnt > 0 or missing_score >= 10.0
+        if result["has_critical_issues"]:
+            result["risk_level"] = "high"
+        elif partial_cnt > 0:
+            result["risk_level"] = "medium"
         else:
-            result.setdefault("total_items", 0)
-            result.setdefault("answered", 0)
-            result.setdefault("partial", 0)
-            result.setdefault("missing", 0)
-            result.setdefault("coverage_rate", "0.0%")
-            result.setdefault("has_missing_items", False)
-            result["has_critical_issues"] = bool(result.get("has_critical_issues", False))
-            result.setdefault("risk_level", "low")
+            result["risk_level"] = "low"
+        result["evaluation_status"] = EVAL_EVALUATED
+        result["can_release"] = not result["has_critical_issues"]
+        result["gate_passed"] = not result["has_critical_issues"]
+        result["evidence_count"] = total_cnt
+        result["coverage"] = {
+            "evaluation_status": EVAL_EVALUATED,
+            "evidence_count": total_cnt,
+            "evaluated": True,
+            "complete": True,
+        }
 
         warnings: list[str] = []
         if result.get("missing", 0) > 0:

@@ -677,3 +677,94 @@ def evaluate_chapter_status_from_subsections(
     if str(current_status or "").strip() in ("generated", "done"):
         return "generated"
     return "partial"
+
+
+def extract_leaf_unit_existing_contents(
+    chapter_content: str,
+    outline_node: dict[str, Any] | None,
+    leaf_units: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """按叶子生成单元（collect_generation_units）提取已有章节正文中的对应旧子节内容。
+
+    用于多子节长章节按意见重写时保持逐节流式重写（不退化为单次 LLM 重写导致 12,000 字截断腰斩）：
+    - 当成功匹配到至少一半以上的非空旧子节（matched_count * 2 >= total_count 且 total_count >= 2）时，
+      can_leaf_rewrite = True，每个叶子单元携带自身旧正文逐节改写，未涉及小节保留原稿核心内容。
+    """
+    from services.generate.skills.content_gen_skill import collect_generation_units
+
+    text = str(chapter_content or "")
+    units = list(leaf_units) if leaf_units is not None else collect_generation_units(outline_node)
+    total_count = len(units)
+    if not text.strip() or total_count == 0:
+        return {
+            "preamble": "",
+            "by_index": {},
+            "matched_count": 0,
+            "total_count": total_count,
+            "can_leaf_rewrite": False,
+        }
+
+    parsed = parse_chapter_subsections(text, outline_node)
+    parsed_subs = parsed.get("subsections") or []
+    used_sub_indices: set[int] = set()
+    by_index: dict[int, str] = {}
+
+    for u_idx, unit in enumerate(units):
+        u_title = str(unit.get("title") or "").strip()
+        u_norm = _norm_heading_cmp(u_title)
+        u_node = unit.get("node") if isinstance(unit.get("node"), dict) else {}
+        u_id = str(unit.get("sub_node_id") or u_node.get("id") or "").strip()
+
+        matched_body = ""
+        # 1) 优先按 sub_node_id 精确匹配
+        if u_id:
+            for s_idx, sub in enumerate(parsed_subs):
+                if s_idx in used_sub_indices:
+                    continue
+                if str(sub.get("sub_node_id") or "").strip() == u_id and sub.get("matched"):
+                    used_sub_indices.add(s_idx)
+                    matched_body = str(sub.get("content") or "").strip()
+                    break
+
+        # 2) 按标题完全一致或归一化一致匹配
+        if not matched_body and u_title:
+            for s_idx, sub in enumerate(parsed_subs):
+                if s_idx in used_sub_indices or not sub.get("matched"):
+                    continue
+                s_title = str(sub.get("title") or "").strip()
+                if s_title.lower() == u_title.lower() or (u_norm and _norm_heading_cmp(s_title) == u_norm):
+                    used_sub_indices.add(s_idx)
+                    matched_body = str(sub.get("content") or "").strip()
+                    break
+
+        # 3) 兼容 collect_generation_units（1个三级子节点不展开）与 collect_subsection_units（1个也展开）的差异
+        if not matched_body and int(unit.get("depth") or 2) == 2:
+            grouped_parts: list[str] = []
+            for s_idx, sub in enumerate(parsed_subs):
+                if s_idx in used_sub_indices or not sub.get("matched"):
+                    continue
+                p_title = str(sub.get("parent_title") or "").strip()
+                if p_title and (
+                    p_title.lower() == u_title.lower()
+                    or (u_norm and _norm_heading_cmp(p_title) == u_norm)
+                ):
+                    used_sub_indices.add(s_idx)
+                    sub_h = str(sub.get("heading_line") or sub.get("formatted_heading") or "").strip()
+                    sub_body = str(sub.get("content") or "").strip()
+                    if sub_body:
+                        grouped_parts.append(f"{sub_h}\n{sub_body}" if sub_h else sub_body)
+            if grouped_parts:
+                matched_body = "\n\n".join(grouped_parts)
+
+        if matched_body:
+            by_index[u_idx] = matched_body
+
+    matched_count = len(by_index)
+    can_leaf_rewrite = bool(total_count >= 2 and matched_count >= 1 and (matched_count * 2 >= total_count))
+    return {
+        "preamble": str(parsed.get("preamble") or ""),
+        "by_index": by_index,
+        "matched_count": matched_count,
+        "total_count": total_count,
+        "can_leaf_rewrite": can_leaf_rewrite,
+    }

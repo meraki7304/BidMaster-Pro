@@ -22,7 +22,15 @@ DIMENSIONS = [
             "lot_no": "标段/包号（无分包时填null）",
             "procurement_method": "采购方式（公开招标/竞争性谈判/询价/单一来源等）",
             "budget_amount": "预算金额（含单位）",
+            "max_limit_price": "最高限价/控制价及分项限价（含单位）",
             "procurement_unit": "采购人/招标人名称",
+            "agency_name": "招标代理机构名称",
+            "delivery_period": "工期/交货期/服务期",
+            "project_location": "实施/交货地点",
+            "sme_policy": "中小企业/监狱/残疾人扶持政策（是否专门面向及价格扣除比例）",
+            "consortium_allowed": "是否接受联合体投标及要求",
+            "import_allowed": "是否允许进口产品参与",
+            "site_survey": "现场踏勘/标前答疑安排",
             "project_overview": "项目概况简述",
         },
     },
@@ -54,10 +62,14 @@ DIMENSIONS = [
     {
         "id": "technical",
         "name": "技术需求",
-        "prompt": "提取技术参数和标准",
+        "prompt": "提取技术参数、采购标的清单和实施服务要求",
         "schema": {
+            "procurement_items": "核心采购标的/货物/模块清单（含名称、数量、单位、核心要求）",
             "technical_parameters": "主要技术参数列表",
             "technical_standards": "技术标准/规范",
+            "deliverables": "交付物/成果清单",
+            "team_requirements": "实施团队与驻场人员要求",
+            "sla_and_training": "培训、售后运维与SLA要求",
             "service_requirements": "服务要求",
             "acceptance_criteria": "验收标准",
             "mandatory_params": "★▲标记的强制性参数",
@@ -88,21 +100,26 @@ DIMENSIONS = [
     {
         "id": "deposit",
         "name": "保证金",
-        "prompt": "提取投标保证金信息",
+        "prompt": "提取投标保证金、履约保证金及代理服务费信息",
         "schema": {
-            "amount": "保证金金额",
+            "amount": "投标保证金金额",
             "payment_method": "缴纳形式（转账/保函等）",
             "deadline": "缴纳截止时间",
             "refund_conditions": "退还条件",
+            "performance_bond": "履约保证金金额/比例与形式",
+            "agency_fee": "招标代理服务费收费标准与承担方",
         },
     },
     {
         "id": "opening",
         "name": "开标要求",
-        "prompt": "提取开标和投标递交信息",
+        "prompt": "提取开标、投标有效期、份数装订及样品演示要求",
         "schema": {
             "opening_time": "开标时间",
             "opening_location": "开标地点",
+            "bid_validity": "投标有效期",
+            "copies_and_sealing": "正副本份数、电子/纸质递交及分册装订要求",
+            "sample_or_demo": "样品递交/现场演示/述标答辩要求",
             "sealing_requirements": "密封要求",
             "submission_method": "递交方式",
             "submission_deadline": "投标截止时间",
@@ -133,12 +150,14 @@ DIMENSIONS = [
     {
         "id": "contract",
         "name": "合同条款",
-        "prompt": "提取合同主要条款",
+        "prompt": "提取合同主要条款（含交货进度、知识产权与保密条款）",
         "schema": {
             "payment_terms": "付款方式",
+            "delivery_and_schedule": "交货/服务进度节点",
             "breach_liability": "违约责任",
             "warranty_period": "质保期",
             "acceptance_standard": "验收标准",
+            "ip_and_confidentiality": "知识产权与保密条款",
             "dispute_resolution": "争议解决方式",
         },
     },
@@ -208,8 +227,20 @@ _CHINESE_KEY_MAP: dict[str, dict[str, str]] = {
         "项目名称": "project_name", "项目编号": "project_code", "招标编号": "project_code",
         "标段": "lot_no", "标段号": "lot_no", "包号": "lot_no", "分包号": "lot_no", "标包": "lot_no",
         "采购方式": "procurement_method", "预算金额": "budget_amount",
+        "最高限价": "max_limit_price", "控制价": "max_limit_price", "最高投标限价": "max_limit_price",
+        "拦标价": "max_limit_price", "分项限价": "max_limit_price",
         "采购人": "procurement_unit", "招标人": "procurement_unit",
-        "采购人信息": "procurement_unit", "项目概况": "project_overview",
+        "采购人信息": "procurement_unit",
+        "招标代理机构": "agency_name", "代理机构": "agency_name", "采购代理机构": "agency_name",
+        "工期": "delivery_period", "交货期": "delivery_period", "服务期": "delivery_period",
+        "工期/交货期/服务期": "delivery_period", "交付期": "delivery_period",
+        "实施地点": "project_location", "交货地点": "project_location", "项目地点": "project_location",
+        "实施/交货地点": "project_location",
+        "中小企业政策": "sme_policy", "中小企业扶持政策": "sme_policy", "中小企业": "sme_policy",
+        "联合体": "consortium_allowed", "联合体要求": "consortium_allowed", "是否接受联合体": "consortium_allowed",
+        "进口产品": "import_allowed", "进口产品要求": "import_allowed", "是否允许进口": "import_allowed",
+        "现场踏勘": "site_survey", "踏勘现场": "site_survey", "现场踏勘/答疑": "site_survey",
+        "项目概况": "project_overview",
     },
     "buyer_info": {
         "单位名称": "unit_name", "采购单位名称": "unit_name", "地址": "address",
@@ -225,7 +256,14 @@ _CHINESE_KEY_MAP: dict[str, dict[str, str]] = {
         "项目经理": "personnel_requirement", "其他人员": "other_requirements",
     },
     "technical": {
+        "采购标的": "procurement_items", "货物清单": "procurement_items", "设备清单": "procurement_items",
+        "采购清单": "procurement_items", "采购标的/货物清单": "procurement_items",
         "技术参数": "technical_parameters", "技术标准": "technical_standards",
+        "交付物": "deliverables", "交付物清单": "deliverables", "成果清单": "deliverables",
+        "团队要求": "team_requirements", "团队与人员要求": "team_requirements",
+        "驻场人员": "team_requirements", "人员配置": "team_requirements",
+        "培训与售后运维SLA": "sla_and_training", "售后运维": "sla_and_training",
+        "运维SLA": "sla_and_training", "培训要求": "sla_and_training", "SLA": "sla_and_training",
         "服务要求": "service_requirements", "验收标准": "acceptance_criteria",
         "强制性参数": "mandatory_params", "CA证书": "mandatory_params",
         "CA_certificate": "mandatory_params",
@@ -249,11 +287,18 @@ _CHINESE_KEY_MAP: dict[str, dict[str, str]] = {
     "deposit": {
         "金额": "amount", "缴纳形式": "payment_method", "截止时间": "deadline",
         "退还条件": "refund_conditions",
+        "履约保证金": "performance_bond", "履约保函": "performance_bond",
+        "招标代理服务费": "agency_fee", "代理服务费": "agency_fee", "中标服务费": "agency_fee",
         "bidBondAmount": "amount", "bidBondPaymentForm": "payment_method",
         "bidBondDeadline": "deadline", "bidBondRefundConditions": "refund_conditions",
     },
     "opening": {
         "开标时间": "opening_time", "开标地点": "opening_location",
+        "投标有效期": "bid_validity", "有效期": "bid_validity",
+        "份数与分册装订要求": "copies_and_sealing", "正副本份数": "copies_and_sealing",
+        "分册装订": "copies_and_sealing", "装订要求": "copies_and_sealing",
+        "样品/演示/述标要求": "sample_or_demo", "样品要求": "sample_or_demo",
+        "现场演示": "sample_or_demo", "述标答辩": "sample_or_demo",
         "密封要求": "sealing_requirements", "递交方式": "submission_method",
         "投标截止时间": "submission_deadline",
         "bidOpeningTime": "opening_time", "bidOpeningLocation": "opening_location",
@@ -273,8 +318,13 @@ _CHINESE_KEY_MAP: dict[str, dict[str, str]] = {
         "其他评分项": "other_items",
     },
     "contract": {
-        "付款方式": "payment_terms", "违约责任": "breach_liability",
+        "付款方式": "payment_terms",
+        "交货/服务进度要求": "delivery_and_schedule", "交货进度": "delivery_and_schedule",
+        "服务进度": "delivery_and_schedule", "进度节点": "delivery_and_schedule",
+        "违约责任": "breach_liability",
         "质保期": "warranty_period", "验收标准": "acceptance_standard",
+        "知识产权与保密条款": "ip_and_confidentiality", "知识产权": "ip_and_confidentiality",
+        "保密条款": "ip_and_confidentiality",
         "争议解决方式": "dispute_resolution", "争议解决": "dispute_resolution",
     },
     "risk": {
@@ -610,9 +660,13 @@ class TenderInterpretSkill(Skill):
     ) -> str:
         dim_configs: dict[str, dict] = {
             "project_info": {
-                "keywords": ["项目", "招标", "采购", "预算", "最高限价", "编号", "标段", "包号", "公告", "万元"],
-                "headings": ["招标公告", "项目概况", "前附表", "投标人须知"],
-                "include_head_chars": 3000,
+                "keywords": [
+                    "项目", "招标", "采购", "预算", "最高限价", "控制价", "分项限价", "编号", "标段", "包号",
+                    "公告", "万元", "代理机构", "工期", "交货期", "服务期", "地点", "中小企业", "小微企业",
+                    "联合体", "进口", "踏勘", "答疑",
+                ],
+                "headings": ["招标公告", "项目概况", "前附表", "投标人须知", "采购公告"],
+                "include_head_chars": 4000,
             },
             "buyer_info": {
                 "keywords": ["采购人", "招标人", "甲方", "联系人", "地址", "电话", "主管部门"],
@@ -623,23 +677,30 @@ class TenderInterpretSkill(Skill):
                 "keywords": ["资格", "资质", "注册资金", "业绩", "人员要求", "社保", "项目经理", "联合体", "证书"],
                 "headings": ["资格要求", "投标人资格", "资格审查", "招标公告", "前附表"],
                 "include_redlines": True,
-                "include_head_chars": 2000,
+                "include_head_chars": 2500,
             },
             "technical": {
-                "keywords": ["技术", "参数", "标准", "验收", "★", "▲", "☆", "△", "※", "强制性", "性能", "规格", "检测报告"],
-                "headings": ["采购需求", "技术需求", "技术参数", "技术规格", "技术标准", "服务要求"],
+                "keywords": [
+                    "技术", "参数", "标准", "验收", "★", "▲", "☆", "△", "※", "强制性", "性能", "规格",
+                    "检测报告", "采购标的", "货物清单", "设备清单", "数量", "交付物", "成果", "团队",
+                    "驻场", "培训", "售后", "运维", "SLA", "响应时间",
+                ],
+                "headings": ["采购需求", "技术需求", "技术参数", "技术规格", "技术标准", "服务要求", "货物清单", "设备清单"],
                 "include_starred": True,
             },
             "deposit": {
-                "keywords": ["保证金", "保函", "投标保证", "保证金额", "退还", "账户"],
-                "headings": ["投标保证金", "前附表", "投标人须知", "招标公告"],
+                "keywords": [
+                    "保证金", "保函", "投标保证", "保证金额", "退还", "账户",
+                    "履约保证金", "履约保函", "代理服务费", "中标服务费", "收费标准", "承担",
+                ],
+                "headings": ["投标保证金", "履约保证金", "代理服务费", "前附表", "投标人须知", "招标公告"],
                 "include_redlines": True,
-                "include_head_chars": 2000,
+                "include_head_chars": 2500,
             },
             "timeline": {
-                "keywords": ["截止", "开标", "公告", "时间", "日期", "日前", "答疑", "澄清", "签订"],
+                "keywords": ["截止", "开标", "公告", "时间", "日期", "日前", "答疑", "澄清", "签订", "踏勘"],
                 "headings": ["招标公告", "前附表", "开标", "答疑", "时间"],
-                "include_head_chars": 3000,
+                "include_head_chars": 3500,
             },
             "scoring": {
                 "keywords": ["评分", "分值", "分数", "权重", "评标", "得分", "加分", "扣分", "价格分", "技术分", "商务分", "报价"],
@@ -652,9 +713,12 @@ class TenderInterpretSkill(Skill):
                 "include_redlines": True,
             },
             "opening": {
-                "keywords": ["开标", "递交", "密封", "投标截止", "正本", "副本", "电子标", "CA", "签字", "盖章"],
-                "headings": ["开标", "投标文件", "密封", "递交", "前附表", "招标公告"],
-                "include_head_chars": 2500,
+                "keywords": [
+                    "开标", "递交", "密封", "投标截止", "正本", "副本", "电子标", "CA", "签字", "盖章",
+                    "投标有效期", "有效期", "装订", "分册", "样品", "演示", "述标", "答辩",
+                ],
+                "headings": ["开标", "投标文件", "密封", "递交", "前附表", "招标公告", "样品", "演示"],
+                "include_head_chars": 3000,
             },
             "risk": {
                 "keywords": ["排他", "倾向", "不合理", "风险", "限制", "指定", "品牌", "型号", "原厂", "★", "▲", "违约"],
@@ -663,8 +727,11 @@ class TenderInterpretSkill(Skill):
                 "include_redlines": True,
             },
             "contract": {
-                "keywords": ["付款", "违约", "质保", "验收标准", "争议", "工期", "交货期", "履约", "保修"],
-                "headings": ["合同", "付款", "违约", "质保", "验收", "商务条款"],
+                "keywords": [
+                    "付款", "违约", "质保", "验收标准", "争议", "工期", "交货期", "履约", "保修",
+                    "进度", "里程碑", "知识产权", "著作权", "版权", "保密", "涉密",
+                ],
+                "headings": ["合同", "付款", "违约", "质保", "验收", "商务条款", "知识产权", "保密"],
             },
             "commercial": {
                 "keywords": ["商务", "资质分", "业绩分", "财务", "信誉", "认证", "评分", "分值"],
@@ -677,23 +744,23 @@ class TenderInterpretSkill(Skill):
             "competition": {
                 "keywords": ["竞争", "市场", "对手", "资质", "业绩", "预算", "技术"],
                 "headings": ["项目概况", "采购需求", "资格要求", "评标办法"],
-                "include_head_chars": 2000,
+                "include_head_chars": 2500,
             },
             "contacts": {
                 "keywords": ["联系人", "电话", "地址", "代理机构", "邮箱", "传真", "采购人"],
                 "headings": ["招标公告", "联系方式", "联系人", "代理机构"],
-                "include_head_chars": 3000,
+                "include_head_chars": 3500,
             },
         }
         cfg = dim_configs.get(dim_id)
         if not cfg:
-            return text[:25000]
+            return text[:38000]
 
         return build_topic_context(
             text=text,
             keywords=cfg["keywords"],
             heading_keywords=cfg.get("headings"),
-            budget=25000,
+            budget=38000,
             include_starred=bool(cfg.get("include_starred", False)),
             include_redlines=bool(cfg.get("include_redlines", False)),
             include_head_chars=int(cfg.get("include_head_chars", 0)),

@@ -396,15 +396,367 @@ def clear_project_task_cache(project_id: str) -> None:
     _PROJECT_TASKS.pop(str(project_id), None)
 
 
-async def get_project_tender_text(db: AsyncSession, project) -> str:
-    """返回项目全部已解析招标文件的合并文本。
+def _safe_positive_int(value: Any) -> int | None:
+    try:
+        num = int(value)
+        return num if num > 0 else None
+    except (TypeError, ValueError):
+        return None
 
-    多文件上传时不再只取第一个（tender_doc_id）；按 type='tender' 过滤，
-    避免把合规检查阶段上传的投标文件混入。
+
+def _safe_non_negative_int(value: Any, default: int = 0) -> int:
+    try:
+        num = int(value)
+        return num if num >= 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _infer_doc_page_count(parsed_content: str | None, doc_metadata: dict | None) -> int | None:
+    """优先取 doc_metadata.page_count/pages，否则从 parsed_content 中解析最大 [[P:n]] 页码。"""
+    if isinstance(doc_metadata, dict):
+        for key in ("page_count", "pages"):
+            val = _safe_positive_int(doc_metadata.get(key))
+            if val is not None:
+                return val
+    if parsed_content:
+        from core.doc_engine.parsers.pdf_parser import PAGE_ANCHOR_RE
+
+        max_page = 0
+        for line in parsed_content.splitlines():
+            m = PAGE_ANCHOR_RE.match(line.strip())
+            if m:
+                pno = int(m.group(1))
+                if pno > max_page:
+                    max_page = pno
+        if max_page > 0:
+            return max_page
+    return None
+
+
+def _format_tender_docs_corpus(docs: Sequence[Document]) -> str:
+    """将多份已解析招标文档统一封装为带 [[DOC:{doc_id}|{original_name}]] 边界头的语料。"""
+    from core.doc_engine.tender_locator import format_multi_doc_tender_text
+
+    items = [
+        {
+            "doc_id": str(d.id),
+            "file_name": d.original_name or str(d.id),
+            "text": d.parsed_content or "",
+        }
+        for d in docs
+        if (d.parsed_content or "").strip()
+    ]
+    return format_multi_doc_tender_text(items)
+
+
+def _build_doc_payloads_for_skills(docs: Sequence[Document]) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+    for d in docs:
+        if not (d.parsed_content or "").strip():
+            continue
+        meta = d.doc_metadata if isinstance(d.doc_metadata, dict) else {}
+        name = d.original_name or str(d.id)
+        payloads.append({
+            "doc_id": str(d.id),
+            "doc_name": name,
+            "file_name": name,
+            "content": d.parsed_content,
+            "page_count": _infer_doc_page_count(d.parsed_content, meta),
+        })
+    return payloads
+
+
+def _render_document_preview(
+    parsed_content: str,
+    *,
+    page_start: int | None = None,
+    page_end: int | None = None,
+    max_chars: int = 200000,
+) -> tuple[str, int]:
+    """渲染单文档预览：含 [[P:n]] 时保留可读页分隔并支持按页切片；无页码锚点时原样兼容返回。"""
+    from core.doc_engine.parsers.pdf_parser import DOC_ANCHOR_RE, PAGE_ANCHOR_RE
+
+    raw_lines = parsed_content.splitlines()
+    has_page_anchor = any(PAGE_ANCHOR_RE.match(ln.strip()) for ln in raw_lines)
+
+    if not has_page_anchor:
+        cleaned_lines = [ln for ln in raw_lines if not DOC_ANCHOR_RE.match(ln.strip())]
+        full_text = "\n".join(cleaned_lines)
+        return full_text[:max_chars], len(full_text)
+
+    norm_start = page_start
+    norm_end = page_end
+    if norm_start is not None and norm_end is not None and norm_start > norm_end:
+        norm_start, norm_end = norm_end, norm_start
+
+    if norm_start is not None or norm_end is not None:
+        pages_map: dict[int, list[str]] = {}
+        current_page: int | None = None
+        for ln in raw_lines:
+            st = ln.strip()
+            if DOC_ANCHOR_RE.match(st):
+                continue
+            pm = PAGE_ANCHOR_RE.match(st)
+            if pm:
+                current_page = int(pm.group(1))
+                pages_map.setdefault(current_page, [])
+            elif current_page is not None:
+                pages_map[current_page].append(ln)
+
+        parts: list[str] = []
+        for pno in sorted(pages_map.keys()):
+            if norm_start is not None and pno < norm_start:
+                continue
+            if norm_end is not None and pno > norm_end:
+                continue
+            body = "\n".join(pages_map[pno]).strip()
+            marker = f"\n─── 第 {pno} 页 ───\n"
+            parts.append(f"{marker}{body}" if body else marker)
+        full_text = "\n".join(parts).lstrip("\n")
+        return full_text[:max_chars], len(full_text)
+
+    out_chunks: list[str] = []
+    for ln in raw_lines:
+        st = ln.strip()
+        if DOC_ANCHOR_RE.match(st):
+            continue
+        pm = PAGE_ANCHOR_RE.match(st)
+        if pm:
+            pno = int(pm.group(1))
+            out_chunks.append(f"\n─── 第 {pno} 页 ───\n")
+        else:
+            out_chunks.append(ln + "\n")
+    full_text = "".join(out_chunks).strip("\n")
+    return full_text[:max_chars], len(full_text)
+
+
+def build_project_document_structure(parsed_docs: Sequence[Any]) -> dict[str, Any]:
+    """基于已解析文档集合构建全书多文件目录树与平铺章节列表。
+
+    兼容 ORM Document 对象及字典输入，每份文档独立运行 SectionDetector().detect 并融合 PDF TOC。
+    """
+    from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+    from core.doc_engine.section_detector import SectionDetector
+
+    detector = SectionDetector()
+    file_entries: list[dict[str, Any]] = []
+    flat_sections: list[dict[str, Any]] = []
+    total_pages = 0
+    global_sec_seq = 0
+
+    for idx, doc in enumerate(parsed_docs or (), start=1):
+        if isinstance(doc, dict):
+            doc_id = str(doc.get("doc_id") or doc.get("id") or f"doc_{idx}")
+            file_name = str(doc.get("file_name") or doc.get("original_name") or f"招标文件{idx}")
+            parsed_content = str(doc.get("parsed_content") or doc.get("text") or "")
+            raw_meta = doc.get("doc_metadata") if isinstance(doc.get("doc_metadata"), dict) else doc.get("metadata")
+            doc_meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            precomputed_sections = doc.get("sections") if isinstance(doc.get("sections"), list) else None
+        else:
+            doc_id = str(getattr(doc, "id", "") or f"doc_{idx}")
+            file_name = str(getattr(doc, "original_name", "") or f"招标文件{idx}")
+            parsed_content = str(getattr(doc, "parsed_content", "") or "")
+            raw_meta = getattr(doc, "doc_metadata", None)
+            doc_meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            precomputed_sections = None
+
+        if not parsed_content.strip():
+            continue
+
+        page_count = _infer_doc_page_count(parsed_content, doc_meta)
+        page_estimated = bool(doc_meta.get("page_estimated", False))
+        char_count = len(strip_page_anchors(parsed_content))
+        table_count = _safe_non_negative_int(doc_meta.get("table_count"), 0)
+        toc = doc_meta.get("toc") if isinstance(doc_meta.get("toc"), list) else None
+
+        if precomputed_sections is not None:
+            raw_detected = precomputed_sections
+        else:
+            raw_detected = detector.detect(
+                parsed_content,
+                toc=toc,
+                default_doc_id=doc_id,
+                default_file_name=file_name,
+            )
+
+        file_sections: list[dict[str, Any]] = []
+        for sec in raw_detected:
+            if not isinstance(sec, dict):
+                continue
+            title = str(sec.get("title") or "").strip()
+            if not title:
+                continue
+            global_sec_seq += 1
+            level = _safe_positive_int(sec.get("level")) or 1
+            sec_entry = {
+                "id": f"sec_{global_sec_seq}",
+                "title": title,
+                "level": min(max(level, 1), 6),
+                "doc_id": str(sec.get("doc_id") or doc_id),
+                "file_name": str(sec.get("file_name") or file_name),
+                "page_start": _safe_positive_int(sec.get("page_start")),
+                "page_end": _safe_positive_int(sec.get("page_end")),
+            }
+            file_sections.append(sec_entry)
+            flat_sections.append(sec_entry)
+
+        if page_count is not None and page_count > 0:
+            total_pages += page_count
+
+        file_entries.append({
+            "doc_id": doc_id,
+            "file_name": file_name,
+            "page_count": page_count,
+            "page_estimated": page_estimated,
+            "char_count": char_count,
+            "table_count": table_count,
+            "sections": file_sections,
+        })
+
+    return {
+        "files": file_entries,
+        "sections": flat_sections,
+        "total_files": len(file_entries),
+        "total_pages": total_pages,
+        "total_sections": len(flat_sections),
+    }
+
+
+def _extract_document_structure_view(bundle: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(bundle, dict):
+        return None
+    files = bundle.get("files")
+    if not isinstance(files, list):
+        return None
+    return {
+        "files": files,
+        "total_files": _safe_non_negative_int(bundle.get("total_files"), len(files)),
+        "total_pages": _safe_non_negative_int(bundle.get("total_pages"), 0),
+        "total_sections": _safe_non_negative_int(bundle.get("total_sections"), 0),
+    }
+
+
+def _resolve_analysis_document_structure(
+    raw_dims: dict | None,
+    parsed_docs: Sequence[Document],
+    fallback_sections: list | None = None,
+) -> dict[str, Any] | None:
+    """优先读 dimensions['_document_structure']，老项目或未落库时用 parsed_docs + analysis.sections 动态兜底构造。"""
+    if isinstance(raw_dims, dict):
+        stored = raw_dims.get("_document_structure")
+        if isinstance(stored, dict) and isinstance(stored.get("files"), list) and stored["files"]:
+            return _extract_document_structure_view(stored)
+
+    if parsed_docs:
+        built = build_project_document_structure(parsed_docs)
+        view = _extract_document_structure_view(built)
+        if view and view["total_sections"] == 0 and isinstance(fallback_sections, list) and fallback_sections:
+            norm_secs: list[dict[str, Any]] = []
+            for idx, sec in enumerate(fallback_sections, 1):
+                if not isinstance(sec, dict) or not str(sec.get("title") or "").strip():
+                    continue
+                norm_secs.append({
+                    "id": str(sec.get("id") or f"sec_{idx}"),
+                    "title": str(sec["title"]).strip(),
+                    "level": _safe_positive_int(sec.get("level")) or 1,
+                    "doc_id": str(sec.get("doc_id") or ""),
+                    "file_name": str(sec.get("file_name") or ""),
+                    "page_start": _safe_positive_int(sec.get("page_start")),
+                    "page_end": _safe_positive_int(sec.get("page_end")),
+                })
+            if norm_secs and view["files"]:
+                by_id = {f["doc_id"]: f for f in view["files"]}
+                by_name = {f["file_name"]: f for f in view["files"]}
+                for s in norm_secs:
+                    target = by_id.get(s["doc_id"]) or by_name.get(s["file_name"]) or view["files"][0]
+                    if not s["doc_id"]:
+                        s["doc_id"] = target["doc_id"]
+                    if not s["file_name"]:
+                        s["file_name"] = target["file_name"]
+                    target["sections"].append(s)
+                view["total_sections"] = sum(len(f.get("sections") or []) for f in view["files"])
+        return view
+
+    if isinstance(fallback_sections, list) and fallback_sections:
+        grouped: dict[str, dict[str, Any]] = {}
+        for idx, sec in enumerate(fallback_sections, 1):
+            if not isinstance(sec, dict) or not str(sec.get("title") or "").strip():
+                continue
+            did = str(sec.get("doc_id") or "default")
+            fname = str(sec.get("file_name") or "招标文件")
+            grp = grouped.setdefault(did, {
+                "doc_id": did,
+                "file_name": fname,
+                "page_count": None,
+                "page_estimated": False,
+                "char_count": 0,
+                "table_count": 0,
+                "sections": [],
+            })
+            grp["sections"].append({
+                "id": str(sec.get("id") or f"sec_{idx}"),
+                "title": str(sec["title"]).strip(),
+                "level": _safe_positive_int(sec.get("level")) or 1,
+                "doc_id": did,
+                "file_name": fname,
+                "page_start": _safe_positive_int(sec.get("page_start")),
+                "page_end": _safe_positive_int(sec.get("page_end")),
+            })
+        files_list = list(grouped.values())
+        if files_list:
+            return {
+                "files": files_list,
+                "total_files": len(files_list),
+                "total_pages": 0,
+                "total_sections": sum(len(f["sections"]) for f in files_list),
+            }
+    return None
+
+
+def _aggregate_parsed_doc_metadata(parsed_docs: Sequence[Document]) -> dict[str, Any] | None:
+    """汇总全部已解析招标文档的总页数、总表格数与总字符数（替代仅取 parsed_docs[0]）。"""
+    if not parsed_docs:
+        return None
+    from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+
+    first_meta = dict(parsed_docs[0].doc_metadata) if isinstance(parsed_docs[0].doc_metadata, dict) else {}
+    total_pages = 0
+    has_pages = False
+    any_estimated = False
+    total_tables = 0
+    total_chars = 0
+    for d in parsed_docs:
+        meta = d.doc_metadata if isinstance(d.doc_metadata, dict) else {}
+        pc = _infer_doc_page_count(d.parsed_content, meta)
+        if pc is not None and pc > 0:
+            total_pages += pc
+            has_pages = True
+        if meta.get("page_estimated"):
+            any_estimated = True
+        total_tables += _safe_non_negative_int(meta.get("table_count"), 0)
+        total_chars += len(strip_page_anchors(d.parsed_content or ""))
+
+    agg = dict(first_meta)
+    if has_pages:
+        agg["page_count"] = total_pages
+        agg["pages"] = total_pages
+    agg["page_estimated"] = any_estimated
+    agg["table_count"] = total_tables
+    agg["tables_count"] = total_tables
+    agg["char_count"] = total_chars
+    agg["files_count"] = len(parsed_docs)
+    return agg
+
+
+async def get_project_tender_text(db: AsyncSession, project) -> str:
+    """返回项目全部已解析招标文件的多文件边界封装文本（[[DOC:{doc_id}|{original_name}]]）。
+
+    多文件上传时不再只取第一个（tender_doc_id），按 type='tender' 过滤并保留文件边界头，
+    避免文件名蒸发与跨 PDF/DOCX 串页污染；strip_page_anchors 会同步剥离 [[DOC:...]] 与 [[P:...]]。
     """
     docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
-    texts = [d.parsed_content for d in docs if (d.parsed_content or "").strip()]
-    return "\n\n".join(texts)
+    return _format_tender_docs_corpus(docs)
 
 
 @router.post("/upload/{project_id}")
@@ -591,19 +943,71 @@ async def list_documents(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+    from core.doc_engine.section_detector import SectionDetector
+
     await load_project_with_access(db, project_id, current_user)
     docs = await load_project_tender_docs(db, str(project_id), populate_existing=True)
-    return {"documents": [
-        {
-            "id": str(d.id),
+
+    # 若当前 Analysis 已存有各文件 section 统计，优先复用减少重复检测
+    sec_counts_by_doc: dict[str, int] = {}
+    analysis = (
+        await db.execute(
+            select(Analysis)
+            .where(Analysis.project_id == project_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if analysis is not None and isinstance(analysis.sections, list):
+        for s in analysis.sections:
+            if isinstance(s, dict) and s.get("doc_id"):
+                did = str(s["doc_id"])
+                sec_counts_by_doc[did] = sec_counts_by_doc.get(did, 0) + 1
+
+    detector = SectionDetector()
+    items: list[dict[str, Any]] = []
+    for d in docs:
+        doc_id_str = str(d.id)
+        meta = d.doc_metadata if isinstance(d.doc_metadata, dict) else {}
+        raw_content = d.parsed_content or ""
+        is_parsed = bool(raw_content.strip())
+        char_count = len(strip_page_anchors(raw_content)) if is_parsed else 0
+        page_count = _infer_doc_page_count(raw_content, meta) if is_parsed else _safe_positive_int(meta.get("page_count"))
+        page_estimated = bool(meta.get("page_estimated", False))
+        table_count = _safe_non_negative_int(meta.get("table_count"), 0)
+
+        if "section_count" in meta and meta.get("section_count") is not None:
+            section_count = _safe_non_negative_int(meta.get("section_count"), 0)
+        elif doc_id_str in sec_counts_by_doc:
+            section_count = sec_counts_by_doc[doc_id_str]
+        elif is_parsed:
+            toc = meta.get("toc") if isinstance(meta.get("toc"), list) else None
+            section_count = len(
+                detector.detect(
+                    raw_content,
+                    toc=toc,
+                    default_doc_id=doc_id_str,
+                    default_file_name=d.original_name or doc_id_str,
+                )
+            )
+        else:
+            section_count = 0
+
+        items.append({
+            "id": doc_id_str,
             "file_name": d.original_name,
             "file_size": d.file_size,
             "type": d.type,
-            "parsed": bool((d.parsed_content or "").strip()),
+            "parsed": is_parsed,
+            "page_count": page_count,
+            "page_estimated": page_estimated,
+            "char_count": char_count,
+            "table_count": table_count,
+            "section_count": section_count,
             "created_at": d.created_at.isoformat() if d.created_at else None,
-        }
-        for d in docs
-    ]}
+        })
+
+    return {"documents": items}
 
 
 @router.delete("/document/{document_id}")
@@ -690,6 +1094,8 @@ async def delete_document(
 @router.get("/document/{document_id}")
 async def get_document_content(
     document_id: str,
+    page_start: int | None = Query(None, ge=1, description="起始页码（1-based，可选）"),
+    page_end: int | None = Query(None, ge=1, description="结束页码（1-based，可选）"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -701,17 +1107,27 @@ async def get_document_content(
     await load_project_with_access(db, str(doc.project_id), current_user)
 
     content_preview = None
+    total_length = 0
     if doc.parsed_content:
-        from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+        content_preview, total_length = _render_document_preview(
+            doc.parsed_content,
+            page_start=page_start,
+            page_end=page_end,
+            max_chars=200000,
+        )
 
-        content_preview = strip_page_anchors(doc.parsed_content)[:50000]
+    meta = doc.doc_metadata if isinstance(doc.doc_metadata, dict) else {}
+    page_count = _infer_doc_page_count(doc.parsed_content, meta)
 
     return {
         "id": str(doc.id),
         "file_name": doc.original_name,
         "file_size": doc.file_size,
         "type": doc.type,
+        "content": content_preview,
         "parsed_content": content_preview,
+        "page_count": page_count,
+        "total_length": total_length,
         "doc_metadata": doc.doc_metadata,
         "created_at": doc.created_at.isoformat() if doc.created_at else None,
     }
@@ -781,18 +1197,31 @@ async def restore_analysis_history_endpoint(
         raise
 
     analysis_obj = restored_info["analysis"]
-    clean_dims, key_points = _split_dimensions(analysis_obj.dimensions if analysis_obj else None)
+    raw_restored_dims = analysis_obj.dimensions if (analysis_obj and isinstance(analysis_obj.dimensions, dict)) else {}
+    clean_dims, key_points = _split_dimensions(raw_restored_dims)
+    parsed_docs = [d for d in tender_docs if (d.parsed_content or "").strip()]
+    restored_doc_structure = _resolve_analysis_document_structure(
+        raw_restored_dims,
+        parsed_docs,
+        fallback_sections=analysis_obj.sections if analysis_obj else None,
+    )
+    raw_restored_fmt = raw_restored_dims.get("_format_spec")
+    restored_format_spec = dict(raw_restored_fmt) if isinstance(raw_restored_fmt, dict) and raw_restored_fmt else None
     return {
         "success": True,
         "restored_history_id": restored_info["restored_entry"].get("id"),
         "backup_history_id": restored_info["backup_history_id"],
         "tender_version": restored_info["tender_version"],
+        "document_structure": restored_doc_structure,
+        "format_spec": restored_format_spec,
         "data": {
             "dimensions": clean_dims if has_valid_clean_dimensions(clean_dims) else None,
             "key_points": key_points if has_valid_key_points(key_points) else None,
             "scoring_matrix": analysis_obj.scoring_matrix if (analysis_obj and analysis_obj.scoring_matrix) else None,
             "risk_flags": analysis_obj.risk_flags if (analysis_obj and analysis_obj.risk_flags) else None,
             "sections": analysis_obj.sections if (analysis_obj and analysis_obj.sections) else [],
+            "document_structure": restored_doc_structure,
+            "format_spec": restored_format_spec,
         },
     }
 
@@ -891,8 +1320,11 @@ async def _do_parse(
     errors: list[str] = []
     total_text_len = 0
     tables_count = 0
+    total_pages = 0
+    has_any_pages = False
+    any_estimated = False
     parsed_payloads: dict[str, tuple[str, dict]] = {}
-    ordered_texts: list[str] = []
+    parsed_doc_items: list[dict[str, Any]] = []
     first_doc_metadata: dict = {}
 
     for i, (doc_id, orig_name, file_path, old_meta) in enumerate(target_docs):
@@ -916,12 +1348,27 @@ async def _do_parse(
             continue
 
         merged_meta = _merge_doc_metadata_preserving_hash(old_meta, parsed.metadata)
+        doc_tables = _safe_non_negative_int(merged_meta.get("table_count"), len(parsed.tables))
+        merged_meta["table_count"] = doc_tables
+        doc_pages = _infer_doc_page_count(parsed.text, merged_meta)
+        if doc_pages is not None and doc_pages > 0:
+            merged_meta["page_count"] = doc_pages
+            total_pages += doc_pages
+            has_any_pages = True
+        if merged_meta.get("page_estimated"):
+            any_estimated = True
+
         parsed_payloads[doc_id] = (parsed.text, merged_meta)
-        ordered_texts.append(parsed.text)
+        parsed_doc_items.append({
+            "doc_id": doc_id,
+            "file_name": orig_name or doc_id,
+            "parsed_content": parsed.text,
+            "doc_metadata": merged_meta,
+        })
         if not first_doc_metadata:
-            first_doc_metadata = merged_meta
+            first_doc_metadata = dict(merged_meta)
         total_text_len += len(parsed.text)
-        tables_count += len(parsed.tables)
+        tables_count += doc_tables
 
     if not parsed_payloads:
         async with session_factory() as check_db:
@@ -936,6 +1383,61 @@ async def _do_parse(
             except StaleTenderVersionError as stale_exc:
                 return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
         return {"success": False, "error": "；".join(errors) or "文件解析失败"}
+
+    if task.cancel_event.is_set():
+        return {"success": False, "error": "任务已取消"}
+
+    # 2.5) 逐文档构建全书章节目录树与多文件 sections（不持有 DB 写锁）
+    try:
+        doc_struct_bundle = await asyncio.to_thread(build_project_document_structure, parsed_doc_items)
+        sections = list(doc_struct_bundle["sections"])
+        if not sections:
+            gw = get_llm_gateway()
+            has_creds = bool(getattr(gw, "has_valid_credentials", lambda: True)())
+            if has_creds:
+                from core.doc_engine.tender_locator import format_multi_doc_tender_text
+
+                combined = format_multi_doc_tender_text(parsed_doc_items)
+                detector = SectionDetector(llm_gateway=gw)
+                ai_sections = await detector.detect_async(combined, use_ai_fallback=True)
+                if ai_sections:
+                    sections = [
+                        {
+                            "id": str(s.get("id") or f"sec_{idx}"),
+                            "title": str(s.get("title") or "").strip(),
+                            "level": _safe_positive_int(s.get("level")) or 1,
+                            "doc_id": str(s.get("doc_id") or parsed_doc_items[0]["doc_id"]),
+                            "file_name": str(s.get("file_name") or parsed_doc_items[0]["file_name"]),
+                            "page_start": _safe_positive_int(s.get("page_start")),
+                            "page_end": _safe_positive_int(s.get("page_end")),
+                        }
+                        for idx, s in enumerate(ai_sections, 1)
+                        if isinstance(s, dict) and str(s.get("title") or "").strip()
+                    ]
+                    if doc_struct_bundle["files"]:
+                        by_id = {f["doc_id"]: f for f in doc_struct_bundle["files"]}
+                        for s in sections:
+                            target_f = by_id.get(s["doc_id"]) or doc_struct_bundle["files"][0]
+                            target_f["sections"].append(s)
+                        doc_struct_bundle["sections"] = sections
+                        doc_struct_bundle["total_sections"] = len(sections)
+    except Exception as e:
+        logger.warning(f"[标书解析] 章节检测失败，已跳过: {e}")
+        doc_struct_bundle = {
+            "files": [],
+            "sections": [],
+            "total_files": len(parsed_doc_items),
+            "total_pages": total_pages,
+            "total_sections": 0,
+        }
+        sections = []
+
+    for f_entry in doc_struct_bundle.get("files") or []:
+        did = str(f_entry.get("doc_id") or "")
+        if did in parsed_payloads:
+            txt_v, meta_v = parsed_payloads[did]
+            meta_v["section_count"] = len(f_entry.get("sections") or [])
+            parsed_payloads[did] = (txt_v, meta_v)
 
     if task.cancel_event.is_set():
         return {"success": False, "error": "任务已取消"}
@@ -975,23 +1477,9 @@ async def _do_parse(
             await write_db.rollback()
             raise
 
-    combined = "\n\n".join(ordered_texts)
     parsed_docs_count = len(parsed_payloads)
 
-    # 4) 章节检测（不持有写锁）
-    try:
-        gw = get_llm_gateway()
-        has_creds = bool(getattr(gw, "has_valid_credentials", lambda: True)())
-        detector = SectionDetector(llm_gateway=gw if has_creds else None)
-        sections = await detector.detect_async(combined)
-    except Exception as e:
-        logger.warning(f"[标书解析] 章节检测失败，已跳过: {e}")
-        sections = []
-
-    if task.cancel_event.is_set():
-        return {"success": False, "error": "任务已取消"}
-
-    # 5) 短写事务二：校验 tender_version 后单独落库章节检测结果
+    # 4) 短写事务二：校验 tender_version 后单独落库多文件完整章节检测结果
     async with session_factory() as write_db:
         try:
             await upsert_analysis(
@@ -1012,6 +1500,15 @@ async def _do_parse(
             await write_db.rollback()
             raise
 
+    agg_doc_metadata = dict(first_doc_metadata)
+    if has_any_pages:
+        agg_doc_metadata["page_count"] = total_pages
+        agg_doc_metadata["pages"] = total_pages
+    agg_doc_metadata["page_estimated"] = any_estimated
+    agg_doc_metadata["table_count"] = tables_count
+    agg_doc_metadata["tables_count"] = tables_count
+    agg_doc_metadata["files_count"] = parsed_docs_count
+
     return {
         "success": True,
         "project_id": project_id,
@@ -1020,7 +1517,8 @@ async def _do_parse(
         "tables_count": tables_count,
         "sections_count": len(sections),
         "sections": sections,
-        "doc_metadata": first_doc_metadata,
+        "document_structure": _extract_document_structure_view(doc_struct_bundle),
+        "doc_metadata": agg_doc_metadata,
         "documents_parsed": parsed_docs_count,
         "warnings": errors,
     }
@@ -1132,27 +1630,47 @@ async def get_analysis(
     )
 
     if analysis_is_current and analysis is not None:
-        clean_dims, key_points = _split_dimensions(analysis.dimensions)
+        raw_dims = analysis.dimensions if isinstance(analysis.dimensions, dict) else {}
+        clean_dims, key_points = _split_dimensions(raw_dims)
         has_dims = has_valid_clean_dimensions(clean_dims)
         has_kp = has_valid_key_points(key_points)
         # 与 projects.py:_has_interpret_analysis 同源判定：至少 1 个有效非 error 维度或至少 1 条重点提炼
-        has_analysis = has_valid_interpret_analysis(analysis.dimensions)
+        has_analysis = has_valid_interpret_analysis(raw_dims)
         scoring_matrix = analysis.scoring_matrix if analysis.scoring_matrix else None
         risk_flags = analysis.risk_flags if analysis.risk_flags else None
         sections = analysis.sections if analysis.sections else None
+        document_structure = _resolve_analysis_document_structure(
+            raw_dims,
+            parsed_docs,
+            fallback_sections=sections if isinstance(sections, list) else None,
+        )
+        raw_fmt = raw_dims.get("_format_spec")
+        format_spec = dict(raw_fmt) if isinstance(raw_fmt, dict) and raw_fmt else None
         analysis_payload = {
             "dimensions": clean_dims if has_dims else None,
             "key_points": key_points if has_kp else None,
             "scoring_matrix": scoring_matrix,
             "risk_flags": risk_flags,
             "sections": sections,
+            "document_structure": document_structure,
+            "format_spec": format_spec,
             "tender_version": get_analysis_tender_version(analysis),
         }
-        sections_count = len(sections) if isinstance(sections, list) else 0
+        sections_count = (
+            len(sections)
+            if isinstance(sections, list)
+            else (_safe_non_negative_int((document_structure or {}).get("total_sections"), 0))
+        )
     else:
         has_analysis = False
         analysis_payload = None
-        sections_count = 0
+        document_structure = (
+            _resolve_analysis_document_structure(None, parsed_docs, fallback_sections=None)
+            if parsed_docs
+            else None
+        )
+        format_spec = None
+        sections_count = _safe_non_negative_int((document_structure or {}).get("total_sections"), 0)
 
     pid_str = str(project.id)
     active_task_obj = _find_active_interpret_task(pid_str, current_tender_version=current_tender_version)
@@ -1163,6 +1681,8 @@ async def get_analysis(
     )
     history_count = len(get_analysis_history(project))
 
+    from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+
     return {
         "has_documents": has_documents,
         "has_parsed": has_parsed,
@@ -1170,9 +1690,11 @@ async def get_analysis(
         "tender_version": current_tender_version,
         "history_count": history_count,
         "analysis": analysis_payload,
+        "document_structure": document_structure,
+        "format_spec": format_spec,
         "parse_info": {
-            "text_length": sum(len(d.parsed_content) for d in parsed_docs),
-            "doc_metadata": parsed_docs[0].doc_metadata if parsed_docs else None,
+            "text_length": sum(len(strip_page_anchors(d.parsed_content or "")) for d in parsed_docs),
+            "doc_metadata": _aggregate_parsed_doc_metadata(parsed_docs),
             "sections_count": sections_count,
         } if parsed_docs else None,
         "active_task": active_task_obj.to_dict() if active_task_obj else None,
@@ -1228,8 +1750,17 @@ async def _do_interpret(
                     live_version,
                     "全量解读启动前招标附件已变更，已放弃执行",
                 )
-        parsed_texts = [d.parsed_content for d in docs if (d.parsed_content or "").strip()]
-        if not parsed_texts:
+        parsed_docs_snap = [
+            {
+                "doc_id": str(d.id),
+                "file_name": d.original_name or str(d.id),
+                "parsed_content": d.parsed_content or "",
+                "doc_metadata": dict(d.doc_metadata) if isinstance(d.doc_metadata, dict) else {},
+            }
+            for d in docs
+            if (d.parsed_content or "").strip()
+        ]
+        if not parsed_docs_snap:
             return {"success": False, "error": "请先解析招标文件"}
 
         target_version = expected_tender_version or live_version
@@ -1242,7 +1773,7 @@ async def _do_interpret(
                 "目标招标附件已删除或替换，全量解读已过期并丢弃",
             )
 
-        combined_text = "\n\n".join(parsed_texts)
+        combined_text = _format_tender_docs_corpus(docs)
         gateway = await get_agent_llm("interpret", read_db, fallback_gateway=get_llm_gateway())
 
     # 2) 阶段一：15 维度解读（进度 0.0 -> 0.55，不持 DB 写锁/读快照）
@@ -1337,7 +1868,14 @@ async def _do_interpret(
             existing_risks = existing_analysis.risk_flags if existing_analysis else None
 
     new_dims = skill_result.data.get("dimensions", {}) if isinstance(skill_result.data, dict) else {}
+    raw_format_spec = skill_result.data.get("format_spec") if isinstance(skill_result.data, dict) else None
+    format_spec = dict(raw_format_spec) if isinstance(raw_format_spec, dict) and raw_format_spec else None
     merged_dims = _merge_dimensions(old_clean_dims, new_dims)
+
+    # 构建全项目多文件目录结构与平铺章节（不持有 DB 写锁）
+    doc_struct_bundle = await asyncio.to_thread(build_project_document_structure, parsed_docs_snap)
+    document_structure = _extract_document_structure_view(doc_struct_bundle)
+    project_sections = list(doc_struct_bundle.get("sections") or [])
 
     old_valid_kp = old_kp if has_valid_key_points(old_kp) else None
     new_kp = (
@@ -1413,11 +1951,20 @@ async def _do_interpret(
             )
 
             packed_dims = _pack_dimensions(merged_dims, merged_kp)
+            if document_structure and document_structure.get("files"):
+                packed_dims["_document_structure"] = document_structure
+            if format_spec:
+                packed_dims["_format_spec"] = format_spec
             if fresh_same_ver and fresh_analysis and isinstance(fresh_analysis.dimensions, dict):
                 for k, v in fresh_analysis.dimensions.items():
                     if str(k).startswith("_") and k != "_key_points" and k not in packed_dims:
                         packed_dims[k] = v
 
+            resolved_sections = (
+                project_sections
+                if project_sections
+                else (skill_result.data.get("sections") or None)
+            )
             analysis = await upsert_analysis(
                 write_db,
                 project_id,
@@ -1428,7 +1975,7 @@ async def _do_interpret(
                     if _has_risk_entries(resolved_risk_flags)
                     else ({} if replace else None)
                 ),
-                sections=skill_result.data.get("sections") or None,
+                sections=resolved_sections,
                 merge=False,
                 expected_tender_version=target_version,
                 expected_doc_ids=target_doc_ids,
@@ -1445,6 +1992,17 @@ async def _do_interpret(
 
             final_scoring_matrix = analysis.scoring_matrix
             final_risk_flags = analysis.risk_flags
+            final_sections = list(analysis.sections) if isinstance(analysis.sections, list) else []
+            final_doc_structure = (
+                packed_dims.get("_document_structure")
+                if isinstance(packed_dims.get("_document_structure"), dict)
+                else document_structure
+            )
+            final_format_spec = (
+                packed_dims.get("_format_spec")
+                if isinstance(packed_dims.get("_format_spec"), dict)
+                else format_spec
+            )
             await write_db.commit()
         except StaleTenderVersionError as stale_exc:
             await write_db.rollback()
@@ -1472,11 +2030,16 @@ async def _do_interpret(
     return {
         "success": True,
         "tender_version": target_version,
+        "document_structure": final_doc_structure,
+        "format_spec": final_format_spec,
         "data": {
             "dimensions": merged_dims,
             "key_points": merged_kp,
             "scoring_matrix": final_scoring_matrix,
             "risk_flags": final_risk_flags,
+            "sections": final_sections,
+            "document_structure": final_doc_structure,
+            "format_spec": final_format_spec,
         },
         "warnings": all_warnings,
     }
@@ -1810,8 +2373,7 @@ async def _do_extract_key_points(
         if expected_tender_version is not None and (not docs or live_version != expected_tender_version):
             return _stale_task_result(expected_tender_version, live_version)
 
-        texts = [d.parsed_content for d in docs if (d.parsed_content or "").strip()]
-        tender_text = "\n\n".join(texts)
+        tender_text = _format_tender_docs_corpus(docs)
         if not tender_text:
             return {"success": False, "data": None, "error": "请先解析招标文件", "warnings": []}
 
@@ -1843,7 +2405,7 @@ async def extract_key_points(
     pid_str = str(project.id)
 
     docs = await load_project_tender_docs(db, pid_str, populate_existing=True)
-    tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
+    tender_text = _format_tender_docs_corpus(docs)
     if not tender_text:
         raise HTTPException(status_code=400, detail="请先解析招标文件")
 
@@ -2054,7 +2616,7 @@ async def _do_build_scoring_matrix(
                 .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
-        tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
+        tender_text = _format_tender_docs_corpus(docs)
         if is_analysis_current_for_version(analysis, target_version, has_documents=True):
             clean_dims, key_points = _split_dimensions(analysis.dimensions if analysis else None)
         else:
@@ -2101,7 +2663,7 @@ async def build_scoring_matrix(
         .execution_options(populate_existing=True)
     )
     analysis = analysis_result.scalar_one_or_none()
-    tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
+    tender_text = _format_tender_docs_corpus(docs)
     if is_analysis_current_for_version(analysis, expected_version, has_documents=True):
         clean_dims, key_points = _split_dimensions(analysis.dimensions if analysis else None)
     else:
@@ -2298,7 +2860,7 @@ async def _do_risk_alert(
         if expected_tender_version is not None and (not docs or live_version != expected_tender_version):
             return _stale_task_result(expected_tender_version, live_version)
 
-        tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
+        tender_text = _format_tender_docs_corpus(docs)
         if not tender_text:
             return {"success": False, "data": None, "error": "请先解析招标文件", "warnings": []}
 
@@ -2329,7 +2891,7 @@ async def risk_alert(
     pid_str = str(project.id)
 
     docs = await load_project_tender_docs(db, pid_str, populate_existing=True)
-    tender_text = "\n\n".join(d.parsed_content for d in docs if (d.parsed_content or "").strip())
+    tender_text = _format_tender_docs_corpus(docs)
     if not tender_text:
         if docs:
             raise HTTPException(status_code=400, detail="请先解析招标文件")
@@ -2463,7 +3025,7 @@ async def _execute_refine(
     *,
     feedback: str,
     focus_dimensions: list[str],
-    documents: list[dict[str, str]],
+    documents: list[dict[str, Any]],
     baseline_dims: dict,
     baseline_kp: dict | None,
     baseline_matrix: dict | None,
@@ -2472,6 +3034,7 @@ async def _execute_refine(
     task=None,
     expected_tender_version: str,
     expected_doc_ids: list[str],
+    sections: list[dict[str, Any]] | None = None,
 ) -> dict:
     """执行按建议定向补充/修正，并在最终写事务中强校验 tender_version 后原子备份并落库。"""
     import asyncio
@@ -2489,6 +3052,7 @@ async def _execute_refine(
         "feedback": feedback,
         "focus_dimensions": focus_dimensions,
         "documents": documents,
+        "sections": list(sections) if isinstance(sections, list) else None,
         "baseline_dimensions": baseline_dims,
         "baseline_key_points": baseline_kp,
         "baseline_scoring_matrix": baseline_matrix,
@@ -2666,11 +3230,7 @@ async def _do_refine_interpret(
         if not docs or live_version != expected_tender_version:
             return _stale_task_result(expected_tender_version, live_version)
 
-        doc_payloads = [
-            {"doc_name": d.original_name or str(d.id), "content": d.parsed_content}
-            for d in docs
-            if (d.parsed_content or "").strip()
-        ]
+        doc_payloads = _build_doc_payloads_for_skills(docs)
         if not doc_payloads:
             return {"success": False, "data": None, "error": "请先解析招标文件", "warnings": []}
 
@@ -2687,6 +3247,7 @@ async def _do_refine_interpret(
         baseline_dims, baseline_kp = _split_dimensions(analysis.dimensions if analysis else None)
         baseline_matrix = analysis.scoring_matrix if analysis else None
         baseline_risks = analysis.risk_flags if analysis else None
+        baseline_sections = list(analysis.sections) if (analysis and isinstance(analysis.sections, list)) else None
         gateway = await get_agent_llm("interpret", read_db, fallback_gateway=get_llm_gateway())
 
     return await _execute_refine(
@@ -2702,6 +3263,7 @@ async def _do_refine_interpret(
         task=task,
         expected_tender_version=expected_tender_version,
         expected_doc_ids=expected_doc_ids,
+        sections=baseline_sections,
     )
 
 
@@ -2725,11 +3287,7 @@ async def refine_interpret(
     if not docs:
         raise HTTPException(status_code=400, detail="请先上传招标文件")
 
-    doc_payloads = [
-        {"doc_name": d.original_name or str(d.id), "content": d.parsed_content}
-        for d in docs
-        if (d.parsed_content or "").strip()
-    ]
+    doc_payloads = _build_doc_payloads_for_skills(docs)
     if not doc_payloads:
         raise HTTPException(status_code=400, detail="请先解析招标文件")
 
@@ -2800,6 +3358,7 @@ async def refine_interpret(
         task=None,
         expected_tender_version=expected_version,
         expected_doc_ids=expected_doc_ids,
+        sections=list(analysis.sections) if (analysis and isinstance(analysis.sections, list)) else None,
     )
 
 
@@ -2822,17 +3381,30 @@ async def ask_tender_question(
     if not docs:
         raise HTTPException(status_code=400, detail="请先上传招标文件")
 
-    doc_payloads = [
-        {"doc_name": d.original_name or str(d.id), "content": d.parsed_content}
-        for d in docs
-        if (d.parsed_content or "").strip()
-    ]
+    doc_payloads = _build_doc_payloads_for_skills(docs)
     if not doc_payloads:
         raise HTTPException(status_code=400, detail="请先解析招标文件")
 
     expected_version = resolve_current_tender_version(project, docs)
     expected_doc_ids = [str(d.id) for d in docs]
     gateway = await get_agent_llm("interpret", db, fallback_gateway=get_llm_gateway())
+
+    analysis = (
+        await db.execute(
+            select(Analysis)
+            .where(Analysis.project_id == project.id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    current_sections = (
+        list(analysis.sections)
+        if (
+            analysis is not None
+            and is_analysis_current_for_version(analysis, expected_version, has_documents=True)
+            and isinstance(analysis.sections, list)
+        )
+        else None
+    )
 
     if body.history is not None and len(body.history) > 0:
         qa_context_history = list(body.history)[-12:]
@@ -2853,6 +3425,7 @@ async def ask_tender_question(
         parameters={
             "question": question,
             "documents": doc_payloads,
+            "sections": current_sections,
             "history": qa_context_history,
         },
     )

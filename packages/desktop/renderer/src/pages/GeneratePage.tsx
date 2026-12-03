@@ -69,6 +69,7 @@ import {
 } from '@dnd-kit/sortable';
 import api, {
   generateApi,
+  interpretApi,
   aiImageApi,
   tasksApi,
   getApiErrorMessage,
@@ -93,7 +94,16 @@ import api, {
   type ChapterExpandData,
   type AiImageProviderItem,
   type AiImageActiveBinding,
+  type InterpretDocumentItem,
+  type InterpretSectionItem,
 } from '../services/api';
+import {
+  appendInstructionSnippet,
+  consumePendingOutlineScopeIntent,
+  resolveChapterTopGenerateAction,
+  resolveDocumentStructure,
+} from '../utils/tenderStructure';
+import TenderScopePicker from '../components/common/TenderScopePicker';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { usePreferencesStore } from '../stores/preferencesStore';
@@ -399,7 +409,8 @@ type PendingConfirmAction =
   | { type: 'clear_suggestions' }
   | { type: 'discard_outline' }
   | { type: 'reload_outline' }
-  | { type: 'reset_review' };
+  | { type: 'reset_review' }
+  | { type: 'regenerate_chapter_fresh'; chapterId: string };
 
 function getConfirmDialogCopy(action: PendingConfirmAction | null): {
   title: string;
@@ -436,6 +447,8 @@ function getConfirmDialogCopy(action: PendingConfirmAction | null): {
       return { title: '重新加载已存目录', cancelLabel: '取消', confirmLabel: '放弃修改并重新加载' };
     case 'reset_review':
       return { title: '重置审核', cancelLabel: '取消', confirmLabel: '确认重置' };
+    case 'regenerate_chapter_fresh':
+      return { title: '确认从零重新生成本章', cancelLabel: '取消', confirmLabel: '确认从零重新生成' };
     case 'generate_outline':
       if (action.feedback) {
         return { title: '确认按意见重写目录', cancelLabel: '取消', confirmLabel: '确认覆盖并按意见重写' };
@@ -1784,6 +1797,7 @@ export default function GeneratePage() {
   const requestedSubNodeId = searchParams.get('subNodeId')?.trim() || '';
   const requestedHighlight = searchParams.get('highlight')?.trim() || '';
   const requestedRevision = searchParams.get('revision')?.trim() || '';
+  const requestedOutlineFeedback = searchParams.get('outlineFeedback')?.trim() || '';
   const requestedJumpDrawer: 'supplement' | 'revision' | null =
     requestedDrawer === 'supplement' || requestedDrawer === 'revision'
       ? requestedDrawer
@@ -1864,6 +1878,9 @@ export default function GeneratePage() {
   const [showRegenBar, setShowRegenBar] = useState(false);
   const [outlineFeedback, setOutlineFeedback] = useState<string>('');
   const [outlineRewriteRunning, setOutlineRewriteRunning] = useState<boolean>(false);
+  // 当前项目已解析招标文件与目录章节（供文件+页码范围快捷引用器使用）
+  const [projectDocuments, setProjectDocuments] = useState<InterpretDocumentItem[]>([]);
+  const [projectSections, setProjectSections] = useState<InterpretSectionItem[]>([]);
   // C1: 大纲跨章拖拽、快捷移动与多版本历史回退状态
   const [draggingOutlineId, setDraggingOutlineId] = useState<string | null>(null);
   const [outlineDropIntent, setOutlineDropIntent] = useState<OutlineDropIntent | null>(null);
@@ -5014,7 +5031,54 @@ export default function GeneratePage() {
     setShowPipelinePanel(Boolean(snap?.showPipelinePanel));
     snapshotHydratedProjectRef.current = selectedProjectId;
 
+    setProjectDocuments([]);
+    setProjectSections([]);
+
     if (selectedProjectId) {
+      const pendingScope = consumePendingOutlineScopeIntent(selectedProjectId);
+      if (pendingScope) {
+        setOutlineFeedback((prev) => appendInstructionSnippet(prev, pendingScope));
+        setActiveSection('outline');
+        setShowRegenBar(true);
+      }
+      void interpretApi
+        .listDocuments(selectedProjectId)
+        .then((res) => {
+          if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== selectedProjectId) return;
+          const rawDocs = Array.isArray(res.data?.documents) ? res.data.documents : [];
+          const tenderDocs = rawDocs.filter((d) => String(d.type || '').toLowerCase() !== 'bid');
+          setProjectDocuments(tenderDocs);
+        })
+        .catch(() => undefined);
+      void interpretApi
+        .getAnalysis(selectedProjectId)
+        .then((res) => {
+          if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== selectedProjectId) return;
+          const analysis = res.data?.analysis;
+          const rawDims =
+            analysis?.dimensions &&
+            typeof analysis.dimensions === 'object' &&
+            !Array.isArray(analysis.dimensions)
+              ? (analysis.dimensions as Record<string, unknown>)
+              : null;
+          const resolved = resolveDocumentStructure({
+            documentStructure: analysis?.document_structure,
+            rawDimensions: rawDims,
+            fallbackSections: Array.isArray(analysis?.sections) ? analysis.sections : [],
+          });
+          const flattened: InterpretSectionItem[] = [];
+          for (const f of resolved.files) {
+            for (const sec of f.sections || []) {
+              flattened.push({
+                ...sec,
+                doc_id: sec.doc_id || f.doc_id,
+                file_name: sec.file_name || f.file_name,
+              });
+            }
+          }
+          setProjectSections(flattened);
+        })
+        .catch(() => undefined);
       void loadPipelineGates(selectedProjectId);
       void loadChapters(selectedProjectId);
       void loadOutline(selectedProjectId);
@@ -5129,7 +5193,7 @@ export default function GeneratePage() {
     refreshSelectedChapterContent,
   ]);
 
-  // 响应跨页整改直达 URL 参数（?tab=generate&chapterId=...&chapterTitle=...&subNodeId=...&highlight=...&drawer=supplement|revision&revision=...）
+  // 响应跨页整改直达 URL 参数（?tab=generate&chapterId=...&chapterTitle=...&subNodeId=...&highlight=...&drawer=supplement|revision&revision=...&outlineFeedback=...）
   useEffect(() => {
     if (
       !requestedTab &&
@@ -5138,14 +5202,19 @@ export default function GeneratePage() {
       !requestedChapterTitle &&
       !requestedSubNodeId &&
       !requestedHighlight &&
-      !requestedRevision
+      !requestedRevision &&
+      !requestedOutlineFeedback
     ) {
       return;
     }
     const wantsGenerate = hasGenerateJumpParam;
     if (!wantsGenerate) {
-      if (requestedTab) {
+      if (requestedTab || requestedOutlineFeedback) {
         setActiveSection('outline');
+      }
+      if (requestedOutlineFeedback) {
+        setOutlineFeedback((prev) => appendInstructionSnippet(prev, requestedOutlineFeedback));
+        setShowRegenBar(true);
       }
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete('tab');
@@ -5155,6 +5224,7 @@ export default function GeneratePage() {
       nextParams.delete('subNodeId');
       nextParams.delete('highlight');
       nextParams.delete('revision');
+      nextParams.delete('outlineFeedback');
       setSearchParams(nextParams, { replace: true });
       return;
     }
@@ -5257,6 +5327,7 @@ export default function GeneratePage() {
     requestedSubNodeId,
     requestedHighlight,
     requestedRevision,
+    requestedOutlineFeedback,
     selectedProjectId,
     chapters,
     chaptersLoading,
@@ -5678,8 +5749,10 @@ export default function GeneratePage() {
       reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
 
     const feedbackText = typeof options?.feedback === 'string' ? options.feedback.trim() : '';
-    const isRewrite = Boolean(feedbackText);
+    const hasFeedback = Boolean(feedbackText);
     const mode = outlineModeRef.current;
+    const latestOutlineNodes = hasFeedback ? flushInlineOutlineEdit() : outlineNodes;
+    const isRewrite = hasFeedback && latestOutlineNodes.length > 0;
 
     setShowRegenBar(false);
     setLoading(true);
@@ -5687,12 +5760,18 @@ export default function GeneratePage() {
     setError('');
     setOutlineSaveMsg(null);
     setOutlineBasis(null);
-    setGeneratingProgress(isRewrite ? '提交按意见重写任务...' : '提交生成任务...');
+    setGeneratingProgress(
+      isRewrite
+        ? '提交按意见重写任务...'
+        : hasFeedback
+          ? '提交按要求生成任务...'
+          : '提交生成任务...',
+    );
 
     try {
-      const latestOutlineNodes = isRewrite ? flushInlineOutlineEdit() : outlineNodes;
-      const payload = isRewrite
+      const payload = hasFeedback
         ? {
+            mode,
             feedback: feedbackText,
             ...(latestOutlineNodes.length > 0
               ? { current_outline: serializeOutlineForRewrite(latestOutlineNodes) }
@@ -5705,7 +5784,9 @@ export default function GeneratePage() {
       );
       if (isStale()) return;
       const taskId = submitRes.data?.task_id;
-      const effectiveRewrite = Boolean(submitRes.data?.rewritten ?? isRewrite);
+      const effectiveRewrite = Boolean(
+        latestOutlineNodes.length > 0 ? (submitRes.data?.rewritten ?? isRewrite) : false,
+      );
       if (!taskId) {
         const chapterCount = extractOutlineChapterCount(submitRes.data);
         processOutlineResult(projectId, submitRes.data, true, reqSeq);
@@ -5713,14 +5794,16 @@ export default function GeneratePage() {
         void loadOutlineVersions(projectId);
         void loadPipelineGates(projectId);
         setOutlineRewriteRunning(false);
-        if (effectiveRewrite) {
+        if (hasFeedback) {
           setOutlineFeedback('');
         }
         setOutlineSaveMsg({
           type: 'success',
           text: effectiveRewrite
             ? `已按修改意见重写目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}，评分覆盖率已自动刷新`
-            : `已重新生成标书目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
+            : hasFeedback
+              ? `已按您的要求生成标书目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`
+              : `已重新生成标书目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
         });
         setTimeout(() => {
           if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
@@ -5738,7 +5821,9 @@ export default function GeneratePage() {
           progress: 0.05,
           progress_message: effectiveRewrite
             ? '正在按修改意见重写标书目录，请耐心等待（约 1-3 分钟）...'
-            : '目录生成中，请耐心等待（约 1-3 分钟）...',
+            : hasFeedback
+              ? '正在按您的要求生成标书目录，请耐心等待（约 1-3 分钟）...'
+              : '目录生成中，请耐心等待（约 1-3 分钟）...',
           meta: { rewritten: effectiveRewrite },
         },
         effectiveRewrite,
@@ -6624,15 +6709,17 @@ export default function GeneratePage() {
     const reqSeq = projectSeqRef.current;
     const reqChapterSeq = chapterLoadSeqRef.current;
     const trimmedRevision = opts?.revisionInstruction?.trim() || '';
-    const unsavedDraft =
-      contentDirty && streamContent.trim() ? streamContent : undefined;
+    const existingOrDraft =
+      (opts?.useExistingContent || contentDirty) && streamContent.trim()
+        ? streamContent
+        : undefined;
     const ok = await runStreamOnce(chapterId, {
       mode: genMode,
       supplement: chapterSupplement,
       revisionInstruction: trimmedRevision || undefined,
       useExistingContent: opts?.useExistingContent,
       applyRevisionHistory,
-      currentContent: unsavedDraft,
+      currentContent: existingOrDraft,
     });
     if (
       ok &&
@@ -7198,8 +7285,12 @@ export default function GeneratePage() {
         `/generate/${projectId}/content/${reqChapterId}/subsection/${encodeURIComponent(reqSubId)}/generate`,
         {
           mode: genModeRef.current,
+          supplement: chapterSupplement,
           revision_instruction: revText,
-          current_subsection_content: subsectionDirty ? subsectionContent : undefined,
+          current_subsection_content:
+            subsectionDirty || (Boolean(revText) && Boolean(subsectionContent.trim()))
+              ? subsectionContent
+              : undefined,
           apply_revision_history: applyRevisionHistory,
           async_mode: false,
         },
@@ -9497,11 +9588,19 @@ export default function GeneratePage() {
                         variant="primary"
                         size="sm"
                         type="button"
-                        onClick={() => void handleGenerateOutline()}
+                        onClick={() =>
+                          void handleGenerateOutline(
+                            outlineFeedback.trim() ? { feedback: outlineFeedback.trim() } : undefined,
+                          )
+                        }
                         disabled={loading || outlineGenChecking || !selectedProjectId}
                       >
                         {loading || outlineGenChecking ? <Spinner aria-hidden="true" className="size-3.5" /> : <Sparkles />}
-                        {loading ? '生成中...' : 'AI 生成目录'}
+                        {loading
+                          ? '生成中...'
+                          : outlineFeedback.trim()
+                            ? '按要求 AI 生成目录'
+                            : 'AI 生成目录'}
                       </Button>
                     </>
                   ) : (
@@ -9621,6 +9720,49 @@ export default function GeneratePage() {
               </div>
 
             </div>
+
+            {/* 首次生成大纲自定义要求与招标文件页码范围选择器（空态可见，不再隐藏输入框） */}
+            {outlineNodes.length === 0 && (
+              <div className="mb-3 flex flex-col gap-2.5 rounded-lg border bg-muted/50 px-4 py-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+                    <Sparkles className="size-4 text-primary" />
+                    <span>生成要求 / 指定文件页码范围（选填）</span>
+                  </div>
+                  {outlineFeedback.trim() && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      onClick={() => setOutlineFeedback('')}
+                      disabled={loading}
+                      className="h-6.5 px-2 text-xs"
+                    >
+                      清空
+                    </Button>
+                  )}
+                </div>
+
+                <TenderScopePicker
+                  documents={projectDocuments}
+                  sections={projectSections}
+                  mode="outline"
+                  disabled={loading}
+                  onInsert={(snippet) =>
+                    setOutlineFeedback((prev) => appendInstructionSnippet(prev, snippet))
+                  }
+                />
+
+                <Textarea
+                  rows={2}
+                  value={outlineFeedback}
+                  disabled={loading}
+                  onChange={(e) => setOutlineFeedback(e.target.value)}
+                  placeholder="选填：输入目录编排要求，或使用上方选择器指定某招标文件第 X~Y 页的标题作为大纲，例如：请按《采购需求.pdf》第 12 页至第 18 页的标题作为大纲..."
+                  className="min-h-17"
+                />
+              </div>
+            )}
 
             {/* C1: 大纲历史版本快照与一键回退面板 */}
             {showOutlineVersions && selectedProjectId && (
@@ -9863,6 +10005,18 @@ export default function GeneratePage() {
                     </Button>
                   </Tooltip>
                 </div>
+
+                {/* 引用招标文件与页码范围快捷选择条 */}
+                <TenderScopePicker
+                  documents={projectDocuments}
+                  sections={projectSections}
+                  mode="outline"
+                  compact
+                  disabled={loading}
+                  onInsert={(snippet) =>
+                    setOutlineFeedback((prev) => appendInstructionSnippet(prev, snippet))
+                  }
+                />
 
                 {/* 贴合标书大纲场景的快捷修改建议胶囊 */}
                 <div className="flex flex-wrap gap-1.5">
@@ -11279,27 +11433,56 @@ export default function GeneratePage() {
                             <Button variant="secondary" size="sm" type="button" disabled>
                               <Spinner aria-hidden="true" className="size-3" /> 后台生成中
                             </Button>
-                          ) : (
-                            <Tooltip
-                              title={streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
-                              content="结合招标要点与补充素材生成本章正文，重生成前自动备份旧稿。"
-                            >
-                              <Button
-                                variant="primary"
-                                size="sm"
-                                type="button"
-                                disabled={batchRunning || !selectedChapterId}
-                                onClick={() =>
-                                  void handleStreamGenerate(selectedChapterId, {
-                                    useExistingContent: false,
-                                  })
-                                }
-                              >
-                                <Sparkles />
-                                {streamContent.trim() ? '重新生成本章' : 'AI 撰写本章'}
-                              </Button>
-                            </Tooltip>
-                          )}
+                          ) : (() => {
+                            const hasExistingContent = Boolean(streamContent.trim());
+                            const topAction = resolveChapterTopGenerateAction({
+                              hasExistingContent,
+                              revisionInstruction,
+                            });
+                            const buttonLabel =
+                              topAction === 'rewrite_with_instruction'
+                                ? '按意见重写本章'
+                                : topAction === 'confirm_overwrite_fresh'
+                                  ? '重新生成本章'
+                                  : 'AI 撰写本章';
+                            const tooltipContent =
+                              topAction === 'rewrite_with_instruction'
+                                ? '已检测到您输入的修改意见，将保留当前正文并在此基础上按意见增量改写（修改前自动备份旧稿）。'
+                                : topAction === 'confirm_overwrite_fresh'
+                                  ? '当前章节已有正文，从零重新生成将弹出二次确认以防误覆旧稿；若需保留正文微调，请打开「按意见重写」。'
+                                  : '结合招标要点与补充素材生成本章正文。';
+                            return (
+                              <Tooltip title={buttonLabel} content={tooltipContent}>
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  type="button"
+                                  disabled={batchRunning || !selectedChapterId}
+                                  onClick={() => {
+                                    if (topAction === 'rewrite_with_instruction') {
+                                      void handleStreamGenerate(selectedChapterId, {
+                                        revisionInstruction: revisionInstruction.trim(),
+                                        useExistingContent: true,
+                                      });
+                                    } else if (topAction === 'confirm_overwrite_fresh') {
+                                      openConfirmDialog(
+                                        { type: 'regenerate_chapter_fresh', chapterId: selectedChapterId },
+                                        '当前章节已有正文，直接从零重新生成将覆盖现有内容（历史版本可在版本记录中找回）。若需在现有正文基础上调整，请使用「按意见重写」。',
+                                      );
+                                    } else {
+                                      void handleStreamGenerate(selectedChapterId, {
+                                        revisionInstruction: revisionInstruction.trim() || undefined,
+                                        useExistingContent: false,
+                                      });
+                                    }
+                                  }}
+                                >
+                                  {topAction === 'rewrite_with_instruction' ? <RefreshCw /> : <Sparkles />}
+                                  {buttonLabel}
+                                </Button>
+                              </Tooltip>
+                            );
+                          })()}
                         </>
                       )}
                     </div>
@@ -11363,6 +11546,18 @@ export default function GeneratePage() {
                           </span>
                         </Button>
                       </div>
+                      <TenderScopePicker
+                        documents={projectDocuments}
+                        sections={projectSections}
+                        mode="content"
+                        compact
+                        disabled={subsectionGenerating || batchRunning}
+                        onInsert={(snippet) =>
+                          setSubsectionRevisionInstruction((prev) =>
+                            appendInstructionSnippet(prev, snippet),
+                          )
+                        }
+                      />
                     </div>
                   )}
 
@@ -11768,6 +11963,17 @@ export default function GeneratePage() {
                           </Tooltip>
                         </div>
                       </div>
+                      <TenderScopePicker
+                        documents={projectDocuments}
+                        sections={projectSections}
+                        mode="content"
+                        compact
+                        disabled={isCurrentChapterStreaming}
+                        onInsert={(snippet) => {
+                          setChapterSupplement((prev) => appendInstructionSnippet(prev, snippet));
+                          setSupplementDirty(true);
+                        }}
+                      />
                       <Textarea
                         rows={3}
                         value={chapterSupplement}
@@ -11776,7 +11982,7 @@ export default function GeneratePage() {
                           setChapterSupplement(e.target.value);
                           setSupplementDirty(true);
                         }}
-                        placeholder="输入产品型号、团队配置、承诺指标等自有素材..."
+                        placeholder="输入产品型号、团队配置、承诺指标等自有素材，也可点击上方快捷条引用招标文件具体页码范围..."
                       />
                     </div>
                   )}
@@ -11966,6 +12172,18 @@ export default function GeneratePage() {
                           </CollapsibleContent>
                         </Collapsible>
                       ) : null}
+
+                      {/* 引用招标文件与页码范围快捷选择条 */}
+                      <TenderScopePicker
+                        documents={projectDocuments}
+                        sections={projectSections}
+                        mode="content"
+                        compact
+                        disabled={isCurrentChapterStreaming}
+                        onInsert={(snippet) =>
+                          setRevisionInstruction((prev) => appendInstructionSnippet(prev, snippet))
+                        }
+                      />
 
                       {/* 快捷修改建议胶囊 */}
                       <div className="flex flex-wrap gap-1.5">
@@ -12932,6 +13150,13 @@ export default function GeneratePage() {
                         >
                           <FileText /> 先补充本章素材
                         </Button>
+                        <Button
+                          variant="ghost"
+                          type="button"
+                          onClick={() => setActiveToolDrawer('revision')}
+                        >
+                          <BookOpen /> 指定参考页码 / 写作要求
+                        </Button>
                       </EmptyContent>
                     </Empty>
                   ) : manualEditMode && !isSelectedChapterStreaming ? (
@@ -13312,6 +13537,8 @@ export default function GeneratePage() {
                   if (selectedProjectId) void loadOutline(selectedProjectId, true);
                 } else if (action?.type === 'reset_review') {
                   void handleResetPipelineGates();
+                } else if (action?.type === 'regenerate_chapter_fresh') {
+                  void handleStreamGenerate(action.chapterId, { useExistingContent: false });
                 } else if (action?.type === 'generate_outline') {
                   void doGenerateOutline({ feedback: action.feedback });
                 } else {

@@ -706,7 +706,7 @@ def extract_tender_attachment_template(
     """从招标文件原文精准定位并提取指定附件/表格的原始片段，用于保留原表头列名与字段顺序。"""
     if not tender_text or not section_title:
         return ""
-    if "[[P:" in tender_text:
+    if "[[P:" in tender_text or "[[DOC:" in tender_text:
         from core.doc_engine.parsers.pdf_parser import strip_page_anchors
 
         clean_text = strip_page_anchors(tender_text)
@@ -1619,7 +1619,7 @@ def extract_known_project_facts(
 
     # 4) 招标原文正则兜底（仅补足仍为空的字段）
     if tender_text:
-        if "[[P:" in tender_text:
+        if "[[P:" in tender_text or "[[DOC:" in tender_text:
             from core.doc_engine.parsers.pdf_parser import strip_page_anchors
 
             clean_tender = strip_page_anchors(tender_text)
@@ -2434,6 +2434,8 @@ class ContentGenSkill(Skill):
         allow_illustration_placeholder: bool | None = None,
         outline_manifest: str = "",
         project_info: dict[str, Any] | str | None = None,
+        scoped_context: dict[str, Any] | None = None,
+        is_chapter_leaf_rewrite: bool = False,
     ) -> list[dict]:
         """按 UI 四模式语义构建对话消息（流式/非流式共用）。
 
@@ -2445,10 +2447,32 @@ class ContentGenSkill(Skill):
         """
         word = int(word_count or 3000)
 
-        if tender_context and "[[P:" in tender_context:
+        if tender_context and ("[[P:" in tender_context or "[[DOC:" in tender_context):
             from core.doc_engine.parsers.pdf_parser import strip_page_anchors
 
             tender_context = strip_page_anchors(tender_context)
+
+        has_scoped_match = bool(
+            isinstance(scoped_context, dict)
+            and scoped_context.get("matched")
+            and str(scoped_context.get("scoped_text") or "").strip()
+        )
+        if has_scoped_match and "【用户指定招标范围原文" not in (tender_context or ""):
+            scoped_label = str(scoped_context.get("summary_label") or "目标范围").strip()
+            scoped_block = (
+                f"【用户指定招标范围原文（{scoped_label}，最高优先级参考）】\n"
+                f"{str(scoped_context['scoped_text']).strip()}"
+            )
+            tender_context = (
+                f"{scoped_block}\n\n{tender_context}" if (tender_context or "").strip() else scoped_block
+            )
+
+        has_scoped_or_directive = bool(
+            has_scoped_match
+            or (tender_context and "【用户指定招标范围原文" in tender_context)
+            or (revision_instruction or "").strip()
+            or (user_supplement or "").strip()
+        )
 
         # 解析章节类型骨架（纠偏历史误判为 tech 的封面/索引/报价/表单类）
         outline_node: dict | None = None
@@ -2585,7 +2609,8 @@ class ContentGenSkill(Skill):
             if chapter_outline:
                 user_parts.append(f"本章节大纲：\n{chapter_outline}")
             if tender_context:
-                user_parts.append(f"招标要求与评分细则上下文：\n{tender_context[:10000]}")
+                tc_limit = 16000 if has_scoped_or_directive else 10000
+                user_parts.append(f"招标要求与评分细则上下文：\n{tender_context[:tc_limit]}")
             if brief_items_block and (not tender_context or "SP-" not in tender_context):
                 user_parts.append(brief_items_block)
             if kb_context:
@@ -2607,6 +2632,8 @@ class ContentGenSkill(Skill):
             user_parts = []
             if chapter_outline:
                 user_parts.append(f"章节大纲（仅作结构参考）：\n{chapter_outline}")
+            if tender_context and has_scoped_or_directive:
+                user_parts.append(f"招标文件参考原文与要点（必须结合落实）：\n{tender_context[:12000]}")
             if brief_items_block:
                 user_parts.append(brief_items_block)
             user_parts.append(f"参考材料：\n{kb_context[:6000]}")
@@ -2627,8 +2654,9 @@ class ContentGenSkill(Skill):
             user_parts = [f"章节大纲：\n{chapter_outline}"]
             if brief_items_block:
                 user_parts.append(brief_items_block)
-            elif tender_context:
-                user_parts.append(f"本章关联招标要点：\n{tender_context[:4000]}")
+            if tender_context and (not brief_items_block or has_scoped_or_directive):
+                tc_limit = 12000 if has_scoped_or_directive else 4000
+                user_parts.append(f"本章关联招标原文与要点：\n{tender_context[:tc_limit]}")
             user = "\n\n".join(user_parts)
         elif mode == "D":
             system = (
@@ -2646,8 +2674,9 @@ class ContentGenSkill(Skill):
             user_parts = [f"章节标题：{title}"]
             if brief_items_block:
                 user_parts.append(brief_items_block)
-            elif tender_context:
-                user_parts.append(f"本章关联招标要点：\n{tender_context[:3000]}")
+            if tender_context and (not brief_items_block or has_scoped_or_directive):
+                tc_limit = 12000 if has_scoped_or_directive else 3000
+                user_parts.append(f"本章关联招标原文与要点：\n{tender_context[:tc_limit]}")
             user = "\n\n".join(user_parts)
         else:
             raise ValueError(f"未知模式: {mode}（可选 A/B/C/D）")
@@ -2770,13 +2799,21 @@ class ContentGenSkill(Skill):
         if rev:
             if existing:
                 if is_leaf_subsection:
-                    system += (
-                        "本次为针对当前单个小节的定向改写与精修任务：请严格按照用户的修改意见逐条落实每一项改动，"
-                        "仅输出本小节自身正文（不要重复输出本小节标题，更严禁输出同章其他小节内容），"
-                        "同时保留本小节原稿中真实有效的项目特定事实、关键参数与标准表格。"
-                    )
+                    if is_chapter_leaf_rewrite:
+                        system += (
+                            "本次为整章按修改意见逐节精修中的单个小节任务：请先判断「用户修改/重写建议」是否涉及本小节；"
+                            "若涉及，请在本小节已有原稿基础上严格逐条落实改动并保持篇幅充实；"
+                            "若修改建议未涉及本小节，请完整保留本小节原稿的核心内容、量化指标、项目特定事实与标准表格，仅做必要衔接微调，严禁大幅删减或缩水！"
+                            "仅输出本小节自身正文（不要重复输出本小节标题，更严禁输出同章其他小节内容）。"
+                        )
+                    else:
+                        system += (
+                            "本次为针对当前单个小节的定向改写与精修任务：请严格按照用户的修改意见逐条落实每一项改动，"
+                            "仅输出本小节自身正文（不要重复输出本小节标题，更严禁输出同章其他小节内容），"
+                            "同时保留本小节原稿中真实有效的项目特定事实、关键参数与标准表格。"
+                        )
                     extra_user_parts.append(
-                        f"当前小节已有正文（请仅围绕本小节按修改意见重写本小节正文）：\n{existing[:10000]}"
+                        f"当前小节已有正文（请在此原稿基础上按修改意见改写/保留本小节正文）：\n{existing[:20000]}"
                     )
                 else:
                     system += (
@@ -2784,12 +2821,24 @@ class ContentGenSkill(Skill):
                         "同时保留原稿中真实有效的项目特定事实、关键参数与标准表格，输出完整、连贯、可直接入标的章节正文。"
                     )
                     extra_user_parts.append(
-                        f"当前章节已有正文（请在此基础上按修改意见重写完整章节）：\n{existing[:12000]}"
+                        f"当前章节已有正文（请在此基础上按修改意见重写完整章节）：\n{existing[:30000]}"
                     )
                 extra_user_parts.append(f"用户修改/重写建议（必须严格落实）：\n{rev[:4000]}")
             else:
                 system += "用户给出了明确的写作要求与建议，必须严格逐条落实并在正文中充分体现。"
                 extra_user_parts.append(f"用户写作要求与建议（必须严格落实）：\n{rev[:4000]}")
+        elif existing:
+            if is_leaf_subsection:
+                system += (
+                    "当前小节已有旧稿，请在参考并保留旧稿真实有效事实、关键参数与标准表格的基础上完善本小节正文"
+                    "（不要重复输出本小节标题，更严禁输出同章其他小节内容）。"
+                )
+                extra_user_parts.append(f"当前小节已有正文参考：\n{existing[:20000]}")
+            else:
+                system += (
+                    "当前章节已有旧稿，请在保留旧稿真实有效事实、关键参数与标准表格的基础上优化完善完整章节正文。"
+                )
+                extra_user_parts.append(f"当前章节已有正文参考：\n{existing[:30000]}")
 
         if extra_user_parts:
             user = "\n\n".join(([user] if user else []) + extra_user_parts)
@@ -2918,6 +2967,8 @@ class ContentGenSkill(Skill):
         outline_tree: dict | list | None = None,
         outline_manifest: str = "",
         project_info: dict[str, Any] | str | None = None,
+        scoped_context: dict[str, Any] | None = None,
+        is_chapter_leaf_rewrite: bool = False,
     ) -> dict[str, Any]:
         """为单个叶子小节统一构建上下文、原始附件模板片段、证照挂载约束与 LLM 消息（流式/非流式/批量共用）。"""
         sub_title = str(unit["title"])
@@ -2961,15 +3012,19 @@ class ContentGenSkill(Skill):
                 max_chars=3500,
             )
 
-        # 封面类仅保留项目概况头部，避免技术要求污染封面
+        # 封面类仅保留项目概况头部，避免技术要求污染封面；若命中用户指定文件/页码范围原文，放宽切片预算防止截断
+        has_scoped_block = bool(
+            (isinstance(scoped_context, dict) and scoped_context.get("matched"))
+            or (tender_context and "【用户指定招标范围原文" in tender_context)
+        )
         if leaf_type == "cover":
             section_tender_ctx = (tender_context or "")[:1400]
             leaf_kb_ctx = ""
         elif leaf_type in ("pricing", "form", "index"):
-            section_tender_ctx = (tender_context or "")[:3200]
+            section_tender_ctx = (tender_context or "")[: (12000 if has_scoped_block else 3200)]
             leaf_kb_ctx = kb_context
         else:
-            section_tender_ctx = (tender_context or "")[:4500]
+            section_tender_ctx = (tender_context or "")[: (12000 if has_scoped_block else 4500)]
             leaf_kb_ctx = kb_context
 
         # 为 index / deviation / business 叶子小节准备《本项目投标文件目录清单》
@@ -3044,6 +3099,8 @@ class ContentGenSkill(Skill):
             allow_illustration_placeholder=(leaf_type in ILLUSTRATION_ALLOWED_TYPES),
             outline_manifest=effective_manifest,
             project_info=effective_project_info,
+            scoped_context=scoped_context,
+            is_chapter_leaf_rewrite=is_chapter_leaf_rewrite,
         )
         return {
             "messages": messages,
@@ -3113,6 +3170,9 @@ class ContentGenSkill(Skill):
         pre_seen_cert_owners: dict[tuple[str, str], str] | None = None,
         outline_manifest: str = "",
         project_info: dict[str, Any] | str | None = None,
+        existing_leaf_contents: dict[int, str] | None = None,
+        existing_preamble: str = "",
+        scoped_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """按子目录/叶子小节逐节独立生成 + 完整性对账自动补齐（Completeness Guard）+ 证照/插图确定性去重。"""
         import asyncio
@@ -3193,6 +3253,7 @@ class ContentGenSkill(Skill):
                 user_supplement=user_supplement,
                 written_summaries=written_summaries,
                 revision_instruction=revision_instruction,
+                existing_content=str((existing_leaf_contents or {}).get(idx) or ""),
                 revision_history=revision_history,
                 per_section_words=per_section_words,
                 company_context=company_context,
@@ -3204,6 +3265,8 @@ class ContentGenSkill(Skill):
                 outline_tree=outline_tree,
                 outline_manifest=effective_outline_manifest,
                 project_info=project_info,
+                scoped_context=scoped_context,
+                is_chapter_leaf_rewrite=bool(revision_instruction.strip() and existing_leaf_contents),
             )
             temperature, max_tokens = resolve_content_llm_params(
                 ctx.llm, mode, prepared["leaf_words"], explicit_temp
@@ -3322,7 +3385,12 @@ class ContentGenSkill(Skill):
             parts_for_unit.append(f"{unit['formatted_heading']}\n{body}")
             section_texts.append("\n\n".join(parts_for_unit))
 
-        full_content = "\n\n".join(section_texts)
+        clean_preamble = (existing_preamble or "").strip()
+        full_content = (
+            f"{clean_preamble}\n\n" + "\n\n".join(section_texts)
+            if (clean_preamble and section_texts)
+            else (clean_preamble or "\n\n".join(section_texts))
+        )
         return {
             "content": full_content,
             "word_count": len(full_content.strip()),
@@ -3349,6 +3417,7 @@ class ContentGenSkill(Skill):
         outline_tree = ctx.parameters.get("outline_tree")
         outline_manifest = str(ctx.parameters.get("outline_manifest") or "")
         project_info = ctx.parameters.get("project_info")
+        scoped_context = ctx.parameters.get("scoped_context")
         cert_plan = ctx.parameters.get("cert_plan")
         chapter_type_param = ctx.parameters.get("chapter_type")
         score_items = ctx.parameters.get("score_items")
@@ -3453,7 +3522,8 @@ class ContentGenSkill(Skill):
         if mode == "B" and not kb_context:
             return SkillResult(success=False, error=NO_KB_ERROR)
 
-        # 只要存在 >=2 个子目录/叶子节点且非定向改写已有正文，统一改为按叶子小节逐节生成 + 完整性补齐
+        # 只要存在 >=2 个子目录/叶子节点：首次生成走逐节模式；
+        # 按意见重写已有正文时，若能按叶子标题匹配到至少一半以上非空子节，同样保持逐节重写（带各自旧正文），杜绝长章截断缩水！
         units = collect_generation_units(outline_node)
         children = (
             [c for c in (outline_node.get("children") or []) if isinstance(c, dict)]
@@ -3461,6 +3531,20 @@ class ContentGenSkill(Skill):
             else []
         )
         is_targeted_rewrite = bool(revision_instruction.strip() and existing_content.strip())
+        leaf_existing_map: dict[int, str] = {}
+        leaf_existing_preamble = ""
+        if (
+            len(units) >= 2
+            and is_targeted_rewrite
+            and ctx.parameters.get("allow_sectioned", True)
+        ):
+            from services.generate.subsection_ops import extract_leaf_unit_existing_contents
+
+            leaf_match = extract_leaf_unit_existing_contents(existing_content, outline_node, units)
+            if leaf_match["can_leaf_rewrite"]:
+                leaf_existing_map = leaf_match["by_index"]
+                leaf_existing_preamble = leaf_match["preamble"]
+
         used_sectioned = False
         chapter_allows_illust = resolved_type in ILLUSTRATION_ALLOWED_TYPES
 
@@ -3478,7 +3562,7 @@ class ContentGenSkill(Skill):
 
         if (
             len(units) >= 2
-            and not is_targeted_rewrite
+            and (not is_targeted_rewrite or bool(leaf_existing_map))
             and ctx.parameters.get("allow_sectioned", True)
         ):
             used_sectioned = True
@@ -3511,6 +3595,9 @@ class ContentGenSkill(Skill):
                 cancel_event=cancel_event,
                 outline_manifest=effective_outline_manifest,
                 project_info=project_info,
+                existing_leaf_contents=leaf_existing_map or None,
+                existing_preamble=leaf_existing_preamble,
+                scoped_context=scoped_context,
             )
         else:
             # 单节生成路径：自动提取招标附件原表模板 + 注入同册证照去重约束
@@ -3564,6 +3651,7 @@ class ContentGenSkill(Skill):
                     allow_illustration_placeholder=(resolved_type in ILLUSTRATION_ALLOWED_TYPES),
                     outline_manifest=effective_outline_manifest,
                     project_info=effective_project_info,
+                    scoped_context=scoped_context,
                 )
             except ValueError as e:
                 return SkillResult(success=False, error=str(e))

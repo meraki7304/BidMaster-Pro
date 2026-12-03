@@ -46,6 +46,67 @@ describe('C2 招标解读按建议定向补充与招标原文追问问答（Inte
     assert.ok(src.includes('e.nativeEvent.isComposing'));
   });
 
+  it('AI 解读步骤 Tab 已移除「向招标文件提问」按钮，且全部提问入口严格门控 hasInterpretResult', () => {
+    const src = readRenderer('pages/InterpretPage.tsx');
+
+    // 1) 提取 currentStep === 'interpret' 区块，严禁出现提问按钮或打开 qa 抽屉调用
+    const interpretStepStart = src.indexOf("currentStep === 'interpret' && (");
+    const doneStepStart = src.indexOf("currentStep === 'done' && renderDoneWorkbench()");
+    assert.ok(interpretStepStart > 0 && doneStepStart > interpretStepStart, '应定位到 AI 解读步骤区块');
+    const interpretStepBlock = src.slice(interpretStepStart, doneStepStart);
+    assert.strictEqual(
+      interpretStepBlock.includes('向招标文件提问'),
+      false,
+      'AI 解读步骤 Tab 下绝不能再渲染「向招标文件提问」按钮',
+    );
+    assert.strictEqual(
+      interpretStepBlock.includes("openAssistantDrawer('qa')"),
+      false,
+      'AI 解读步骤 Tab 下绝不能再触发 openAssistantDrawer("qa")',
+    );
+
+    // 2) openAssistantDrawer 与 TabsTrigger 严格门控 hasInterpretResult
+    const openDrawerMatch = src.match(/const openAssistantDrawer = \(tab: AssistantDrawerTab\) => \{[\s\S]*?\n  \};/);
+    assert.ok(openDrawerMatch, '应存在 openAssistantDrawer 函数');
+    assert.ok(openDrawerMatch[0].includes('if (!hasInterpretResult) return;'), 'openAssistantDrawer 必须在未完成解读时直接拦截');
+
+    assert.ok(
+      src.includes('<TabsTrigger value="qa" className="flex-1" disabled={!hasInterpretResult}>'),
+      '抽屉 qa 页签触发器必须受 !hasInterpretResult 禁用门控',
+    );
+    assert.ok(
+      src.includes('请先完成一次全量 AI 解读后再使用定向补充或向招标文件提问。'),
+      '未完成解读时的提示文案应禁止引导用户切去提问',
+    );
+    assert.strictEqual(
+      src.includes('当前可切换到「向招标文件提问」直接查询已解析原文'),
+      false,
+      '应彻底删除诱导未完成解读时直接提问的旧提示文案',
+    );
+
+    // 3) renderDoneWorkbench 顶栏提问按钮与抽屉 qa 交互控件均受 !hasInterpretResult 禁用门控
+    assert.ok(
+      src.includes('disabled={!hasInterpretResult || anyBusy}\n                    onClick={() => openAssistantDrawer(\'qa\')}'),
+      '解读完成工作台顶栏提问按钮需加 !hasInterpretResult 门控',
+    );
+    assert.ok(src.includes('disabled={!hasInterpretResult || qaAsking || parsedDocCount === 0}'));
+    assert.ok(src.includes('disabled={!hasInterpretResult || qaAsking || !qaInput.trim() || parsedDocCount === 0}'));
+    assert.ok(src.includes('canUseInterpretQa(hasInterpretResult, parsedDocCount)'));
+
+    // 4) restoreProjectState 仅在 hasAnyAnalysis 为真时才加载 loadQaHistory
+    const restoreStart = src.indexOf('const restoreProjectState = useCallback(');
+    const hasAnyAnalysisBranch = src.indexOf('if (hasAnyAnalysis) {', restoreStart);
+    assert.ok(restoreStart > 0 && hasAnyAnalysisBranch > restoreStart);
+    const beforeHasAny = src.slice(restoreStart, hasAnyAnalysisBranch);
+    assert.strictEqual(
+      beforeHasAny.includes('loadQaHistory('),
+      false,
+      'restoreProjectState 在判定 hasAnyAnalysis 前不得无条件调用 loadQaHistory',
+    );
+    const afterHasAny = src.slice(hasAnyAnalysisBranch, hasAnyAnalysisBranch + 400);
+    assert.ok(afterHasAny.includes('loadQaHistory(projectId, reqSeq)'), '有解读结果时应正常加载问答历史');
+  });
+
   it('同版本历史快照回退判定遵循 A7 版本隔离底线', () => {
     const src = readRenderer('pages/InterpretPage.tsx');
     const fnMatch = src.match(

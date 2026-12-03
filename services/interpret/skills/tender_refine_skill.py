@@ -7,6 +7,7 @@ import json
 import logging
 from typing import Any, Sequence
 
+from core.doc_engine.tender_locator import format_multi_doc_tender_text
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 from services.interpret.persistence import has_valid_key_points
 from services.interpret.skills.key_points_skill import (
@@ -18,6 +19,7 @@ from services.interpret.skills.key_points_skill import (
     detect_declared_total_score,
     merge_key_points,
     normalize_key_points,
+    verify_items_sources,
     verify_quotes,
 )
 from services.interpret.skills.scoring_matrix_skill import (
@@ -324,7 +326,7 @@ def _finalize_risk_flags(
         sev = _normalize_severity(r.get("severity"))
         by_severity[sev] = by_severity.get(sev, 0) + 1
         suggestion = str(r.get("suggestion") or r.get("action_suggestion") or "").strip()
-        cleaned.append({
+        risk_entry: dict[str, Any] = {
             "id": str(r.get("id") or f"RF-{idx:03d}"),
             "category": str(r.get("category") or "compliance").strip() or "compliance",
             "title": title,
@@ -335,7 +337,10 @@ def _finalize_risk_flags(
             "legal_basis": str(r.get("legal_basis") or "").strip(),
             "suggestion": suggestion,
             "negotiation_points": str(r.get("negotiation_points") or suggestion).strip(),
-        })
+        }
+        if isinstance(r.get("source"), dict):
+            risk_entry["source"] = dict(r["source"])
+        cleaned.append(risk_entry)
         if suggestion and suggestion not in recs:
             recs.append(suggestion)
 
@@ -437,19 +442,19 @@ def _compact_baseline_for_prompt(
         for cat in KEY_POINT_CATEGORIES:
             items = key_points.get(cat)
             if isinstance(items, list) and items:
-                kp_view[cat] = items[:30]
+                kp_view[cat] = items[:80]
         payload["key_points"] = kp_view
     if isinstance(scoring_matrix, dict) and isinstance(scoring_matrix.get("rows"), list) and scoring_matrix["rows"]:
         payload["scoring_matrix"] = {
             "total_score": scoring_matrix.get("total_score", 0),
-            "rows": scoring_matrix["rows"][:40],
+            "rows": scoring_matrix["rows"][:100],
         }
     if isinstance(risk_flags, dict) and isinstance(risk_flags.get("risks"), list) and risk_flags["risks"]:
-        payload["risk_flags"] = {"risks": risk_flags["risks"][:20]}
+        payload["risk_flags"] = {"risks": risk_flags["risks"][:60]}
 
     raw = json.dumps(payload, ensure_ascii=False)
-    if len(raw) > 14000:
-        return raw[:14000] + "...(已截断)"
+    if len(raw) > 32000:
+        return raw[:32000] + "...(已截断)"
     return raw
 
 
@@ -470,12 +475,20 @@ class TenderRefineSkill(Skill):
         docs = _normalize_documents_input(documents, document_text)
         if not docs:
             return SkillResult(success=False, error="请先解析招标文件")
-        combined_text = "\n\n".join(d["content"] for d in docs)
+        combined_text = format_multi_doc_tender_text([
+            {
+                "doc_id": d.get("doc_id") or "",
+                "file_name": d["doc_name"],
+                "text": d["content"],
+            }
+            for d in docs
+        ])
 
         baseline_dims = ctx.parameters.get("baseline_dimensions") or {}
         baseline_kp = ctx.parameters.get("baseline_key_points")
         baseline_matrix = ctx.parameters.get("baseline_scoring_matrix")
         baseline_risks = ctx.parameters.get("baseline_risk_flags")
+        sections = ctx.parameters.get("sections")
         raw_focus = ctx.parameters.get("focus_dimensions") or []
         cancel_event = ctx.parameters.get("cancel_event")
 
@@ -491,8 +504,9 @@ class TenderRefineSkill(Skill):
             retrieve_relevant_passages,
             docs,
             retrieval_query,
-            budget=24000,
-            max_chunks=14,
+            sections=sections,
+            budget=32000,
+            max_chunks=16,
         )
 
         if cancel_event is not None and cancel_event.is_set():
@@ -672,6 +686,12 @@ class TenderRefineSkill(Skill):
             if derived_rf and derived_rf.get("risks"):
                 merged_risks = _merge_risk_flags(baseline_risks, derived_rf, mode="merge")
                 changed_sections.append("risk_flags")
+
+        if combined_text:
+            if "scoring_matrix" in changed_sections and isinstance(merged_matrix.get("rows"), list) and merged_matrix["rows"]:
+                merged_matrix["rows"] = await asyncio.to_thread(verify_items_sources, merged_matrix["rows"], combined_text)
+            if "risk_flags" in changed_sections and isinstance(merged_risks.get("risks"), list) and merged_risks["risks"]:
+                merged_risks["risks"] = await asyncio.to_thread(verify_items_sources, merged_risks["risks"], combined_text)
 
         refine_summary = str(raw_res.get("summary") or "").strip()
         if not refine_summary:

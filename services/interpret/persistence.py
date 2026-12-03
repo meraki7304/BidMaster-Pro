@@ -189,7 +189,7 @@ def get_analysis_tender_version(analysis: Analysis | None) -> str | None:
 
 
 def has_valid_clean_dimensions(raw_dims: Any) -> bool:
-    """判断 15 维度字典是否包含至少 1 个有效非 error 维度（非 '_' 键、dict、不含 'error' 键且有非空字段）。"""
+    """判断 15 维度字典是否包含至少 1 个有效非 error 维度（忽略所有 '_' 开头内部元数据键）。"""
     if not isinstance(raw_dims, dict):
         return False
     for k, v in raw_dims.items():
@@ -197,7 +197,7 @@ def has_valid_clean_dimensions(raw_dims: Any) -> bool:
             continue
         if not isinstance(v, dict) or "error" in v:
             continue
-        if any(not _is_empty_value(fv) for fv in v.values()):
+        if any(not str(fk).startswith("_") and not _is_empty_value(fv) for fk, fv in v.items()):
             return True
     return False
 
@@ -215,7 +215,7 @@ def has_valid_key_points(key_points: Any) -> bool:
 
 
 def has_valid_interpret_analysis(raw_dims: Any) -> bool:
-    """统一判定 Analysis.dimensions 是否构成有效招标解读（_mandatory_extract 单独存在不计入）。"""
+    """统一判定 Analysis.dimensions 是否构成有效招标解读（忽略所有 '_' 开头内部元数据键，如 _mandatory_extract/_document_structure/_format_spec/_risk_alerts 等）。"""
     if not isinstance(raw_dims, dict):
         return False
     return has_valid_clean_dimensions(raw_dims) or has_valid_key_points(raw_dims.get("_key_points"))
@@ -541,11 +541,15 @@ def _build_history_entry(
     focus_dimensions: Sequence[str] = (),
 ) -> dict[str, Any]:
     raw_dims = analysis.dimensions if isinstance(analysis.dimensions, dict) else {}
-    clean_dims = {k: v for k, v in raw_dims.items() if not str(k).startswith("_")}
+    clean_dims = _strip_internal_dict_keys(raw_dims)
     raw_kp = raw_dims.get("_key_points")
     key_points = dict(raw_kp) if isinstance(raw_kp, dict) and has_valid_key_points(raw_kp) else None
     raw_mandatory = raw_dims.get("_mandatory_extract")
     mandatory_extract = dict(raw_mandatory) if isinstance(raw_mandatory, dict) and raw_mandatory else None
+    raw_doc_struct = raw_dims.get("_document_structure")
+    document_structure = dict(raw_doc_struct) if isinstance(raw_doc_struct, dict) and raw_doc_struct else None
+    raw_format_spec = raw_dims.get("_format_spec")
+    format_spec = dict(raw_format_spec) if isinstance(raw_format_spec, dict) and raw_format_spec else None
 
     scoring_matrix = _strip_internal_dict_keys(analysis.scoring_matrix)
     risk_flags = _strip_internal_dict_keys(analysis.risk_flags)
@@ -578,6 +582,8 @@ def _build_history_entry(
             "dimensions": clean_dims if clean_dims else None,
             "key_points": key_points,
             "mandatory_extract": mandatory_extract,
+            "document_structure": document_structure,
+            "format_spec": format_spec,
             "scoring_matrix": scoring_matrix if scoring_matrix else None,
             "risk_flags": risk_flags if risk_flags else None,
             "sections": sections,
@@ -716,6 +722,20 @@ async def restore_analysis_from_history(
     snap_mandatory = snap_analysis.get("mandatory_extract")
     if isinstance(snap_mandatory, dict) and snap_mandatory:
         packed_dims["_mandatory_extract"] = dict(snap_mandatory)
+    snap_doc_struct = snap_analysis.get("document_structure")
+    if isinstance(snap_doc_struct, dict) and snap_doc_struct:
+        packed_dims["_document_structure"] = dict(snap_doc_struct)
+    elif existing_analysis is not None and isinstance(existing_analysis.dimensions, dict):
+        cur_doc_struct = existing_analysis.dimensions.get("_document_structure")
+        if isinstance(cur_doc_struct, dict) and cur_doc_struct:
+            packed_dims["_document_structure"] = dict(cur_doc_struct)
+    snap_format_spec = snap_analysis.get("format_spec")
+    if isinstance(snap_format_spec, dict) and snap_format_spec:
+        packed_dims["_format_spec"] = dict(snap_format_spec)
+    elif existing_analysis is not None and isinstance(existing_analysis.dimensions, dict):
+        cur_format_spec = existing_analysis.dimensions.get("_format_spec")
+        if isinstance(cur_format_spec, dict) and cur_format_spec:
+            packed_dims["_format_spec"] = dict(cur_format_spec)
 
     snap_matrix = _strip_internal_dict_keys(snap_analysis.get("scoring_matrix"))
     snap_risks = _strip_internal_dict_keys(snap_analysis.get("risk_flags"))

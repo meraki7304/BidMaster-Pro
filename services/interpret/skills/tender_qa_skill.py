@@ -7,9 +7,16 @@ import re
 from typing import Any, Sequence
 
 from core.doc_engine.parsers.pdf_parser import (
+    DOC_ANCHOR_RE,
+    PAGE_ANCHOR_RE,
     build_line_page_index,
     get_page_for_line,
     strip_page_anchors,
+)
+from core.doc_engine.tender_locator import (
+    build_multi_doc_line_index,
+    extract_scoped_context,
+    format_multi_doc_tender_text,
 )
 from core.skill_engine.base import Skill, SkillContext, SkillResult
 from services.interpret.skills.key_points_skill import (
@@ -173,19 +180,23 @@ def extract_query_keywords(
 def _normalize_documents_input(
     documents: Sequence[dict[str, Any]] | None,
     document_text: str | None = None,
-) -> list[dict[str, str]]:
-    docs: list[dict[str, str]] = []
+) -> list[dict[str, Any]]:
+    docs: list[dict[str, Any]] = []
     if documents:
         for idx, item in enumerate(documents, 1):
             if not isinstance(item, dict):
                 continue
-            content = str(item.get("content") or item.get("parsed_content") or "")
+            content = str(item.get("content") or item.get("parsed_content") or item.get("text") or "")
             if not content.strip():
                 continue
+            doc_id = str(item.get("doc_id") or item.get("id") or "").strip()
             name = str(item.get("doc_name") or item.get("file_name") or item.get("original_name") or f"招标文件{idx}").strip()
-            docs.append({"doc_name": name, "content": content})
+            entry: dict[str, Any] = {"doc_id": doc_id, "doc_name": name, "content": content}
+            if item.get("page_count") is not None:
+                entry["page_count"] = item.get("page_count")
+            docs.append(entry)
     if not docs and document_text and document_text.strip():
-        docs.append({"doc_name": "招标文件", "content": document_text})
+        docs.append({"doc_id": "", "doc_name": "招标文件", "content": document_text})
     return docs
 
 
@@ -201,22 +212,119 @@ def _format_section_or_doc(doc_name: str, heading: str, *, multi_doc: bool) -> s
     return "招标文件正文"
 
 
+def _resolve_effective_sections_for_scope(
+    sections: Sequence[dict[str, Any]] | None,
+    corpus_text: str,
+) -> list[dict[str, Any]] | None:
+    """仅当传入 sections 包含可用坐标（line_start 或语料含页码时的 page_start）时透传，否则交由 SectionDetector 按语料重算。"""
+    if not sections:
+        return None
+    clean_secs = [dict(s) for s in sections if isinstance(s, dict) and str(s.get("title") or "").strip()]
+    if not clean_secs:
+        return None
+    has_line_coords = any(s.get("line_start") is not None and s.get("line_end") is not None for s in clean_secs)
+    if has_line_coords:
+        return clean_secs
+    corpus_has_pages = any(PAGE_ANCHOR_RE.match(ln.strip()) for ln in corpus_text.splitlines())
+    has_page_coords = any(s.get("page_start") is not None for s in clean_secs)
+    if corpus_has_pages and has_page_coords:
+        return clean_secs
+    return None
+
+
 def retrieve_relevant_passages(
     documents: Sequence[dict[str, Any]] | None,
     question: str,
     *,
     document_text: str | None = None,
     history: Sequence[dict[str, Any]] | None = None,
+    sections: Sequence[dict[str, Any]] | None = None,
     budget: int = 20000,
     max_chunks: int = 12,
 ) -> list[dict[str, Any]]:
-    """从当前全部招标文件中按分节+关键词+双字重合度召回高相关原文切片（避免超长文本截断丢条款）。"""
+    """从当前全部招标文件中召回高相关原文切片；若指令指定文件名/页码范围/章节，优先将带 [第 N 页] 标注的精准范围原文置顶注入。"""
     docs = _normalize_documents_input(documents, document_text)
     if not docs:
         return []
 
     multi_doc = len(docs) > 1
     total_raw_len = sum(len(strip_page_anchors(d["content"])) for d in docs)
+
+    # 0) 优先检测“按文件名 + 页码范围 / 章节”精准范围指令并置顶注入带 [第 N 页] 标注的原文
+    pinned_scoped_entries: list[dict[str, Any]] = []
+    scoped_used_chars = 0
+    if (question or "").strip():
+        corpus_text = format_multi_doc_tender_text([
+            {
+                "doc_id": d.get("doc_id") or f"doc_{idx}",
+                "file_name": d["doc_name"],
+                "text": d["content"],
+            }
+            for idx, d in enumerate(docs, 1)
+        ])
+        available_docs = [
+            {
+                "doc_id": d.get("doc_id") or f"doc_{idx}",
+                "file_name": d["doc_name"],
+                "page_count": d.get("page_count"),
+            }
+            for idx, d in enumerate(docs, 1)
+        ]
+        effective_sections = _resolve_effective_sections_for_scope(sections, corpus_text)
+        scoped = extract_scoped_context(
+            corpus_text,
+            question,
+            available_docs=available_docs,
+            sections=effective_sections,
+            max_chars=max(4000, int(budget * 0.78)),
+        )
+        if scoped.get("matched") and scoped.get("scoped_text"):
+            scoped_text = str(scoped["scoped_text"]).strip()
+            summary_label = str(scoped.get("summary_label") or "").strip()
+            first_page = None
+            for d_item in scoped.get("directives") or []:
+                if isinstance(d_item, dict) and d_item.get("page_start") is not None:
+                    first_page = int(d_item["page_start"])
+                    break
+            scoped_entry: dict[str, Any] = {
+                "doc_idx": -1,
+                "blk_idx": -1,
+                "doc_name": summary_label or "精准范围原文",
+                "heading": summary_label,
+                "section_or_doc": f"精准范围定位 · {summary_label}" if summary_label else "精准范围定位",
+                "kind": "scoped",
+                "text": scoped_text,
+                "start_line": 1,
+                "end_line": max(1, len(scoped_text.splitlines())),
+                "page": first_page,
+                "has_star": any(m in scoped_text for m in ("★", "☆")),
+                "has_redline": False,
+                "score": 9999.0,
+                "is_scoped": True,
+                "scope_label": summary_label,
+            }
+            pinned_scoped_entries.append(scoped_entry)
+            scoped_used_chars = len(scoped_text) + len(scoped_entry["section_or_doc"]) + 40
+        elif scoped.get("has_scope") and scoped.get("unmatched_hint"):
+            hint_text = f"【范围定位提示】{scoped['unmatched_hint']}"
+            pinned_scoped_entries.append({
+                "doc_idx": -1,
+                "blk_idx": -1,
+                "doc_name": "范围定位提示",
+                "heading": "范围定位提示",
+                "section_or_doc": "范围定位提示",
+                "kind": "scoped_hint",
+                "text": hint_text,
+                "start_line": 1,
+                "end_line": 1,
+                "page": None,
+                "has_star": False,
+                "has_redline": False,
+                "score": 9998.0,
+                "is_scoped": True,
+                "scope_label": "",
+            })
+            scoped_used_chars = len(hint_text) + 40
 
     # 切块并附带文档名、行号与页码
     all_chunks: list[dict[str, Any]] = []
@@ -228,12 +336,15 @@ def retrieve_relevant_passages(
             clean_txt = strip_page_anchors(blk.text).strip()
             if not clean_txt:
                 continue
-            page_no = get_page_for_line(blk.start_line + 1, page_index, one_based=True) if page_index else None
-            section_or_doc = _format_section_or_doc(doc["doc_name"], blk.heading, multi_doc=multi_doc)
+            page_no = blk.page_start if blk.page_start is not None else (
+                get_page_for_line(blk.start_line + 1, page_index, one_based=True) if page_index else None
+            )
+            eff_doc_name = blk.file_name or doc["doc_name"]
+            section_or_doc = _format_section_or_doc(eff_doc_name, blk.heading, multi_doc=multi_doc)
             all_chunks.append({
                 "doc_idx": doc_idx,
                 "blk_idx": blk_idx,
-                "doc_name": doc["doc_name"],
+                "doc_name": eff_doc_name,
                 "heading": blk.heading,
                 "section_or_doc": section_or_doc,
                 "kind": blk.kind,
@@ -247,10 +358,18 @@ def retrieve_relevant_passages(
             })
 
     if not all_chunks:
-        return []
+        return pinned_scoped_entries
 
-    # 短/中篇招标书总长在预算内时全量保留，确保 100% 不遗漏任何条款
-    if total_raw_len <= budget and len(all_chunks) <= max_chunks * 2:
+    remaining_budget = max(0, budget - scoped_used_chars)
+    remaining_slots = max(0, max_chunks - len(pinned_scoped_entries))
+
+    # 若已命中精准范围且剩余预算不足，直接返回精准置顶范围原文
+    if pinned_scoped_entries and pinned_scoped_entries[0].get("kind") == "scoped":
+        if remaining_budget < 1200 or remaining_slots == 0:
+            return pinned_scoped_entries
+
+    # 短/中篇招标书总长在预算内时全量保留（若已有精准范围置顶，保留在最前面并在剩余预算内补充其他片段）
+    if not pinned_scoped_entries and total_raw_len <= budget and len(all_chunks) <= max_chunks * 2:
         return all_chunks
 
     keywords, heading_hints = extract_query_keywords(question, history)
@@ -301,7 +420,7 @@ def retrieve_relevant_passages(
     ranked = sorted(all_chunks, key=lambda c: (-c["score"], c["doc_idx"], c["blk_idx"]))
     chosen_keys: set[tuple[int, int]] = set()
     chosen: list[dict[str, Any]] = []
-    used_chars = 0
+    used_chars = scoped_used_chars
 
     by_pos = {(c["doc_idx"], c["blk_idx"]): c for c in all_chunks}
 
@@ -311,7 +430,7 @@ def retrieve_relevant_passages(
         if key in chosen_keys:
             return False
         est = len(item["text"]) + len(item["section_or_doc"]) + 32
-        if used_chars + est > budget and chosen:
+        if used_chars + est > budget and (chosen or pinned_scoped_entries):
             return False
         chosen_keys.add(key)
         chosen.append(item)
@@ -320,23 +439,23 @@ def retrieve_relevant_passages(
 
     top_positive = [c for c in ranked if c["score"] > 0]
     for item in top_positive:
-        if len(chosen) >= max_chunks:
+        if len(chosen) >= remaining_slots:
             break
-        if _try_add(item) and item["score"] >= 16.0 and len(chosen) < max_chunks:
+        if _try_add(item) and item["score"] >= 16.0 and len(chosen) < remaining_slots:
             # 高相关命中块顺带补取紧邻下一块，防条款跨段截断
             nxt = by_pos.get((item["doc_idx"], item["blk_idx"] + 1))
             if nxt is not None and nxt["score"] >= 0:
-                if used_chars + len(nxt["text"]) + 40 <= budget and len(chosen) < max_chunks:
+                if used_chars + len(nxt["text"]) + 40 <= budget and len(chosen) < remaining_slots:
                     _try_add(nxt)
 
     # 若提问完全未命中任何片段，补充头部概况块以便模型准确确认“招标文件未提及”
-    if not chosen:
+    if not chosen and not pinned_scoped_entries:
         for item in all_chunks[: min(4, len(all_chunks))]:
             if not _try_add(item):
                 break
 
     chosen.sort(key=lambda c: (c["doc_idx"], c["blk_idx"]))
-    return chosen
+    return pinned_scoped_entries + chosen
 
 
 def verify_qa_citations(
@@ -352,19 +471,24 @@ def verify_qa_citations(
     docs = _normalize_documents_input(documents, document_text)
     multi_doc = len(docs) > 1
 
-    # 预先为每份文档构建清洁文本、归一化文本、行标题与页码索引
+    # 预先为每份文档构建清洁文本、归一化文本、行标题与多文件页码索引
     doc_indices: list[dict[str, Any]] = []
     for doc in docs:
         raw_content = doc["content"]
         clean_content = strip_page_anchors(raw_content).replace("\r\n", "\n")
         norm_full = _norm_compare_text(clean_content)
         lines = raw_content.splitlines()
-        page_index = build_line_page_index(raw_content)
+        line_meta = build_multi_doc_line_index(raw_content, default_file_name=doc["doc_name"])
 
         line_headings: list[str] = [""] * len(lines)
         cur_c = ""
         cur_s = ""
         for idx, ln in enumerate(lines):
+            if DOC_ANCHOR_RE.match(ln.strip()):
+                cur_c = ""
+                cur_s = ""
+                line_headings[idx] = ""
+                continue
             is_h, is_m = _is_heading_line(ln)
             if is_h:
                 ch = ln.strip().lstrip("#").strip()
@@ -378,20 +502,21 @@ def verify_qa_citations(
         clean_lines = [strip_page_anchors(ln) for ln in lines]
         norm_lines = [_norm_compare_text(ln) for ln in clean_lines]
         doc_indices.append({
+            "doc_id": doc.get("doc_id") or "",
             "doc_name": doc["doc_name"],
             "clean_content": clean_content,
             "norm_full": norm_full,
             "lines": clean_lines,
             "norm_lines": norm_lines,
             "line_headings": line_headings,
-            "page_index": page_index,
+            "line_meta": line_meta,
         })
 
-    def _locate_quote(quote: str) -> tuple[bool, str, int | None, int | None]:
+    def _locate_quote(quote: str) -> tuple[bool, str, int | None, int | None, str, str]:
         clean_q = quote.strip().replace("\r\n", "\n")
         norm_q = _norm_compare_text(clean_q)
         if not clean_q or len(norm_q) < 4:
-            return False, "", None, None
+            return False, "", None, None, "", ""
 
         for idx_obj in doc_indices:
             clean_content: str = idx_obj["clean_content"]
@@ -399,7 +524,8 @@ def verify_qa_citations(
             lines: list[str] = idx_obj["lines"]
             norm_lines: list[str] = idx_obj["norm_lines"]
             line_headings: list[str] = idx_obj["line_headings"]
-            page_index = idx_obj["page_index"]
+            line_meta: dict[int, dict[str, Any]] = idx_obj["line_meta"]
+            doc_id: str = idx_obj["doc_id"]
             doc_name: str = idx_obj["doc_name"]
 
             # 1) 精确原文子串匹配
@@ -431,13 +557,12 @@ def verify_qa_citations(
                         if 1 <= est_line <= len(lines):
                             matched_line_1b = est_line
                             matched_heading = line_headings[est_line - 1]
-                page_no = (
-                    get_page_for_line(matched_line_1b, page_index, one_based=True)
-                    if (matched_line_1b and page_index)
-                    else None
-                )
-                sec_label = _format_section_or_doc(doc_name, matched_heading, multi_doc=multi_doc)
-                return True, sec_label, matched_line_1b, page_no
+                meta_hit = line_meta.get(matched_line_1b) if matched_line_1b else None
+                page_no = meta_hit.get("page") if isinstance(meta_hit, dict) else None
+                eff_file_name = (meta_hit.get("file_name") if isinstance(meta_hit, dict) else None) or doc_name
+                eff_doc_id = (meta_hit.get("doc_id") if isinstance(meta_hit, dict) else None) or doc_id
+                sec_label = _format_section_or_doc(eff_file_name, matched_heading, multi_doc=multi_doc)
+                return True, sec_label, matched_line_1b, page_no, eff_file_name, eff_doc_id
 
             # 3) 跨行/表格折行容错核验（仅对 >=10 字长引用且双行窗口覆盖率达标生效）
             if len(norm_q) >= 10:
@@ -450,17 +575,16 @@ def verify_qa_citations(
                         win = win + "\n" + lines[li + 1]
                     if _is_text_covered(clean_q, win):
                         line_1b = li + 1
-                        page_no = (
-                            get_page_for_line(line_1b, page_index, one_based=True)
-                            if page_index
-                            else None
-                        )
+                        meta_hit = line_meta.get(line_1b)
+                        page_no = meta_hit.get("page") if isinstance(meta_hit, dict) else None
+                        eff_file_name = (meta_hit.get("file_name") if isinstance(meta_hit, dict) else None) or doc_name
+                        eff_doc_id = (meta_hit.get("doc_id") if isinstance(meta_hit, dict) else None) or doc_id
                         sec_label = _format_section_or_doc(
-                            doc_name, line_headings[li], multi_doc=multi_doc
+                            eff_file_name, line_headings[li], multi_doc=multi_doc
                         )
-                        return True, sec_label, line_1b, page_no
+                        return True, sec_label, line_1b, page_no, eff_file_name, eff_doc_id
 
-        return False, "", None, None
+        return False, "", None, None, "", ""
 
     verified_list: list[dict[str, Any]] = []
     seen_quotes: set[str] = set()
@@ -483,12 +607,16 @@ def verify_qa_citations(
             or raw.get("doc_name")
             or ""
         ).strip()
-        is_verified, located_sec, line_start, page_no = _locate_quote(quote)
+        is_verified, located_sec, line_start, page_no, file_name, doc_id = _locate_quote(quote)
         entry: dict[str, Any] = {
             "section_or_doc": raw_section or located_sec or "招标文件原文",
             "quote": quote[:600],
             "verified": is_verified,
         }
+        if file_name:
+            entry["file_name"] = file_name
+        if doc_id:
+            entry["doc_id"] = doc_id
         if line_start is not None:
             entry["line_start"] = line_start
         if page_no is not None:
@@ -537,7 +665,8 @@ class TenderQASkill(Skill):
         documents = ctx.parameters.get("documents")
         document_text = str(ctx.parameters.get("document_text") or "")
         history = ctx.parameters.get("history") or []
-        budget = int(ctx.parameters.get("budget") or 20000)
+        sections = ctx.parameters.get("sections")
+        budget = int(ctx.parameters.get("budget") or 28000)
 
         docs = _normalize_documents_input(documents, document_text)
         if not docs:
@@ -548,16 +677,20 @@ class TenderQASkill(Skill):
             docs,
             question,
             history=history,
+            sections=sections,
             budget=budget,
         )
 
         context_blocks: list[str] = []
         for idx, p in enumerate(passages, 1):
-            loc_parts = [p["section_or_doc"]]
-            if p.get("page") is not None:
-                loc_parts.append(f"第{p['page']}页")
-            loc_parts.append(f"第{p['start_line']}行起")
-            header = f"【片段 {idx} | {' · '.join(loc_parts)}】"
+            if p.get("is_scoped"):
+                header = f"【精准定位原文 | {p['section_or_doc']}】"
+            else:
+                loc_parts = [p["section_or_doc"]]
+                if p.get("page") is not None:
+                    loc_parts.append(f"第{p['page']}页")
+                loc_parts.append(f"第{p['start_line']}行起")
+                header = f"【片段 {idx} | {' · '.join(loc_parts)}】"
             context_blocks.append(f"{header}\n{p['text']}")
         context_text = "\n\n---\n\n".join(context_blocks)
 

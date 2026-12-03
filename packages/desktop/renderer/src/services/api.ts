@@ -357,6 +357,82 @@ export interface Project {
   workflow?: ProjectWorkflow;
 }
 
+export interface TenderSourceRef {
+  doc_id?: string;
+  file_name?: string;
+  page?: number | null;
+  line_range?: [number, number] | null;
+  quote?: string;
+  verified?: boolean;
+}
+
+export interface InterpretDocumentItem {
+  id: string;
+  file_name: string;
+  file_size: number;
+  type: string;
+  parsed: boolean;
+  created_at: string;
+  page_count?: number | null;
+  page_estimated?: boolean;
+  char_count?: number;
+  table_count?: number;
+  section_count?: number;
+}
+
+export interface InterpretDocumentPreviewResponse {
+  id?: string;
+  file_name?: string;
+  content?: string;
+  parsed_content?: string;
+  doc_metadata?: Record<string, unknown>;
+  page_count?: number | null;
+  total_length?: number;
+}
+
+export interface InterpretSectionItem {
+  id?: string;
+  title: string;
+  level: number;
+  doc_id?: string;
+  file_name?: string;
+  page_start?: number | null;
+  page_end?: number | null;
+}
+
+export interface DocumentStructureFile {
+  doc_id: string;
+  file_name: string;
+  page_count?: number | null;
+  page_estimated?: boolean;
+  char_count?: number;
+  table_count?: number;
+  sections?: InterpretSectionItem[];
+}
+
+export interface DocumentStructureData {
+  files: DocumentStructureFile[];
+  total_files?: number;
+  total_pages?: number;
+  total_sections?: number;
+}
+
+export interface FormatSpecAttachment {
+  code: string;
+  name: string;
+  full_title: string;
+  volume?: string;
+  chapter_type?: string;
+}
+
+export interface FormatSpecData {
+  has_strict_format?: boolean;
+  volumes?: string[];
+  required_chapters?: string[];
+  required_attachments?: FormatSpecAttachment[];
+  format_tree?: Array<Record<string, unknown>>;
+}
+
 export interface TenderKeyPointsSummary {
   total_points: number;
   star_mandatory_count: number;
@@ -376,6 +452,7 @@ export interface MandatoryTechnicalPoint {
   marker: string;
   evidence_required: string;
   source_quote: string;
+  source?: TenderSourceRef | null;
 }
 
 export interface QualificationRedlinePoint {
@@ -386,6 +463,7 @@ export interface QualificationRedlinePoint {
   is_disqualification: boolean;
   evidence_required: string;
   consequence: string;
+  source?: TenderSourceRef | null;
 }
 
 export interface ScoringKeyPoint {
@@ -397,6 +475,7 @@ export interface ScoringKeyPoint {
   full_score_criteria: string;
   evidence_or_focus: string;
   suggested_section: string;
+  source?: TenderSourceRef | null;
 }
 
 export interface CommercialContractPoint {
@@ -406,6 +485,7 @@ export interface CommercialContractPoint {
   value: string;
   detail: string;
   is_redline: boolean;
+  source?: TenderSourceRef | null;
 }
 
 export interface SubmissionFormatPoint {
@@ -414,6 +494,7 @@ export interface SubmissionFormatPoint {
   topic: string;
   requirement: string;
   deadline_or_location: string;
+  source?: TenderSourceRef | null;
 }
 
 export interface RiskClarificationPoint {
@@ -424,6 +505,7 @@ export interface RiskClarificationPoint {
   clause_content: string;
   analysis: string;
   action_suggestion: string;
+  source?: TenderSourceRef | null;
 }
 
 export interface TenderKeyPoints {
@@ -446,6 +528,7 @@ export interface ScoringMatrixRow {
   response_section?: string;
   evidence_or_focus?: string;
   status?: string;
+  source?: TenderSourceRef | null;
 }
 
 export interface ScoringMatrixData {
@@ -470,6 +553,7 @@ export interface RiskAlertItem {
   suggestion?: string;
   action_suggestion?: string;
   negotiation_points?: string;
+  source?: TenderSourceRef | null;
 }
 
 export interface RiskAlertData {
@@ -492,6 +576,9 @@ export interface InterpretResultData {
   key_points?: TenderKeyPoints | null;
   scoring_matrix?: ScoringMatrixData | null;
   risk_flags?: RiskAlertData | null;
+  sections?: InterpretSectionItem[] | null;
+  document_structure?: DocumentStructureData | null;
+  format_spec?: FormatSpecData | null;
   [key: string]: unknown;
 }
 
@@ -507,7 +594,9 @@ export interface InterpretAnalysisPayload {
   key_points?: TenderKeyPoints | null;
   scoring_matrix: ScoringMatrixData | null;
   risk_flags: RiskAlertData | null;
-  sections: Array<{ title: string; level: number }> | null;
+  sections: InterpretSectionItem[] | null;
+  document_structure?: DocumentStructureData | null;
+  format_spec?: FormatSpecData | null;
 }
 
 export interface InterpretAnalysisResponse {
@@ -950,8 +1039,10 @@ export const interpretApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
-  listDocuments: (projectId: string) => api.get(`/interpret/documents/${projectId}`),
-  getDocument: (documentId: string) => api.get(`/interpret/document/${documentId}`),
+  listDocuments: (projectId: string) =>
+    api.get<{ documents: InterpretDocumentItem[] }>(`/interpret/documents/${projectId}`),
+  getDocument: (documentId: string) =>
+    api.get<InterpretDocumentPreviewResponse>(`/interpret/document/${documentId}`),
   deleteDocument: (documentId: string) =>
     api.delete<{ success: boolean; deleted_id?: string; tender_doc_id?: string | null }>(
       `/interpret/document/${encodeURIComponent(documentId)}`,
@@ -1079,7 +1170,7 @@ export const generateApi = {
   generateOutline: (
     projectId: string,
     mode: string = 'aligned',
-    payload?: { feedback?: string; current_outline?: OutlineNode[] },
+    payload?: { mode?: string; feedback?: string; current_outline?: OutlineNode[] },
   ) =>
     payload
       ? api.post(`/generate/${projectId}/outline?mode=${mode}`, payload)

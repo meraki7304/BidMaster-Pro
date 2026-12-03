@@ -19,6 +19,45 @@ from core.rag_engine.vector_store import (
 )
 
 
+def _metadata_matches_where(meta: dict[str, Any] | None, where: dict[str, Any] | None) -> bool:
+    """对内存 BM25 文档元数据执行 Chroma 风格 where 条件过滤，防止过滤检索串出无关文档。"""
+    if not where:
+        return True
+    m = meta if isinstance(meta, dict) else {}
+    for key, expected in where.items():
+        if key == "$and":
+            if not isinstance(expected, list) or not all(_metadata_matches_where(m, sub) for sub in expected):
+                return False
+            continue
+        if key == "$or":
+            if not isinstance(expected, list) or not any(_metadata_matches_where(m, sub) for sub in expected):
+                return False
+            continue
+        val = m.get(key)
+        if isinstance(expected, dict):
+            for op, target in expected.items():
+                if op == "$eq" and val != target:
+                    return False
+                elif op == "$ne" and val == target:
+                    return False
+                elif op == "$in" and (not isinstance(target, (list, tuple, set)) or val not in target):
+                    return False
+                elif op == "$nin" and isinstance(target, (list, tuple, set)) and val in target:
+                    return False
+                elif op == "$gt" and (val is None or val <= target):
+                    return False
+                elif op == "$gte" and (val is None or val < target):
+                    return False
+                elif op == "$lt" and (val is None or val >= target):
+                    return False
+                elif op == "$lte" and (val is None or val > target):
+                    return False
+        else:
+            if val != expected:
+                return False
+    return True
+
+
 class HybridRetriever:
     def __init__(self, vector_store: VectorStore, embedder: Embedder):
         self.vector_store = vector_store
@@ -40,6 +79,7 @@ class HybridRetriever:
         kb_id: str = "",
         kb_name: str = "",
         query_embedding: list[float] | None = None,
+        where: dict | None = None,
     ) -> list[dict]:
         # 向量校验与向量检索失败时必须直接抛错（如 IndexModelMismatchError），绝不静默退回 BM25。
         vector_results = await self._vector_search(
@@ -51,10 +91,11 @@ class HybridRetriever:
             kb_id=kb_id,
             kb_name=kb_name,
             query_embedding=query_embedding,
+            where=where,
         )
         if not vector_results:
             return []
-        keyword_results = self._bm25_search(query, top_k)
+        keyword_results = self._bm25_search(query, top_k, where=where)
         if not keyword_results:
             return vector_results[:top_k]
         fused = self._rrf_fusion(vector_results, keyword_results, k=60)
@@ -71,6 +112,7 @@ class HybridRetriever:
         kb_id: str = "",
         kb_name: str = "",
         query_embedding: list[float] | None = None,
+        where: dict | None = None,
     ) -> list[dict]:
         current_model = str(getattr(self.embedder, "model_name", "") or "").strip()
         index_info: dict[str, Any] | None = None
@@ -123,6 +165,8 @@ class HybridRetriever:
             "query_embedding": query_vec,
             "top_k": top_k * 3,
         }
+        if where is not None:
+            query_kwargs["where"] = where
         if isinstance(self.vector_store, VectorStore):
             query_kwargs.update(
                 expected_model=expected_model,
@@ -228,7 +272,7 @@ class HybridRetriever:
         norms[norms == 0] = 1.0
         self._tfidf_matrix = self._tfidf_matrix / norms
 
-    def _bm25_search(self, query: str, top_k: int) -> list[tuple[str, float]]:
+    def _bm25_search(self, query: str, top_k: int, *, where: dict | None = None) -> list[tuple[str, float]]:
         if self._tfidf_matrix is None or not self._documents:
             return []
 
@@ -253,12 +297,19 @@ class HybridRetriever:
 
         scores = self._tfidf_matrix @ query_vec
 
-        top_indices = np.argsort(scores)[::-1][:top_k]
+        ranked_indices = np.argsort(scores)[::-1]
 
         results: list[tuple[str, float]] = []
-        for idx in top_indices:
-            if scores[idx] > 0:
-                results.append((self._documents[idx], float(scores[idx])))
+        for idx in ranked_indices:
+            if scores[idx] <= 0:
+                break
+            if where is not None:
+                meta = self._doc_metadatas[idx] if idx < len(self._doc_metadatas) else {}
+                if not _metadata_matches_where(meta, where):
+                    continue
+            results.append((self._documents[idx], float(scores[idx])))
+            if len(results) >= top_k:
+                break
         return results
 
     def _rrf_fusion(

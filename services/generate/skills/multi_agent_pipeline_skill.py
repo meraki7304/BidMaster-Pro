@@ -93,11 +93,14 @@ class MultiAgentPipelineSkill(Skill):
         if ctx.db is not None:
             from sqlalchemy import select
             from services.models import Chapter, Project
-            from services.routers.interpret import get_project_tender_text
+            from services.routers.generate import _get_project_multi_doc_corpus
 
             proj = (await ctx.db.execute(select(Project).where(Project.id == project_id))).scalar_one_or_none()
             if proj and not ctx.parameters.get("tender_text"):
-                ctx.parameters["tender_text"] = await get_project_tender_text(ctx.db, proj)
+                corpus_text, avail_docs = await _get_project_multi_doc_corpus(ctx.db, proj)
+                ctx.parameters["tender_text"] = corpus_text
+                if avail_docs and not ctx.parameters.get("available_docs"):
+                    ctx.parameters["available_docs"] = avail_docs
             if proj and not ctx.parameters.get("bid_text"):
                 chs = (
                     await ctx.db.execute(
@@ -466,6 +469,8 @@ class MultiAgentPipelineSkill(Skill):
                 from services.routers.generate import (
                     _build_chapter_tender_context_bundle,
                     _extract_chapter_outline,
+                    _get_chapter_revisions,
+                    _get_chapter_supplement,
                     _resolve_generation_company_context,
                 )
 
@@ -646,7 +651,20 @@ class MultiAgentPipelineSkill(Skill):
                                             select(Outline).where(Outline.project_id == project_id)
                                         )
                                     ).scalar_one_or_none()
-                                    ch_outline_text = _extract_chapter_outline(r_outline, ctitle)
+                                    ch_outline_text = _extract_chapter_outline(r_outline, ctitle, chapter_id=cid)
+                                    ch_supplement = _get_chapter_supplement(r_proj, cid) if r_proj is not None else ""
+                                    ch_revisions = (
+                                        [
+                                            str(r.get("instruction") or "").strip()
+                                            for r in _get_chapter_revisions(r_proj, cid)
+                                            if isinstance(r, dict) and str(r.get("instruction") or "").strip()
+                                        ]
+                                        if r_proj is not None
+                                        else []
+                                    )
+                                    ch_user_instr = "\n".join(
+                                        p for p in (ch_supplement.strip(), *ch_revisions[-3:]) if p
+                                    )
                                     if r_proj is not None:
                                         ctx_bundle = await _build_chapter_tender_context_bundle(
                                             read_db,
@@ -656,6 +674,7 @@ class MultiAgentPipelineSkill(Skill):
                                             chapter_id=cid,
                                             outline=r_outline,
                                             budget=10000,
+                                            user_instruction=ch_user_instr,
                                         )
                                     else:
                                         ctx_bundle = {
@@ -692,11 +711,16 @@ class MultiAgentPipelineSkill(Skill):
                                             "tender_context": ctx_bundle["text"],
                                             "tender_raw_text": ctx_bundle.get("tender_raw_text") or ctx.parameters.get("tender_text", ""),
                                             "outline_tree": r_outline_tree,
+                                            "outline_manifest": ctx_bundle.get("outline_manifest", ""),
+                                            "project_info": ctx_bundle.get("project_info"),
+                                            "scoped_context": ctx_bundle.get("scoped_context"),
                                             "cert_plan": pipeline_cert_plan,
                                             "score_items": ctx_bundle.get("score_items") or [],
                                             "star_items": ctx_bundle.get("star_items") or [],
                                             "chapter_type": ctx_bundle.get("chapter_type"),
                                             "word_count": ctx_bundle.get("target_words", 3000),
+                                            "user_supplement": ch_supplement,
+                                            "revision_history": ch_revisions,
                                             "company_context": pipeline_company_ctx,
                                             "is_dark_bid": pipeline_is_dark_bid,
                                             "section_progress_callback": _on_iso_sec_prog,
@@ -773,7 +797,20 @@ class MultiAgentPipelineSkill(Skill):
                             if cancel_event is not None and cancel_event.is_set():
                                 raise asyncio.CancelledError("任务已取消")
 
-                            ch_outline_text = _extract_chapter_outline(outline_obj, ctitle)
+                            ch_outline_text = _extract_chapter_outline(outline_obj, ctitle, chapter_id=cid)
+                            ch_supplement = _get_chapter_supplement(proj_obj, cid) if proj_obj is not None else ""
+                            ch_revisions = (
+                                [
+                                    str(r.get("instruction") or "").strip()
+                                    for r in _get_chapter_revisions(proj_obj, cid)
+                                    if isinstance(r, dict) and str(r.get("instruction") or "").strip()
+                                ]
+                                if proj_obj is not None
+                                else []
+                            )
+                            ch_user_instr = "\n".join(
+                                p for p in (ch_supplement.strip(), *ch_revisions[-3:]) if p
+                            )
                             if proj_obj is not None:
                                 ctx_bundle = await _build_chapter_tender_context_bundle(
                                     ctx.db,
@@ -783,6 +820,7 @@ class MultiAgentPipelineSkill(Skill):
                                     chapter_id=cid,
                                     outline=outline_obj,
                                     budget=10000,
+                                    user_instruction=ch_user_instr,
                                 )
                             else:
                                 ctx_bundle = {
@@ -814,11 +852,16 @@ class MultiAgentPipelineSkill(Skill):
                                         "tender_context": ctx_bundle["text"],
                                         "tender_raw_text": ctx_bundle.get("tender_raw_text") or ctx.parameters.get("tender_text", ""),
                                         "outline_tree": outline_tree,
+                                        "outline_manifest": ctx_bundle.get("outline_manifest", ""),
+                                        "project_info": ctx_bundle.get("project_info"),
+                                        "scoped_context": ctx_bundle.get("scoped_context"),
                                         "cert_plan": pipeline_cert_plan,
                                         "score_items": ctx_bundle.get("score_items") or [],
                                         "star_items": ctx_bundle.get("star_items") or [],
                                         "chapter_type": ctx_bundle.get("chapter_type"),
                                         "word_count": ctx_bundle.get("target_words", 3000),
+                                        "user_supplement": ch_supplement,
+                                        "revision_history": ch_revisions,
                                         "company_context": pipeline_company_ctx,
                                         "is_dark_bid": pipeline_is_dark_bid,
                                         "section_progress_callback": _on_fb_sec_prog,
@@ -1082,6 +1125,12 @@ class MultiAgentPipelineSkill(Skill):
             base_params["scoring_matrix"] = scoring_matrix
             if interpret_data.get("analysis_context"):
                 base_params["analysis_context"] = interpret_data["analysis_context"]
+            if ctx.parameters.get("available_docs"):
+                base_params["available_docs"] = ctx.parameters["available_docs"]
+            if ctx.parameters.get("outline_feedback") or ctx.parameters.get("feedback"):
+                base_params["feedback"] = str(
+                    ctx.parameters.get("outline_feedback") or ctx.parameters.get("feedback") or ""
+                ).strip()
 
         elif stage["id"] == "content":
             outline_data = prev_results.get("outline", {}).get("data", {})

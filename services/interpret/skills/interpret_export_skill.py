@@ -157,9 +157,18 @@ _CN_LABELS: dict[str, str] = {
     # 15 维度顶层字段
     "project_name": "项目名称",
     "project_code": "项目编号",
+    "lot_no": "标段/包号",
     "procurement_method": "采购方式",
     "budget_amount": "预算金额",
+    "max_limit_price": "最高限价/控制价",
     "procurement_unit": "采购单位",
+    "agency_name": "招标代理机构",
+    "delivery_period": "工期/交货期/服务期",
+    "project_location": "实施/交货地点",
+    "sme_policy": "中小企业扶持政策",
+    "consortium_allowed": "联合体要求",
+    "import_allowed": "进口产品要求",
+    "site_survey": "现场踏勘/答疑",
     "project_overview": "项目概况",
     "unit_name": "单位名称",
     "address": "单位地址",
@@ -172,8 +181,12 @@ _CN_LABELS: dict[str, str] = {
     "personnel_requirement": "人员要求",
     "equipment_requirement": "设备要求",
     "other_requirements": "其他资格要求",
+    "procurement_items": "采购标的/货物清单",
     "technical_parameters": "主要技术参数",
     "technical_standards": "技术标准/规范",
+    "deliverables": "交付物清单",
+    "team_requirements": "团队与人员要求",
+    "sla_and_training": "培训与售后运维SLA",
     "service_requirements": "服务要求",
     "acceptance_criteria": "验收标准",
     "mandatory_params": "★▲强制性参数",
@@ -189,8 +202,13 @@ _CN_LABELS: dict[str, str] = {
     "payment_method": "缴纳形式",
     "deadline": "截止时间",
     "refund_conditions": "退还条件",
+    "performance_bond": "履约保证金",
+    "agency_fee": "招标代理服务费",
     "opening_time": "开标时间",
     "opening_location": "开标地点",
+    "bid_validity": "投标有效期",
+    "copies_and_sealing": "份数与分册装订要求",
+    "sample_or_demo": "样品/演示/述标要求",
     "sealing_requirements": "密封要求",
     "submission_method": "递交方式",
     "submission_deadline": "投标截止时间",
@@ -203,9 +221,11 @@ _CN_LABELS: dict[str, str] = {
     "reputation_score": "信誉评分",
     "other_items": "其他商务评分项",
     "payment_terms": "付款方式",
+    "delivery_and_schedule": "交货/服务进度要求",
     "breach_liability": "违约责任",
     "warranty_period": "质保期",
     "acceptance_standard": "验收标准",
+    "ip_and_confidentiality": "知识产权与保密条款",
     "dispute_resolution": "争议解决方式",
     "exclusivity_clauses": "排他性条款",
     "biased_scoring": "倾向性评分",
@@ -498,6 +518,29 @@ def _md_cell(value: Any, key_hint: str | None = None, context_key: str | None = 
     return text.replace("\r\n", " ").replace("\n", " ").replace("|", "\\|").strip()
 
 
+def _format_source_ref(source: Any) -> str:
+    """将条目的 source 元数据格式化为可读的来源文件名与页码说明。"""
+    if not isinstance(source, dict):
+        return ""
+    file_name = str(source.get("file_name") or "").strip()
+    page = source.get("page")
+    page_no: int | None = None
+    if page is not None:
+        try:
+            n = int(page)
+            if n > 0:
+                page_no = n
+        except (TypeError, ValueError):
+            page_no = None
+    if file_name and page_no is not None:
+        return f"{file_name} · 第{page_no}页"
+    if file_name:
+        return file_name
+    if page_no is not None:
+        return f"第{page_no}页"
+    return ""
+
+
 def _build_md_table(headers: list[str], rows: list[list[Any]]) -> list[str]:
     out = [
         "| " + " | ".join(_md_cell(h) for h in headers) + " |",
@@ -720,11 +763,12 @@ class InterpretExportSkill(Skill):
                         item.get("module", ""),
                         item.get("requirement", ""),
                         item.get("evidence_required", ""),
+                        _format_source_ref(item.get("source")),
                     ]
                     for item in mt
                     if isinstance(item, dict)
                 ]
-                lines.extend(_build_md_table(["编号", "级别", "条款号", "模块/设备", "具体技术与服务指标要求", "所需证明材料"], rows))
+                lines.extend(_build_md_table(["编号", "级别", "条款号", "模块/设备", "具体技术与服务指标要求", "所需证明材料", "来源出处"], rows))
                 lines.append("")
 
             # 1.2 资格门槛与废标红线
@@ -741,11 +785,12 @@ class InterpretExportSkill(Skill):
                         item.get("requirement", ""),
                         item.get("evidence_required", ""),
                         item.get("consequence", ""),
+                        _format_source_ref(item.get("source")),
                     ]
                     for item in qr
                     if isinstance(item, dict)
                 ]
-                lines.extend(_build_md_table(["编号", "条款号", "类别", "是否废标", "具体要求", "佐证材料", "不满足后果"], rows))
+                lines.extend(_build_md_table(["编号", "条款号", "类别", "是否废标", "具体要求", "佐证材料", "不满足后果", "来源出处"], rows))
                 lines.append("")
 
             # 1.3 评分细则得分点拆解
@@ -763,11 +808,12 @@ class InterpretExportSkill(Skill):
                         item.get("full_score_criteria", ""),
                         item.get("evidence_or_focus", ""),
                         item.get("suggested_section", ""),
+                        _format_source_ref(item.get("source")),
                     ]
                     for item in sp
                     if isinstance(item, dict)
                 ]
-                lines.extend(_build_md_table(["编号", "条款号", "类别", "评分项", "分值", "满分评判细则", "得分抓手/佐证", "建议应答章节"], rows))
+                lines.extend(_build_md_table(["编号", "条款号", "类别", "评分项", "分值", "满分评判细则", "得分抓手/佐证", "建议应答章节", "来源出处"], rows))
                 lines.append("")
 
             # 1.4 商务报价与合同硬指标
@@ -783,11 +829,12 @@ class InterpretExportSkill(Skill):
                         item.get("value", ""),
                         item.get("detail", ""),
                         "红线" if item.get("is_redline") else "常规",
+                        _format_source_ref(item.get("source")),
                     ]
                     for item in cc
                     if isinstance(item, dict)
                 ]
-                lines.extend(_build_md_table(["编号", "条款号", "主题", "核心数值/结论", "具体规则说明", "红线属性"], rows))
+                lines.extend(_build_md_table(["编号", "条款号", "主题", "核心数值/结论", "具体规则说明", "红线属性", "来源出处"], rows))
                 lines.append("")
 
             # 1.5 签署封装与递交硬性要求
@@ -802,11 +849,12 @@ class InterpretExportSkill(Skill):
                         item.get("topic", ""),
                         item.get("requirement", ""),
                         item.get("deadline_or_location", ""),
+                        _format_source_ref(item.get("source")),
                     ]
                     for item in sf
                     if isinstance(item, dict)
                 ]
-                lines.extend(_build_md_table(["编号", "条款号", "主题", "硬性要求", "时间节点/地点"], rows))
+                lines.extend(_build_md_table(["编号", "条款号", "主题", "硬性要求", "时间节点/地点", "来源出处"], rows))
                 lines.append("")
 
             # 1.6 排他倾向风险与质疑澄清要点
@@ -823,11 +871,12 @@ class InterpretExportSkill(Skill):
                         item.get("clause_content", ""),
                         item.get("analysis", ""),
                         item.get("action_suggestion", ""),
+                        _format_source_ref(item.get("source")),
                     ]
                     for item in rc
                     if isinstance(item, dict)
                 ]
-                lines.extend(_build_md_table(["编号", "条款号", "风险类别", "严重程度", "问题条款原文", "倾向性分析", "应对/质疑澄清要点"], rows))
+                lines.extend(_build_md_table(["编号", "条款号", "风险类别", "严重程度", "问题条款原文", "倾向性分析", "应对/质疑澄清要点", "来源出处"], rows))
                 lines.append("")
         else:
             lines.append("> 暂未生成重点提炼数据（可点击「单独刷新重点提炼」补充 6 大类具体要点）。")
@@ -854,11 +903,12 @@ class InterpretExportSkill(Skill):
                     r.get("criteria", ""),
                     r.get("evidence_or_focus", ""),
                     r.get("response_section", ""),
+                    _format_source_ref(r.get("source")),
                 ]
                 for idx, r in enumerate(matrix_rows, 1)
                 if isinstance(r, dict)
             ]
-            lines.extend(_build_md_table(["序号", "类别", "评分项", "分值", "评分标准", "得分抓手/佐证", "建议应答章节"], rows))
+            lines.extend(_build_md_table(["序号", "类别", "评分项", "分值", "评分标准", "得分抓手/佐证", "建议应答章节", "来源出处"], rows))
             lines.append("")
         else:
             lines.append("> 暂无评分矩阵明细数据。")
@@ -895,6 +945,9 @@ class InterpretExportSkill(Skill):
                     lines.append(f"- **类别**: {_risk_category_label(risk.get('category'))}")
                 if risk.get("location"):
                     lines.append(f"- **位置**: {_format_inline_value(risk.get('location'))}")
+                src_ref = _format_source_ref(risk.get("source"))
+                if src_ref:
+                    lines.append(f"- **来源出处**: {src_ref}")
                 if risk.get("content"):
                     lines.append(f"- **原文**: {_format_inline_value(risk.get('content'))}")
                 if risk.get("analysis"):

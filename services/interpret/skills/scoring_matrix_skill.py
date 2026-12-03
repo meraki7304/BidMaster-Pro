@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
-from services.interpret.skills.key_points_skill import build_topic_context
+from services.interpret.skills.key_points_skill import build_topic_context, verify_items_sources
 
 
 def coerce_score(value: Any) -> float:
@@ -199,10 +200,10 @@ class ScoringMatrixSkill(Skill):
                 text=tender_text,
                 keywords=_SCORING_KEYWORDS,
                 heading_keywords=_SCORING_HEADINGS,
-                budget=24000,
+                budget=36000,
                 include_starred=False,
                 include_redlines=False,
-                include_head_chars=1200,
+                include_head_chars=1500,
                 table_boost=True,
             )
             user_sections.append(f"【招标文件评分相关原文片段】\n{relevant_scoring_text}")
@@ -283,14 +284,20 @@ class ScoringMatrixSkill(Skill):
                 row_entry["source"] = dict(row["source"])
             elif row.get("source_quote"):
                 row_entry["source"] = {
+                    "doc_id": "",
+                    "file_name": "",
                     "quote": str(row.get("source_quote") or "").strip(),
                     "line_start": None,
                     "line_end": None,
+                    "line_range": None,
                     "page": None,
                     "heading": "",
                     "verified": None,
                 }
             matrix_rows.append(row_entry)
+
+        if matrix_rows and tender_text.strip():
+            matrix_rows = await asyncio.to_thread(verify_items_sources, matrix_rows, tender_text)
 
         total_score = round(sum(row["score"] for row in matrix_rows), 2)
         category_scores: dict[str, float] = {}

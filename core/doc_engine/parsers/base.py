@@ -28,8 +28,6 @@ EXT_MAP = {
     ".md": "txt_parser",
     ".html": "txt_parser",
     ".rtf": "txt_parser",
-    ".xlsx": "txt_parser",
-    ".pptx": "txt_parser",
 }
 
 

@@ -38,6 +38,10 @@ import {
   SlidersHorizontal,
   RotateCcw,
   Quote,
+  ListTree,
+  Copy,
+  Check,
+  FolderTree,
 } from 'lucide-react';
 import api, {
   interpretApi,
@@ -48,6 +52,11 @@ import api, {
   isLlmConfigErrorMessage,
   type BackgroundTaskResponse,
   type InterpretResult,
+  type InterpretDocumentItem,
+  type InterpretSectionItem,
+  type DocumentStructureData,
+  type FormatSpecData,
+  type TenderSourceRef,
   type TenderKeyPoints,
   type TenderKeyPointsSummary,
   type MandatoryTechnicalPoint,
@@ -61,6 +70,19 @@ import api, {
   type RiskAlertData,
   type RiskAlertItem,
 } from '../services/api';
+import {
+  buildScopeInstruction,
+  canUseInterpretQa,
+  findPageMarkerLineIndex,
+  formatDocumentStatsSummary,
+  formatPageCountLabel,
+  formatPageRangeLabel,
+  formatSourceBadgeLabel,
+  normalizeSourceRef,
+  resolveDocumentStructure,
+  resolveFormatSpec,
+  savePendingOutlineScopeIntent,
+} from '../utils/tenderStructure';
 import { useAppStore } from '../stores/appStore';
 import { useTaskStore } from '../stores/taskStore';
 import { hasPermission } from '../utils/permissions';
@@ -102,27 +124,20 @@ import { cn, focusRing } from '@/lib/utils';
 import { toneBorderL, toneSolidBg, toneText, type CategoryTone, type Tone } from '@/lib/tone';
 
 type Step = 'upload' | 'parse' | 'interpret' | 'done';
-type ResultTab = 'key_points' | 'mandatory' | 'scoring_matrix' | 'risk_alert' | 'dimensions';
+type ResultTab = 'key_points' | 'structure' | 'mandatory' | 'scoring_matrix' | 'risk_alert' | 'dimensions';
 type TechParamLevelFilter = 'all' | 'star' | 'triangle';
 type SeverityFilter = 'all' | 'critical' | 'high' | 'medium' | 'low';
 type MandatoryMarkerFilter = 'all' | 'star' | 'triangle' | 'other';
 type MandatorySectionFilter = 'all' | 'params' | 'disqualification' | 'qualifications' | 'commercial';
 
-interface DocInfo {
-  id: string;
-  file_name: string;
-  file_size: number;
-  type: string;
-  parsed: boolean;
-  created_at: string;
-}
+type DocInfo = InterpretDocumentItem;
 
 interface ParseResult {
   project_id: string;
   text_length: number;
   tables_count: number;
   sections_count: number;
-  sections: Array<{ title: string; level: number }>;
+  sections: InterpretSectionItem[];
   doc_metadata: Record<string, unknown>;
 }
 
@@ -668,6 +683,7 @@ function deriveMatrixFromKeyPoints(kp: TenderKeyPoints | null): ScoringMatrixDat
     criteria: sp.full_score_criteria,
     evidence_or_focus: sp.evidence_or_focus,
     response_section: sp.suggested_section,
+    source: normalizeSourceRef(sp.source),
   }));
   return normalizeScoringMatrix({ rows, source: 'key_points' });
 }
@@ -683,6 +699,7 @@ function deriveRisksFromKeyPoints(kp: TenderKeyPoints | null): RiskAlertData | n
     severity: rc.severity,
     analysis: rc.analysis,
     suggestion: rc.action_suggestion,
+    source: normalizeSourceRef(rc.source),
   }));
   return normalizeRiskFlags({ risks });
 }
@@ -696,6 +713,7 @@ interface NormalizedMandatoryParam {
   clause_no: string;
   evidence_required: string;
   source_quote: string;
+  source?: TenderSourceRef | null;
 }
 
 interface NormalizedDisqualificationClause {
@@ -705,6 +723,7 @@ interface NormalizedDisqualificationClause {
   isCritical: boolean;
   clause_no: string;
   consequence: string;
+  source?: TenderSourceRef | null;
 }
 
 interface NormalizedHardQualification {
@@ -714,6 +733,7 @@ interface NormalizedHardQualification {
   clause_no: string;
   evidence_required: string;
   is_disqualification: boolean;
+  source?: TenderSourceRef | null;
 }
 
 interface NormalizedCommercialRedline {
@@ -723,6 +743,7 @@ interface NormalizedCommercialRedline {
   detail: string;
   clause_no: string;
   is_redline: boolean;
+  source?: TenderSourceRef | null;
 }
 
 interface ScoringWeightEntry {
@@ -1020,6 +1041,7 @@ function normalizeMandatoryData(
       clause_no: pickString(item, 'clause_no', 'source_location'),
       evidence_required: pickString(item, 'evidence_required'),
       source_quote: pickString(item, 'source_quote'),
+      source: normalizeSourceRef(item.source),
     };
   });
 
@@ -1040,6 +1062,7 @@ function normalizeMandatoryData(
       isCritical,
       clause_no: pickString(item, 'clause_no'),
       consequence: pickString(item, 'consequence'),
+      source: normalizeSourceRef(item.source),
     };
   });
 
@@ -1051,6 +1074,7 @@ function normalizeMandatoryData(
       clause_no: pickString(item, 'clause_no'),
       evidence_required: pickString(item, 'evidence_required'),
       is_disqualification: Boolean(item.is_disqualification),
+      source: normalizeSourceRef(item.source),
     }),
   );
 
@@ -1066,6 +1090,7 @@ function normalizeMandatoryData(
         detail,
         clause_no: pickString(item, 'clause_no'),
         is_redline: item.is_redline !== false,
+        source: normalizeSourceRef(item.source),
       };
     })
     .sort((a, b) => Number(b.is_redline) - Number(a.is_redline));
@@ -1099,6 +1124,7 @@ function deriveMandatoryFromKeyPoints(
       clause_no: mt.clause_no || '',
       evidence_required: mt.evidence_required || '',
       source_quote: mt.source_quote || '',
+      source: normalizeSourceRef(mt.source),
     };
   });
 
@@ -1111,6 +1137,7 @@ function deriveMandatoryFromKeyPoints(
       isCritical: true,
       clause_no: qr.clause_no || '',
       consequence: qr.consequence || '资格审查不通过 / 废标',
+      source: normalizeSourceRef(qr.source),
     }));
 
   // 兼容旧项目（无 keyPoints 但有 15 维度 disqualification）
@@ -1131,6 +1158,7 @@ function deriveMandatoryFromKeyPoints(
           isCritical: true,
           clause_no: pickString(item, 'clause_no'),
           consequence: pickString(item, 'consequence') || '负偏离或不满足将导致废标',
+          source: normalizeSourceRef(item.source),
         });
       }
     });
@@ -1145,6 +1173,7 @@ function deriveMandatoryFromKeyPoints(
       clause_no: qr.clause_no || '',
       evidence_required: qr.evidence_required || '',
       is_disqualification: false,
+      source: normalizeSourceRef(qr.source),
     }));
 
   const commercial_redlines: NormalizedCommercialRedline[] = [...(kp?.commercial_contract || [])]
@@ -1156,6 +1185,7 @@ function deriveMandatoryFromKeyPoints(
       detail: cc.detail && cc.detail !== cc.value ? cc.detail : '',
       clause_no: cc.clause_no || '',
       is_redline: Boolean(cc.is_redline),
+      source: normalizeSourceRef(cc.source),
     }));
 
   const weights = buildScoringWeightEntries(null, matrix, kp, dims);
@@ -1177,9 +1207,8 @@ function matchesSearch(keyword: string, values: Array<string | number | undefine
   return values.some((v) => v !== undefined && v !== null && String(v).toLowerCase().includes(q));
 }
 
+// 默认展开前 3 个核心板块（★/▲ 实质性技术参数、资格与废标红线、评分细则与加分项），其余折叠并展示条数徽标
 const DEFAULT_COLLAPSED_KP_SECTIONS: Record<string, boolean> = {
-  qualification_redlines: true,
-  scoring_points: true,
   commercial_contract: true,
   submission_format: true,
   risk_clarification: true,
@@ -1197,7 +1226,15 @@ const FIELD_LABELS: Record<string, string> = {
   lot_no: '标段/包号',
   procurement_method: '采购方式',
   budget_amount: '预算金额',
+  max_limit_price: '最高限价/控制价',
   procurement_unit: '采购人',
+  agency_name: '招标代理机构',
+  delivery_period: '工期/交货期/服务期',
+  project_location: '实施/交货地点',
+  sme_policy: '中小企业扶持政策',
+  consortium_allowed: '联合体要求',
+  import_allowed: '进口产品要求',
+  site_survey: '现场踏勘/答疑',
   project_overview: '项目概况',
   unit_name: '单位名称',
   address: '地址',
@@ -1212,6 +1249,10 @@ const FIELD_LABELS: Record<string, string> = {
   other_requirements: '其他要求',
   technical_parameters: '技术参数',
   technical_standards: '技术标准',
+  procurement_items: '采购标的/货物清单',
+  deliverables: '交付物清单',
+  team_requirements: '团队与人员要求',
+  sla_and_training: '培训与售后运维SLA',
   service_requirements: '服务要求',
   acceptance_criteria: '验收标准',
   mandatory_params: '强制性参数',
@@ -1227,8 +1268,13 @@ const FIELD_LABELS: Record<string, string> = {
   payment_method: '缴纳形式',
   deadline: '截止时间',
   refund_conditions: '退还条件',
+  performance_bond: '履约保证金',
+  agency_fee: '招标代理服务费',
   opening_time: '开标时间',
   opening_location: '开标地点',
+  bid_validity: '投标有效期',
+  copies_and_sealing: '份数与分册装订要求',
+  sample_or_demo: '样品/演示/述标要求',
   sealing_requirements: '密封要求',
   submission_method: '递交方式',
   submission_deadline: '投标截止时间',
@@ -1241,9 +1287,11 @@ const FIELD_LABELS: Record<string, string> = {
   reputation_score: '信誉评分',
   other_items: '其他评分项',
   payment_terms: '付款方式',
+  delivery_and_schedule: '交货/服务进度要求',
   breach_liability: '违约责任',
   warranty_period: '质保期',
   acceptance_standard: '验收标准',
+  ip_and_confidentiality: '知识产权与保密条款',
   dispute_resolution: '争议解决',
   exclusivity_clauses: '排他性条款',
   biased_scoring: '倾向性评分',
@@ -1400,6 +1448,10 @@ export default function InterpretPage() {
   const [mandatoryData, setMandatoryData] = useState<Record<string, unknown> | null>(null);
   const [scoringMatrix, setScoringMatrix] = useState<ScoringMatrixData | null>(null);
   const [riskFlags, setRiskFlags] = useState<RiskAlertData | null>(null);
+  const [documentStructure, setDocumentStructure] = useState<DocumentStructureData | null>(null);
+  const [formatSpec, setFormatSpec] = useState<FormatSpecData | null>(null);
+  const [analysisSections, setAnalysisSections] = useState<InterpretSectionItem[]>([]);
+  const [copiedScopeKey, setCopiedScopeKey] = useState<string | null>(null);
 
   // 工作台交互状态
   const [activeTab, setActiveTab] = useState<ResultTab>('key_points');
@@ -1441,7 +1493,11 @@ export default function InterpretPage() {
     name: string;
     content: string;
     metadata: Record<string, unknown>;
+    pageCount?: number | null;
+    totalLength?: number;
+    targetPage?: number | null;
   } | null>(null);
+  const previewPreRef = useRef<HTMLPreElement | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [currentTenderVersion, setCurrentTenderVersion] = useState<string>('');
@@ -1511,6 +1567,10 @@ export default function InterpretPage() {
     setMandatoryData(null);
     setScoringMatrix(null);
     setRiskFlags(null);
+    setDocumentStructure(null);
+    setFormatSpec(null);
+    setAnalysisSections([]);
+    setCopiedScopeKey(null);
     setSearchQuery('');
     setKpCategoryFilter('all');
     setKpEvidenceOnly(false);
@@ -1567,6 +1627,10 @@ export default function InterpretPage() {
     setMandatoryData(null);
     setScoringMatrix(null);
     setRiskFlags(null);
+    setDocumentStructure(null);
+    setFormatSpec(null);
+    setAnalysisSections([]);
+    setCopiedScopeKey(null);
     setKpLoading(false);
     setMandatoryLoading(false);
     setMatrixLoading(false);
@@ -1858,14 +1922,41 @@ export default function InterpretPage() {
       }
 
       const payload = result.data || {};
-      const payloadRawMandatory = (payload.dimensions as Record<string, unknown> | undefined)
-        ?._mandatory_extract;
+      const rawDimsObj =
+        payload.dimensions && typeof payload.dimensions === 'object' && !Array.isArray(payload.dimensions)
+          ? (payload.dimensions as Record<string, unknown>)
+          : null;
+      const payloadRawMandatory = rawDimsObj?._mandatory_extract;
       if (
         payloadRawMandatory &&
         typeof payloadRawMandatory === 'object' &&
         !Array.isArray(payloadRawMandatory)
       ) {
         setMandatoryData(payloadRawMandatory as Record<string, unknown>);
+      }
+      const nextDocStructure = resolveDocumentStructure({
+        documentStructure: payload.document_structure,
+        rawDimensions: rawDimsObj,
+        fallbackSections: Array.isArray(payload.sections) ? payload.sections : undefined,
+      });
+      const nextFormatSpec = resolveFormatSpec({
+        formatSpec: payload.format_spec,
+        rawDimensions: rawDimsObj,
+      });
+      if (nextDocStructure.files.length > 0) {
+        setDocumentStructure(nextDocStructure);
+      } else if (options.reqReplace) {
+        setDocumentStructure(null);
+      }
+      if (nextFormatSpec) {
+        setFormatSpec(nextFormatSpec);
+      } else if (options.reqReplace) {
+        setFormatSpec(null);
+      }
+      if (Array.isArray(payload.sections) && payload.sections.length > 0) {
+        setAnalysisSections(payload.sections);
+      } else if (options.reqReplace) {
+        setAnalysisSections([]);
       }
       const nextDimsRaw = stripInternalKeys(payload.dimensions);
       const nextDims = hasValidDimensions(nextDimsRaw) ? nextDimsRaw : null;
@@ -2356,7 +2447,6 @@ export default function InterpretPage() {
           setCurrentTenderVersion(String(data.tender_version));
         }
         void loadAnalysisHistory(projectId, reqSeq);
-        void loadQaHistory(projectId, reqSeq);
 
         let restoredDocs: DocInfo[] = [];
         if (data.has_documents) {
@@ -2369,21 +2459,53 @@ export default function InterpretPage() {
           setDocuments([]);
         }
 
-        const sections = Array.isArray(data.analysis?.sections) ? data.analysis.sections : [];
+        const sections: InterpretSectionItem[] = Array.isArray(data.analysis?.sections)
+          ? data.analysis.sections
+          : [];
+        const summedDocTables = restoredDocs.reduce(
+          (sum, d) => sum + (typeof d.table_count === 'number' && d.table_count > 0 ? d.table_count : 0),
+          0,
+        );
+        const metaTablesRaw = (data.parse_info?.doc_metadata as Record<string, unknown> | null | undefined)
+          ?.table_count;
+        const metaTables =
+          typeof metaTablesRaw === 'number' && Number.isFinite(metaTablesRaw) && metaTablesRaw > 0
+            ? metaTablesRaw
+            : 0;
         const parsedObj: ParseResult | null = data.parse_info
           ? {
               project_id: projectId,
               text_length: data.parse_info.text_length || 0,
-              tables_count: 0,
+              tables_count: summedDocTables || metaTables,
               sections_count: data.parse_info.sections_count ?? sections.length,
               sections,
               doc_metadata: data.parse_info.doc_metadata || {},
             }
           : null;
 
+        const rawAnalysisDims =
+          data.analysis?.dimensions &&
+          typeof data.analysis.dimensions === 'object' &&
+          !Array.isArray(data.analysis.dimensions)
+            ? (data.analysis.dimensions as Record<string, unknown>)
+            : null;
+
+        const restoredStructure = resolveDocumentStructure({
+          documentStructure: data.analysis?.document_structure,
+          rawDimensions: rawAnalysisDims,
+          fallbackSections: sections,
+          fallbackDocs: restoredDocs,
+        });
+        const restoredFormatSpec = resolveFormatSpec({
+          formatSpec: data.analysis?.format_spec,
+          rawDimensions: rawAnalysisDims,
+        });
+        setAnalysisSections(sections);
+        setDocumentStructure(restoredStructure.files.length > 0 ? restoredStructure : null);
+        setFormatSpec(restoredFormatSpec);
+
         // 在剥离内部键之前先提取持久化在 dimensions._mandatory_extract 中的全书深度扫描结果
-        const rawMandatory = (data.analysis?.dimensions as Record<string, unknown> | null | undefined)
-          ?._mandatory_extract;
+        const rawMandatory = rawAnalysisDims?._mandatory_extract;
         let restoredMandatory: Record<string, unknown> | null =
           rawMandatory && typeof rawMandatory === 'object' && !Array.isArray(rawMandatory)
             ? (rawMandatory as Record<string, unknown>)
@@ -2434,6 +2556,7 @@ export default function InterpretPage() {
         }
 
         if (hasAnyAnalysis) {
+          void loadQaHistory(projectId, reqSeq);
           setDimensions(validDims);
           setKeyPoints(kp);
           setMandatoryData(restoredMandatory);
@@ -2446,6 +2569,9 @@ export default function InterpretPage() {
               key_points: kp,
               scoring_matrix: sm,
               risk_flags: rf,
+              sections,
+              document_structure: restoredStructure.files.length > 0 ? restoredStructure : null,
+              format_spec: restoredFormatSpec,
             },
           });
           if (parsedObj) {
@@ -2454,6 +2580,7 @@ export default function InterpretPage() {
           setActiveTab('key_points');
           setCurrentStep('done');
         } else if (data.has_parsed) {
+          setQaHistory([]);
           setDimensions(null);
           setKeyPoints(null);
           setMandatoryData(restoredMandatory);
@@ -3073,6 +3200,7 @@ export default function InterpretPage() {
   };
 
   const openAssistantDrawer = (tab: AssistantDrawerTab) => {
+    if (!hasInterpretResult) return;
     setAssistantDrawerTab(tab);
     setAssistantDrawerOpen(true);
     setRefineError('');
@@ -3222,7 +3350,7 @@ export default function InterpretPage() {
 
   const handleAskTender = async (overrideQuestion?: string) => {
     const q = (overrideQuestion ?? qaInput).trim();
-    if (!selectedProjectId || !q || qaAsking) return;
+    if (!selectedProjectId || !canUseInterpretQa(hasInterpretResult, parsedDocCount) || !q || qaAsking) return;
     const reqSeq = projectSeqRef.current;
     const reqProjectId = selectedProjectId;
     setQaAsking(true);
@@ -3433,18 +3561,23 @@ export default function InterpretPage() {
     );
   };
 
-  const handlePreviewDoc = async (docId: string, docName: string) => {
+  const handlePreviewDoc = async (docId: string, docName: string, targetPage?: number | null) => {
     if (previewLoadingId) return;
     const reqSeq = projectSeqRef.current;
     setPreviewLoadingId(docId);
     try {
       const res = await interpretApi.getDocument(docId);
       if (projectSeqRef.current !== reqSeq) return;
-      const data = res.data;
+      const data = res.data || {};
+      const previewContent =
+        data.content || data.parsed_content || '（文件尚未解析，请先执行解析步骤）';
       setPreviewDoc({
-        name: docName,
-        content: data.parsed_content || '（文件尚未解析，请先执行解析步骤）',
+        name: data.file_name || docName,
+        content: previewContent,
         metadata: data.doc_metadata || {},
+        pageCount: data.page_count ?? null,
+        totalLength: typeof data.total_length === 'number' ? data.total_length : previewContent.length,
+        targetPage: targetPage ?? null,
       });
     } catch (e: unknown) {
       if (projectSeqRef.current === reqSeq) {
@@ -3452,12 +3585,71 @@ export default function InterpretPage() {
           name: docName,
           content: `加载失败：${getApiErrorMessage(e, '无法读取文件内容')}`,
           metadata: {},
+          targetPage: null,
         });
       }
     } finally {
       if (projectSeqRef.current === reqSeq) {
         setPreviewLoadingId(null);
       }
+    }
+  };
+
+  useEffect(() => {
+    if (!previewDoc?.targetPage || !previewPreRef.current) return;
+    const el = previewPreRef.current;
+    const markerIdx = findPageMarkerLineIndex(previewDoc.content, previewDoc.targetPage);
+    if (markerIdx < 0) return;
+    const ratio = previewDoc.content.length > 0 ? markerIdx / previewDoc.content.length : 0;
+    const scrollParent = el.parentElement;
+    if (scrollParent) {
+      requestAnimationFrame(() => {
+        scrollParent.scrollTop = Math.max(0, Math.floor(scrollParent.scrollHeight * ratio) - 24);
+      });
+    }
+  }, [previewDoc]);
+
+  const resolvePreviewTargetDoc = useCallback(
+    (source?: TenderSourceRef | null): DocInfo | null => {
+      if (!source) return null;
+      if (source.doc_id) {
+        const byId = visibleDocuments.find((d) => d.id === source.doc_id);
+        if (byId) return byId;
+      }
+      if (source.file_name) {
+        const exact = visibleDocuments.find((d) => d.file_name === source.file_name);
+        if (exact) return exact;
+        const fuzzy = visibleDocuments.find(
+          (d) =>
+            d.file_name.includes(source.file_name || '') ||
+            (source.file_name || '').includes(d.file_name),
+        );
+        if (fuzzy) return fuzzy;
+      }
+      if (visibleDocuments.length === 1 && source.page) {
+        return visibleDocuments[0];
+      }
+      return null;
+    },
+    [visibleDocuments],
+  );
+
+  const handleJumpToOutlineWithScope = (instruction: string) => {
+    if (!selectedProjectId || !instruction.trim()) return;
+    savePendingOutlineScopeIntent(selectedProjectId, instruction);
+    navigate(`/generate?tab=outline&outlineFeedback=${encodeURIComponent(instruction)}`);
+  };
+
+  const handleCopyScopeInstruction = async (scopeKey: string, instruction: string) => {
+    if (!instruction.trim()) return;
+    try {
+      await navigator.clipboard.writeText(instruction);
+      setCopiedScopeKey(scopeKey);
+      setTimeout(() => {
+        setCopiedScopeKey((prev) => (prev === scopeKey ? null : prev));
+      }, 2000);
+    } catch {
+      // 剪贴板不可用时静默忽略
     }
   };
 
@@ -3482,6 +3674,28 @@ export default function InterpretPage() {
     () => riskFlags || deriveRisksFromKeyPoints(keyPoints),
     [riskFlags, keyPoints],
   );
+
+  const effectiveDocumentStructure = useMemo(
+    () =>
+      resolveDocumentStructure({
+        documentStructure,
+        fallbackSections: analysisSections.length > 0 ? analysisSections : parseResult?.sections || [],
+        fallbackDocs: visibleDocuments,
+      }),
+    [documentStructure, analysisSections, parseResult?.sections, visibleDocuments],
+  );
+
+  const effectiveFormatSpec = useMemo(() => formatSpec, [formatSpec]);
+
+  const structureBadgeCount = useMemo(() => {
+    const secCount = effectiveDocumentStructure.total_sections || 0;
+    const attCount = effectiveFormatSpec?.required_attachments?.length || 0;
+    const chapCount = effectiveFormatSpec?.required_chapters?.length || 0;
+    if (secCount > 0) return secCount;
+    if (attCount > 0) return attCount;
+    if (chapCount > 0) return chapCount;
+    return effectiveDocumentStructure.files.length;
+  }, [effectiveDocumentStructure, effectiveFormatSpec]);
 
   const effectiveMandatory = useMemo(
     () =>
@@ -3762,7 +3976,9 @@ export default function InterpretPage() {
             >
               {typeof item === 'object' && item !== null ? (
                 <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-                  {Object.entries(item as Record<string, unknown>).map(([k, v]) => (
+                  {Object.entries(item as Record<string, unknown>)
+                    .filter(([k]) => !k.startsWith('_'))
+                    .map(([k, v]) => (
                     <span key={k}>
                       <strong className="font-semibold text-muted-foreground">
                         {FIELD_LABELS[k] || k}：
@@ -3812,6 +4028,429 @@ export default function InterpretPage() {
     </Table>
   );
 
+  const renderSourceBadge = (source?: TenderSourceRef | null) => {
+    const normalized = normalizeSourceRef(source);
+    const label = formatSourceBadgeLabel(normalized);
+    if (!label || !normalized) return null;
+    const targetDoc = resolvePreviewTargetDoc(normalized);
+    if (targetDoc) {
+      return (
+        <Tooltip
+          content={
+            normalized.page
+              ? `点击预览《${targetDoc.file_name}》并定位至第 ${normalized.page} 页`
+              : `点击预览《${targetDoc.file_name}》原文`
+          }
+        >
+          <BadgeButton
+            variant="neutral"
+            type="button"
+            disabled={previewLoadingId !== null}
+            onClick={() => void handlePreviewDoc(targetDoc.id, targetDoc.file_name, normalized.page)}
+            className="max-w-full border-primary/25 bg-primary-soft/50 text-2xs font-medium text-primary hover:bg-primary-soft tabular-nums"
+          >
+            <FileText className="size-3 shrink-0" />
+            <span className="truncate">{label}</span>
+          </BadgeButton>
+        </Tooltip>
+      );
+    }
+    return (
+      <Badge
+        variant="neutral"
+        className="max-w-full text-2xs font-normal text-muted-foreground tabular-nums"
+        title={label}
+      >
+        <FileText className="size-3 shrink-0" />
+        <span className="truncate">{label}</span>
+      </Badge>
+    );
+  };
+
+  const renderStructureTab = () => {
+    const filesList = effectiveDocumentStructure.files || [];
+    const totalFiles = effectiveDocumentStructure.total_files || filesList.length;
+    const totalPages = effectiveDocumentStructure.total_pages || 0;
+    const totalSections = effectiveDocumentStructure.total_sections || 0;
+    const volumes = effectiveFormatSpec?.volumes || [];
+    const requiredChapters = effectiveFormatSpec?.required_chapters || [];
+    const requiredAttachments = effectiveFormatSpec?.required_attachments || [];
+    const formatTree = effectiveFormatSpec?.format_tree || [];
+
+    if (filesList.length === 0 && !effectiveFormatSpec) {
+      return (
+        <Empty className="rounded-md border border-dashed border-input bg-muted/50 px-6 py-12">
+          <EmptyHeader>
+            <EmptyMedia>
+              <FolderTree className="size-8 text-muted-foreground/70" />
+            </EmptyMedia>
+            <EmptyTitle>暂未识别到文档目录与格式结构</EmptyTitle>
+            <EmptyDescription>
+              重新解析并执行全量 AI 解读后，将展示各招标文件的章节目录树、起止页码及投标文件格式组成清单。
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      );
+    }
+
+    return (
+      <div className="flex flex-col gap-4">
+        {/* 顶部全景汇总条 */}
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-4 py-3 text-xs">
+          <Badge variant="primary" className="tabular-nums">
+            <FileText className="size-3" />
+            <span>招标文件 {totalFiles} 份</span>
+          </Badge>
+          {totalPages > 0 && (
+            <Badge variant="neutral" className="tabular-nums">
+              <span>累计 {totalPages} 页</span>
+            </Badge>
+          )}
+          <Badge variant="neutral" className="tabular-nums">
+            <ListTree className="size-3" />
+            <span>目录章节 {totalSections} 节</span>
+          </Badge>
+          {effectiveFormatSpec ? (
+            <Badge variant={effectiveFormatSpec.has_strict_format ? 'warning' : 'success'}>
+              {effectiveFormatSpec.has_strict_format
+                ? `明确投标格式要求（${requiredAttachments.length} 份标准表单）`
+                : `已识别参考格式（${requiredChapters.length + requiredAttachments.length} 项）`}
+            </Badge>
+          ) : (
+            <Badge variant="neutral">未声明固定投标表单目录</Badge>
+          )}
+          <span className="ml-auto text-muted-foreground">
+            点击任意章节页码可预览原文，或一键带入大纲生成页按该页码范围提取标题
+          </span>
+        </div>
+
+        {/* 区块一：各上传招标文件的章节目录树与起止页码 */}
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center gap-2">
+            <ListTree className="size-4 text-primary" />
+            <h4 className="m-0 text-sm font-semibold text-foreground">
+              招标文件章节目录与页码导航
+            </h4>
+          </div>
+
+          {filesList.length === 0 ? (
+            <Alert variant="info">
+              <AlertCircle />
+              <AlertDescription>暂未提取到章节目录节点，可先尝试重新解析招标文件。</AlertDescription>
+            </Alert>
+          ) : (
+            filesList.map((fileItem, fIdx) => {
+              const fileStats = formatDocumentStatsSummary({
+                page_count: fileItem.page_count,
+                page_estimated: fileItem.page_estimated,
+                char_count: fileItem.char_count,
+                table_count: fileItem.table_count,
+                section_count: fileItem.sections?.length || 0,
+              });
+              const matchedDoc =
+                visibleDocuments.find((d) => d.id === fileItem.doc_id) ||
+                visibleDocuments.find((d) => d.file_name === fileItem.file_name) ||
+                null;
+              const fileScopeInstruction = buildScopeInstruction({
+                fileName: fileItem.file_name,
+                pageStart: fileItem.page_count ? 1 : null,
+                pageEnd: fileItem.page_count || null,
+                intent: 'outline_titles',
+              });
+              const fileCopyKey = `file-${fileItem.doc_id}-${fIdx}`;
+
+              return (
+                <Card key={`${fileItem.doc_id}-${fIdx}`} className="gap-0 overflow-hidden py-0 md:py-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/40 px-4 py-3">
+                    <div className="flex min-w-0 flex-[1_1_220px] flex-wrap items-center gap-2">
+                      <FileText className="size-4 shrink-0 text-primary" />
+                      <span className="truncate text-sm font-semibold text-foreground" title={fileItem.file_name}>
+                        {fileItem.file_name}
+                      </span>
+                      {fileStats.map((stat) => (
+                        <Badge key={stat} variant="neutral" className="text-2xs tabular-nums">
+                          {stat}
+                        </Badge>
+                      ))}
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {matchedDoc && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          type="button"
+                          disabled={previewLoadingId !== null}
+                          onClick={() => void handlePreviewDoc(matchedDoc.id, matchedDoc.file_name)}
+                          className="h-7 px-2.5 text-xs"
+                        >
+                          {previewLoadingId === matchedDoc.id ? (
+                            <Spinner className="size-3" aria-hidden="true" />
+                          ) : (
+                            <Eye className="size-3.5" />
+                          )}
+                          <span>预览原文</span>
+                        </Button>
+                      )}
+                      {fileScopeInstruction && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          type="button"
+                          onClick={() => void handleCopyScopeInstruction(fileCopyKey, fileScopeInstruction)}
+                          className="h-7 px-2 text-xs"
+                        >
+                          {copiedScopeKey === fileCopyKey ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
+                          <span>{copiedScopeKey === fileCopyKey ? '已复制' : '复制指令'}</span>
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="divide-y divide-border/60">
+                    {fileItem.sections && fileItem.sections.length > 0 ? (
+                      fileItem.sections.map((sec, sIdx) => {
+                        const pageRange = formatPageRangeLabel(sec.page_start, sec.page_end);
+                        const secFileName = sec.file_name || fileItem.file_name;
+                        const secInstruction = buildScopeInstruction({
+                          fileName: secFileName,
+                          pageStart: sec.page_start,
+                          pageEnd: sec.page_end,
+                          sectionTitle: sec.title,
+                          intent: 'outline_titles',
+                        });
+                        const secCopyKey = `sec-${fileItem.doc_id}-${sIdx}`;
+                        const indentPx = Math.max(0, Math.min((sec.level || 1) - 1, 4)) * 18;
+                        return (
+                          <div
+                            key={sec.id || `${sec.title}-${sIdx}`}
+                            className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm hover:bg-muted/30"
+                          >
+                            <div
+                              className="flex min-w-0 flex-[1_1_240px] items-center gap-2"
+                              style={{ paddingLeft: `${indentPx}px` }}
+                            >
+                              <Badge variant="neutral" className="shrink-0 px-1.5 py-0 text-2xs">
+                                {sec.level === 1
+                                  ? '一级'
+                                  : sec.level === 2
+                                    ? '二级'
+                                    : sec.level === 3
+                                      ? '三级'
+                                      : `${sec.level}级`}
+                              </Badge>
+                              <span
+                                className={cn(
+                                  'min-w-0 break-words',
+                                  sec.level <= 1 ? 'font-semibold text-foreground' : 'text-body',
+                                )}
+                              >
+                                {sec.title}
+                              </span>
+                            </div>
+                            <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+                              {pageRange && (
+                                matchedDoc ? (
+                                  <Tooltip content={`预览并定位至《${matchedDoc.file_name}》${pageRange}`}>
+                                    <BadgeButton
+                                      variant="primary"
+                                      type="button"
+                                      disabled={previewLoadingId !== null}
+                                      onClick={() =>
+                                        void handlePreviewDoc(
+                                          matchedDoc.id,
+                                          matchedDoc.file_name,
+                                          sec.page_start ?? sec.page_end,
+                                        )
+                                      }
+                                      className="font-mono text-2xs tabular-nums"
+                                    >
+                                      {pageRange}
+                                    </BadgeButton>
+                                  </Tooltip>
+                                ) : (
+                                  <Badge variant="primary" className="font-mono text-2xs tabular-nums">
+                                    {pageRange}
+                                  </Badge>
+                                )
+                              )}
+                              {secInstruction && (
+                                <>
+                                  <Tooltip content={`携带「${secInstruction}」前往投标生成页`}>
+                                    <Button
+                                      variant="soft"
+                                      size="sm"
+                                      type="button"
+                                      onClick={() => handleJumpToOutlineWithScope(secInstruction)}
+                                      className="h-6.5 px-2 text-2xs"
+                                    >
+                                      <Sparkles className="size-3" />
+                                      <span>以此范围去生成大纲</span>
+                                    </Button>
+                                  </Tooltip>
+                                  <Tooltip content={`复制指令：${secInstruction}`}>
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      type="button"
+                                      onClick={() => void handleCopyScopeInstruction(secCopyKey, secInstruction)}
+                                      className="h-6.5 px-2 text-2xs"
+                                    >
+                                      {copiedScopeKey === secCopyKey ? (
+                                        <Check className="size-3 text-success" />
+                                      ) : (
+                                        <Copy className="size-3" />
+                                      )}
+                                      <span>{copiedScopeKey === secCopyKey ? '已复制' : '复制指令'}</span>
+                                    </Button>
+                                  </Tooltip>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="px-4 py-4 text-xs text-muted-foreground">
+                        该文件暂未识别到层级章节标题，可直接预览原文或在生成页手动指定页码范围引用。
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              );
+            })
+          )}
+        </div>
+
+        {/* 区块二：《投标文件格式与组成清单》（format_spec） */}
+        <Card className="gap-0 overflow-hidden py-0 md:py-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-l-3 border-l-primary bg-card px-4 py-3">
+            <div className="flex items-center gap-2">
+              <BookOpen className="size-4 text-primary" />
+              <span className="text-base font-semibold text-foreground">
+                投标文件格式与组成清单
+              </span>
+              {effectiveFormatSpec?.has_strict_format && (
+                <Badge variant="warning">招标文件规定格式</Badge>
+              )}
+            </div>
+            {requiredAttachments.length > 0 && (
+              <Badge variant="neutral" className="tabular-nums">
+                标准表单 / 附件 {requiredAttachments.length} 项
+              </Badge>
+            )}
+          </div>
+
+          <div className="space-y-4 p-4">
+            {!effectiveFormatSpec ? (
+              <div className="text-sm text-muted-foreground">
+                招标文件未提取到固定的投标分册或标准附件范本，生成大纲时将结合评分细则与通用标书结构自动编排，也可在上方点击任意目录页码范围定制大纲。
+              </div>
+            ) : (
+              <>
+                {volumes.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-muted-foreground">分册结构要求</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {volumes.map((vol, i) => (
+                        <Badge key={`${vol}-${i}`} variant="primary">
+                          {vol}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {requiredChapters.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-muted-foreground">
+                      投标文件必备组成章节（{requiredChapters.length} 项）
+                    </div>
+                    <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,240px),1fr))] gap-2">
+                      {requiredChapters.map((chap, i) => (
+                        <div
+                          key={`${chap}-${i}`}
+                          className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs text-foreground"
+                        >
+                          <span className="font-mono text-muted-foreground tabular-nums">
+                            {String(i + 1).padStart(2, '0')}
+                          </span>
+                          <span className="min-w-0 break-words">{chap}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {requiredAttachments.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-muted-foreground">
+                      标准表单与附件清单（{requiredAttachments.length} 份）
+                    </div>
+                    <Table stackOnMobile containerClassName="max-w-full overflow-x-auto">
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="w-28">表单编号</TableHead>
+                          <TableHead>表单 / 附件名称</TableHead>
+                          <TableHead className="w-40">所属分册</TableHead>
+                          <TableHead className="w-28">章节类型</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {requiredAttachments.map((att, idx) => (
+                          <TableRow key={`${att.code}-${att.full_title}-${idx}`}>
+                            <TableCell className="font-mono text-xs text-muted-foreground">
+                              {att.code || `#${idx + 1}`}
+                            </TableCell>
+                            <TableCell className="text-sm font-medium text-foreground">
+                              {att.full_title || att.name}
+                            </TableCell>
+                            <TableCell className="text-xs text-body">
+                              {att.volume || '-'}
+                            </TableCell>
+                            <TableCell>
+                              {att.chapter_type ? (
+                                <Badge variant="neutral" className="text-2xs">
+                                  {att.chapter_type}
+                                </Badge>
+                              ) : (
+                                <span className="text-xs text-muted-foreground">-</span>
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+
+                {volumes.length === 0 &&
+                  requiredChapters.length === 0 &&
+                  requiredAttachments.length === 0 &&
+                  formatTree.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-semibold text-muted-foreground">
+                        识别到的格式结构节点（{formatTree.length} 项）
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        {formatTree.map((node, idx) => (
+                          <div
+                            key={idx}
+                            className="rounded-md border bg-muted/35 px-3 py-2 text-xs text-foreground"
+                          >
+                            {String(node.full_title || node.title || node.name || `格式节点 ${idx + 1}`)}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+              </>
+            )}
+          </div>
+        </Card>
+      </div>
+    );
+  };
+
   const renderDimensionsTab = () => {
     if (!dimensions || Object.keys(dimensions).length === 0) {
       return (
@@ -3830,7 +4469,7 @@ export default function InterpretPage() {
     }
 
     const orderedKeys = [
-      ...DIMENSION_ORDER.filter((k) => k in dimensions),
+      ...DIMENSION_ORDER.filter((k) => !k.startsWith('_') && k in dimensions),
       ...Object.keys(dimensions).filter((k) => !k.startsWith('_') && !DIMENSION_ORDER.includes(k)),
     ];
     const duplicateTabDims = new Set(['scoring', 'disqualification', 'risk']);
@@ -4264,6 +4903,7 @@ export default function InterpretPage() {
                             {item.clause_no}
                           </span>
                         )}
+                        {renderSourceBadge(item.source)}
                       </div>
                     </TableCell>
                     <TableCell className="align-top">
@@ -4394,6 +5034,7 @@ export default function InterpretPage() {
                           {item.clause_no}
                         </span>
                       )}
+                      {renderSourceBadge(item.source)}
                     </div>
                   </TableCell>
                   <TableCell
@@ -4462,6 +5103,7 @@ export default function InterpretPage() {
                             {item.clause_no}
                           </span>
                         )}
+                        {renderSourceBadge(item.source)}
                       </div>
                     </TableCell>
                     <TableCell
@@ -4557,7 +5199,10 @@ export default function InterpretPage() {
                       item.is_redline ? 'border-l-destructive' : 'border-l-transparent',
                     )}
                   >
-                    {item.clause_no || '-'}
+                    <div className="flex flex-col items-start gap-1">
+                      <span>{item.clause_no || '-'}</span>
+                      {renderSourceBadge(item.source)}
+                    </div>
                   </TableCell>
                   <TableCell className="align-top">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -4607,7 +5252,10 @@ export default function InterpretPage() {
                   <TableCell
                       className="align-top font-mono text-xs text-muted-foreground"
                   >
-                    {item.clause_no || '-'}
+                    <div className="flex flex-col items-start gap-1">
+                      <span>{item.clause_no || '-'}</span>
+                      {renderSourceBadge(item.source)}
+                    </div>
                   </TableCell>
                   <TableCell className="align-top">
                     <Badge
@@ -4668,6 +5316,7 @@ export default function InterpretPage() {
                         条款：{item.clause_no}
                       </span>
                     )}
+                    {renderSourceBadge(item.source)}
                   </div>
 
                   {item.clause_content && (
@@ -4999,6 +5648,7 @@ export default function InterpretPage() {
                                   条款：{item.clause_no}
                                 </span>
                               ) : null}
+                              {renderSourceBadge(item.source)}
                               {item.evidence_required ? (
                                 <div
                                     className="inline-flex items-start gap-1.5 rounded-sm border border-l-[2.5px] border-l-warning bg-muted/50 px-2.5 py-1.5 text-xs leading-normal text-body"
@@ -5008,7 +5658,7 @@ export default function InterpretPage() {
                                   />
                                   <span>{item.evidence_required}</span>
                                 </div>
-                              ) : !item.clause_no ? (
+                              ) : !item.clause_no && !item.source ? (
                                 <span className="text-xs text-muted-foreground">-</span>
                               ) : null}
                             </div>
@@ -5080,6 +5730,7 @@ export default function InterpretPage() {
                             条款：{item.clause_no}
                           </Badge>
                         )}
+                        {renderSourceBadge(item.source)}
                       </div>
                       <div className="leading-relaxed text-foreground">{item.content}</div>
                       {item.consequence && (
@@ -5153,13 +5804,16 @@ export default function InterpretPage() {
                           <Badge variant="primary">{item.type}</Badge>
                           {item.is_disqualification && <Badge variant="danger">废标红线</Badge>}
                         </div>
-                        {item.clause_no && (
-                          <span
-                            className="font-mono text-xs text-muted-foreground"
-                          >
-                            {item.clause_no}
-                          </span>
-                        )}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {item.clause_no && (
+                            <span
+                              className="font-mono text-xs text-muted-foreground"
+                            >
+                              {item.clause_no}
+                            </span>
+                          )}
+                          {renderSourceBadge(item.source)}
+                        </div>
                       </div>
                       <div className="leading-relaxed text-foreground">{item.content}</div>
                       {item.evidence_required && (
@@ -5235,7 +5889,10 @@ export default function InterpretPage() {
                             item.is_redline ? 'border-l-destructive' : 'border-l-transparent',
                           )}
                         >
-                          {item.clause_no || '-'}
+                          <div className="flex flex-col items-start gap-1">
+                            <span>{item.clause_no || '-'}</span>
+                            {renderSourceBadge(item.source)}
+                          </div>
                         </TableCell>
                         <TableCell className="align-top">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -5412,11 +6069,14 @@ export default function InterpretPage() {
                       </TableCell>
                       <TableCell className="align-top font-semibold text-foreground">
                         <div className="text-sm leading-normal">{row.item}</div>
-                        {row.clause_no && (
-                          <div
-                              className="mt-1 font-mono text-xs font-normal text-muted-foreground"
-                          >
-                            {row.clause_no}
+                        {(row.clause_no || row.source) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 font-normal">
+                            {row.clause_no && (
+                              <span className="font-mono text-xs text-muted-foreground">
+                                {row.clause_no}
+                              </span>
+                            )}
+                            {renderSourceBadge(row.source)}
                           </div>
                         )}
                       </TableCell>
@@ -5675,8 +6335,9 @@ export default function InterpretPage() {
                           </span>
                         </div>
                         <div
-                          className="ml-auto inline-flex min-w-0 max-w-full items-center gap-1.5"
+                          className="ml-auto inline-flex min-w-0 max-w-full flex-wrap items-center gap-1.5"
                         >
+                          {renderSourceBadge(risk.source)}
                           {locationText && (
                             <Badge
                               variant="neutral"
@@ -5870,18 +6531,25 @@ export default function InterpretPage() {
       );
     }
 
-    // 标签页不再挂计数：数量统一看头部徽标与各页筛选条，避免多处数字对不上
     const tabs: Array<{
       key: ResultTab;
       label: string;
       desc: string;
       icon: React.ReactNode;
+      count?: number;
     }> = [
       {
         key: 'key_points',
         label: '核心要点清单',
         desc: '技术参数、资格红线、评分、商务、递交与风险 6 大类清单',
         icon: <ListChecks className="size-4" />,
+      },
+      {
+        key: 'structure',
+        label: '目录与格式',
+        desc: '查看各招标文件章节目录树、起止页码与《投标文件格式与组成清单》',
+        icon: <FolderTree className="size-4" />,
+        count: structureBadgeCount > 0 ? structureBadgeCount : undefined,
       },
       {
         key: 'mandatory',
@@ -5939,7 +6607,7 @@ export default function InterpretPage() {
                     size="sm"
                     type="button"
                     onClick={() => openAssistantDrawer('refine')}
-                    disabled={anyBusy}
+                    disabled={!hasInterpretResult || anyBusy}
                   >
                     {refineLoading ? (
                       <Spinner className="size-3.5" aria-hidden="true" />
@@ -5955,6 +6623,7 @@ export default function InterpretPage() {
                     variant="soft"
                     size="sm"
                     type="button"
+                    disabled={!hasInterpretResult || anyBusy}
                     onClick={() => openAssistantDrawer('qa')}
                   >
                     <MessageSquareText />
@@ -6122,6 +6791,9 @@ export default function InterpretPage() {
                 <TabsTrigger value={tab.key}>
                   {tab.icon}
                   <span>{tab.label}</span>
+                  {typeof tab.count === 'number' && tab.count > 0 && (
+                    <TabsCount>{tab.count}</TabsCount>
+                  )}
                 </TabsTrigger>
               </Tooltip>
             ))}
@@ -6129,6 +6801,7 @@ export default function InterpretPage() {
 
           {/* 当前激活标签页主体内容 */}
           <TabsContent value="key_points">{activeTab === 'key_points' && renderKeyPointsTab()}</TabsContent>
+          <TabsContent value="structure">{activeTab === 'structure' && renderStructureTab()}</TabsContent>
           <TabsContent value="mandatory">{activeTab === 'mandatory' && renderMandatoryTab()}</TabsContent>
           <TabsContent value="scoring_matrix">{activeTab === 'scoring_matrix' && renderScoringMatrixTab()}</TabsContent>
           <TabsContent value="risk_alert">{activeTab === 'risk_alert' && renderRiskAlertTab()}</TabsContent>
@@ -6508,9 +7181,11 @@ export default function InterpretPage() {
                     </div>
                   </div>
                   <div className="flex flex-col gap-1.5">
-                    {visibleDocuments.map((d) => (
+                    {visibleDocuments.map((d) => {
+                      const docStats = formatDocumentStatsSummary(d);
+                      return (
                       <div
-                        className="flex items-center gap-2 text-xs text-body"
+                        className="flex flex-wrap items-center gap-2 text-xs text-body"
                         key={d.id}
                       >
                         <FileText className="size-3.5 shrink-0 text-muted-foreground" />
@@ -6521,7 +7196,8 @@ export default function InterpretPage() {
                           {d.file_name}
                         </span>
                         <span className="shrink-0 text-muted-foreground tabular-nums">
-                          ({formatFileSize(d.file_size)})
+                          {formatFileSize(d.file_size)}
+                          {docStats.length > 0 ? ` · ${docStats.join(' · ')}` : ''}
                         </span>
                         {d.parsed ? (
                           <Badge variant="success">已解析</Badge>
@@ -6567,7 +7243,8 @@ export default function InterpretPage() {
                           </Tooltip>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -6582,7 +7259,9 @@ export default function InterpretPage() {
                 已上传文件 ({visibleDocuments.length})
               </h4>
               <div className="flex flex-col gap-2">
-                {visibleDocuments.map((d) => (
+                {visibleDocuments.map((d) => {
+                  const docStats = formatDocumentStatsSummary(d);
+                  return (
                   <div
                     className={cn(
                       'flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-md border border-l-3 bg-card px-3.5 py-2.5',
@@ -6596,9 +7275,12 @@ export default function InterpretPage() {
                           {d.file_name}
                         </div>
                       <div
-                        className="mt-0.5 text-xs text-muted-foreground tabular-nums"
+                        className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground tabular-nums"
                       >
-                        {formatFileSize(d.file_size)}
+                        <span>{formatFileSize(d.file_size)}</span>
+                        {docStats.map((stat) => (
+                          <span key={stat}>· {stat}</span>
+                        ))}
                       </div>
                     </div>
                     {/* 状态徽标与操作按钮作为一组：窄屏时整组换到下一行并靠右，不拆散 */}
@@ -6658,7 +7340,8 @@ export default function InterpretPage() {
                     )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 
@@ -6727,22 +7410,33 @@ export default function InterpretPage() {
                     <div
                       className="mx-1.5 mt-1.5 mb-1 max-h-55 overflow-auto border-t pt-2.5"
                     >
-                      {parseResult.sections.map((s, i) => (
+                      {parseResult.sections.map((s, i) => {
+                        const pageRange = formatPageRangeLabel(s.page_start, s.page_end);
+                        return (
                         <div
-                          className="text-sm leading-relaxed text-body"
+                          className="flex flex-wrap items-center gap-1.5 text-sm leading-relaxed text-body"
                           key={i}
                           style={{
                             paddingLeft: `${(s.level - 1) * 18}px`,
                           }}
                         >
                           <span
-                            className="mr-1.5 text-2xs font-medium text-primary"
+                            className="text-2xs font-medium text-primary"
                           >
                             {s.level === 1 ? '一级' : s.level === 2 ? '二级' : s.level === 3 ? '三级' : `${s.level}级`}
                           </span>
-                          {s.title}
+                          <span>{s.title}</span>
+                          {s.file_name && visibleDocuments.length > 1 && (
+                            <span className="text-2xs text-muted-foreground">({s.file_name})</span>
+                          )}
+                          {pageRange && (
+                            <Badge variant="neutral" className="font-mono text-2xs tabular-nums">
+                              {pageRange}
+                            </Badge>
+                          )}
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                     </CollapsibleContent>
                   </Collapsible>
@@ -6841,17 +7535,24 @@ export default function InterpretPage() {
                   </CollapsibleTrigger>
                   <CollapsibleContent>
                   <div className="mx-1.5 mt-1.5 mb-1 flex flex-col gap-1.5">
-                    {parsedDocs.map((d) => (
+                    {parsedDocs.map((d) => {
+                      const docStats = formatDocumentStatsSummary(d);
+                      return (
                       <div
                         className="flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-md border bg-card px-3 py-2"
                         key={d.id}
                       >
                         <FileText className="size-4 shrink-0 text-success" />
-                        <span
-                          className="min-w-0 flex-[1_1_180px] text-sm wrap-anywhere text-foreground"
-                        >
-                          {d.file_name}
-                        </span>
+                        <div className="min-w-0 flex-[1_1_180px]">
+                          <div className="text-sm wrap-anywhere text-foreground">
+                            {d.file_name}
+                          </div>
+                          {docStats.length > 0 && (
+                            <div className="mt-0.5 text-2xs text-muted-foreground tabular-nums">
+                              {docStats.join(' · ')}
+                            </div>
+                          )}
+                        </div>
                         {/* 操作按钮作为一组：窄屏时整组换到下一行并靠右，不拆散 */}
                         <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-1.5">
                         <Button
@@ -6906,7 +7607,8 @@ export default function InterpretPage() {
                         )}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                   </CollapsibleContent>
                 </Collapsible>
@@ -6984,14 +7686,6 @@ export default function InterpretPage() {
                   >
                     <FileSearch />
                     <span>{hasInterpretResult ? '重新全量 AI 解读' : '开始全量 AI 解读'}</span>
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    type="button"
-                    onClick={() => openAssistantDrawer('qa')}
-                  >
-                    <MessageSquareText />
-                    <span>向招标文件提问</span>
                   </Button>
                   {hasInterpretResult && (
                     <Button
@@ -7318,11 +8012,32 @@ export default function InterpretPage() {
             </DialogHeader>
             {(() => {
               const metaEntries = formatDocMetadataEntries(previewDoc.metadata);
-              if (metaEntries.length === 0) return null;
+              const pageCountBadge = formatPageCountLabel(previewDoc.pageCount);
+              const hasTopBar =
+                metaEntries.length > 0 ||
+                Boolean(pageCountBadge) ||
+                Boolean(previewDoc.totalLength) ||
+                Boolean(previewDoc.targetPage);
+              if (!hasTopBar) return null;
               return (
                 <div
                   className="flex shrink-0 flex-wrap gap-2 border-b bg-muted/50 px-4 py-2.5 md:px-5"
                 >
+                  {previewDoc.targetPage && (
+                    <Badge variant="primary" className="tabular-nums">
+                      定位至第 {previewDoc.targetPage} 页
+                    </Badge>
+                  )}
+                  {pageCountBadge && (
+                    <Badge variant="neutral" className="tabular-nums">
+                      页数：{pageCountBadge}
+                    </Badge>
+                  )}
+                  {typeof previewDoc.totalLength === 'number' && previewDoc.totalLength > 0 && (
+                    <Badge variant="neutral" className="tabular-nums">
+                      字符数：{previewDoc.totalLength.toLocaleString()}
+                    </Badge>
+                  )}
                   {metaEntries.map((item) => (
                     <Badge variant="neutral" key={item.key} title={`${item.label}：${item.value}`}>
                       <span className="min-w-0 truncate">
@@ -7335,6 +8050,7 @@ export default function InterpretPage() {
             })()}
             <DialogBody>
               <pre
+                ref={previewPreRef}
                 className="m-0 font-sans text-sm leading-relaxed whitespace-pre-wrap break-words text-body"
               >
                 {previewDoc.content}
@@ -7377,6 +8093,7 @@ export default function InterpretPage() {
                 value={assistantDrawerTab}
                 onValueChange={(v) => {
                   const nextTab = v as AssistantDrawerTab;
+                  if (nextTab === 'qa' && !hasInterpretResult) return;
                   setAssistantDrawerTab(nextTab);
                   if (nextTab === 'qa' && selectedProjectId) {
                     void loadQaHistory(selectedProjectId);
@@ -7390,7 +8107,7 @@ export default function InterpretPage() {
                     <SlidersHorizontal />
                     <span>按建议补充/重解</span>
                   </TabsTrigger>
-                  <TabsTrigger value="qa" className="flex-1">
+                  <TabsTrigger value="qa" className="flex-1" disabled={!hasInterpretResult}>
                     <MessageSquareText />
                     <span>向招标文件提问</span>
                     {qaHistory.length > 0 && <TabsCount>{qaHistory.length}</TabsCount>}
@@ -7407,7 +8124,7 @@ export default function InterpretPage() {
                   <Alert variant="warning">
                     <AlertTriangle />
                     <AlertDescription>
-                      请先完成一次全量 AI 解读后再使用定向补充/修正；当前可切换到「向招标文件提问」直接查询已解析原文。
+                      请先完成一次全量 AI 解读后再使用定向补充或向招标文件提问。
                     </AlertDescription>
                   </Alert>
                 )}
@@ -7750,7 +8467,7 @@ export default function InterpretPage() {
                           type="button"
                           variant="chip"
                           size="sm"
-                          disabled={qaAsking || parsedDocCount === 0}
+                          disabled={!hasInterpretResult || qaAsking || parsedDocCount === 0}
                           onClick={() => void handleAskTender(q)}
                           className="h-auto rounded-full px-3 py-1 text-left text-xs font-normal whitespace-normal"
                         >
@@ -7868,7 +8585,7 @@ export default function InterpretPage() {
                   <Textarea
                     rows={2}
                     value={qaInput}
-                    disabled={qaAsking || parsedDocCount === 0}
+                    disabled={!hasInterpretResult || qaAsking || parsedDocCount === 0}
                     onChange={(e) => setQaInput(e.target.value)}
                     onKeyDown={(e) => {
                       if (
@@ -7881,16 +8598,18 @@ export default function InterpretPage() {
                       }
                     }}
                     placeholder={
-                      parsedDocCount === 0
-                        ? '请先完成招标文件解析后再提问'
-                        : '输入要核对的具体条款，如：是否接受联合体？质保期从哪天起算？（Enter 发送，Shift+Enter 换行）'
+                      !hasInterpretResult
+                        ? '请先完成一次全量 AI 解读后再向招标文件提问'
+                        : parsedDocCount === 0
+                          ? '请先完成招标文件解析后再提问'
+                          : '输入要核对的具体条款，如：是否接受联合体？质保期从哪天起算？（Enter 发送，Shift+Enter 换行）'
                     }
                     className="min-h-14 flex-1 resize-none"
                   />
                   <Button
                     type="button"
                     variant="primary"
-                    disabled={qaAsking || !qaInput.trim() || parsedDocCount === 0}
+                    disabled={!hasInterpretResult || qaAsking || !qaInput.trim() || parsedDocCount === 0}
                     onClick={() => void handleAskTender()}
                     className="shrink-0"
                   >

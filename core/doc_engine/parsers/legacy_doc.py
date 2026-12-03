@@ -22,6 +22,29 @@ _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _RTF_MAGIC = b"{\\rtf"
 
 _HEADING_STYLE_RE = re.compile(r"^(?:heading|标题)\s*(\d+)$", re.IGNORECASE)
+_CN_HEADING_STYLE_MAP = {
+    "一级标题": 1,
+    "二级标题": 2,
+    "三级标题": 3,
+    "四级标题": 4,
+    "五级标题": 5,
+    "六级标题": 6,
+}
+_CN_CHAPTER_L1_RE = re.compile(
+    r"^第[一二三四五六七八九十百千万零〇\d]+(?:部分|[章篇编册卷])(?:$|\s|[:：、.]|[^\s，。；！？]{1,30}$)"
+)
+_CN_CHAPTER_L2_RE = re.compile(
+    r"^第[一二三四五六七八九十百千\d]+节(?:$|\s|[:：、.]|[^\s，。；！？]{1,30}$)"
+)
+_CN_CHAPTER_PROSE_FOLLOW_RE = re.compile(
+    r"^第[一二三四五六七八九十百千万零〇\d]+(?:部分|[章篇编册卷节])(?:中|里|的|所|规定|明确|要求|提出|指出|所述|提到|已经|已对|应|须|需)"
+)
+_PAGE_BREAK_STYLE_BEFORE_RE = re.compile(
+    r"(?:page-break-before|break-before)\s*:\s*(?:always|page)", re.IGNORECASE
+)
+_PAGE_BREAK_STYLE_AFTER_RE = re.compile(
+    r"(?:page-break-after|break-after)\s*:\s*(?:always|page)", re.IGNORECASE
+)
 _META_CHARSET_RE = re.compile(rb"charset\s*=\s*['\"]?([a-zA-Z0-9._-]+)", re.IGNORECASE)
 
 
@@ -58,11 +81,131 @@ def heading_prefix_for_style(style_name: str) -> str:
         return ""
     if s.lower() == "title" or s == "标题":
         return "# "
+    if s in _CN_HEADING_STYLE_MAP:
+        return "#" * _CN_HEADING_STYLE_MAP[s] + " "
     m = _HEADING_STYLE_RE.match(s)
     if m:
         level = max(1, min(6, int(m.group(1))))
         return "#" * level + " "
     return ""
+
+
+def infer_chinese_heading_prefix(text: str) -> str:
+    """对无 Word 标题样式的独立中文章节标题行补全 Markdown 标题前缀。"""
+    s = (text or "").strip()
+    if not s or s.startswith("#") or len(s) > 65:
+        return ""
+    if s.endswith(("。", "；", ";", "，", ",", "！", "!", "？", "?")):
+        return ""
+    if "。" in s:
+        return ""
+    if _CN_CHAPTER_PROSE_FOLLOW_RE.match(s):
+        return ""
+    if _CN_CHAPTER_L1_RE.match(s):
+        return "# "
+    if _CN_CHAPTER_L2_RE.match(s):
+        return "## "
+    return ""
+
+
+def _split_lines_preserving_ff(text: str) -> list[str]:
+    """按 CR/LF 拆行，严格保留 \\x0c 分页符（Python str.splitlines 会把 \\x0c 当换行吞掉）。"""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    normalized = normalized.replace("\x0c", "\n\x0c\n")
+    return normalized.split("\n")
+
+
+def _split_long_plain_block(block: str, target_page_chars: int) -> list[str]:
+    """将无换行超长单段按句末标点切分为多页估算块，Markdown 表格块不拆分。"""
+    if not block or block.lstrip().startswith("|") or len(block) <= target_page_chars:
+        return [block] if block else []
+    chunks: list[str] = []
+    start = 0
+    n = len(block)
+    min_cut = max(200, int(target_page_chars * 0.6))
+    while start < n:
+        if n - start <= int(target_page_chars * 1.15):
+            chunks.append(block[start:].strip())
+            break
+        upper = min(n, start + int(target_page_chars * 1.15))
+        cut = -1
+        for pos in range(upper - 1, start + min_cut - 1, -1):
+            if block[pos] in "。！？.!?\n；;":
+                cut = pos + 1
+                break
+        if cut <= start:
+            cut = min(n, start + target_page_chars)
+        part = block[start:cut].strip()
+        if part:
+            chunks.append(part)
+        start = cut
+    return [c for c in chunks if c]
+
+
+def format_paged_blocks(
+    blocks: list[str],
+    *,
+    page_break_token: str = "\x0c",
+    estimate_threshold: int = 1200,
+    target_page_chars: int = 1000,
+) -> tuple[str, int, bool]:
+    """将段落/表格块序列按显式分页符或估算字数生成带 `[[P:n]]` 锚点的文本。
+
+    返回: `(formatted_text, page_count, page_estimated)`
+    """
+    pages: list[list[str]] = [[]]
+    for item in blocks:
+        if item == page_break_token:
+            pages.append([])
+        else:
+            cleaned = item.strip("\r\n") if isinstance(item, str) else ""
+            if cleaned.strip():
+                pages[-1].append(cleaned)
+
+    while len(pages) > 1 and not pages[-1]:
+        pages.pop()
+
+    if not any(pages):
+        return "", 0, False
+
+    if len(pages) > 1:
+        rendered_pages: list[str] = []
+        for idx, pg in enumerate(pages, start=1):
+            if pg:
+                rendered_pages.append(f"[[P:{idx}]]\n" + "\n".join(pg))
+            else:
+                rendered_pages.append(f"[[P:{idx}]]")
+        return "\n\n".join(rendered_pages), len(pages), False
+
+    single_blocks = pages[0]
+    total_chars = sum(len(b) for b in single_blocks)
+    if total_chars > estimate_threshold:
+        est_pages: list[list[str]] = [[]]
+        cur_chars = 0
+        soft_min = int(target_page_chars * 0.6)
+        soft_max = int(target_page_chars * 1.15)
+        for blk in single_blocks:
+            if est_pages[-1] and (
+                cur_chars >= target_page_chars
+                or (cur_chars >= soft_min and cur_chars + len(blk) > soft_max)
+            ):
+                est_pages.append([])
+                cur_chars = 0
+            est_pages[-1].append(blk)
+            cur_chars += len(blk)
+
+        if len(est_pages) == 1 and len(single_blocks) == 1:
+            split_parts = _split_long_plain_block(single_blocks[0], target_page_chars)
+            if len(split_parts) > 1:
+                est_pages = [[p] for p in split_parts]
+
+        rendered_est = [
+            f"[[P:{idx}]]\n" + "\n".join(pg)
+            for idx, pg in enumerate(est_pages, start=1)
+        ]
+        return "\n\n".join(rendered_est), len(est_pages), len(est_pages) > 1
+
+    return "[[P:1]]\n" + "\n".join(single_blocks), 1, False
 
 
 def detect_word_file_kind(file_path: str) -> str:
@@ -389,6 +532,18 @@ def parse_html_content(html_text: str, *, parser_label: str = "html-doc") -> Par
                 continue
 
             name = (child.name or "").lower()
+            style_attr = str(child.get("style") or "")
+            if style_attr and _PAGE_BREAK_STYLE_BEFORE_RE.search(style_attr):
+                if any(p != "\x0c" for p in text_parts):
+                    text_parts.append("\x0c")
+            if name == "br":
+                if style_attr and (
+                    _PAGE_BREAK_STYLE_BEFORE_RE.search(style_attr)
+                    or _PAGE_BREAK_STYLE_AFTER_RE.search(style_attr)
+                ):
+                    if any(p != "\x0c" for p in text_parts) and text_parts[-1] != "\x0c":
+                        text_parts.append("\x0c")
+                continue
             if name == "table":
                 rows = _extract_html_table(child)
                 if rows:
@@ -401,6 +556,8 @@ def parse_html_content(html_text: str, *, parser_label: str = "html-doc") -> Par
                     md = table_rows_to_markdown(rows)
                     if md:
                         text_parts.append(md)
+                if style_attr and _PAGE_BREAK_STYLE_AFTER_RE.search(style_attr):
+                    text_parts.append("\x0c")
                 continue
 
             if name in ("h1", "h2", "h3", "h4", "h5", "h6"):
@@ -412,6 +569,8 @@ def parse_html_content(html_text: str, *, parser_label: str = "html-doc") -> Par
                         text_parts.append(txt)
                     else:
                         text_parts.append(f"{'#' * level} {txt}")
+                if style_attr and _PAGE_BREAK_STYLE_AFTER_RE.search(style_attr):
+                    text_parts.append("\x0c")
                 continue
 
             if name in ("p", "li", "pre", "blockquote"):
@@ -423,6 +582,8 @@ def parse_html_content(html_text: str, *, parser_label: str = "html-doc") -> Par
                 if txt:
                     para_count += 1
                     text_parts.append(txt)
+                if style_attr and _PAGE_BREAK_STYLE_AFTER_RE.search(style_attr):
+                    text_parts.append("\x0c")
                 continue
 
             # 容器元素：如果内部还有块级子元素，继续递归；否则作为单段提取
@@ -437,16 +598,22 @@ def parse_html_content(html_text: str, *, parser_label: str = "html-doc") -> Par
                 if txt:
                     para_count += 1
                     text_parts.append(txt)
+            if style_attr and _PAGE_BREAK_STYLE_AFTER_RE.search(style_attr):
+                text_parts.append("\x0c")
 
     _walk(root)
+    paged_text, page_count, page_estimated = format_paged_blocks(text_parts)
 
     return ParsedDocument(
-        text="\n".join(text_parts),
+        text=paged_text,
         tables=tables,
         images=[],
         metadata={
             "paragraph_count": para_count,
             "table_count": len(tables),
+            "page_count": page_count,
+            "page_estimated": page_estimated,
+            "has_page_anchors": page_count > 0,
             "parser": parser_label,
         },
     )
@@ -491,12 +658,25 @@ def parse_mhtml_file(file_path: str) -> ParsedDocument:
         return parse_html_content(main_html, parser_label="mhtml-doc")
 
     if plain_chunks:
-        text = "\n".join(c.strip() for c in plain_chunks if c.strip())
+        raw_lines = [
+            "\x0c" if ln == "\x0c" else ln.strip()
+            for c in plain_chunks
+            for ln in _split_lines_preserving_ff(c)
+            if ln == "\x0c" or ln.strip()
+        ]
+        paged_text, page_count, page_estimated = format_paged_blocks(raw_lines)
         return ParsedDocument(
-            text=text,
+            text=paged_text,
             tables=[],
             images=[],
-            metadata={"paragraph_count": len(text.splitlines()), "table_count": 0, "parser": "mhtml-doc"},
+            metadata={
+                "paragraph_count": sum(1 for ln in raw_lines if ln != "\x0c"),
+                "table_count": 0,
+                "page_count": page_count,
+                "page_estimated": page_estimated,
+                "has_page_anchors": page_count > 0,
+                "parser": "mhtml-doc",
+            },
         )
 
     return parse_html_content(_decode_bytes(raw), parser_label="mhtml-doc")
@@ -524,8 +704,11 @@ def parse_wordml_file(file_path: str) -> ParsedDocument:
     para_count = 0
     table_idx = 0
 
-    def _extract_p_text(p_elem: ET.Element) -> tuple[str, str]:
+    def _extract_p_meta(p_elem: ET.Element) -> tuple[str, str, int | None, bool, bool]:
         style = ""
+        outline_lvl: int | None = None
+        page_break_before = False
+        has_page_break = False
         texts: list[str] = []
         for el in p_elem.iter():
             lname = _local(el.tag)
@@ -534,13 +717,39 @@ def parse_wordml_file(file_path: str) -> ParsedDocument:
                     if _local(k) == "val":
                         style = v or ""
                         break
+            elif lname == "outlineLvl":
+                for k, v in el.attrib.items():
+                    if _local(k) == "val":
+                        try:
+                            lvl_val = int(v)
+                            if 0 <= lvl_val <= 5:
+                                outline_lvl = lvl_val + 1
+                        except (TypeError, ValueError):
+                            pass
+                        break
+            elif lname == "pageBreakBefore":
+                val = next((v for k, v in el.attrib.items() if _local(k) == "val"), "1")
+                if str(val).lower() not in ("0", "false", "off"):
+                    page_break_before = True
+            elif lname == "lastRenderedPageBreak":
+                if not texts:
+                    page_break_before = True
+                else:
+                    has_page_break = True
             elif lname == "t" and el.text:
                 texts.append(el.text)
             elif lname == "tab":
                 texts.append("\t")
             elif lname == "br":
-                texts.append("\n")
-        return "".join(texts).strip(), style
+                br_type = next((v for k, v in el.attrib.items() if _local(k) == "type"), "")
+                if str(br_type).lower() == "page":
+                    if not texts:
+                        page_break_before = True
+                    else:
+                        has_page_break = True
+                else:
+                    texts.append("\n")
+        return "".join(texts).strip(), style, outline_lvl, page_break_before, has_page_break
 
     def _extract_tbl(tbl_elem: ET.Element) -> list[list[str]]:
         rows: list[list[str]] = []
@@ -554,7 +763,7 @@ def parse_wordml_file(file_path: str) -> ParsedDocument:
                 cell_parts: list[str] = []
                 for p in tc.iter():
                     if _local(p.tag) == "p":
-                        t, _ = _extract_p_text(p)
+                        t, _, _, _, _ = _extract_p_meta(p)
                         if t:
                             cell_parts.append(t)
                 row_cells.append(clean_cell_text(" ".join(cell_parts)))
@@ -568,14 +777,21 @@ def parse_wordml_file(file_path: str) -> ParsedDocument:
             lname = _local(child.tag)
             if lname == "p":
                 para_count += 1
-                txt, style = _extract_p_text(child)
-                if not txt:
-                    continue
-                prefix = heading_prefix_for_style(style)
-                if prefix and not txt.startswith("#"):
-                    text_parts.append(f"{prefix}{txt}")
-                else:
-                    text_parts.append(txt)
+                txt, style, outline_lvl, br_before, br_after = _extract_p_meta(child)
+                if br_before and any(p != "\x0c" for p in text_parts):
+                    text_parts.append("\x0c")
+                if txt:
+                    prefix = heading_prefix_for_style(style)
+                    if not prefix and outline_lvl is not None:
+                        prefix = "#" * outline_lvl + " "
+                    if not prefix:
+                        prefix = infer_chinese_heading_prefix(txt)
+                    if prefix and not txt.startswith("#"):
+                        text_parts.append(f"{prefix}{txt}")
+                    else:
+                        text_parts.append(txt)
+                if br_after:
+                    text_parts.append("\x0c")
             elif lname == "tbl":
                 rows = _extract_tbl(child)
                 if rows:
@@ -592,14 +808,18 @@ def parse_wordml_file(file_path: str) -> ParsedDocument:
                 _walk_body(child)
 
     _walk_body(body)
+    paged_text, page_count, page_estimated = format_paged_blocks(text_parts)
 
     return ParsedDocument(
-        text="\n".join(text_parts),
+        text=paged_text,
         tables=tables,
         images=[],
         metadata={
             "paragraph_count": para_count,
             "table_count": len(tables),
+            "page_count": page_count,
+            "page_estimated": page_estimated,
+            "has_page_anchors": page_count > 0,
             "parser": "wordml-doc",
         },
     )
@@ -651,13 +871,26 @@ def _try_antiword_parse(file_path: str, timeout: int = 60) -> tuple[ParsedDocume
         text = proc.stdout.decode("utf-8", errors="replace").strip()
         if not text:
             return None, "antiword 输出为空"
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        raw_blocks: list[str] = []
+        for raw_ln in _split_lines_preserving_ff(text):
+            if raw_ln == "\x0c":
+                raw_blocks.append("\x0c")
+            elif raw_ln.strip():
+                raw_blocks.append(raw_ln.strip())
+        paged_text, page_count, page_estimated = format_paged_blocks(raw_blocks)
         return (
             ParsedDocument(
-                text="\n".join(lines),
+                text=paged_text,
                 tables=[],
                 images=[],
-                metadata={"paragraph_count": len(lines), "table_count": 0, "parser": "antiword"},
+                metadata={
+                    "paragraph_count": sum(1 for b in raw_blocks if b != "\x0c"),
+                    "table_count": 0,
+                    "page_count": page_count,
+                    "page_estimated": page_estimated,
+                    "has_page_anchors": page_count > 0,
+                    "parser": "antiword",
+                },
             ),
             "",
         )
@@ -888,15 +1121,24 @@ def _format_msdoc_raw_text(raw_text: str) -> tuple[list[str], list[dict]]:
             current_table_rows = []
             expected_cols = 0
 
-    # 统一将分页符 \x0c 视作段落分隔
-    normalized = cleaned.replace("\x0c", "\r").replace("\r\n", "\r").replace("\n", "\r")
+    # 保留分页符 \x0c 作为独立分页边界，不再抹成普通换行
+    normalized = cleaned.replace("\r\n", "\r").replace("\n", "\r")
 
-    # 逐字符解析：普通段落以 \r 结尾，表格单元格以 \x07 结尾，行尾多一个 \x07（TTP）
+    # 逐字符解析：普通段落以 \r 结尾，表格单元格以 \x07 结尾，行尾多一个 \x07（TTP），分页符以 \x0c 标记
     buf: list[str] = []
     i = 0
     n = len(normalized)
     while i < n:
         ch = normalized[i]
+        if ch == "\x0c":
+            para = re.sub(r"\s+", " ", "".join(buf).replace("\x0b", " ")).strip()
+            buf.clear()
+            _flush_table()
+            if para:
+                text_parts.append(para)
+            text_parts.append("\x0c")
+            i += 1
+            continue
         if ch == "\x07":
             cell_text = clean_cell_text("".join(buf).replace("\x0b", " "))
             buf.clear()
@@ -1080,13 +1322,18 @@ def parse_ole2_doc_pure_python(file_path: str) -> ParsedDocument:
             tbl["index"] = len(tables)
             tables.append(tbl)
 
+    paged_text, page_count, page_estimated = format_paged_blocks(text_parts)
+
     return ParsedDocument(
-        text="\n".join(text_parts),
+        text=paged_text,
         tables=tables,
         images=[],
         metadata={
-            "paragraph_count": len(text_parts),
+            "paragraph_count": sum(1 for p in text_parts if p != "\x0c"),
             "table_count": len(tables),
+            "page_count": page_count,
+            "page_estimated": page_estimated,
+            "has_page_anchors": page_count > 0,
             "parser": "ole2-msdoc",
         },
     )
@@ -1230,7 +1477,9 @@ def parse_rtf_pure_python(file_path: str) -> ParsedDocument:
                             else:
                                 i += 1
                             skipped += 1
-                    elif word in ("par", "line", "row", "page"):
+                    elif word == "page":
+                        out.append("\n\x0c\n")
+                    elif word in ("par", "line", "row"):
                         out.append("\n")
                     elif word in ("tab", "cell"):
                         out.append("\t")
@@ -1254,16 +1503,28 @@ def parse_rtf_pure_python(file_path: str) -> ParsedDocument:
             i += 1
 
     _flush_hex()
-    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in "".join(out).splitlines()]
-    non_empty = [ln for ln in lines if ln]
+    raw_lines = _split_lines_preserving_ff("".join(out))
+    blocks: list[str] = []
+    for ln in raw_lines:
+        if ln == "\x0c":
+            blocks.append("\x0c")
+            continue
+        cleaned_ln = re.sub(r"[ \t]+", " ", ln).strip()
+        if cleaned_ln:
+            blocks.append(cleaned_ln)
+
+    paged_text, page_count, page_estimated = format_paged_blocks(blocks)
 
     return ParsedDocument(
-        text="\n".join(non_empty),
+        text=paged_text,
         tables=[],
         images=[],
         metadata={
-            "paragraph_count": len(non_empty),
+            "paragraph_count": sum(1 for b in blocks if b != "\x0c"),
             "table_count": 0,
+            "page_count": page_count,
+            "page_estimated": page_estimated,
+            "has_page_anchors": page_count > 0,
             "parser": "rtf-pure-python",
         },
     )
@@ -1375,13 +1636,23 @@ def parse_legacy_word_document(
         if _looks_like_plain_text(raw):
             text = _decode_bytes(raw).strip()
             if text:
+                with_ff = re.sub(r"\\page(?![a-zA-Z0-9_])", "\x0c", text)
+                raw_blocks = [
+                    "\x0c" if ln == "\x0c" else ln
+                    for ln in _split_lines_preserving_ff(with_ff)
+                    if ln == "\x0c" or ln.strip()
+                ]
+                paged_text, page_count, page_estimated = format_paged_blocks(raw_blocks)
                 return ParsedDocument(
-                    text=text,
+                    text=paged_text,
                     tables=[],
                     images=[],
                     metadata={
-                        "paragraph_count": len(text.splitlines()),
+                        "paragraph_count": sum(1 for b in raw_blocks if b != "\x0c"),
                         "table_count": 0,
+                        "page_count": page_count,
+                        "page_estimated": page_estimated,
+                        "has_page_anchors": page_count > 0,
                         "parser": "plain-text-fallback",
                         "detected_format": "plain_text",
                     },

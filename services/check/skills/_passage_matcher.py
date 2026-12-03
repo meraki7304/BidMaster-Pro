@@ -1071,21 +1071,31 @@ def extract_analysis_context(analysis: Any) -> dict[str, Any]:
             "commercial_contract": [],
             "submission_format": [],
             "risk_clarification": [],
+            "sections": [],
+            "document_structure": {},
+            "format_spec": {},
         }
 
     if isinstance(analysis, dict):
         raw_dims = analysis.get("dimensions")
         raw_matrix = analysis.get("scoring_matrix")
         raw_risk = analysis.get("risk_flags")
+        raw_sections = analysis.get("sections")
     else:
         raw_dims = getattr(analysis, "dimensions", None)
         raw_matrix = getattr(analysis, "scoring_matrix", None)
         raw_risk = getattr(analysis, "risk_flags", None)
+        raw_sections = getattr(analysis, "sections", None)
 
     raw_dims = raw_dims if isinstance(raw_dims, dict) else {}
     raw_kp = raw_dims.get("_key_points")
     key_points = raw_kp if isinstance(raw_kp, dict) else None
     clean_dims = {k: v for k, v in raw_dims.items() if not str(k).startswith("_")}
+    sections = [s for s in raw_sections if isinstance(s, dict)] if isinstance(raw_sections, list) else []
+    raw_doc_struct = raw_dims.get("_document_structure")
+    document_structure = raw_doc_struct if isinstance(raw_doc_struct, dict) else {}
+    raw_fmt_spec = raw_dims.get("_format_spec")
+    format_spec = raw_fmt_spec if isinstance(raw_fmt_spec, dict) else {}
 
     # 1) 项目概况
     proj_dim = clean_dims.get("project_info")
@@ -1203,4 +1213,7 @@ def extract_analysis_context(analysis: Any) -> dict[str, Any]:
         "commercial_contract": commercial_contract,
         "submission_format": submission_format,
         "risk_clarification": risk_clarification,
+        "sections": sections,
+        "document_structure": document_structure,
+        "format_spec": format_spec,
     }

@@ -838,6 +838,75 @@ async def get_task_status(
 # 大纲生成（异步任务模式，支持按修改意见重写）
 # ─────────────────────────────────────────────
 
+async def _get_project_multi_doc_corpus(
+    db: AsyncSession,
+    project: Project,
+) -> tuple[str, list[dict[str, Any]]]:
+    """组装项目全量非 bid 已解析招标文档的带边界多文件语料（[[DOC:id|file_name]] + [[P:n]]）与文档清单。
+
+    若数据库无 Document 记录（如单测直接 mock get_project_tender_text），自动回退 get_project_tender_text。
+    """
+    from core.doc_engine.parsers.pdf_parser import PAGE_ANCHOR_RE
+    from core.doc_engine.tender_locator import (
+        format_multi_doc_tender_text,
+        parse_multi_doc_corpus,
+    )
+
+    stmt = (
+        select(Document)
+        .where(
+            Document.project_id == project.id,
+            Document.type != "bid",
+        )
+        .order_by(Document.created_at)
+        .execution_options(populate_existing=True)
+    )
+    docs = list((await db.execute(stmt)).scalars().all())
+    parsed_docs = [d for d in docs if (d.parsed_content or "").strip()]
+    if parsed_docs:
+        doc_entries: list[dict[str, Any]] = []
+        available_docs: list[dict[str, Any]] = []
+        for idx, d in enumerate(parsed_docs, start=1):
+            fname = str(d.original_name or f"招标文件{idx}").strip() or f"招标文件{idx}"
+            meta = d.doc_metadata if isinstance(d.doc_metadata, dict) else {}
+            pc = meta.get("page_count")
+            if pc is None:
+                p_nums = [int(m.group(1)) for m in PAGE_ANCHOR_RE.finditer(d.parsed_content or "")]
+                pc = max(p_nums) if p_nums else None
+            else:
+                try:
+                    pc = int(pc)
+                except (TypeError, ValueError):
+                    pc = None
+            doc_entries.append({
+                "doc_id": str(d.id),
+                "file_name": fname,
+                "text": str(d.parsed_content or ""),
+            })
+            available_docs.append({
+                "doc_id": str(d.id),
+                "file_name": fname,
+                "page_count": pc,
+            })
+        return format_multi_doc_tender_text(doc_entries), available_docs
+
+    from services.routers.interpret import get_project_tender_text
+
+    fallback_text = await get_project_tender_text(db, project)
+    if not (fallback_text or "").strip():
+        return "", []
+    parsed_fallback = parse_multi_doc_corpus(fallback_text)
+    fallback_avail = [
+        {
+            "doc_id": str(item.get("doc_id") or ""),
+            "file_name": str(item.get("file_name") or "招标文件"),
+            "page_count": int(item.get("page_count") or 0) or None,
+        }
+        for item in parsed_fallback
+    ]
+    return fallback_text, fallback_avail
+
+
 class OutlineGenerateRequest(BaseModel):
     """大纲生成 / 按意见重写请求体（全部字段可选，兼容无 body 的旧调用）。"""
 
@@ -864,42 +933,32 @@ async def _do_generate_outline(
     from services.interpret.persistence import has_valid_interpret_analysis
 
     clean_feedback = (feedback or "").strip()
-    is_rewrite = bool(clean_feedback)
-    action_label = "大纲按意见重写" if is_rewrite else "大纲生成"
 
     session_factory = async_session()
     async with session_factory() as db:
+        action_label = "大纲生成"
         try:
             if task is not None and task.cancel_event.is_set():
                 return {"success": False, "error": "任务已取消"}
 
             t0 = time.monotonic()
-            logger.info(
-                f"[{action_label}] 开始 project_id={project_id}, mode={mode}, has_feedback={is_rewrite}"
-            )
             if task is not None:
                 task.progress = 0.1
-                task.progress_message = (
-                    "正在读取招标文件、解读结果与当前目录结构..."
-                    if is_rewrite
-                    else "正在读取招标文件与解读结果..."
-                )
+                task.progress_message = "正在读取招标文件与解读结果..."
 
             result = await db.execute(select(Project).where(Project.id == project_id))
             project = result.scalar_one_or_none()
             if not project:
                 return {"success": False, "error": "项目不存在"}
 
-            from services.routers.interpret import get_project_tender_text
-
-            tender_text = await get_project_tender_text(db, project)
+            tender_text, available_docs = await _get_project_multi_doc_corpus(db, project)
             analysis_result = await db.execute(
                 select(Analysis).where(Analysis.project_id == project.id)
             )
             analysis = analysis_result.scalar_one_or_none()
 
             resolved_current_outline = current_outline
-            if is_rewrite and not resolved_current_outline:
+            if clean_feedback and not resolved_current_outline:
                 existing_outline_row = (
                     await db.execute(select(Outline).where(Outline.project_id == project.id))
                 ).scalar_one_or_none()
@@ -914,12 +973,21 @@ async def _do_generate_outline(
                     and len(resolved_current_outline["chapters"]) > 0
                 )
             )
-            if not tender_text.strip() and not (analysis and has_valid_interpret_analysis(analysis.dimensions)) and not (is_rewrite and has_baseline_outline):
+            is_rewrite = bool(clean_feedback and has_baseline_outline)
+            action_label = "大纲按意见重写" if is_rewrite else "大纲生成"
+            logger.info(
+                f"[{action_label}] 开始 project_id={project_id}, mode={mode}, "
+                f"has_feedback={bool(clean_feedback)}, has_baseline={has_baseline_outline}, docs={len(available_docs)}"
+            )
+            if task is not None and is_rewrite:
+                task.progress_message = "正在读取招标文件、解读结果与当前目录结构..."
+
+            if not tender_text.strip() and not (analysis and has_valid_interpret_analysis(analysis.dimensions)) and not is_rewrite:
                 return {"success": False, "error": "请先解析招标文件"}
 
             logger.info(
                 f"[{action_label}] DB查询完成 耗时={time.monotonic()-t0:.2f}s, "
-                f"文档长度={len(tender_text)}字符, has_baseline={bool(resolved_current_outline)}"
+                f"文档长度={len(tender_text)}字符, has_baseline={has_baseline_outline}"
             )
 
             from services.check.skills._passage_matcher import (
@@ -943,11 +1011,12 @@ async def _do_generate_outline(
 
             if task is not None:
                 task.progress = 0.35
-                task.progress_message = (
-                    "原目录基线与评分矩阵已就绪，正在按修改意见重写标书大纲..."
-                    if is_rewrite
-                    else "评分矩阵构建完成，正在调用 AI 编排标书大纲..."
-                )
+                if is_rewrite:
+                    task.progress_message = "原目录基线与评分矩阵已就绪，正在按修改意见重写标书大纲..."
+                elif clean_feedback:
+                    task.progress_message = "招标语料与评分矩阵已就绪，正在按定制要求编排标书大纲..."
+                else:
+                    task.progress_message = "评分矩阵构建完成，正在调用 AI 编排标书大纲..."
 
             from services.generate.skills.outline_gen_skill import OutlineGenSkill
 
@@ -958,11 +1027,12 @@ async def _do_generate_outline(
                 "document_text": tender_text,
                 "scoring_matrix": scoring_matrix,
                 "analysis_context": actx,
+                "available_docs": available_docs,
             }
-            if is_rewrite:
+            if clean_feedback:
                 skill_params["feedback"] = clean_feedback
-                if resolved_current_outline is not None:
-                    skill_params["current_outline"] = resolved_current_outline
+            if is_rewrite and resolved_current_outline is not None:
+                skill_params["current_outline"] = resolved_current_outline
 
             ctx = SkillContext(
                 project_id=project_id,
@@ -1205,9 +1275,8 @@ async def save_outline(
     try:
         from services.check.skills._passage_matcher import extract_analysis_context
         from services.generate.skills.outline_gen_skill import compute_outline_coverage
-        from services.routers.interpret import get_project_tender_text
 
-        tender_text = await get_project_tender_text(db, project)
+        tender_text, _ = await _get_project_multi_doc_corpus(db, project)
         ana_row = (
             await db.execute(select(Analysis).where(Analysis.project_id == project_id))
         ).scalar_one_or_none()
@@ -1262,34 +1331,34 @@ async def generate_outline(
     feedback = (body.feedback or "").strip() if body else ""
     current_outline = body.current_outline if body else None
     effective_mode = ((body.mode or "").strip() if body and body.mode else "") or mode
-    is_rewrite = bool(feedback)
 
     # 前置产物校验：全新生成要求存在非空白已解析招标文档或有效招标解读结果；
-    # 增量按意见改写若已有大纲基线（前端传入或库内已有）则直接放行
+    # 先判定是否存在已有大纲基线，再确定 is_rewrite = bool(feedback and has_baseline_outline)
     from services.interpret.persistence import has_valid_interpret_analysis
-    from services.routers.interpret import get_project_tender_text
 
-    tender_text = await get_project_tender_text(db, project)
+    tender_text, _ = await _get_project_multi_doc_corpus(db, project)
     ana_row = (
         await db.execute(select(Analysis).where(Analysis.project_id == project.id))
     ).scalar_one_or_none()
     has_valid_analysis = bool(ana_row and has_valid_interpret_analysis(ana_row.dimensions))
-    has_rewrite_baseline = False
-    if is_rewrite:
-        if (isinstance(current_outline, list) and len(current_outline) > 0) or (
+    has_baseline_outline = bool(
+        (isinstance(current_outline, list) and len(current_outline) > 0)
+        or (
             isinstance(current_outline, dict)
             and isinstance(current_outline.get("chapters"), list)
             and len(current_outline["chapters"]) > 0
-        ):
-            has_rewrite_baseline = True
-        else:
-            existing_ol = (
-                await db.execute(select(Outline).where(Outline.project_id == project.id))
-            ).scalar_one_or_none()
-            if existing_ol and isinstance(existing_ol.tree, dict) and existing_ol.tree.get("chapters"):
-                has_rewrite_baseline = True
+        )
+    )
+    if not has_baseline_outline:
+        existing_ol = (
+            await db.execute(select(Outline).where(Outline.project_id == project.id))
+        ).scalar_one_or_none()
+        if existing_ol and isinstance(existing_ol.tree, dict) and existing_ol.tree.get("chapters"):
+            has_baseline_outline = True
 
-    if not tender_text.strip() and not has_valid_analysis and not has_rewrite_baseline:
+    is_rewrite = bool(feedback and has_baseline_outline)
+
+    if not tender_text.strip() and not has_valid_analysis and not is_rewrite:
         raise HTTPException(
             status_code=400,
             detail="请先解析招标文件或完成招标解读后再生成大纲",
@@ -1309,7 +1378,7 @@ async def generate_outline(
         "mode": effective_mode,
         "rewritten": is_rewrite,
     }
-    if is_rewrite:
+    if feedback:
         task_meta["feedback_preview"] = feedback[:120]
 
     tm = TaskManager.instance()
@@ -1444,7 +1513,6 @@ async def _do_generate_structure(
 ) -> dict:
     from services.database import async_session
     from services.generate.skills.structure_template_skill import StructureTemplateSkill
-    from services.routers.interpret import get_project_tender_text
 
     tpl_label = _STRUCTURE_TYPE_LABELS.get(structure_type, structure_type)
     session_factory = async_session()
@@ -1462,7 +1530,7 @@ async def _do_generate_structure(
             if not project:
                 return {"success": False, "error": "项目不存在"}
 
-            tender_text = await get_project_tender_text(bg_db, project)
+            tender_text, _ = await _get_project_multi_doc_corpus(bg_db, project)
             if task is not None and task.cancel_event.is_set():
                 return {"success": False, "error": "任务已取消"}
             if task is not None:
@@ -1630,9 +1698,7 @@ async def generate_structure(
             "already_running": False,
         }
 
-    from services.routers.interpret import get_project_tender_text
-
-    tender_text = await get_project_tender_text(db, project)
+    tender_text, _ = await _get_project_multi_doc_corpus(db, project)
 
     from services.generate.skills.structure_template_skill import StructureTemplateSkill
 
@@ -2451,6 +2517,10 @@ class SubsectionGenerateRequest(BaseModel):
         default=None,
         description="可选前端内存中该小节的最新正文（改写时作为基线）",
     )
+    use_existing_content: bool = Field(
+        default=False,
+        description="是否强制携带当前小节已有旧正文作为优化基线",
+    )
     apply_revision_history: bool = Field(default=True, description="是否携带章节历史修改建议约束")
     async_mode: bool = Field(default=False, description="是否以异步后台任务模式执行")
 
@@ -2647,6 +2717,7 @@ async def _prepare_subsection_generation_snapshot(
     revision_instruction: str = "",
     supplement: str | None = None,
     current_subsection_content: str | None = None,
+    use_existing_content: bool = False,
     apply_revision_history: bool = True,
     gateway: Any = None,
     task: Any = None,
@@ -2695,6 +2766,9 @@ async def _prepare_subsection_generation_snapshot(
     )
 
     chapter_outline_text = _extract_chapter_outline(outline, chapter_title, chapter_id=chapter_id)
+    sub_user_instruction = "\n".join(
+        p for p in ((revision_instruction or "").strip(), (effective_supplement or "").strip()) if p
+    )
     ctx_bundle = await _build_chapter_tender_context_bundle(
         db,
         project,
@@ -2703,9 +2777,12 @@ async def _prepare_subsection_generation_snapshot(
         chapter_id=chapter_id,
         outline=outline,
         budget=10000,
+        user_instruction=sub_user_instruction,
+        sub_title=sub_title,
     )
     tender_context = ctx_bundle["text"]
     tender_raw_text = ctx_bundle.get("tender_raw_text", "")
+    scoped_context = ctx_bundle.get("scoped_context")
     outline_manifest = ctx_bundle.get("outline_manifest", "")
     project_info = ctx_bundle.get("project_info")
     score_items = ctx_bundle["score_items"]
@@ -2787,6 +2864,14 @@ async def _prepare_subsection_generation_snapshot(
         gateway = await get_agent_llm("content", db, fallback_gateway=get_llm_gateway())
 
     use_stream = hasattr(gateway, "stream_chat")
+    should_keep_existing_sub = bool(
+        existing_sub_text.strip()
+        and (
+            rev_text
+            or use_existing_content
+            or (current_subsection_content is not None and current_subsection_content.strip())
+        )
+    )
     leaf_prepared = ContentGenSkill.prepare_leaf_context(
         mode=eff_mode,
         chapter_title=chapter_title,
@@ -2800,7 +2885,7 @@ async def _prepare_subsection_generation_snapshot(
         user_supplement=effective_supplement,
         written_summaries=other_summaries,
         revision_instruction=rev_text,
-        existing_content=existing_sub_text if (rev_text and existing_sub_text.strip()) else "",
+        existing_content=existing_sub_text if should_keep_existing_sub else "",
         revision_history=prior_instructions,
         per_section_words=per_sec,
         company_context=company_context,
@@ -2811,6 +2896,7 @@ async def _prepare_subsection_generation_snapshot(
         outline_tree=outline_tree,
         outline_manifest=outline_manifest,
         project_info=project_info,
+        scoped_context=scoped_context,
     )
     leaf_temp, leaf_max_tokens = resolve_content_llm_params(
         gateway, eff_mode, leaf_prepared["leaf_words"]
@@ -3067,6 +3153,7 @@ async def _execute_generate_subsection(
     revision_instruction: str = "",
     supplement: str | None = None,
     current_subsection_content: str | None = None,
+    use_existing_content: bool = False,
     apply_revision_history: bool = True,
     gateway: Any = None,
     task: Any = None,
@@ -3084,6 +3171,7 @@ async def _execute_generate_subsection(
         revision_instruction=revision_instruction,
         supplement=supplement,
         current_subsection_content=current_subsection_content,
+        use_existing_content=use_existing_content,
         apply_revision_history=apply_revision_history,
         gateway=gateway,
         task=task,
@@ -3155,6 +3243,7 @@ async def _run_generate_subsection_task(
                 revision_instruction=str(req_dict.get("revision_instruction") or ""),
                 supplement=req_dict.get("supplement"),
                 current_subsection_content=req_dict.get("current_subsection_content"),
+                use_existing_content=bool(req_dict.get("use_existing_content", False)),
                 apply_revision_history=bool(req_dict.get("apply_revision_history", True)),
                 gateway=gateway,
                 task=task,
@@ -3266,6 +3355,7 @@ async def generate_chapter_subsection(
             revision_instruction=req.revision_instruction,
             supplement=req.supplement,
             current_subsection_content=req.current_subsection_content,
+            use_existing_content=req.use_existing_content,
             apply_revision_history=req.apply_revision_history,
             gateway=gateway,
         )
@@ -3415,14 +3505,17 @@ async def _build_chapter_tender_context_bundle(
     chapter_id: str | None = None,
     outline: Outline | None = None,
     budget: int = 10000,
+    user_instruction: str = "",
+    sub_title: str = "",
 ) -> dict:
-    """构建章节专属招标上下文结构化包，返回 {text, score_items, star_items, chapter_type, target_words}。
+    """构建章节专属招标上下文结构化包，返回 {text, score_items, star_items, chapter_type, target_words, scoped_context, ...}。
 
-    融合四层信息：
+    融合五层信息：
+    0) 当 user_instruction 指定了具体文件名/页码范围/章节时，精准切片召回带 `[第 N 页]` 标注的原文并置顶；
     1) 项目概况、商务/废标硬红线（商务章额外注入 qualification_redlines）；
     2) 优先按 Outline.score_mapping['chapters'][chapter_id] 精确提取，再以关键词补足评分点（带 SP-xxx）；
     3) 合并 _key_points.mandatory_technical 与 _mandatory_extract，优先精确映射再补足 ★/▲ 参数（带 TP-xxx）；
-    4) 按章节关键词从招标文件全书智能召回相关原文片段。
+    4) 按章节/小节/用户指令关键词从招标文件全书智能召回相关原文片段。
     """
     from services.check.skills._passage_matcher import (
         extract_analysis_context,
@@ -3439,14 +3532,44 @@ async def _build_chapter_tender_context_bundle(
         format_known_project_facts,
         format_outline_directory_manifest,
     )
-    from services.routers.interpret import get_project_tender_text
 
-    tender_text = await get_project_tender_text(db, project)
+    tender_text, available_docs = await _get_project_multi_doc_corpus(db, project)
     analysis_result = await db.execute(
         select(Analysis).where(Analysis.project_id == project.id)
     )
     analysis = analysis_result.scalar_one_or_none()
     analysis_ctx = extract_analysis_context(analysis)
+
+    clean_user_instr = (user_instruction or "").strip()
+    clean_sub_title = (sub_title or "").strip()
+    scoped_context: dict[str, Any] = {
+        "has_scope": False,
+        "use_headings_as_outline": False,
+        "directives": [],
+        "matched": False,
+        "summary_label": "",
+        "scoped_text": "",
+        "extracted_headings": [],
+        "unmatched_hint": "",
+    }
+    if clean_user_instr and tender_text:
+        try:
+            from core.doc_engine.tender_locator import extract_scoped_context
+
+            ana_sections = analysis_ctx.get("sections") or (
+                (analysis_ctx.get("document_structure") or {}).get("sections")
+                if isinstance(analysis_ctx.get("document_structure"), dict)
+                else None
+            )
+            scoped_context = extract_scoped_context(
+                tender_text,
+                clean_user_instr,
+                available_docs=available_docs,
+                sections=ana_sections if isinstance(ana_sections, list) and ana_sections else None,
+                max_chars=min(max(budget, 8000), 20000),
+            )
+        except Exception as e:
+            logger.debug(f"[章节上下文] extract_scoped_context 跳过: {e}")
 
     outline_node: dict | None = None
     if isinstance(chapter_outline, str) and chapter_outline.strip().startswith("{"):
@@ -3477,8 +3600,8 @@ async def _build_chapter_tender_context_bundle(
         target_words = estimate_chapter_target_words(chapter_title, outline_node, chapter_type)
 
     chapter_keywords = extract_query_keywords(
-        [chapter_title, chapter_outline[:800]],
-        max_keywords=28,
+        [chapter_title, clean_sub_title, clean_user_instr[:600], chapter_outline[:800]],
+        max_keywords=32,
     )
     is_strict_non_tech = chapter_type in STRICT_NON_TECH_TYPES
     is_tech_chapter = (not is_strict_non_tech) and (
@@ -3501,6 +3624,18 @@ async def _build_chapter_tender_context_bundle(
     project_facts_text = format_known_project_facts(project_facts, include_header=True)
     if project_facts_text:
         sections.append(project_facts_text)
+
+    # 0.5) 若命中用户指定的具体文件/页码范围/章节，置顶注入带 [第 N 页] 标注的精准原文（绝不剥离页码标注！）
+    scoped_block = ""
+    if scoped_context.get("matched") and str(scoped_context.get("scoped_text") or "").strip():
+        scoped_label = str(scoped_context.get("summary_label") or "目标范围").strip()
+        scoped_block = (
+            f"【用户指定招标范围原文（{scoped_label}，最高优先级参考）】\n"
+            f"{str(scoped_context['scoped_text']).strip()}"
+        )
+        sections.append(scoped_block)
+    elif scoped_context.get("has_scope") and str(scoped_context.get("unmatched_hint") or "").strip():
+        sections.append(f"【用户指定招标范围未命中提示】\n{scoped_context['unmatched_hint']}")
 
     # 生成完整项目大纲目录清单（供索引表/偏离表/商务资信准确填入真实章节与附件标题）
     outline_tree_src = (
@@ -3736,9 +3871,16 @@ async def _build_chapter_tender_context_bundle(
         if excerpt:
             sections.append(f"【四、招标文件相关原文片段（全书智能召回）】\n{excerpt}")
 
+    effective_output_budget = (
+        min(24000, max(budget, len(scoped_block) + 4500))
+        if scoped_block
+        else budget
+    )
     return {
-        "text": "\n\n".join(sections)[:budget],
+        "text": "\n\n".join(sections)[:effective_output_budget],
         "tender_raw_text": tender_text,
+        "available_docs": available_docs,
+        "scoped_context": scoped_context,
         "outline_node": outline_node,
         "outline_manifest": outline_manifest,
         "project_info": project_facts,
@@ -3756,10 +3898,19 @@ async def _build_chapter_tender_context(
     chapter_title: str,
     chapter_outline: str = "",
     budget: int = 10000,
+    *,
+    user_instruction: str = "",
+    sub_title: str = "",
 ) -> str:
     """兼容封装：返回章节专属招标上下文文本字符串。"""
     bundle = await _build_chapter_tender_context_bundle(
-        db, project, chapter_title, chapter_outline, budget=budget
+        db,
+        project,
+        chapter_title,
+        chapter_outline,
+        budget=budget,
+        user_instruction=user_instruction,
+        sub_title=sub_title,
     )
     return bundle["text"]
 
@@ -3898,6 +4049,9 @@ async def generate_chapter(
     outline = outline_result.scalar_one_or_none()
     chapter_outline_text = _extract_chapter_outline(outline, chapter_title, chapter_id=cid)
 
+    ch_user_instruction = "\n".join(
+        p for p in (rev_text, (effective_supplement or "").strip()) if p
+    )
     ctx_bundle = await _build_chapter_tender_context_bundle(
         db,
         project,
@@ -3906,6 +4060,7 @@ async def generate_chapter(
         chapter_id=cid,
         outline=outline,
         budget=10000,
+        user_instruction=ch_user_instruction,
     )
     company_context, is_dark_bid = await _resolve_generation_company_context(db, project)
 
@@ -3951,6 +4106,7 @@ async def generate_chapter(
                 "outline_tree": outline_tree,
                 "outline_manifest": ctx_bundle.get("outline_manifest", ""),
                 "project_info": ctx_bundle.get("project_info"),
+                "scoped_context": ctx_bundle.get("scoped_context"),
                 "cert_plan": cert_plan,
                 "score_items": ctx_bundle["score_items"],
                 "star_items": ctx_bundle["star_items"],
@@ -4202,6 +4358,9 @@ async def _stream_generate_chapter_impl(
 
     chapter_outline_text = _extract_chapter_outline(outline, chapter.title)
 
+    stream_user_instruction = "\n".join(
+        p for p in (rev_text, (effective_supplement or "").strip()) if p
+    )
     ctx_bundle = await _build_chapter_tender_context_bundle(
         db,
         project,
@@ -4210,9 +4369,11 @@ async def _stream_generate_chapter_impl(
         chapter_id=chapter.id,
         outline=outline,
         budget=10000,
+        user_instruction=stream_user_instruction,
     )
     tender_context = ctx_bundle["text"]
     tender_raw_text = ctx_bundle.get("tender_raw_text", "")
+    scoped_context = ctx_bundle.get("scoped_context")
     outline_node = ctx_bundle.get("outline_node")
     outline_manifest = ctx_bundle.get("outline_manifest", "")
     project_info = ctx_bundle.get("project_info")
@@ -4259,7 +4420,16 @@ async def _stream_generate_chapter_impl(
 
     outline_tree = outline.tree if outline and outline.tree else None
     leaf_units = collect_generation_units(outline_node)
-    use_leaf_stream = len(leaf_units) >= 2 and not (rev_text and existing_text)
+    leaf_existing_map: dict[int, str] = {}
+    leaf_rewrite_preamble = ""
+    if len(leaf_units) >= 2 and rev_text and existing_text:
+        from services.generate.subsection_ops import extract_leaf_unit_existing_contents
+
+        leaf_match = extract_leaf_unit_existing_contents(existing_text, outline_node, leaf_units)
+        if leaf_match["can_leaf_rewrite"]:
+            leaf_existing_map = leaf_match["by_index"]
+            leaf_rewrite_preamble = leaf_match["preamble"]
+    use_leaf_stream = len(leaf_units) >= 2 and (not (rev_text and existing_text) or bool(leaf_existing_map))
     chapter_allows_illust = (
         any(u["chapter_type"] in ILLUSTRATION_ALLOWED_TYPES for u in leaf_units)
         if use_leaf_stream
@@ -4327,6 +4497,7 @@ async def _stream_generate_chapter_impl(
                 allow_illustration_placeholder=(chapter_type in ILLUSTRATION_ALLOWED_TYPES),
                 outline_manifest=outline_manifest,
                 project_info=project_info,
+                scoped_context=scoped_context,
             )
     except ValueError as e:
         precheck_error = str(e)
@@ -4445,6 +4616,17 @@ async def _stream_generate_chapter_impl(
                 missing_sections: list[str] = []
                 assembled_sections: list[str] = []
                 max_leaf_retries = 2
+                emitted_preamble = False
+
+                if leaf_rewrite_preamble.strip():
+                    preamble_clean = leaf_rewrite_preamble.strip()
+                    emitted_preamble = True
+                    collected_content.append(preamble_clean)
+                    _emit(
+                        preamble_clean,
+                        custom_progress_msg=f"正在按意见逐节精修《{ctitle}》...",
+                        custom_progress=0.02,
+                    )
 
                 for idx, unit in enumerate(leaf_units):
                     if task.cancel_event.is_set():
@@ -4489,6 +4671,7 @@ async def _stream_generate_chapter_impl(
                             user_supplement=effective_supplement,
                             written_summaries=written_summaries,
                             revision_instruction=rev_text,
+                            existing_content=leaf_existing_map.get(idx, ""),
                             revision_history=prior_instructions,
                             per_section_words=per_sec,
                             company_context=company_context,
@@ -4500,6 +4683,8 @@ async def _stream_generate_chapter_impl(
                             outline_tree=outline_tree,
                             outline_manifest=outline_manifest,
                             project_info=project_info,
+                            scoped_context=scoped_context,
+                            is_chapter_leaf_rewrite=bool(rev_text and leaf_existing_map),
                         )
                         leaf_temp, leaf_max_tokens = resolve_content_llm_params(
                             gateway, mode, leaf_prepared["leaf_words"]
@@ -4570,7 +4755,7 @@ async def _stream_generate_chapter_impl(
                     section_block = "\n\n".join(sec_parts)
                     assembled_sections.append(section_block)
 
-                    emit_prefix = "\n\n" if len(assembled_sections) > 1 else ""
+                    emit_prefix = "\n\n" if (len(assembled_sections) > 1 or emitted_preamble) else ""
                     emitted_block = emit_prefix + section_block
                     collected_content.append(emitted_block)
                     _emit(
@@ -4581,7 +4766,12 @@ async def _stream_generate_chapter_impl(
                     compact = re.sub(r"\s+", " ", leaf_body)[:140]
                     written_summaries.append(f"- {sub_title}: {compact}")
 
-                clean_content = "\n\n".join(assembled_sections)
+                joined_leaves = "\n\n".join(assembled_sections)
+                clean_content = (
+                    f"{leaf_rewrite_preamble.strip()}\n\n{joined_leaves}"
+                    if (emitted_preamble and joined_leaves)
+                    else (leaf_rewrite_preamble.strip() if emitted_preamble else joined_leaves)
+                )
                 completeness_report = {
                     "expected_sections": total_units,
                     "completed_sections": len(assembled_sections),
@@ -5177,6 +5367,9 @@ async def _do_batch_chapters(
                         await read_db.execute(select(Outline).where(Outline.project_id == project.id))
                     ).scalar_one_or_none()
                     chapter_outline_text = _extract_chapter_outline(outline, chapter.title)
+                    batch_user_instruction = "\n".join(
+                        p for p in ((effective_supplement or "").strip(), *(r.strip() for r in prior_instructions[-3:] if r and r.strip())) if p
+                    )
                     ctx_bundle = await _build_chapter_tender_context_bundle(
                         read_db,
                         project,
@@ -5185,6 +5378,7 @@ async def _do_batch_chapters(
                         chapter_id=chapter.id,
                         outline=outline,
                         budget=10000,
+                        user_instruction=batch_user_instruction,
                     )
                     company_context, is_dark_bid = await _resolve_generation_company_context(read_db, project)
                     gateway = await get_agent_llm("content", read_db, fallback_gateway=get_llm_gateway())
@@ -5288,6 +5482,7 @@ async def _do_batch_chapters(
                                 outline_tree=ch_outline_tree,
                                 outline_manifest=ch_outline_manifest,
                                 project_info=ch_project_info,
+                                scoped_context=ctx_bundle.get("scoped_context"),
                             )
                             leaf_temp, leaf_max_tokens = resolve_content_llm_params(
                                 gateway, norm_mode, prepared["leaf_words"]
@@ -5464,6 +5659,7 @@ async def _do_batch_chapters(
                                     "outline_tree": ch_outline_tree,
                                     "outline_manifest": ch_outline_manifest,
                                     "project_info": ch_project_info,
+                                    "scoped_context": ctx_bundle.get("scoped_context"),
                                     "cert_plan": effective_cert_plan,
                                     "kb_context": kb_context,
                                     "score_items": ctx_bundle["score_items"],
@@ -5533,6 +5729,7 @@ async def _do_batch_chapters(
                         allow_illustration_placeholder=(ch_type in ILLUSTRATION_ALLOWED_TYPES),
                         outline_manifest=ch_outline_manifest,
                         project_info=ch_project_info,
+                        scoped_context=ctx_bundle.get("scoped_context"),
                     )
                     stream_temp, stream_max_tokens = resolve_content_llm_params(
                         gateway, norm_mode, target_words
@@ -6093,8 +6290,14 @@ async def _do_expand_chapter(
                 await bg_db.execute(select(Outline).where(Outline.project_id == project.id))
             ).scalar_one_or_none()
             chapter_outline_text = _extract_chapter_outline(outline, chapter.title)
+            expand_budget = 10000 if (instruction or "").strip() else 4000
             tender_context = await _build_chapter_tender_context(
-                bg_db, project, chapter.title, chapter_outline_text, budget=4000
+                bg_db,
+                project,
+                chapter.title,
+                chapter_outline_text,
+                budget=expand_budget,
+                user_instruction=instruction,
             )
 
             if task is not None and task.cancel_event.is_set():
@@ -6243,8 +6446,14 @@ async def expand_chapter_content(
         await db.execute(select(Outline).where(Outline.project_id == project.id))
     ).scalar_one_or_none()
     chapter_outline_text = _extract_chapter_outline(outline, chapter.title)
+    expand_budget = 10000 if (instruction or "").strip() else 4000
     tender_context = await _build_chapter_tender_context(
-        db, project, chapter.title, chapter_outline_text, budget=4000
+        db,
+        project,
+        chapter.title,
+        chapter_outline_text,
+        budget=expand_budget,
+        user_instruction=instruction,
     )
 
     from services.generate.skills.content_expand_skill import ContentExpandSkill
@@ -6500,9 +6709,7 @@ async def run_generation_pipeline(
             )
         ).scalar_one_or_none()
         if has_chapter is None:
-            from services.routers.interpret import get_project_tender_text
-
-            tender_text = await get_project_tender_text(db, project)
+            tender_text, _ = await _get_project_multi_doc_corpus(db, project)
             if not tender_text.strip():
                 raise HTTPException(
                     status_code=400,

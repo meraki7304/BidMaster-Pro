@@ -1,0 +1,1007 @@
+"""大纲防附件劫持 + 三级大纲优先级 + 指定文件页码召回 + 大纲/正文旧稿保护 全链路回归测试。
+
+覆盖核心场景：
+1. 跨文件隔离：主标书文末格式章严禁跨文档边界吞并后续《采购需求附件》《合同范本》中的附件1~N；
+2. 裸“附件一~八”跨行/填表说明/Markdown 表格标题行精准提取真实名称，且同章编号主干章不被吞并；
+3. 段间择优与层级融合：《投标文件的组成》主章优于纯表单附件段，附件1~N按语义收拢挂载为二级子节点；
+4. 纯表单样表清单（附件一~八）强制 is_complete_spec=False，归拢至商务/报价主章且绝不删光技术/实施/售后主章；
+5. 无格式要求走通用标准大纲；
+6. extract_analysis_context 透传 sections / document_structure / format_spec；
+7. 首次生成大纲携带“指定《某文件》第X~Y页标题作为大纲”（is_rewrite=False 但传入 feedback + available_docs + 多文件锚点语料）；
+8. 增量修改大纲带入指定范围或关键词召回的招标原文，且异常回退分步/一次性生成时复用稳定 node_id；
+9. 正文 Mode A/B/C/D 全模式保留指定文件/页码范围（含 [第 N 页]）；
+10. 多子节长章节（>16000字）按意见重写保持逐节流式重写，每节携带自身旧稿且不截断不丢前言与尾节；
+11. ContentExpandSkill 对 >8000 字长章按标题/段落分块无损精修不丢尾部，且支持 instruction 指定页码召回；
+12. 单小节重生成检索包含小节标题与指定页码、旧正文上限提升至 20000 字并支持 use_existing_content=True；
+13. MultiAgentPipelineSkill 写正文透传项目已保存的 chapter_supplements 与 revision_history。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from sqlalchemy import select
+
+from core.doc_engine.tender_locator import format_multi_doc_tender_text
+from core.settings import reset_settings
+from core.skill_engine.base import SkillContext
+from services.check.skills._passage_matcher import extract_analysis_context
+from services.database import async_session, close_db, init_db
+from services.generate.skills.content_expand_skill import (
+    ContentExpandSkill,
+    split_text_into_chunks,
+)
+from services.generate.skills.content_gen_skill import ContentGenSkill
+from services.generate.skills.multi_agent_pipeline_skill import MultiAgentPipelineSkill
+from services.generate.skills.outline_gen_skill import (
+    OutlineGenSkill,
+    _build_incremental_edit_messages,
+    build_outline_context,
+    extract_tender_format_spec,
+)
+from services.generate.subsection_ops import extract_leaf_unit_existing_contents
+from services.main import app
+from services.models import Analysis, Chapter, Document, DocumentType, Outline, Project, User
+from services.routers import auth as auth_router
+from services.routers import generate as generate_router
+from services.routers.rbac import seed_rbac_defaults
+
+
+class _ScriptedLLM:
+    default_model = "mock-test-llm"
+
+    def __init__(self, handler):
+        self._handler = handler
+        self.calls: list[dict[str, Any]] = []
+
+    async def collect_json(self, messages: list[dict[str, Any]], **kwargs) -> Any:
+        self.calls.append({"messages": messages, "kwargs": kwargs})
+        return self._handler(messages, len(self.calls), kwargs)
+
+
+class TestOutlineFormatPriorityAndAntiHijack(unittest.IsolatedAsyncioTestCase):
+    """任务 1：根治大纲退化为“附件一~附件八”与三级大纲优先级测试。"""
+
+    def test_cross_file_isolation_prevents_swallowing_procurement_and_contract_attachments(self) -> None:
+        corpus = format_multi_doc_tender_text([
+            {
+                "doc_id": "doc-main",
+                "file_name": "主招标文件.pdf",
+                "text": "\n".join([
+                    "[[P:1]]",
+                    "第一章 招标公告",
+                    "某政务云升级项目，预算 500 万元。",
+                    "[[P:20]]",
+                    "第六章 投标文件格式",
+                    "附件1：投标函",
+                    "致：采购人",
+                    "附件2：开标一览表",
+                    "| 项目 | 总价 |",
+                ]),
+            },
+            {
+                "doc_id": "doc-req",
+                "file_name": "附件1-采购需求附件.pdf",
+                "text": "\n".join([
+                    "[[P:1]]",
+                    "采购需求附件清单",
+                    "附件1：核心服务器设备清单",
+                    "附件2：网络拓扑部署要求",
+                    "附件3：机房改造技术标准",
+                    "附件4：验收测试大纲",
+                ]),
+            },
+            {
+                "doc_id": "doc-contract",
+                "file_name": "附件2-合同范本.pdf",
+                "text": "\n".join([
+                    "[[P:1]]",
+                    "合同附件格式",
+                    "附件5：廉政合同模板",
+                    "附件6：保密协议范本",
+                ]),
+            },
+        ])
+
+        spec = extract_tender_format_spec(corpus)
+        att_titles = [a["full_title"] for a in spec["required_attachments"]]
+        self.assertEqual(att_titles, ["附件1：投标函", "附件2：开标一览表"])
+        self.assertFalse(any("核心服务器" in t or "廉政合同" in t for t in spec["required_chapters"]))
+
+    def test_bare_attachment_headings_recover_real_names_from_notes_and_markdown_tables(self) -> None:
+        text = "\n".join([
+            "第六章 投标文件格式",
+            "附件一",
+            "",
+            "（填表说明：本表须加盖投标人公章，格式不得修改）",
+            "投标函",
+            "致：采购中心",
+            "1. 我方正式提交投标文件。",
+            "",
+            "附件二",
+            "| 开标一览表 | 开标一览表 | 开标一览表 |",
+            "| --- | --- | --- |",
+            "| 项目名称 | 投标总价 | 交货期 |",
+            "",
+            "附件三",
+            "（格式）",
+            "法定代表人身份证明",
+            "投标人名称：________",
+            "",
+            "附件四",
+            "注：请按以下表格逐项应答",
+            "| 商务偏离表 |",
+            "| --- |",
+            "| 序号 | 招标条款 | 响应情况 |",
+        ])
+
+        spec = extract_tender_format_spec(text)
+        titles = [n["title"] for n in spec["format_tree"]]
+        self.assertEqual(
+            titles,
+            [
+                "附件一 投标函",
+                "附件二 开标一览表",
+                "附件三 法定代表人身份证明",
+                "附件四 商务偏离表",
+            ],
+        )
+
+    def test_same_segment_main_chapters_preserved_and_attachments_mounted_under_them(self) -> None:
+        text = "\n".join([
+            "第六章 投标文件组成与格式",
+            "一、编制说明",
+            "请投标人按以下结构编制标书。",
+            "一、投标函",
+            "二、资格审查资料",
+            "三、商务及报价文件",
+            "四、总体技术方案",
+            "五、售后服务方案",
+            "",
+            "附件1：投标函",
+            "致：招标人",
+            "1. 我方愿按报价履行合同。",
+            "附件2：法定代表人身份证明",
+            "附件3：法定代表人授权委托书",
+            "附件4：开标一览表",
+            "附件5：分项报价明细表",
+            "附件6：商务条款偏离表",
+        ])
+
+        spec = extract_tender_format_spec(text)
+        self.assertTrue(spec["has_strict_format"])
+        self.assertTrue(spec["is_complete_spec"])
+        self.assertFalse(spec["is_form_only_spec"])
+
+        top_titles = [n["title"] for n in spec["format_tree"]]
+        self.assertEqual(
+            top_titles,
+            ["投标函", "资格审查资料", "商务及报价文件", "总体技术方案", "售后服务方案"],
+        )
+        # 验证附件没有平铺顶层，而是按语义挂载到对应资格/商务报价主章下
+        by_top = {n["title"]: [c["title"] for c in n.get("children") or []] for n in spec["format_tree"]}
+        self.assertIn("附件2：法定代表人身份证明", by_top["资格审查资料"])
+        self.assertIn("附件3：法定代表人授权委托书", by_top["资格审查资料"])
+        self.assertIn("附件4：开标一览表", by_top["商务及报价文件"])
+        self.assertIn("附件5：分项报价明细表", by_top["商务及报价文件"])
+        self.assertIn("附件6：商务条款偏离表", by_top["商务及报价文件"])
+        self.assertEqual(by_top["总体技术方案"], [])
+
+    def test_composition_segment_beats_pure_form_attachment_segment(self) -> None:
+        text = "\n".join([
+            "第二章 投标人须知",
+            "三、投标文件的组成",
+            "投标文件由以下内容组成：",
+            "一、投标函",
+            "二、资格审查资料",
+            "三、商务响应文件",
+            "四、报价文件",
+            "五、总体技术方案",
+            "六、项目实施方案",
+            "七、售后服务方案",
+            "四、投标报价",
+            "1. 所有报价均以人民币为结算货币。",
+            "",
+            "第六章 投标文件格式",
+            "附件一 投标函",
+            "附件二 开标一览表",
+            "附件三 分项报价明细表",
+            "附件四 法定代表人身份证明",
+            "附件五 法定代表人授权委托书",
+            "附件六 资格声明函",
+            "附件七 商务条款偏离表",
+            "附件八 同类项目业绩一览表",
+        ])
+
+        spec = extract_tender_format_spec(text)
+        self.assertTrue(spec["is_complete_spec"])
+        self.assertFalse(spec["is_form_only_spec"])
+        top_titles = [n["title"] for n in spec["format_tree"]]
+        self.assertEqual(
+            top_titles,
+            ["投标函", "资格审查资料", "商务响应文件", "报价文件", "总体技术方案", "项目实施方案", "售后服务方案"],
+        )
+        by_top = {n["title"]: [c["title"] for c in n.get("children") or []] for n in spec["format_tree"]}
+        self.assertIn("附件二 开标一览表", by_top["报价文件"])
+        self.assertIn("附件三 分项报价明细表", by_top["报价文件"])
+        self.assertIn("附件四 法定代表人身份证明", by_top["资格审查资料"])
+        self.assertIn("附件五 法定代表人授权委托书", by_top["资格审查资料"])
+        self.assertIn("附件七 商务条款偏离表", by_top["商务响应文件"])
+
+    async def test_pure_eight_form_attachments_do_not_hijack_outline_and_keep_tech_chapters(self) -> None:
+        tender_text = "\n".join([
+            "第一章 采购需求",
+            "建设智慧交通感知管控平台，★支持 10000 路视频接入与毫秒级事件分析。",
+            "",
+            "第五章 评标办法与评分标准",
+            "1. 技术方案（50分）：系统架构设计 25 分，核心算法能力 25 分。",
+            "2. 实施方案（20分）：进度计划与风险管控。",
+            "3. 售后服务（15分）：7x24 运维响应与培训方案。",
+            "",
+            "第六章 投标文件格式",
+            "附件一 投标函",
+            "附件二 开标一览表",
+            "附件三 分项报价表",
+            "附件四 法定代表人身份证明",
+            "附件五 授权委托书",
+            "附件六 资格声明函",
+            "附件七 商务偏离表",
+            "附件八 同类项目业绩一览表",
+        ])
+
+        spec = extract_tender_format_spec(tender_text)
+        self.assertTrue(spec["has_strict_format"])
+        self.assertTrue(spec["is_form_only_spec"])
+        self.assertFalse(spec["is_complete_spec"])
+
+        step1_prompts: list[str] = []
+        step2_targets: list[str] = []
+
+        def fake_handler(messages: list[dict[str, Any]], _call_no: int, _kwargs: dict[str, Any]) -> dict[str, Any]:
+            sys_msg = messages[0]["content"]
+            if "一级目录" in sys_msg:
+                step1_prompts.append(sys_msg)
+                # 绝不能出现“严禁在锁定目录之外擅自增设无关一级章节”死命令
+                self.assertNotIn("严禁在锁定目录之外擅自增设", sys_msg)
+                return {
+                    "chapters": [
+                        {"title": "投标函及资格商务证明文件", "chapter_type": "business"},
+                        {"title": "报价文件", "chapter_type": "pricing"},
+                        {"title": "总体技术方案", "chapter_type": "tech", "score_mapping": ["SP-001"]},
+                        {"title": "项目实施方案", "chapter_type": "impl", "score_mapping": ["SP-002"]},
+                        {"title": "售后服务方案", "chapter_type": "service", "score_mapping": ["SP-003"]},
+                    ]
+                }
+            step2_targets.append(messages[1]["content"])
+            return {
+                "children": [
+                    {"title": "核心设计方案", "children": [{"title": "模块架构"}, {"title": "性能指标"}]},
+                    {"title": "保障措施", "children": [{"title": "质量控制"}, {"title": "应急响应"}]},
+                ]
+            }
+
+        res = await OutlineGenSkill().execute(
+            SkillContext(
+                project_id="proj-8forms",
+                db=None,
+                llm=_ScriptedLLM(fake_handler),
+                parameters={
+                    "mode": "aligned",
+                    "document_text": tender_text,
+                    "analysis_context": {
+                        "scoring_points": [
+                            {"id": "SP-001", "category": "技术", "item": "总体技术方案", "score": 50},
+                            {"id": "SP-002", "category": "实施", "item": "项目实施方案", "score": 20},
+                            {"id": "SP-003", "category": "售后", "item": "售后服务方案", "score": 15},
+                        ],
+                    },
+                },
+            )
+        )
+        self.assertTrue(res.success, res.error)
+        outline = res.data["outline"]
+        chapters = outline["chapters"]
+        top_titles = [c["title"] for c in chapters]
+
+        # 顶层不再退化为裸“附件一~附件八”，且三大叙事主章完整保留
+        self.assertIn("投标函及资格商务证明文件", top_titles)
+        self.assertIn("报价文件", top_titles)
+        self.assertIn("总体技术方案", top_titles)
+        self.assertIn("项目实施方案", top_titles)
+        self.assertIn("售后服务方案", top_titles)
+        self.assertFalse(any(t.startswith("附件") for t in top_titles))
+
+        # 8 个表单样表完整收拢在资格商务与报价主章的二级子节点下，覆盖无遗漏
+        child_titles = [
+            sub["title"]
+            for ch in chapters
+            for sub in (ch.get("children") or [])
+        ]
+        for expected_att in (
+            "附件一 投标函",
+            "附件二 开标一览表",
+            "附件三 分项报价表",
+            "附件四 法定代表人身份证明",
+            "附件五 授权委托书",
+            "附件六 资格声明函",
+            "附件七 商务偏离表",
+            "附件八 同类项目业绩一览表",
+        ):
+            self.assertIn(expected_att, child_titles)
+        self.assertEqual(outline["coverage"]["format_missing"], [])
+
+        # Step2 只为 3 个叙事主章调用，不在纯表单容器章上浪费调用
+        self.assertEqual(len(step2_targets), 3)
+
+
+class TestAnalysisContextAndUnitHelpers(unittest.TestCase):
+    """验证 _passage_matcher 透传、分块精修切分器、多模式 tender_context 留存与叶子匹配器。"""
+
+    def test_extract_analysis_context_forwards_sections_structure_and_format_spec(self) -> None:
+        empty_ctx = extract_analysis_context(None)
+        self.assertEqual(empty_ctx["sections"], [])
+        self.assertEqual(empty_ctx["document_structure"], {})
+        self.assertEqual(empty_ctx["format_spec"], {})
+
+        sample_analysis = {
+            "dimensions": {
+                "project_info": {"project_name": "测试项目"},
+                "_document_structure": {"files": [{"doc_id": "d1", "file_name": "招标文件.pdf", "page_count": 48}]},
+                "_format_spec": {"has_strict_format": True, "required_chapters": ["附件1 投标函"]},
+            },
+            "scoring_matrix": {},
+            "risk_flags": {},
+            "sections": [{"id": "sec_1", "title": "第一章 招标公告", "level": 1, "page_start": 1, "page_end": 3}],
+        }
+        ctx = extract_analysis_context(sample_analysis)
+        self.assertEqual(len(ctx["sections"]), 1)
+        self.assertEqual(ctx["sections"][0]["title"], "第一章 招标公告")
+        self.assertEqual(ctx["document_structure"]["files"][0]["file_name"], "招标文件.pdf")
+        self.assertTrue(ctx["format_spec"]["has_strict_format"])
+        # clean_dims 仍过滤系统 _ 键
+        self.assertNotIn("_document_structure", ctx["clean_dims"])
+        self.assertNotIn("_format_spec", ctx["clean_dims"])
+
+    def test_content_gen_build_messages_retains_scoped_tender_context_across_all_modes(self) -> None:
+        scoped = {
+            "has_scope": True,
+            "matched": True,
+            "summary_label": "《招标文件.pdf》第 30–31 页",
+            "scoped_text": "=== 文件：招标文件.pdf ===\n[第 30 页]\n★核心吞吐量必须不低于 8000 TPS。",
+        }
+        score_items = [{"id": "SP-001", "item": "技术架构", "score": 20, "full_score_criteria": "完整详细"}]
+        star_items = [{"id": "TP-001", "marker": "★", "clause_no": "3.1", "requirement": "高可用双活"}]
+
+        for mode in ("A", "B", "C", "D"):
+            msgs = ContentGenSkill.build_messages(
+                mode=mode,
+                title="总体技术方案",
+                chapter_outline='{"title": "总体技术方案"}',
+                tender_context="",
+                kb_context="知识库参考：微服务高并发架构经验",
+                score_items=score_items,
+                star_items=star_items,
+                revision_instruction="按《招标文件.pdf》第30-31页补充核心吞吐量指标",
+                scoped_context=scoped,
+            )
+            user_msg = msgs[1]["content"]
+            self.assertIn("[第 30 页]", user_msg, f"Mode {mode} 丢失指定页码标注")
+            self.assertIn("8000 TPS", user_msg, f"Mode {mode} 丢失指定页核心参数")
+
+    def test_split_text_into_chunks_preserves_all_sections_past_8000_chars(self) -> None:
+        sec_blocks = [
+            f"## {i}.1 子节标题{i}\n" + (f"第{i}节详细技术说明与量化参数内容。" * 180)
+            for i in range(1, 6)
+        ]
+        long_text = "\n\n".join(sec_blocks) + "\n\n【文末关键尾部校验标记-TAIL-OK-999】"
+        self.assertGreater(len(long_text), 14000)
+
+        chunks = split_text_into_chunks(long_text, threshold_chars=8000, max_chunk_chars=7000)
+        self.assertGreaterEqual(len(chunks), 3)
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 7000)
+        joined = "\n\n".join(chunks)
+        self.assertIn("## 1.1 子节标题1", joined)
+        self.assertIn("## 5.1 子节标题5", joined)
+        self.assertIn("【文末关键尾部校验标记-TAIL-OK-999】", joined)
+
+    def test_extract_leaf_unit_existing_contents_matches_long_chapter(self) -> None:
+        outline_node = {
+            "id": "n1",
+            "title": "第三章 技术方案",
+            "children": [
+                {"id": "s1", "title": "1.1 系统总体架构", "children": []},
+                {"id": "s2", "title": "1.2 高并发处理引擎", "children": []},
+                {"id": "s3", "title": "1.3 数据安全加密", "children": []},
+                {"id": "s4", "title": "1.4 监控运维体系", "children": []},
+            ],
+        }
+        chapter_md = "\n\n".join([
+            "本章前言：面向全市政务云的核心技术架构设计。",
+            "## 1.1 系统总体架构\n" + ("架构细节说明。" * 600),
+            "## 1.2 高并发处理引擎\n" + ("并发引擎原稿：当前支持 5000 QPS。" * 250),
+            "## 1.3 数据安全加密\n" + ("国密 SM4 全链路加密方案。" * 600),
+            "## 1.4 监控运维体系\n" + ("Prometheus + Grafana 全链路监控，末尾标识TAIL-4。" * 300),
+        ])
+        res = extract_leaf_unit_existing_contents(chapter_md, outline_node)
+        self.assertTrue(res["can_leaf_rewrite"])
+        self.assertEqual(res["matched_count"], 4)
+        self.assertEqual(res["total_count"], 4)
+        self.assertIn("面向全市政务云", res["preamble"])
+        self.assertIn("5000 QPS", res["by_index"][1])
+        self.assertIn("末尾标识TAIL-4", res["by_index"][3])
+
+
+class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
+    """任务 2 & 3：端到端测试指定文件页码生成大纲/正文、长章逐节重写、分块扩写、单小节与流水线基线透传。"""
+
+    async def asyncSetUp(self) -> None:
+        self._orig_env = os.environ.copy()
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        root = Path(self._tmp_dir.name)
+
+        os.environ["BMP_DEBUG"] = "false"
+        os.environ["BMP_DB_TYPE"] = "sqlite"
+        os.environ["BMP_DATA_DIR"] = str(root)
+        os.environ["BMP_SQLITE_PATH"] = str(root / "test_scope_baseline.db")
+        os.environ["BMP_AUTH_ENABLED"] = "false"
+        os.environ["BMP_DISABLE_NEWS_SCHEDULER"] = "1"
+
+        await close_db()
+        reset_settings()
+        auth_router.reset_login_rate_limits()
+        generate_router._ACTIVE_CHAPTER_SYNC_GEN.clear()
+        generate_router._ACTIVE_SUBSECTION_SYNC_GEN.clear()
+        await init_db()
+        async with async_session()() as db:
+            await seed_rbac_defaults(db)
+
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.client.aclose()
+        generate_router._ACTIVE_CHAPTER_SYNC_GEN.clear()
+        generate_router._ACTIVE_SUBSECTION_SYNC_GEN.clear()
+        await close_db()
+        os.environ.clear()
+        os.environ.update(self._orig_env)
+        reset_settings()
+        auth_router.reset_login_rate_limits()
+        self._tmp_dir.cleanup()
+
+    async def _create_project_with_multi_docs(self, name: str = "多文件范围基线测试项目") -> str:
+        main_pdf_content = "\n".join([
+            "[[P:1]]",
+            "第一章 招标公告",
+            "项目名称：智慧城市一网统管平台建设项目",
+            "项目编号：ZC-2026-8801",
+            "[[P:12]]",
+            "第三章 核心性能指标",
+            "★系统并发能力不低于 12000 QPS，核心接口 P99 响应时间 ≤ 80ms。",
+            "[[P:13]]",
+            "★数据库主备切换 RTO ≤ 15 秒，RPO = 0。",
+            "[[P:30]]",
+            "一、总体架构设计要求",
+            "1.1 云原生微服务底座",
+            "1.2 多级级联数据总线",
+            "[[P:31]]",
+            "二、核心业务子系统要求",
+            "2.1 城市态势感知中心",
+            "2.2 应急联动指挥调度",
+            "[[P:32]]",
+            "三、安全合规与运维保障要求",
+            "3.1 等保三级密码应用",
+            "3.2 7x24 驻场运维体系",
+            "[[P:45]]",
+            "第六章 投标文件格式",
+            "附件一 投标函",
+            "附件二 开标一览表",
+            "附件三 分项报价表",
+            "附件四 法定代表人身份证明",
+        ])
+        attach_pdf_content = "\n".join([
+            "[[P:1]]",
+            "附件1 硬件设备清单",
+            "GPU 推理服务器 16 台。",
+            "[[P:8]]",
+            "专项接口对接规范",
+            "所有对外 API 须遵循 GB/T 35273-2020 与国密 SM2/SM4 签名加密标准。",
+        ])
+        async with async_session()() as db:
+            user = (await db.execute(select(User).limit(1))).scalar_one()
+            proj = Project(name=name, user_id=user.id, config={})
+            db.add(proj)
+            await db.flush()
+            d1 = Document(
+                project_id=proj.id,
+                type=DocumentType.TENDER.value,
+                file_path="/tmp/招标文件.pdf",
+                original_name="招标文件.pdf",
+                parsed_content=main_pdf_content,
+                doc_metadata={"page_count": 45},
+            )
+            d2 = Document(
+                project_id=proj.id,
+                type=DocumentType.TENDER.value,
+                file_path="/tmp/附件2-接口规范.pdf",
+                original_name="附件2-接口规范.pdf",
+                parsed_content=attach_pdf_content,
+                doc_metadata={"page_count": 8},
+            )
+            db.add_all([d1, d2])
+            await db.commit()
+            return str(proj.id)
+
+    async def _poll_task(self, task_id: str, timeout_s: float = 10.0) -> dict:
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while asyncio.get_running_loop().time() < deadline:
+            resp = await self.client.get(f"/api/generate/task/{task_id}")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            data = resp.json()
+            if data.get("status") in ("completed", "failed", "cancelled"):
+                return data
+            await asyncio.sleep(0.05)
+        self.fail(f"任务超时: {task_id}")
+
+    async def test_first_time_outline_with_scoped_page_headings_and_not_marked_rewrite(self) -> None:
+        pid = await self._create_project_with_multi_docs("首次大纲指定页码标题测试")
+        captured_calls: list[list[dict[str, Any]]] = []
+
+        class _ScopedOutlineLLM:
+            default_model = "mock-scoped-outline"
+
+            async def collect_json(self, *, messages, temperature=None, max_tokens=None):
+                captured_calls.append(messages)
+                sys_msg = messages[0]["content"]
+                if "一级目录" in sys_msg:
+                    return {
+                        "chapters": [
+                            {"title": "一、总体架构设计要求", "chapter_type": "tech"},
+                            {"title": "二、核心业务子系统要求", "chapter_type": "tech"},
+                            {"title": "三、安全合规与运维保障要求", "chapter_type": "service"},
+                        ]
+                    }
+                return {
+                    "children": [
+                        {"title": "子模块A", "children": []},
+                        {"title": "子模块B", "children": []},
+                    ]
+                }
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_ScopedOutlineLLM())):
+            resp = await self.client.post(
+                f"/api/generate/{pid}/outline?mode=aligned",
+                json={"feedback": "请按《招标文件.pdf》第30页至第32页的标题作为大纲"},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            body = resp.json()
+            # 首次无旧大纲：is_rewrite 必须为 False，文案为生成而非重写
+            self.assertFalse(body["rewritten"])
+            self.assertIn("大纲生成任务已提交", body["message"])
+
+            task_data = await self._poll_task(body["task_id"])
+            self.assertEqual(task_data["status"], "completed", task_data)
+            self.assertTrue(task_data["result"]["success"], task_data)
+
+        # 验证 Step1 Prompt 收到指定文件第30-32页原文与提取出的标题，且禁用默认附件格式锁定
+        step1_msgs = captured_calls[0]
+        step1_joined = "\n".join(m["content"] for m in step1_msgs)
+        self.assertIn("严格按用户指定文件/页码范围的章节标题构建大纲", step1_msgs[0]["content"])
+        self.assertIn("=== 文件：招标文件.pdf ===", step1_joined)
+        self.assertIn("[第 30 页]", step1_joined)
+        self.assertIn("[第 32 页]", step1_joined)
+        self.assertIn("一、总体架构设计要求", step1_joined)
+        self.assertIn("二、核心业务子系统要求", step1_joined)
+        self.assertIn("三、安全合规与运维保障要求", step1_joined)
+
+        ol = (await self.client.get(f"/api/generate/{pid}/outline")).json()["outline"]
+        self.assertEqual(
+            [c["title"] for c in ol["chapters"]],
+            ["一、总体架构设计要求", "二、核心业务子系统要求", "三、安全合规与运维保障要求"],
+        )
+        self.assertTrue(ol.get("scoped_outline_applied"))
+
+    async def test_incremental_outline_edit_gets_tender_context_and_fallback_preserves_stable_ids(self) -> None:
+        corpus = format_multi_doc_tender_text([
+            {
+                "doc_id": "d1",
+                "file_name": "招标文件.pdf",
+                "text": "\n".join([
+                    "[[P:30]]",
+                    "一、总体架构设计",
+                    "1.1 云原生底座",
+                    "[[P:31]]",
+                    "二、灾备与安全方案",
+                    "2.1 双活容灾",
+                    "[[P:40]]",
+                    "第六章 投标文件格式",
+                    "附件一 投标函",
+                    "附件二 开标一览表",
+                ]),
+            }
+        ])
+
+        # (A) 指定页码改大纲：Prompt 必须包含指定页码原文与提取标题（不再是 0 字符招标原文）
+        shell_baseline = [
+            {"id": "nid_f1", "title": "附件一 投标函", "level": 1, "chapter_type": "form", "children": []},
+            {"id": "nid_f2", "title": "附件二 开标一览表", "level": 1, "chapter_type": "form", "children": []},
+        ]
+        ctx_scoped = build_outline_context(
+            corpus,
+            feedback="把当前附件大纲改为按《招标文件.pdf》第30页至第31页的标题作为大纲",
+        )
+        inc_msgs_scoped = _build_incremental_edit_messages(
+            ctx_scoped,
+            "aligned",
+            feedback="把当前附件大纲改为按《招标文件.pdf》第30页至第31页的标题作为大纲",
+            baseline_chapters=shell_baseline,
+        )
+        self.assertEqual(len(inc_msgs_scoped), 2)
+        self.assertIn("零散表单附件空壳", inc_msgs_scoped[0]["content"])
+        self.assertIn("[第 30 页]", inc_msgs_scoped[1]["content"])
+        self.assertIn("一、总体架构设计", inc_msgs_scoped[1]["content"])
+        self.assertIn("二、灾备与安全方案", inc_msgs_scoped[1]["content"])
+
+        # (B) 未指定页码的普通改大纲：Prompt 也必须包含关键词召回原文 + format_section
+        ctx_kw = build_outline_context(corpus, feedback="请根据招标文件补充双活容灾和云原生底座小节")
+        inc_msgs_kw = _build_incremental_edit_messages(
+            ctx_kw,
+            "aligned",
+            feedback="请根据招标文件补充双活容灾和云原生底座小节",
+            baseline_chapters=shell_baseline,
+        )
+        self.assertEqual(len(inc_msgs_kw), 2)
+        self.assertIn("双活容灾", inc_msgs_kw[1]["content"])
+        self.assertIn("附件一 投标函", inc_msgs_kw[1]["content"])
+
+        # (C) 增量编辑抛异常降级到分步生成 -> 返回大纲仍复用既有稳定 node_id，不脱钩已写正文
+        baseline_with_stable_ids = [
+            {"id": "stable_tech_id", "title": "第一章 总体技术方案", "level": 1, "chapter_type": "tech", "children": []},
+            {"id": "stable_srv_id", "title": "第二章 售后服务保障", "level": 1, "chapter_type": "service", "children": []},
+        ]
+
+        def fallback_handler(messages: list[dict[str, Any]], call_no: int, _kwargs: dict[str, Any]) -> dict[str, Any]:
+            if call_no == 1:
+                raise RuntimeError("模拟增量编辑偶发 JSON 解析异常")
+            sys_msg = messages[0]["content"]
+            if "一级目录" in sys_msg:
+                return {
+                    "chapters": [
+                        {"title": "第一章 总体技术方案", "chapter_type": "tech"},
+                        {"title": "第二章 售后服务保障", "chapter_type": "service"},
+                        {"title": "第三章 应急预案", "chapter_type": "impl"},
+                    ]
+                }
+            return {"children": [{"title": "子节1", "children": []}]}
+
+        res = await OutlineGenSkill().execute(
+            SkillContext(
+                project_id="proj-fallback-id",
+                db=None,
+                llm=_ScriptedLLM(fallback_handler),
+                parameters={
+                    "mode": "aligned",
+                    "document_text": corpus,
+                    "feedback": "新增第三章应急预案，其余保留",
+                    "current_outline": baseline_with_stable_ids,
+                },
+            )
+        )
+        self.assertTrue(res.success, res.error)
+        chs = res.data["outline"]["chapters"]
+        self.assertEqual(chs[0]["id"], "stable_tech_id")
+        self.assertEqual(chs[1]["id"], "stable_srv_id")
+        self.assertEqual(chs[2]["title"], "第三章 应急预案")
+
+    async def test_long_multi_subsection_chapter_revision_stays_leaf_stream_without_truncation(self) -> None:
+        pid = await self._create_project_with_multi_docs("长章逐节重写保护测试")
+        nodes = [
+            {
+                "id": "nid_long",
+                "title": "第三章 核心技术方案",
+                "level": 1,
+                "chapter_type": "tech",
+                "children": [
+                    {"id": "sub_1", "title": "1.1 总体架构设计", "level": 2, "children": []},
+                    {"id": "sub_2", "title": "1.2 高并发处理引擎", "level": 2, "children": []},
+                    {"id": "sub_3", "title": "1.3 数据安全防护", "level": 2, "children": []},
+                    {"id": "sub_4", "title": "1.4 运维监控与容灾", "level": 2, "children": []},
+                ],
+            }
+        ]
+        await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": nodes})
+        ol_resp = (await self.client.get(f"/api/generate/{pid}/outline")).json()
+        ch_meta = (ol_resp.get("score_mapping") or {}).get("chapters") or {}
+        cid = next(str(k) for k, v in ch_meta.items() if isinstance(v, dict) and v.get("node_id") == "nid_long")
+
+        # 构造 >16,000 字长章（远超旧版 12,000 字截断线）
+        old_content = "\n\n".join([
+            "本章前言：严格保护的章节导语。",
+            "## 1.1 总体架构设计\n" + ("1.1架构旧稿核心段落。" * 350) + "【SUB1-KEEP】",
+            "## 1.2 高并发处理引擎\n" + ("1.2引擎旧稿：当前支持 5000 QPS。" * 260) + "【SUB2-OLD】",
+            "## 1.3 数据安全防护\n" + ("1.3安全旧稿国密SM4实现。" * 320) + "【SUB3-KEEP】",
+            "## 1.4 运维监控与容灾\n" + ("1.4容灾旧稿双活巡检体系。" * 320) + "【SUB4-TAIL-KEEP】",
+        ])
+        self.assertGreater(len(old_content), 16000)
+        await self.client.put(f"/api/generate/{pid}/content/{cid}", json={"content": old_content})
+
+        leaf_prompts: list[tuple[str, str]] = []
+
+        class _LeafRewriteGateway:
+            default_model = "mock-leaf-rewrite"
+
+            async def stream_chat(self, *, messages, max_tokens=2048, temperature=None):
+                sys_m = messages[0]["content"]
+                usr_m = messages[1]["content"]
+                leaf_prompts.append((sys_m, usr_m))
+                if "本次仅撰写「1.1 总体架构设计」" in sys_m:
+                    yield "1.1修订保留内容：沿用全部架构设计并保留【SUB1-KEEP】核心技术细节。"
+                elif "本次仅撰写「1.2 高并发处理引擎」" in sys_m:
+                    yield "1.2按第12页升级内容：核心并发能力升级至 12000 QPS，P99 ≤ 80ms。"
+                elif "本次仅撰写「1.3 数据安全防护」" in sys_m:
+                    yield "1.3修订保留内容：沿用全部安全设计并保留【SUB3-KEEP】加密体系。"
+                else:
+                    yield "1.4修订保留内容：沿用全部运维容灾方案并保留【SUB4-TAIL-KEEP】与 RTO ≤ 15 秒指标。"
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_LeafRewriteGateway())):
+            resp = await self.client.post(
+                f"/api/generate/{pid}/content/stream/{cid}",
+                json={
+                    "mode": "C",
+                    "use_existing_content": True,
+                    "revision_instruction": "仅参照《招标文件.pdf》第12页至第13页把 1.2 节并发能力升级到 12000 QPS，其余小节保持原稿不变",
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            # 消费完 SSE 流
+            _ = resp.text
+
+        # 验证保持了逐节流式重写（调用 4 次，而非坍缩为 1 次 12,000 字截断调用）
+        self.assertEqual(len(leaf_prompts), 4)
+        # 验证第 4 节（位于原稿 15,000+ 字符后）拿到了自身完整旧稿、未涉及小节保留指令及第 12-13 页指定原文
+        self.assertIn("【SUB1-KEEP】", leaf_prompts[0][1])
+        self.assertIn("【SUB2-OLD】", leaf_prompts[1][1])
+        self.assertIn("[第 12 页]", leaf_prompts[1][1])
+        self.assertIn("12000 QPS", leaf_prompts[1][1])
+        self.assertIn("【SUB4-TAIL-KEEP】", leaf_prompts[3][1])
+        self.assertIn("若修改建议未涉及本小节", leaf_prompts[3][0])
+
+        saved = (await self.client.get(f"/api/generate/{pid}/content/{cid}")).json()["chapter"]["content"]
+        self.assertIn("本章前言：严格保护的章节导语。", saved)
+        self.assertIn("【SUB1-KEEP】", saved)
+        self.assertIn("12000 QPS", saved)
+        self.assertIn("【SUB3-KEEP】", saved)
+        self.assertIn("【SUB4-TAIL-KEEP】", saved)
+
+    async def test_content_expand_chunks_long_text_and_injects_scoped_pages(self) -> None:
+        pid = await self._create_project_with_multi_docs("长章分块精修与指定页码测试")
+        nodes = [{"id": "nid_exp", "title": "第一章 技术方案", "level": 1, "children": []}]
+        await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": nodes})
+        ch_meta = ((await self.client.get(f"/api/generate/{pid}/outline")).json().get("score_mapping") or {}).get("chapters") or {}
+        cid = next(str(k) for k, v in ch_meta.items() if isinstance(v, dict) and v.get("node_id") == "nid_exp")
+
+        long_chapter = "\n\n".join([
+            f"## {i}.1 技术模块{i}\n" + (f"模块{i}详细技术说明内容与参数配置。" * 190)
+            for i in range(1, 6)
+        ]) + "\n\n【末段核心保真标记-END-CHUNK-OK】"
+        self.assertGreater(len(long_chapter), 14000)
+        await self.client.put(f"/api/generate/{pid}/content/{cid}", json={"content": long_chapter})
+
+        expand_calls: list[list[dict[str, Any]]] = []
+
+        class _ExpandGateway:
+            default_model = "mock-expand"
+
+            async def collect_json(self, *, messages, temperature=None, max_tokens=None):
+                expand_calls.append(messages)
+                idx = len(expand_calls)
+                user_txt = messages[1]["content"]
+                tail_keep = "【末段核心保真标记-END-CHUNK-OK】" if "【末段核心保真标记-END-CHUNK-OK】" in user_txt else ""
+                return {
+                    "content": f"【已精修分块{idx}】{tail_keep}",
+                    "changes_summary": f"精修第{idx}块",
+                }
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_ExpandGateway())):
+            resp = await self.client.post(
+                f"/api/generate/{pid}/content/{cid}/expand",
+                json={
+                    "mode": "quantify",
+                    "instruction": "对照《招标文件.pdf》第12页至第13页补齐并发与容灾量化指标",
+                    "target_words": 15000,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            body = resp.json()
+            self.assertTrue(body["success"], body)
+
+        # 验证自动分块（>=3块）且未丢尾部，且每块均带入了指定第12-13页原文
+        self.assertGreaterEqual(len(expand_calls), 3)
+        self.assertIn("[第 12 页]", expand_calls[0][1]["content"])
+        self.assertIn("12000 QPS", expand_calls[0][1]["content"])
+        self.assertIn("【末段核心保真标记-END-CHUNK-OK】", body["data"]["revised"])
+
+    async def test_single_subsection_recalls_subtitle_scoped_page_and_20k_existing_limit(self) -> None:
+        pid = await self._create_project_with_multi_docs("单小节范围召回与2万字旧稿测试")
+        nodes = [
+            {
+                "id": "nid_s",
+                "title": "第四章 系统集成与接口设计",
+                "level": 1,
+                "children": [
+                    {"id": "sub_a", "title": "4.1 接口安全加密规范", "level": 2, "children": []},
+                    {"id": "sub_b", "title": "4.2 运维保障机制", "level": 2, "children": []},
+                ],
+            }
+        ]
+        await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": nodes})
+        ch_meta = ((await self.client.get(f"/api/generate/{pid}/outline")).json().get("score_mapping") or {}).get("chapters") or {}
+        cid = next(str(k) for k, v in ch_meta.items() if isinstance(v, dict) and v.get("node_id") == "nid_s")
+
+        # 构造 15,000 字旧小节正文（超过旧 10,000 字截断上限，验证 20,000 上限保留尾部）
+        long_sub_a = ("4.1旧小节安全规范详细描述。" * 950) + "【SUB-A-15K-TAIL】"
+        self.assertGreater(len(long_sub_a), 12000)
+        await self.client.put(
+            f"/api/generate/{pid}/content/{cid}",
+            json={"content": f"## 4.1 接口安全加密规范\n{long_sub_a}\n\n## 4.2 运维保障机制\n4.2原稿不动。"},
+        )
+
+        captured_prompts: list[str] = []
+
+        class _SubGateway:
+            default_model = "mock-sub"
+
+            async def stream_chat(self, *, messages, max_tokens=2048, temperature=None):
+                captured_prompts.append(messages[1]["content"])
+                yield "4.1更新后内容：严格遵循 GB/T 35273-2020 与国密 SM2/SM4 加密规范。"
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_SubGateway())):
+            r1 = await self.client.post(
+                f"/api/generate/{pid}/content/{cid}/subsection/sub_a/generate",
+                json={
+                    "mode": "C",
+                    "revision_instruction": "参照《附件2-接口规范.pdf》第8页补充国密加密标准",
+                },
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+
+            # 无 revision_instruction 但显式 use_existing_content=True 也保留旧小节参考
+            r2 = await self.client.post(
+                f"/api/generate/{pid}/content/{cid}/subsection/sub_b/generate",
+                json={"mode": "A", "use_existing_content": True},
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+
+        self.assertIn("[第 8 页]", captured_prompts[0])
+        self.assertIn("GB/T 35273-2020", captured_prompts[0])
+        self.assertIn("【SUB-A-15K-TAIL】", captured_prompts[0])
+        self.assertIn("4.2原稿不动。", captured_prompts[1])
+
+    async def test_pipeline_content_stage_passes_saved_supplements_and_revisions(self) -> None:
+        pid = await self._create_project_with_multi_docs("流水线补充素材与修订历史透传测试")
+        nodes = [{"id": "nid_p1", "title": "第一章 技术响应方案", "level": 1, "children": []}]
+        await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": nodes})
+        ch_meta = ((await self.client.get(f"/api/generate/{pid}/outline")).json().get("score_mapping") or {}).get("chapters") or {}
+        cid = next(str(k) for k, v in ch_meta.items() if isinstance(v, dict) and v.get("node_id") == "nid_p1")
+
+        # 预先保存本章 supplement 与 revision_history 到 Project.config
+        async with async_session()() as db:
+            proj = (await db.execute(select(Project).where(Project.id == pid))).scalar_one()
+            generate_router._set_chapter_supplement(
+                proj,
+                cid,
+                "【专属补充素材】对照《招标文件.pdf》第12页突出自研分布式调度引擎。",
+            )
+            generate_router._append_chapter_revision(proj, cid, "【历史修订约束】必须附带压测数据对比表")
+            await db.commit()
+
+        captured_user_prompts: list[str] = []
+
+        class _PipeContentLLM:
+            default_model = "mock-pipe-content"
+
+            async def collect_json(self, *, messages, temperature=None, max_tokens=None):
+                captured_user_prompts.append(messages[1]["content"])
+                return {"content": "流水线生成的完整技术响应方案正文，包含分布式调度引擎与压测对比表。", "word_count": 38}
+
+        from core.skill_engine.registry import SkillRegistry
+
+        SkillRegistry.instance().register(ContentGenSkill)
+        with patch(
+            "services.generate.skills.multi_agent_pipeline_skill.MultiAgentPipelineSkill._resolve_stage_llm",
+            new=AsyncMock(return_value=_PipeContentLLM()),
+        ):
+            async with async_session()() as db:
+                pipe = MultiAgentPipelineSkill()
+                stage_res = await pipe._execute_stage(
+                    {"id": "content", "name": "正文生成", "skill": "content_gen"},
+                    SkillContext(
+                        project_id=pid,
+                        db=db,
+                        llm=_PipeContentLLM(),
+                        parameters={
+                            "project_id": pid,
+                            "mode": "C",
+                            "commit_each_stage": False,
+                        },
+                    ),
+                    {},
+                )
+                self.assertTrue(stage_res["success"], stage_res)
+
+        self.assertEqual(len(captured_user_prompts), 1)
+        self.assertIn("【专属补充素材】", captured_user_prompts[0])
+        self.assertIn("【历史修订约束】必须附带压测数据对比表", captured_user_prompts[0])
+        self.assertIn("[第 12 页]", captured_user_prompts[0])
+        self.assertIn("12000 QPS", captured_user_prompts[0])
+
+    async def test_non_streaming_content_gen_skill_keeps_sectioned_leaf_rewrite_for_long_chapter(self) -> None:
+        outline_node = {
+            "id": "n_sync",
+            "title": "第二章 平台架构与性能设计",
+            "chapter_type": "tech",
+            "children": [
+                {"id": "s1", "title": "2.1 微服务架构", "children": []},
+                {"id": "s2", "title": "2.2 高可用集群", "children": []},
+                {"id": "s3", "title": "2.3 灾备切换策略", "children": []},
+            ],
+        }
+        old_md = "\n\n".join([
+            "前言段落：保持不丢失。",
+            "## 2.1 微服务架构\n" + ("微服务旧稿说明。" * 700) + "【SYNC-S1-TAIL】",
+            "## 2.2 高可用集群\n" + ("高可用旧稿说明。" * 700) + "【SYNC-S2-TAIL】",
+            "## 2.3 灾备切换策略\n" + ("灾备旧稿说明。" * 700) + "【SYNC-S3-TAIL】",
+        ])
+        self.assertGreater(len(old_md), 14000)
+
+        seen_calls: list[str] = []
+
+        def _sync_handler(messages: list[dict[str, Any]], _call_no: int, _kwargs: dict[str, Any]) -> dict[str, Any]:
+            sys_m = messages[0]["content"]
+            usr_m = messages[1]["content"]
+            seen_calls.append(usr_m)
+            if "本次仅撰写「2.1 微服务架构」" in sys_m:
+                return {"content": "2.1微调结果，保留【SYNC-S1-TAIL】与服务网格治理设计。"}
+            if "本次仅撰写「2.2 高可用集群」" in sys_m:
+                return {"content": "2.2按意见升级结果，双活集群吞吐量达 15000 TPS，保留【SYNC-S2-TAIL】。"}
+            return {"content": "2.3保留结果，沿用原稿RTO指标并保留【SYNC-S3-TAIL】。"}
+
+        res = await ContentGenSkill().execute(
+            SkillContext(
+                project_id="proj-sync-leaf",
+                db=None,
+                llm=_ScriptedLLM(_sync_handler),
+                parameters={
+                    "mode": "C",
+                    "chapter_title": "第二章 平台架构与性能设计",
+                    "chapter_outline": outline_node,
+                    "existing_content": old_md,
+                    "revision_instruction": "将 2.2 节集群吞吐量提升至 15000 TPS，其余小节保持不变",
+                },
+            )
+        )
+        self.assertTrue(res.success, res.error)
+        self.assertEqual(len(seen_calls), 3)
+        self.assertIn("【SYNC-S1-TAIL】", seen_calls[0])
+        self.assertIn("【SYNC-S2-TAIL】", seen_calls[1])
+        self.assertIn("【SYNC-S3-TAIL】", seen_calls[2])
+        content = res.data["content"]
+        self.assertIn("前言段落：保持不丢失。", content)
+        self.assertIn("【SYNC-S1-TAIL】", content)
+        self.assertIn("15000 TPS", content)
+        self.assertIn("【SYNC-S3-TAIL】", content)
+
+
+if __name__ == "__main__":
+    unittest.main()

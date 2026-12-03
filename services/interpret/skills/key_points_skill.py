@@ -103,6 +103,8 @@ def _infer_mandatory_scope(
 
 def _normalize_source(raw: dict, fallback_quote: str = "") -> dict[str, Any]:
     raw_src = raw.get("source") if isinstance(raw.get("source"), dict) else {}
+    doc_id = _coerce_str(raw_src.get("doc_id") or raw.get("doc_id"))
+    file_name = _coerce_str(raw_src.get("file_name") or raw.get("file_name"))
     quote = _coerce_str(
         raw_src.get("quote")
         or raw.get("source_quote")
@@ -112,6 +114,10 @@ def _normalize_source(raw: dict, fallback_quote: str = "") -> dict[str, Any]:
     )
     line_start = raw_src.get("line_start")
     line_end = raw_src.get("line_end")
+    raw_line_range = raw_src.get("line_range")
+    if line_start is None and isinstance(raw_line_range, (list, tuple)) and len(raw_line_range) >= 2:
+        line_start = raw_line_range[0]
+        line_end = raw_line_range[1]
     page = raw_src.get("page")
     if line_start is None and raw.get("line_no") is not None:
         try:
@@ -131,6 +137,8 @@ def _normalize_source(raw: dict, fallback_quote: str = "") -> dict[str, Any]:
         page = int(page) if page is not None else None
     except (TypeError, ValueError):
         page = None
+    if page is not None and page <= 0:
+        page = None
 
     heading = _coerce_str(raw_src.get("heading") or raw.get("heading") or raw.get("clause_no"))
     raw_verified = raw_src.get("verified")
@@ -139,10 +147,15 @@ def _normalize_source(raw: dict, fallback_quote: str = "") -> dict[str, Any]:
     else:
         verified = None
 
+    line_range = [line_start, line_end] if (line_start is not None and line_end is not None) else None
+
     return {
+        "doc_id": doc_id,
+        "file_name": file_name,
         "quote": quote,
         "line_start": line_start,
         "line_end": line_end,
+        "line_range": line_range,
         "page": page,
         "heading": heading,
         "verified": verified,
@@ -284,6 +297,70 @@ class DocBlock:
     has_star: bool
     has_triangle: bool
     has_redline: bool
+    doc_id: str = ""
+    file_name: str = ""
+    page_start: int | None = None
+    page_end: int | None = None
+
+
+def _format_loc_tag(file_name: str = "", page_start: int | None = None, page_end: int | None = None) -> str:
+    fn = (file_name or "").strip()
+    p_str = ""
+    if page_start is not None and page_start > 0:
+        if page_end is not None and page_end > page_start:
+            p_str = f"第 {page_start}-{page_end} 页"
+        else:
+            p_str = f"第 {page_start} 页"
+    if fn and p_str:
+        return f"[文件：{fn} | {p_str}]"
+    if fn:
+        return f"[文件：{fn}]"
+    if p_str:
+        return f"[{p_str}]"
+    return ""
+
+
+def _annotate_segment_anchors(text: str) -> str:
+    """将内部锚点 [[DOC:id|name]] 与 [[P:n]] 转为可读定位前缀（如 [文件：xxx.pdf | 第 12 页]）。"""
+    if not text or ("[[DOC:" not in text and "[[P:" not in text):
+        return text
+
+    from core.doc_engine.parsers.pdf_parser import DOC_ANCHOR_RE, PAGE_ANCHOR_RE
+
+    raw_lines = text.splitlines()
+    out_lines: list[str] = []
+    current_file = ""
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        st = raw_lines[i].strip()
+        dm = DOC_ANCHOR_RE.match(st)
+        if dm:
+            current_file = dm.group(2).strip()
+            # 若紧邻下一非空行就是 [[P:n]]，合并为单行 [文件：xxx | 第 n 页]
+            nxt = i + 1
+            while nxt < n and not raw_lines[nxt].strip():
+                nxt += 1
+            if nxt < n:
+                pm = PAGE_ANCHOR_RE.match(raw_lines[nxt].strip())
+                if pm:
+                    out_lines.append(_format_loc_tag(current_file, int(pm.group(1))))
+                    i = nxt + 1
+                    continue
+            if current_file:
+                out_lines.append(_format_loc_tag(current_file, None))
+            i += 1
+            continue
+
+        pm = PAGE_ANCHOR_RE.match(st)
+        if pm:
+            out_lines.append(_format_loc_tag(current_file, int(pm.group(1))))
+            i += 1
+            continue
+
+        out_lines.append(raw_lines[i])
+        i += 1
+    return "\n".join(out_lines)
 
 
 def _coerce_score(value: Any) -> float:
@@ -371,9 +448,13 @@ def _is_heading_line(line: str) -> tuple[bool, bool]:
 
 
 def parse_document_blocks(text: str, max_section_chars: int = 3200, max_table_chars: int = 4800) -> list[DocBlock]:
-    """将长招标书按章节标题与连续表格块(`|`)切分为语义完整块，绝不把表格从中间撕裂。"""
+    """将长招标书按文件边界、章节标题与连续表格块(`|`)切分为语义完整块，保留所属文件与页码元信息。"""
+    from core.doc_engine.parsers.pdf_parser import DOC_ANCHOR_RE, PAGE_ANCHOR_RE
+    from core.doc_engine.tender_locator import build_multi_doc_line_index
+
     lines = text.splitlines()
     n = len(lines)
+    line_meta = build_multi_doc_line_index(text, default_file_name="")
     blocks: list[DocBlock] = []
     current_chapter = ""
     current_sub = ""
@@ -383,8 +464,28 @@ def parse_document_blocks(text: str, max_section_chars: int = 3200, max_table_ch
             return f"{current_chapter} / {current_sub}"
         return current_sub or current_chapter
 
+    def _resolve_span_meta(start: int, end: int) -> tuple[str, str, int | None, int | None]:
+        doc_id = ""
+        file_name = ""
+        pages: list[int] = []
+        for idx0 in range(max(0, start), min(n, end)):
+            info = line_meta.get(idx0 + 1)
+            if not info:
+                continue
+            if not doc_id and info.get("doc_id"):
+                doc_id = str(info["doc_id"])
+            if not file_name and info.get("file_name"):
+                file_name = str(info["file_name"])
+            p = info.get("page")
+            if isinstance(p, int) and p > 0:
+                pages.append(p)
+        page_start = min(pages) if pages else None
+        page_end = max(pages) if pages else None
+        return doc_id, file_name, page_start, page_end
+
     def _make_block(start: int, end: int, kind: str, heading: str, chunk_lines: list[str]) -> DocBlock:
         blk_text = "\n".join(chunk_lines)
+        doc_id, file_name, page_start, page_end = _resolve_span_meta(start, end)
         return DocBlock(
             start_line=start,
             end_line=end,
@@ -395,6 +496,10 @@ def parse_document_blocks(text: str, max_section_chars: int = 3200, max_table_ch
             has_star=any(m in blk_text for m in STAR_MARKERS),
             has_triangle=any(m in blk_text for m in TRIANGLE_MARKERS),
             has_redline=any(kw in blk_text for kw in REDLINE_KEYWORDS),
+            doc_id=doc_id,
+            file_name=file_name,
+            page_start=page_start,
+            page_end=page_end,
         )
 
     i = 0
@@ -405,7 +510,12 @@ def parse_document_blocks(text: str, max_section_chars: int = 3200, max_table_ch
 
     def _flush_sec(end_idx: int) -> None:
         nonlocal sec_lines, sec_chars
-        if sec_lines and any(ln.strip() for ln in sec_lines):
+        if sec_lines and any(
+            ln.strip()
+            and not DOC_ANCHOR_RE.match(ln.strip())
+            and not PAGE_ANCHOR_RE.match(ln.strip())
+            for ln in sec_lines
+        ):
             blocks.append(_make_block(sec_start, end_idx, "section", sec_heading, sec_lines))
         sec_lines = []
         sec_chars = 0
@@ -414,20 +524,53 @@ def parse_document_blocks(text: str, max_section_chars: int = 3200, max_table_ch
         line = lines[i]
         stripped = line.strip()
 
-        # 1) 连续表格块（含 `|` 的连续行，保留完整表头）
+        # 0) 多文件边界：强制切块并重置当前章节状态，杜绝跨文件合并
+        if DOC_ANCHOR_RE.match(stripped):
+            _flush_sec(i)
+            current_chapter = ""
+            current_sub = ""
+            i += 1
+            sec_start = i
+            sec_heading = ""
+            continue
+
+        # 页码锚点：保留在行索引中，不单独构成文本块
+        if PAGE_ANCHOR_RE.match(stripped):
+            if sec_lines:
+                sec_lines.append(line)
+            i += 1
+            if not sec_lines:
+                sec_start = i
+            continue
+
+        # 1) 连续表格块（含 `|` 的连续行，允许跨页锚点 [[P:n]] 桥接，保留完整表头）
         if _is_table_line(line):
             tbl_start = i
             j = i
-            while j < n and (_is_table_line(lines[j]) or (not lines[j].strip() and j + 1 < n and _is_table_line(lines[j + 1]))):
-                j += 1
-            # 去掉尾部空行
-            while j > tbl_start and not lines[j - 1].strip():
+            while j < n:
+                cur_s = lines[j].strip()
+                if DOC_ANCHOR_RE.match(cur_s):
+                    break
+                if _is_table_line(lines[j]):
+                    j += 1
+                    continue
+                if (not cur_s or PAGE_ANCHOR_RE.match(cur_s)) and j + 1 < n:
+                    k = j + 1
+                    while k < n and (not lines[k].strip() or PAGE_ANCHOR_RE.match(lines[k].strip())):
+                        k += 1
+                    if k < n and _is_table_line(lines[k]):
+                        j = k
+                        continue
+                break
+            # 去掉尾部空行与页码锚点
+            while j > tbl_start and (not lines[j - 1].strip() or PAGE_ANCHOR_RE.match(lines[j - 1].strip())):
                 j -= 1
 
+            raw_tbl_lines = [ln for ln in lines[tbl_start:j] if not PAGE_ANCHOR_RE.match(ln.strip())]
             # 至少两行或包含多列管道符才按独立表格块处理
-            if j - tbl_start >= 2 or line.count("|") >= 2:
+            if len(raw_tbl_lines) >= 2 or line.count("|") >= 2:
                 _flush_sec(tbl_start)
-                tbl_lines = lines[tbl_start:j]
+                tbl_lines = raw_tbl_lines
                 heading = _cur_heading()
                 total_len = sum(len(ln) + 1 for ln in tbl_lines)
                 if total_len <= max_table_chars:
@@ -443,10 +586,10 @@ def parse_document_blocks(text: str, max_section_chars: int = 3200, max_table_ch
                     for idx_rel in range(offset, len(tbl_lines)):
                         row_line = tbl_lines[idx_rel]
                         if cur_len + len(row_line) + 1 > max_table_chars and len(cur_chunk) > len(header_rows):
-                            blocks.append(_make_block(chunk_start, tbl_start + idx_rel, "table", heading, cur_chunk))
+                            blocks.append(_make_block(chunk_start, min(j, tbl_start + idx_rel), "table", heading, cur_chunk))
                             cur_chunk = list(header_rows) + [row_line]
                             cur_len = header_len + len(row_line) + 1
-                            chunk_start = tbl_start + idx_rel
+                            chunk_start = min(j, tbl_start + idx_rel)
                         else:
                             cur_chunk.append(row_line)
                             cur_len += len(row_line) + 1
@@ -553,9 +696,13 @@ def _extract_table_row_fields(
 
 
 def scan_starred_lines(text: str, context_lines: int = 3) -> list[dict]:
-    """确定性扫描全书所有包含 ★/▲/☆/△/※ 的参数或要求行（带 ±3 行上下文及章节/表格定位）。"""
+    """确定性扫描全书所有包含 ★/▲/☆/△/※ 的参数或要求行（带 ±3 行上下文、多文件与页码定位）。"""
+    from core.doc_engine.parsers.pdf_parser import DOC_ANCHOR_RE, PAGE_ANCHOR_RE
+    from core.doc_engine.tender_locator import build_multi_doc_line_index
+
     lines = text.splitlines()
     n = len(lines)
+    line_meta = build_multi_doc_line_index(text, default_file_name="")
     current_chapter = ""
     current_sub = ""
     current_table_headers: list[str] = []
@@ -566,6 +713,14 @@ def scan_starred_lines(text: str, context_lines: int = 3) -> list[dict]:
 
     for i, line in enumerate(lines):
         stripped = line.strip()
+        if DOC_ANCHOR_RE.match(stripped):
+            current_chapter = ""
+            current_sub = ""
+            in_table = False
+            current_table_headers = []
+            continue
+        if PAGE_ANCHOR_RE.match(stripped):
+            continue
         if not stripped:
             if in_table and (i + 1 >= n or not _is_table_line(lines[i + 1])):
                 in_table = False
@@ -652,6 +807,7 @@ def scan_starred_lines(text: str, context_lines: int = 3) -> list[dict]:
             requirement=requirement,
             heading=heading_str,
         )
+        meta_info = line_meta.get(i + 1) or {}
 
         hits.append({
             "line_no": i,
@@ -667,10 +823,13 @@ def scan_starred_lines(text: str, context_lines: int = 3) -> list[dict]:
             "source_quote": source_quote,
             "heading": heading_str,
             "source": {
+                "doc_id": meta_info.get("doc_id") or "",
+                "file_name": meta_info.get("file_name") or "",
                 "quote": source_quote,
                 "line_start": i + 1,
                 "line_end": i + 1,
-                "page": None,
+                "line_range": [i + 1, i + 1],
+                "page": meta_info.get("page"),
                 "heading": heading_str,
                 "verified": True,
             },
@@ -741,7 +900,7 @@ def build_topic_context(
     text: str,
     keywords: list[str],
     heading_keywords: list[str] | None = None,
-    budget: int = 24000,
+    budget: int = 36000,
     include_starred: bool = False,
     include_redlines: bool = False,
     include_head_chars: int = 0,
@@ -750,18 +909,20 @@ def build_topic_context(
     starred_hits: list[dict] | None = None,
     redline_hits: list[dict] | None = None,
 ) -> str:
-    """按章节标题、表格块与确定性 ★/▲/红线 扫描，为指定主题召回全书高相关片段（预算 22k~26k）。"""
-    if len(text) <= budget:
-        from core.doc_engine.parsers.pdf_parser import strip_page_anchors
+    """按章节标题、表格块与确定性 ★/▲/红线 扫描，为指定主题召回全书高相关片段（保留文件名与页码前缀）。"""
+    from core.doc_engine.parsers.pdf_parser import DOC_ANCHOR_RE, PAGE_ANCHOR_RE
+    from core.doc_engine.tender_locator import build_multi_doc_line_index
 
-        return strip_page_anchors(text)
+    if len(text) <= budget:
+        return _annotate_segment_anchors(text)
 
     lines = text.splitlines()
     n = len(lines)
+    line_meta = build_multi_doc_line_index(text, default_file_name="")
     doc_blocks = blocks if blocks is not None else parse_document_blocks(text)
     h_keywords = heading_keywords or []
 
-    # 1) 必选固定窗口：★/▲ 行窗口、红线窗口、头部概况
+    # 1) 必选固定窗口：★/▲ 行窗口（上限 45% 防止饿死常规核心技术/采购标的块）、红线窗口、头部概况
     pinned_intervals: list[tuple[int, int]] = []
     pinned_chars = 0
 
@@ -770,22 +931,37 @@ def build_topic_context(
         merged_new = _merge_line_intervals(raw_ivs)
         for s, e in merged_new:
             seg = "\n".join(lines[s:e])
-            if pinned_chars + len(seg) > max_cap:
+            if pinned_chars + len(seg) <= max_cap:
+                pinned_intervals.append((s, e))
+                pinned_chars += len(seg) + 8
                 continue
-            pinned_intervals.append((s, e))
-            pinned_chars += len(seg) + 8
+            # 单个连续大区间（如连续上百行 ★ 参数）超限时，按行截取至 max_cap，避免整段被跳过
+            remain = max_cap - pinned_chars
+            if remain < 200:
+                continue
+            acc = 0
+            cut = s
+            while cut < e:
+                ln_len = len(lines[cut]) + 1
+                if acc + ln_len > remain and cut > s:
+                    break
+                acc += ln_len
+                cut += 1
+            if cut > s:
+                pinned_intervals.append((s, cut))
+                pinned_chars += acc + 8
 
     if include_starred:
         s_hits = starred_hits if starred_hits is not None else scan_starred_lines(text, context_lines=3)
         if s_hits:
-            star_cap = int(budget * 0.68)
+            star_cap = int(budget * 0.45)
             full_ivs = [(h["start_line"], h["end_line"]) for h in s_hits]
             merged_star = _merge_line_intervals(full_ivs)
             est_len = sum(len("\n".join(lines[s:e])) + 8 for s, e in merged_star)
             if est_len <= star_cap:
                 _try_pin_intervals(merged_star, star_cap)
             else:
-                # 极多星标行时收敛为 ±1 行，优先保证 100% 星标行全部进入上下文
+                # 极多星标行时收敛为 ±1 行，优先保证星标行进入上下文且不挤压常规采购需求块
                 tight_ivs = [(max(0, h["line_no"] - 1), min(n, h["line_no"] + 2)) for h in s_hits]
                 merged_tight = _merge_line_intervals(tight_ivs)
                 est_tight = sum(len("\n".join(lines[s:e])) + 8 for s, e in merged_tight)
@@ -799,7 +975,7 @@ def build_topic_context(
     if include_redlines:
         r_hits = redline_hits if redline_hits is not None else scan_redline_lines(text, context_lines=3)
         if r_hits:
-            red_cap = min(budget - 4000, pinned_chars + int(budget * 0.35))
+            red_cap = min(int(budget * 0.72), pinned_chars + int(budget * 0.30))
             _try_pin_intervals([(h["start_line"], h["end_line"]) for h in r_hits], red_cap)
 
     if include_head_chars > 0:
@@ -850,12 +1026,36 @@ def build_topic_context(
     scored_blocks.sort(key=lambda item: item[0], reverse=True)
 
     # 3) 贪心填充剩余预算
+    # 当启用 include_starred 且星号行占比高时，先为非星号常规核心块（采购标的清单/功能/工期/人员/SLA）
+    # 预留第一轮配额（最高 35% 预算），彻底杜绝超大 ★ 段落把普通采购需求块全部挤出上下文；
+    # 第二轮再按总分降序填满全部剩余预算，保证不浪费任何额度。
     used_chars = sum(len("\n".join(lines[s:e])) + 16 for s, e in selected_intervals)
     chosen_blocks: list[DocBlock] = []
-    for _score, blk in scored_blocks:
+    chosen_block_ids: set[int] = set()
+
+    if include_starred and (pinned_chars > 0 or any(b.has_star or b.has_triangle for _, b in scored_blocks)):
+        non_star_reserve = int(budget * 0.35)
+        non_star_used = 0
+        for blk_idx, (_score, blk) in enumerate(scored_blocks):
+            if blk.has_star or blk.has_triangle:
+                continue
+            if _interval_overlap_ratio(blk.start_line, blk.end_line) >= 0.85:
+                continue
+            est_add = blk.char_len + 64
+            if non_star_used + est_add > non_star_reserve or used_chars + est_add > budget:
+                continue
+            chosen_blocks.append(blk)
+            chosen_block_ids.add(blk_idx)
+            selected_intervals = _merge_line_intervals(selected_intervals + [(blk.start_line, blk.end_line)])
+            used_chars += est_add
+            non_star_used += est_add
+
+    for blk_idx, (_score, blk) in enumerate(scored_blocks):
+        if blk_idx in chosen_block_ids:
+            continue
         if _interval_overlap_ratio(blk.start_line, blk.end_line) >= 0.85:
             continue
-        est_add = blk.char_len + 24
+        est_add = blk.char_len + 64
         if used_chars + est_add > budget:
             continue
         chosen_blocks.append(blk)
@@ -863,19 +1063,27 @@ def build_topic_context(
         used_chars += est_add
 
     if not selected_intervals:
-        head = text[: int(budget * 0.65)]
-        tail = text[-int(budget * 0.30):] if len(text) > budget else ""
+        head = _annotate_segment_anchors(text[: int(budget * 0.65)])
+        tail = _annotate_segment_anchors(text[-int(budget * 0.30):]) if len(text) > budget else ""
         return (head + "\n\n……\n\n" + tail) if tail else head
 
-    # 4) 按原文行号顺序输出，并附加章节上下文标识
-    # 预先建立行号 -> 最近章节标题索引，便于跨段跳转时保留位置上下文
+    # 4) 按原文行号顺序输出，并附加文件/页码与章节上下文标识（跨文件重置章节标题）
     line_headings: list[str] = [""] * n
     cur_c = ""
     cur_s = ""
     for idx, ln in enumerate(lines):
+        st = ln.strip()
+        if DOC_ANCHOR_RE.match(st):
+            cur_c = ""
+            cur_s = ""
+            line_headings[idx] = ""
+            continue
+        if PAGE_ANCHOR_RE.match(st):
+            line_headings[idx] = f"{cur_c} / {cur_s}" if (cur_c and cur_s) else (cur_s or cur_c)
+            continue
         is_h, is_m = _is_heading_line(ln)
         if is_h:
-            ch = ln.strip().lstrip("#").strip()
+            ch = st.lstrip("#").strip()
             if is_m:
                 cur_c = ch
                 cur_s = ""
@@ -886,11 +1094,39 @@ def build_topic_context(
     parts: list[str] = []
     total_out = 0
     for s, e in selected_intervals:
-        seg = "\n".join(lines[s:e]).strip()
+        raw_seg = "\n".join(lines[s:e]).strip()
+        if not raw_seg:
+            continue
+        seg = _annotate_segment_anchors(raw_seg).strip()
         if not seg:
             continue
+
+        # 提取片段起始处的文件名与页码信息
+        seg_file = ""
+        seg_page: int | None = None
+        for probe_idx in range(s, min(e, n)):
+            st_p = lines[probe_idx].strip()
+            if not st_p or DOC_ANCHOR_RE.match(st_p) or PAGE_ANCHOR_RE.match(st_p):
+                continue
+            info = line_meta.get(probe_idx + 1) or {}
+            seg_file = str(info.get("file_name") or "")
+            p_val = info.get("page")
+            seg_page = p_val if (isinstance(p_val, int) and p_val > 0) else None
+            break
+        if not seg_file and seg_page is None and s < n:
+            info = line_meta.get(s + 1) or {}
+            seg_file = str(info.get("file_name") or "")
+            p_val = info.get("page")
+            seg_page = p_val if (isinstance(p_val, int) and p_val > 0) else None
+
+        loc_tag = _format_loc_tag(seg_file, seg_page)
         hdr = line_headings[s] if s < n else ""
-        prefix = f"【定位：{hdr}】\n" if hdr and hdr not in seg[:120] else ""
+        header_pieces: list[str] = []
+        if loc_tag and loc_tag not in seg[:120]:
+            header_pieces.append(loc_tag)
+        if hdr and hdr not in seg[:120]:
+            header_pieces.append(f"【定位：{hdr}】")
+        prefix = (" ".join(header_pieces) + "\n") if header_pieces else ""
         chunk = prefix + seg
         if total_out + len(chunk) + 6 > budget:
             remain = budget - total_out - 6
@@ -900,9 +1136,7 @@ def build_topic_context(
         parts.append(chunk)
         total_out += len(chunk) + 6
 
-    from core.doc_engine.parsers.pdf_parser import strip_page_anchors
-
-    return strip_page_anchors("\n\n……\n\n".join(parts))
+    return "\n\n……\n\n".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -913,7 +1147,7 @@ TOPIC_SPECS: list[dict[str, Any]] = [
     {
         "key": "mandatory_technical",
         "title": "★/▲ 技术与服务具体参数",
-        "budget": 24000,
+        "budget": 40000,
         "include_starred": True,
         "include_redlines": False,
         "include_head_chars": 0,
@@ -922,41 +1156,43 @@ TOPIC_SPECS: list[dict[str, Any]] = [
             "★", "▲", "☆", "△", "※", "技术参数", "技术要求", "采购需求", "性能指标",
             "规格", "配置", "服务要求", "功能要求", "检测报告", "CMA", "CNAS",
             "彩页", "标准", "接口", "并发", "吞吐", "响应时间", "设备", "系统", "参数",
+            "采购标的", "货物清单", "设备清单", "数量", "交付物", "工期", "驻场", "人员配置", "培训", "售后", "运维", "SLA",
         ],
         "heading_keywords": [
             "采购需求", "技术需求", "技术参数", "技术规格", "项目需求", "货物需求",
-            "服务内容", "技术标准", "功能要求", "设备清单",
+            "服务内容", "技术标准", "功能要求", "设备清单", "货物清单", "运维服务",
         ],
         "system_prompt": (
             "你是资深招投标技术评审专家。请从给定的招标文件片段中，完整、逐条提取所有"
-            "带 ★/▲/☆/△/※ 标记的实质性/重要技术参数、核心设备性能指标及关键服务要求。\n"
+            "带 ★/▲/☆/△/※ 标记的实质性/重要技术参数，以及非星号的核心采购标的/货物清单、核心功能与性能指标、实施工期、驻场人员配置、培训与售后运维SLA要求。\n"
             "严格要求：\n"
             "1. 返回 JSON 对象，顶层键必须是 \"mandatory_technical\"（数组）。\n"
             "2. 数组中每条必须包含以下字段：\n"
             "   - \"clause_no\": 章节或条款号（如 \"第四章 3.2.1\"）\n"
             "   - \"module\": 所属设备/系统/服务模块\n"
-            "   - \"requirement\": 具体技术或服务参数指标要求（必须保留精确数值、单位、范围，严禁笼统概括）\n"
-            "   - \"level\": \"star\"（带★/☆或实质性强制项）| \"triangle\"（带▲/△/※或重要项）| \"normal\"（一般关键参数）\n"
+            "   - \"requirement\": 具体技术或服务参数指标要求（必须保留精确数值、数量、单位、范围，严禁笼统概括）\n"
+            "   - \"level\": \"star\"（带★/☆或实质性强制项）| \"triangle\"（带▲/△/※或重要项）| \"normal\"（一般核心采购标的/功能/服务参数）\n"
             "   - \"marker\": \"★\" | \"▲\" | \"\"\n"
             "   - \"scope\": \"technical\" | \"qualification\" | \"commercial\" | \"format\"（按条款实际性质归类）\n"
             "   - \"evidence_required\": 所需证明材料（如 CMA检测报告/CNAS报告/彩页/白皮书/承诺函，无则填 \"\"）\n"
             "   - \"source_quote\": 原文关键句摘录\n"
-            "3. 凡出现 ★、▲、☆、△、※ 的条目必须 100% 逐条列出，绝不合并遗漏。\n"
+            "3. 凡出现 ★、▲、☆、△、※ 的条目必须 100% 逐条列出，绝不合并遗漏；常规核心采购标的清单与服务SLA要求也应完整提取（level 填 normal）。\n"
             "4. 仅提取原文确有依据的内容，严禁编造。无内容时返回 {\"mandatory_technical\": []}。"
         ),
     },
     {
         "key": "qualification_redlines",
         "title": "资格门槛与废标红线",
-        "budget": 24000,
+        "budget": 36000,
         "include_starred": False,
         "include_redlines": True,
-        "include_head_chars": 2000,
+        "include_head_chars": 2500,
         "table_boost": True,
         "keywords": [
             "资格", "资质", "废标", "无效标", "无效投标", "否决投标", "实质性", "业绩",
             "合同", "验收报告", "社保", "人员", "项目经理", "注册资金", "财务", "审计",
             "联合体", "分包", "转包", "信用中国", "资格审查", "符合性审查", "拒绝", "强制", "★",
+            "中小企业", "进口产品",
         ],
         "heading_keywords": [
             "投标人资格", "资格要求", "资格审查", "符合性审查", "废标", "无效投标",
@@ -964,7 +1200,7 @@ TOPIC_SPECS: list[dict[str, Any]] = [
         ],
         "system_prompt": (
             "你是招投标合规与资格审查专家。请从给定的招标文件片段中，逐条提取所有投标人"
-            "资格门槛条件（特定资质、业绩年限/金额、人员证书与社保、财务注册金、联合体/分包限制）"
+            "资格门槛条件（特定资质、业绩年限/金额、人员证书与社保、财务注册金、联合体/分包限制、中小企业/进口产品限制）"
             "以及全部废标/无效标/否决投标红线条款。\n"
             "严格要求：\n"
             "1. 返回 JSON 对象，顶层键必须是 \"qualification_redlines\"（数组）。\n"
@@ -981,7 +1217,7 @@ TOPIC_SPECS: list[dict[str, Any]] = [
     {
         "key": "scoring_points",
         "title": "评分细则得分点拆解",
-        "budget": 24000,
+        "budget": 38000,
         "include_starred": False,
         "include_redlines": False,
         "include_head_chars": 0,
@@ -1018,29 +1254,30 @@ TOPIC_SPECS: list[dict[str, Any]] = [
     {
         "key": "commercial_contract",
         "title": "商务报价与合同硬指标",
-        "budget": 24000,
+        "budget": 36000,
         "include_starred": False,
         "include_redlines": True,
-        "include_head_chars": 2000,
+        "include_head_chars": 2500,
         "table_boost": True,
         "keywords": [
-            "预算", "最高限价", "控制价", "拦标价", "保证金", "保函", "有效期", "工期",
+            "预算", "最高限价", "控制价", "拦标价", "分项限价", "保证金", "保函", "有效期", "工期",
             "交货期", "服务期", "质保", "保修", "运维", "付款", "支付", "预付款",
-            "验收", "违约", "罚则", "赔偿", "履约保证金", "报价", "万元", "税率",
+            "验收", "违约", "罚则", "赔偿", "履约保证金", "履约保函", "报价", "万元", "税率",
+            "代理服务费", "招标代理服务费", "中标服务费", "知识产权", "保密",
         ],
         "heading_keywords": [
-            "投标人须知前附表", "前附表", "招标公告", "合同", "商务条款", "付款", "验收", "投标报价",
+            "投标人须知前附表", "前附表", "招标公告", "合同", "商务条款", "付款", "验收", "投标报价", "代理服务费",
         ],
         "system_prompt": (
             "你是招投标商务与合同法务专家。请从给定的招标文件片段中，逐项提取预算/最高限价、"
-            "投标保证金、投标有效期、工期/交货期、质保期、付款方式、违约责任、验收标准等核心商务与合同硬指标。\n"
+            "投标保证金、履约保证金、招标代理服务费、投标有效期、工期/交货期、质保期、付款方式、违约责任、验收标准、知识产权与保密等核心商务与合同硬指标。\n"
             "严格要求：\n"
             "1. 返回 JSON 对象，顶层键必须是 \"commercial_contract\"（数组）。\n"
             "2. 数组中每条必须包含以下字段：\n"
             "   - \"clause_no\": 条款号或章节位置\n"
-            "   - \"topic\": 仅限以下之一：\"预算与最高限价\" | \"投标保证金\" | \"投标有效期\" | \"工期/交货期\" | \"质保期\" | \"付款方式\" | \"违约责任\" | \"验收标准\"\n"
-            "   - \"value\": 核心数值或结论（必须精确，如 \"最高限价480万元\" / \"90日历天\" / \"免费质保3年\"）\n"
-            "   - \"detail\": 具体规则说明（如超限价作无效标、分期付款比例、逾期违约金比例）\n"
+            "   - \"topic\": 优先使用以下主题：\"预算与最高限价\" | \"投标保证金\" | \"履约保证金\" | \"招标代理服务费\" | \"投标有效期\" | \"工期/交货期\" | \"质保期\" | \"付款方式\" | \"违约责任\" | \"验收标准\" | \"知识产权与保密\" | \"其他商务合同条款\"\n"
+            "   - \"value\": 核心数值或结论（必须精确，如 \"最高限价480万元\" / \"90日历天\" / \"免费质保3年\" / \"中标金额5%\"）\n"
+            "   - \"detail\": 具体规则说明（如超限价作无效标、分期付款比例、逾期违约金比例、代理费承担方与计费标准）\n"
             "   - \"is_redline\": 布尔值 true/false（是否属于触碰即废标或重大财务红线的硬约束）\n"
             "3. 仅提取原文确有依据的内容，严禁编造。无内容时返回 {\"commercial_contract\": []}。"
         ),
@@ -1048,39 +1285,40 @@ TOPIC_SPECS: list[dict[str, Any]] = [
     {
         "key": "submission_format",
         "title": "签署封装与递交硬性要求",
-        "budget": 22000,
+        "budget": 36000,
         "include_starred": False,
         "include_redlines": False,
-        "include_head_chars": 2200,
+        "include_head_chars": 3000,
         "table_boost": True,
         "keywords": [
-            "正本", "副本", "份数", "装订", "签字", "盖章", "公章", "法定代表人",
+            "正本", "副本", "份数", "装订", "分册", "胶装", "签字", "盖章", "公章", "法定代表人",
             "授权委托书", "骑缝章", "密封", "包装", "外封", "电子标", "CA", "加密",
             "解密", "电子投标", "答疑", "澄清", "踏勘", "投标截止", "开标时间", "开标地点", "递交", "上传",
+            "投标有效期", "样品", "样机", "演示", "述标", "答辩", "U盘",
         ],
         "heading_keywords": [
-            "投标人须知前附表", "前附表", "招标公告", "投标文件", "签署", "密封", "递交", "开标", "答疑", "电子",
+            "投标人须知前附表", "前附表", "招标公告", "投标文件", "签署", "密封", "递交", "开标", "答疑", "电子", "样品", "演示",
         ],
         "system_prompt": (
             "你是招投标文件编制与开标实务专家。请从给定的招标文件片段中，提取所有关于投标文件"
-            "份数装订、签字盖章/骑缝章、密封包装、电子标CA与格式、答疑澄清截止、投标截止与开标时间地点的硬性要求。\n"
+            "正副本份数与分册装订、签字盖章/骑缝章、密封包装、电子标CA与格式、投标有效期、样品/演示/述标要求、现场踏勘与答疑澄清截止、投标截止与开标时间地点的硬性要求。\n"
             "严格要求：\n"
             "1. 返回 JSON 对象，顶层键必须是 \"submission_format\"（数组）。\n"
             "2. 数组中每条必须包含以下字段：\n"
             "   - \"clause_no\": 条款号或章节位置\n"
-            "   - \"topic\": 仅限以下之一：\"正副本份数\" | \"签字盖章/骑缝章\" | \"密封包装\" | \"电子标CA与格式\" | \"答疑截止\" | \"投标截止与开标\"\n"
-            "   - \"requirement\": 具体硬性要求（精确份数、签章主体、加密解密规则等）\n"
-            "   - \"deadline_or_location\": 对应时间节点或地点（如精确到年月日时分及开标室地址，无则填 \"\"）\n"
+            "   - \"topic\": 优先使用以下主题：\"正副本与分册装订\" | \"签字盖章/骑缝章\" | \"密封包装\" | \"电子标CA与格式\" | \"投标有效期\" | \"样品/演示/述标\" | \"现场踏勘与答疑\" | \"投标截止与开标\" | \"其他递交要求\"\n"
+            "   - \"requirement\": 具体硬性要求（精确份数、分册胶装、签章主体、加密解密规则、样品/述标时长等）\n"
+            "   - \"deadline_or_location\": 对应时间节点或地点（如精确到年月日时分及开标室/样品送达地址，无则填 \"\"）\n"
             "3. 仅提取原文确有依据的内容，严禁编造。无内容时返回 {\"submission_format\": []}。"
         ),
     },
     {
         "key": "risk_clarification",
         "title": "排他倾向风险与质疑澄清要点",
-        "budget": 24000,
+        "budget": 36000,
         "include_starred": True,
         "include_redlines": True,
-        "include_head_chars": 1500,
+        "include_head_chars": 2000,
         "table_boost": True,
         "keywords": [
             "指定", "品牌", "型号", "专利", "唯一", "原厂", "授权", "售后服务承诺函",
@@ -1317,29 +1555,47 @@ def _normalize_commercial_item(raw: dict) -> dict | None:
         val = detail[:60]
 
     valid_topics = (
-        "预算与最高限价", "投标保证金", "投标有效期", "工期/交货期",
-        "质保期", "付款方式", "违约责任", "验收标准",
+        "预算与最高限价",
+        "投标保证金",
+        "履约保证金",
+        "招标代理服务费",
+        "投标有效期",
+        "工期/交货期",
+        "质保期",
+        "付款方式",
+        "违约责任",
+        "验收标准",
+        "知识产权与保密",
+        "其他商务合同条款",
     )
     if topic not in valid_topics:
         probe = f"{topic} {val} {detail}"
-        if any(k in probe for k in ("最高限价", "预算", "控制价", "拦标价")):
+        if any(k in probe for k in ("履约保证金", "履约保函", "履约担保")):
+            topic = "履约保证金"
+        elif any(k in probe for k in ("招标代理服务费", "代理服务费", "招标代理费", "中标服务费", "代理费")):
+            topic = "招标代理服务费"
+        elif any(k in probe for k in ("最高限价", "预算", "控制价", "拦标价", "分项限价")):
             topic = "预算与最高限价"
         elif any(k in probe for k in ("保证金", "保函")):
             topic = "投标保证金"
         elif "有效期" in probe:
             topic = "投标有效期"
-        elif any(k in probe for k in ("工期", "交货", "服务期", "完工")):
+        elif any(k in probe for k in ("工期", "交货", "服务期", "完工", "交付期", "实施周期")):
             topic = "工期/交货期"
-        elif any(k in probe for k in ("质保", "保修", "维保")):
+        elif any(k in probe for k in ("质保", "保修", "维保", "运维期", "免费维护")):
             topic = "质保期"
-        elif any(k in probe for k in ("付款", "支付", "结算")):
+        elif any(k in probe for k in ("付款", "支付", "结算", "预付款", "进度款", "尾款")):
             topic = "付款方式"
         elif any(k in probe for k in ("违约", "罚", "赔偿")):
             topic = "违约责任"
-        else:
+        elif any(k in probe for k in ("知识产权", "著作权", "版权", "专利权", "保密", "涉密")):
+            topic = "知识产权与保密"
+        elif any(k in probe for k in ("验收", "初验", "终验", "试运行")):
             topic = "验收标准"
+        else:
+            topic = topic if (topic and len(topic) <= 16) else "其他商务合同条款"
 
-    default_redline = topic in ("预算与最高限价", "投标保证金", "投标有效期") or any(
+    default_redline = topic in ("预算与最高限价", "投标保证金", "履约保证金", "投标有效期") or any(
         k in detail for k in ("废标", "无效", "否决", "超过最高限价")
     )
     return {
@@ -1363,23 +1619,38 @@ def _normalize_submission_item(raw: dict) -> dict | None:
         req = dl
 
     valid_topics = (
-        "正副本份数", "签字盖章/骑缝章", "密封包装",
-        "电子标CA与格式", "答疑截止", "投标截止与开标",
+        "正副本与分册装订",
+        "正副本份数",
+        "签字盖章/骑缝章",
+        "密封包装",
+        "电子标CA与格式",
+        "投标有效期",
+        "样品/演示/述标",
+        "现场踏勘与答疑",
+        "答疑截止",
+        "投标截止与开标",
+        "其他递交要求",
     )
     if topic not in valid_topics:
         probe = f"{topic} {req} {dl}"
-        if any(k in probe for k in ("正本", "副本", "份数", "装订")):
-            topic = "正副本份数"
-        elif any(k in probe for k in ("签字", "盖章", "骑缝章", "公章", "授权")):
+        if any(k in probe for k in ("样品", "样机", "演示", "述标", "答辩", "讲解", "现场测试", "POC")):
+            topic = "样品/演示/述标"
+        elif "有效期" in probe:
+            topic = "投标有效期"
+        elif any(k in probe for k in ("正本", "副本", "份数", "装订", "分册", "胶装", "U盘", "光盘")):
+            topic = "正副本与分册装订"
+        elif any(k in probe for k in ("签字", "盖章", "骑缝章", "公章", "授权", "签章")):
             topic = "签字盖章/骑缝章"
-        elif any(k in probe for k in ("密封", "包装", "外封")):
+        elif any(k in probe for k in ("密封", "包装", "外封", "信封", "封套")):
             topic = "密封包装"
         elif any(k in probe for k in ("电子", "CA", "加密", "解密", "格式", "上传")):
             topic = "电子标CA与格式"
-        elif any(k in probe for k in ("答疑", "澄清", "踏勘")):
-            topic = "答疑截止"
-        else:
+        elif any(k in probe for k in ("答疑", "澄清", "踏勘", "标前会")):
+            topic = "现场踏勘与答疑"
+        elif any(k in probe for k in ("开标", "投标截止", "递交时间", "递交地点", "截止时间")):
             topic = "投标截止与开标"
+        else:
+            topic = topic if (topic and len(topic) <= 16) else "其他递交要求"
 
     return {
         "id": _coerce_str(raw.get("id")),
@@ -1540,32 +1811,28 @@ def compute_key_points_summary(kp: dict, declared_total_score: float | None = No
     }
 
 
-def verify_quotes(key_points: dict, document_text: str) -> dict:
-    """回原文核验 6 大类所有条目的 quote，并回填精确 line_start / line_end / page / heading / verified。
+def verify_items_sources(items: list[dict], document_text: str) -> list[dict]:
+    """统一多文件原文引用核验器：支持 key_points 各分类条目、评分矩阵行及风险预警条目。
 
-    - 仅长文本字段（quote/source_quote/requirement/clause_content/full_score_criteria/detail，归一化长度 >= 8）
-      命中才标 verified=True；短字段（item/value 或 <8 字）仅作辅助位置提示，标 verified=False + match_quality='weak'。
-    - 探针按长度降序优先长串；跳过目录点线行；使用双字词组倒排索引预筛 Top 候选行，确保万行文档毫秒级完成。
+    基于 build_multi_doc_line_index 精确回填 doc_id / file_name / page / line_range / line_start / line_end / heading / quote / verified，
+    彻底消除跨 PDF/DOCX 串页污染。
     """
-    if not isinstance(key_points, dict) or not document_text:
-        return key_points
+    if not isinstance(items, list) or not items or not document_text:
+        return items
 
     from collections import Counter, defaultdict
 
-    from core.doc_engine.parsers.pdf_parser import (
-        PAGE_ANCHOR_RE,
-        build_line_page_index,
-        get_page_for_line,
-    )
+    from core.doc_engine.parsers.pdf_parser import DOC_ANCHOR_RE, PAGE_ANCHOR_RE
+    from core.doc_engine.tender_locator import build_multi_doc_line_index
 
     lines = document_text.splitlines()
     n = len(lines)
     if n == 0:
-        return key_points
+        return items
 
-    page_index = build_line_page_index(document_text)
+    multi_line_index = build_multi_doc_line_index(document_text, default_file_name="")
 
-    # 预计算每行的最近章节标题、归一化文本、TOC 行标记与双字词组倒排索引
+    # 预计算每行的最近章节标题、归一化文本、TOC 行标记与双字词组倒排索引（跨文件重置标题与 TOC 状态）
     line_headings: list[str] = [""] * n
     line_norms: list[str] = [""] * n
     is_skip_line: list[bool] = [False] * n
@@ -1576,6 +1843,13 @@ def verify_quotes(key_points: dict, document_text: str) -> dict:
     in_toc_section = False
     for idx, ln in enumerate(lines):
         st = ln.strip()
+        if DOC_ANCHOR_RE.match(st):
+            cur_c = ""
+            cur_s = ""
+            in_toc_section = False
+            is_skip_line[idx] = True
+            line_headings[idx] = ""
+            continue
         if not st or PAGE_ANCHOR_RE.match(st):
             is_skip_line[idx] = True
             line_headings[idx] = f"{cur_c} / {cur_s}" if (cur_c and cur_s) else (cur_s or cur_c)
@@ -1641,7 +1915,9 @@ def verify_quotes(key_points: dict, document_text: str) -> dict:
             item.get("source_quote"),
             item.get("requirement"),
             item.get("clause_content"),
+            item.get("content"),
             item.get("full_score_criteria"),
+            item.get("criteria"),
             item.get("detail"),
         ):
             s = _coerce_str(val)
@@ -1654,7 +1930,7 @@ def verify_quotes(key_points: dict, document_text: str) -> dict:
             elif len(ns) >= 4:
                 weak.append((s, ns))
 
-        for val in (item.get("item"), item.get("value")):
+        for val in (item.get("item"), item.get("title"), item.get("value")):
             s = _coerce_str(val)
             ns = _norm_compare_text(s)
             if not ns or ns in seen_norm or len(ns) < 3:
@@ -1711,42 +1987,84 @@ def verify_quotes(key_points: dict, document_text: str) -> dict:
 
         return None
 
-    for cat in KEY_POINT_CATEGORIES:
-        items = key_points.get(cat)
-        if not isinstance(items, list):
-            continue
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            src = dict(item.get("source")) if isinstance(item.get("source"), dict) else _normalize_source(item)
-            strong_probes, weak_probes = _collect_probes(item)
+    def _apply_line_meta(src_dict: dict[str, Any], line_1b: int | None) -> None:
+        if line_1b is not None and line_1b in multi_line_index:
+            meta = multi_line_index[line_1b]
+            src_dict["doc_id"] = meta.get("doc_id") or ""
+            src_dict["file_name"] = meta.get("file_name") or ""
+            p_val = meta.get("page")
+            src_dict["page"] = p_val if (isinstance(p_val, int) and p_val > 0) else None
+        else:
+            src_dict.setdefault("doc_id", "")
+            src_dict.setdefault("file_name", "")
 
-            loc = _locate_with_probes(strong_probes, src.get("line_start"), allow_window=True)
-            if loc is not None:
-                l_start, l_end, matched_quote, quality = loc
-                src["quote"] = src.get("quote") or matched_quote[:240]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        src = dict(item.get("source")) if isinstance(item.get("source"), dict) else _normalize_source(item)
+        strong_probes, weak_probes = _collect_probes(item)
+
+        loc = _locate_with_probes(strong_probes, src.get("line_start"), allow_window=True)
+        if loc is not None:
+            l_start, l_end, matched_quote, quality = loc
+            src["quote"] = src.get("quote") or matched_quote[:240]
+            src["line_start"] = l_start
+            src["line_end"] = l_end
+            src["line_range"] = [l_start, l_end]
+            _apply_line_meta(src, l_start)
+            src["heading"] = (
+                line_headings[l_start - 1]
+                or src.get("heading")
+                or _coerce_str(item.get("clause_no") or item.get("location"))
+            )
+            src["verified"] = True
+            src["match_quality"] = quality
+        else:
+            weak_loc = _locate_with_probes(weak_probes, src.get("line_start"), allow_window=False)
+            if weak_loc is not None:
+                l_start, l_end, _mq, _q = weak_loc
                 src["line_start"] = l_start
                 src["line_end"] = l_end
-                src["page"] = get_page_for_line(l_start, page_index, one_based=True)
-                src["heading"] = line_headings[l_start - 1] or src.get("heading") or _coerce_str(item.get("clause_no"))
-                src["verified"] = True
-                src["match_quality"] = quality
+                src["line_range"] = [l_start, l_end]
+                _apply_line_meta(src, l_start)
+                src["heading"] = (
+                    line_headings[l_start - 1]
+                    or src.get("heading")
+                    or _coerce_str(item.get("clause_no") or item.get("location"))
+                )
+                src["verified"] = False
+                src["match_quality"] = "weak"
             else:
-                weak_loc = _locate_with_probes(weak_probes, src.get("line_start"), allow_window=False)
-                if weak_loc is not None:
-                    l_start, l_end, _mq, _q = weak_loc
-                    src["line_start"] = l_start
-                    src["line_end"] = l_end
-                    src["page"] = get_page_for_line(l_start, page_index, one_based=True)
-                    src["heading"] = line_headings[l_start - 1] or src.get("heading") or _coerce_str(item.get("clause_no"))
-                    src["verified"] = False
-                    src["match_quality"] = "weak"
+                src["verified"] = False
+                src["match_quality"] = "none"
+                if src.get("line_start") is not None:
+                    _apply_line_meta(src, src["line_start"])
+                    if src.get("line_end") is not None:
+                        src["line_range"] = [src["line_start"], src["line_end"]]
                 else:
-                    src["verified"] = False
-                    src["match_quality"] = "none"
-                    if src.get("line_start") is not None and page_index:
-                        src["page"] = get_page_for_line(src["line_start"], page_index, one_based=True)
-            item["source"] = src
+                    src.setdefault("doc_id", "")
+                    src.setdefault("file_name", "")
+                    src.setdefault("line_range", None)
+        item["source"] = src
+
+    return items
+
+
+def verify_quotes(key_points: dict, document_text: str) -> dict:
+    """回原文核验 6 大类所有条目的 quote，并回填精确 doc_id / file_name / page / line_range / heading / verified。"""
+    if not isinstance(key_points, dict) or not document_text:
+        return key_points
+
+    all_items: list[dict] = []
+    for cat in KEY_POINT_CATEGORIES:
+        cat_items = key_points.get(cat)
+        if isinstance(cat_items, list):
+            for item in cat_items:
+                if isinstance(item, dict):
+                    all_items.append(item)
+
+    if all_items:
+        verify_items_sources(all_items, document_text)
 
     return key_points
 
@@ -1820,9 +2138,16 @@ def reconcile_starred_mandatory(
             if isinstance(det.get("source"), dict):
                 cur_src = dict(matched_item.get("source") or {})
                 det_src = det["source"]
+                if not cur_src.get("doc_id") and det_src.get("doc_id"):
+                    cur_src["doc_id"] = det_src["doc_id"]
+                if not cur_src.get("file_name") and det_src.get("file_name"):
+                    cur_src["file_name"] = det_src["file_name"]
+                if cur_src.get("page") is None and det_src.get("page") is not None:
+                    cur_src["page"] = det_src["page"]
                 if cur_src.get("line_start") is None and det_src.get("line_start") is not None:
                     cur_src["line_start"] = det_src["line_start"]
                     cur_src["line_end"] = det_src.get("line_end", det_src["line_start"])
+                    cur_src["line_range"] = [cur_src["line_start"], cur_src["line_end"]]
                 if not cur_src.get("heading") and det_src.get("heading"):
                     cur_src["heading"] = det_src["heading"]
                 if not cur_src.get("quote") and det_src.get("quote"):
@@ -1950,7 +2275,7 @@ def build_risk_flags_from_key_points(key_points: dict | None) -> dict:
         cn_cat = _coerce_str(rc.get("category")) or "风险项"
         content = _coerce_str(rc.get("clause_content"))
         suggestion = _coerce_str(rc.get("action_suggestion"))
-        risks.append({
+        risk_entry: dict[str, Any] = {
             "category": cat_map.get(cn_cat, cn_cat),
             "title": f"{cn_cat}（{rc.get('clause_no') or f'第{idx}项'}）",
             "content": content,
@@ -1960,7 +2285,10 @@ def build_risk_flags_from_key_points(key_points: dict | None) -> dict:
             "legal_basis": "",
             "suggestion": suggestion,
             "negotiation_points": suggestion,
-        })
+        }
+        if isinstance(rc.get("source"), dict):
+            risk_entry["source"] = dict(rc["source"])
+        risks.append(risk_entry)
         if suggestion and suggestion not in recommendations:
             recommendations.append(suggestion)
 

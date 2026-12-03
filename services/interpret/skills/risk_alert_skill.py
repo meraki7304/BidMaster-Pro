@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+
 from core.skill_engine.base import Skill, SkillContext, SkillResult
-from services.interpret.skills.key_points_skill import build_topic_context
+from services.interpret.skills.key_points_skill import build_topic_context, verify_items_sources
 
 _RISK_KEYWORDS = [
     "排他", "指定", "品牌", "型号", "专利", "专有", "唯一", "原厂", "授权",
@@ -18,7 +20,7 @@ _RISK_HEADING_KEYWORDS = [
 ]
 
 
-def extract_risk_relevant_text(tender_text: str, budget: int = 24000) -> str:
+def extract_risk_relevant_text(tender_text: str, budget: int = 36000) -> str:
     """覆盖全书提取排他/品牌/★▲/评分/工期/付款/资质高密度片段，彻底替代 [:8000] 头部硬截断。"""
     return build_topic_context(
         text=tender_text,
@@ -27,7 +29,7 @@ def extract_risk_relevant_text(tender_text: str, budget: int = 24000) -> str:
         budget=budget,
         include_starred=True,
         include_redlines=True,
-        include_head_chars=2000,
+        include_head_chars=2500,
         table_boost=True,
     )
 
@@ -36,7 +38,7 @@ class RiskAlertSkill(Skill):
     name = "risk_alert"
     description = "风险预警(I-06): 识别排他性条款、倾向性评分、不合理要求"
     category = "interpret"
-    version = "2.0.0"
+    version = "2.1.0"
     triggers = ["风险预警", "排他性条款", "倾向性评分", "不合理要求"]
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
@@ -44,7 +46,7 @@ class RiskAlertSkill(Skill):
         if not tender_text or not tender_text.strip():
             return SkillResult(success=False, error="招标文件内容为空")
 
-        focused_text = extract_risk_relevant_text(tender_text, budget=24000)
+        focused_text = extract_risk_relevant_text(tender_text, budget=36000)
 
         messages = [
             {
@@ -98,7 +100,8 @@ class RiskAlertSkill(Skill):
       "analysis": "风险分析说明",
       "legal_basis": "法律依据(如适用)",
       "suggestion": "应对建议",
-      "negotiation_points": "质疑/投诉要点"
+      "negotiation_points": "质疑/投诉要点",
+      "source_quote": "原文关键句摘录"
     }
   ],
   "overall_risk_level": "critical/high/medium/low",
@@ -128,6 +131,10 @@ class RiskAlertSkill(Skill):
                     sev = "medium"
                     r["severity"] = sev
                 by_sev[sev] += 1
+
+        if risks and tender_text.strip():
+            risks = await asyncio.to_thread(verify_items_sources, risks, tender_text)
+            result["risks"] = risks
 
         result["total_risks"] = len(risks)
         result["by_severity"] = by_sev

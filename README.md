@@ -174,7 +174,7 @@ BidMaster Pro 面向招投标一线团队与个人标书编制者，基于 LLM�
 | **Zustand** | 轻量状态管理 | ^5.1 |
 | **React Router** | 路由管理 | ^7.18 |
 | **TanStack Query** | 服务端数据请求与缓存 | ^5.108 |
-| **Radix UI** | 无头交互组件库 | ^1.2 |
+| **shadcn/ui + Radix UI** | 统一组件体系（基础组件源码在 `components/ui`，交互基于 Radix） | radix-ui ^1.8 |
 | **TailwindCSS** | 样式框架 | ^4.3 |
 
 #### 文档处理与输出

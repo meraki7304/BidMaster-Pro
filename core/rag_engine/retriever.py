@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import inspect
 import math
 import re
 import uuid
 from collections import Counter
-from typing import List
+from typing import Any, List
 
 import numpy as np
 
 from core.rag_engine.embedder import Embedder
-from core.rag_engine.vector_store import VectorStore
+from core.rag_engine.vector_store import (
+    IndexModelMismatchError,
+    VectorStore,
+    build_index_mismatch_error,
+    parse_chroma_dimension_error,
+    validate_index_compatibility,
+)
 
 
 class HybridRetriever:
@@ -27,8 +34,26 @@ class HybridRetriever:
         query: str,
         collection_name: str,
         top_k: int = 5,
+        *,
+        expected_model: str | None = None,
+        db_doc_count: int | None = None,
+        kb_id: str = "",
+        kb_name: str = "",
+        query_embedding: list[float] | None = None,
     ) -> list[dict]:
-        vector_results = await self._vector_search(query, collection_name, top_k)
+        # 向量校验与向量检索失败时必须直接抛错（如 IndexModelMismatchError），绝不静默退回 BM25。
+        vector_results = await self._vector_search(
+            query,
+            collection_name,
+            top_k,
+            expected_model=expected_model,
+            db_doc_count=db_doc_count,
+            kb_id=kb_id,
+            kb_name=kb_name,
+            query_embedding=query_embedding,
+        )
+        if not vector_results:
+            return []
         keyword_results = self._bm25_search(query, top_k)
         if not keyword_results:
             return vector_results[:top_k]
@@ -40,16 +65,94 @@ class HybridRetriever:
         query: str,
         collection_name: str,
         top_k: int,
+        *,
+        expected_model: str | None = None,
+        db_doc_count: int | None = None,
+        kb_id: str = "",
+        kb_name: str = "",
+        query_embedding: list[float] | None = None,
     ) -> list[dict]:
-        query_embeddings = await self.embedder.embed([query])
-        if not query_embeddings:
-            return []
+        current_model = str(getattr(self.embedder, "model_name", "") or "").strip()
+        index_info: dict[str, Any] | None = None
+        get_info_fn = getattr(self.vector_store, "get_collection_index_info", None)
+        if callable(get_info_fn):
+            info_res = get_info_fn(collection_name, probe_dim=True)
+            index_info = await info_res if inspect.isawaitable(info_res) else info_res
+            # 1. 向量化前先校验模型标识：模型已变更时直接拦截，不浪费外部 Embedding 调用
+            validate_index_compatibility(
+                collection_name=collection_name,
+                indexed_count=int(index_info.get("count") or 0),
+                db_doc_count=db_doc_count,
+                db_embedding_model=expected_model,
+                collection_embedding_model=index_info.get("embedding_model"),
+                collection_embedding_dim=index_info.get("embedding_dim"),
+                current_model=current_model,
+                current_dim=None,
+                kb_id=kb_id,
+                kb_name=kb_name,
+            )
+            if int(index_info.get("count") or 0) <= 0 and int(db_doc_count or 0) <= 0:
+                return []
 
-        results = await self.vector_store.query(
-            collection_name=collection_name,
-            query_embedding=query_embeddings[0],
-            top_k=top_k * 3,
-        )
+        if query_embedding is None:
+            query_embeddings = await self.embedder.embed([query])
+            if not query_embeddings:
+                return []
+            query_vec = query_embeddings[0]
+        else:
+            query_vec = query_embedding
+
+        current_dim = len(query_vec) if query_vec is not None else 0
+        # 2. 获取查询向量后严格比对维度（覆盖“同模型名不同输出维度”及历史探测维度场景）
+        if index_info is not None:
+            validate_index_compatibility(
+                collection_name=collection_name,
+                indexed_count=int(index_info.get("count") or 0),
+                db_doc_count=db_doc_count,
+                db_embedding_model=expected_model,
+                collection_embedding_model=index_info.get("embedding_model"),
+                collection_embedding_dim=index_info.get("embedding_dim"),
+                current_model=current_model,
+                current_dim=current_dim,
+                kb_id=kb_id,
+                kb_name=kb_name,
+            )
+
+        query_kwargs: dict[str, Any] = {
+            "collection_name": collection_name,
+            "query_embedding": query_vec,
+            "top_k": top_k * 3,
+        }
+        if isinstance(self.vector_store, VectorStore):
+            query_kwargs.update(
+                expected_model=expected_model,
+                current_model=current_model,
+                db_doc_count=db_doc_count,
+                kb_id=kb_id,
+                kb_name=kb_name,
+            )
+
+        try:
+            results = await self.vector_store.query(**query_kwargs)
+        except IndexModelMismatchError:
+            raise
+        except Exception as exc:
+            parsed = parse_chroma_dimension_error(exc)
+            if parsed is not None:
+                raise build_index_mismatch_error(
+                    reason="dimension_mismatch",
+                    collection_name=collection_name,
+                    kb_id=kb_id,
+                    kb_name=kb_name,
+                    indexed_model=(
+                        (index_info.get("embedding_model") if index_info else "")
+                        or (expected_model or "")
+                    ),
+                    current_model=current_model,
+                    indexed_dim=parsed[0] or (index_info.get("embedding_dim") if index_info else None),
+                    current_dim=parsed[1] or (current_dim or None),
+                ) from exc
+            raise
 
         if not results.get("documents") or not results["documents"][0]:
             return []
@@ -203,13 +306,18 @@ class HybridRetriever:
             doc_ids = list(ids)
 
         embeddings = await self.embedder.embed(texts)
-        await self.vector_store.add_documents(
-            collection_name=collection_name,
-            ids=doc_ids,
-            texts=texts,
-            embeddings=embeddings,
-            metadatas=metadatas,
-        )
+        embedding_dim = len(embeddings[0]) if embeddings and embeddings[0] else None
+        add_kwargs: dict[str, Any] = {
+            "collection_name": collection_name,
+            "ids": doc_ids,
+            "texts": texts,
+            "embeddings": embeddings,
+            "metadatas": metadatas,
+        }
+        if isinstance(self.vector_store, VectorStore):
+            add_kwargs["embedding_model"] = getattr(self.embedder, "model_name", None)
+            add_kwargs["embedding_dim"] = embedding_dim
+        await self.vector_store.add_documents(**add_kwargs)
 
         self._documents.extend(texts)
         if metadatas:

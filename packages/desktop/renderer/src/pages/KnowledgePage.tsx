@@ -160,8 +160,14 @@ function normalizeKbDocuments(raw: unknown): KbDocumentItem[] {
   return items;
 }
 
+function isIndexReindexError(msg?: string | null): boolean {
+  if (!msg) return false;
+  return /重建索引|维度.*不一致|索引.*不一致|模型.*不匹配|维度.*不匹配/i.test(msg);
+}
+
 function isEmbeddingConfigError(msg?: string | null): boolean {
   if (!msg) return false;
+  if (isIndexReindexError(msg)) return false;
   return /embedding|向量|检索模型|密钥|api\s*key|未配置/i.test(msg);
 }
 
@@ -453,6 +459,7 @@ export default function KnowledgePage() {
   const [topK, setTopK] = useState<number>(5);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchNeedsReindex, setSearchNeedsReindex] = useState(false);
   const [searchResults, setSearchResults] = useState<KnowledgeSearchResult[] | null>(null);
   const [kbFilter, setKbFilter] = useState('');
   const [kbSidebarCollapsed, setKbSidebarCollapsed] = useState<boolean>(() => isMobile);
@@ -698,6 +705,8 @@ export default function KnowledgePage() {
         }
         if (task.status === 'completed') {
           const result = (task.result || {}) as { chunks_reindexed?: number; embedding_model?: string };
+          setSearchError(null);
+          setSearchNeedsReindex(false);
           finish(
             'success',
             `索引重建完成：${result.chunks_reindexed ?? 0} 段资料已改用「${result.embedding_model || '当前检索模型'}」检索。`,
@@ -948,6 +957,7 @@ export default function KnowledgePage() {
     setDeleteConfirmId('');
     setSearchResults(null);
     setSearchError(null);
+    setSearchNeedsReindex(false);
     if (!uploading) {
       updateUploadSnapshot({ kbId, uploadQueue: [] });
     }
@@ -972,6 +982,7 @@ export default function KnowledgePage() {
       setSuggestKbNotice(null);
       setSearchResults(null);
       setSearchError(null);
+      setSearchNeedsReindex(false);
       if (!uploading) {
         updateUploadSnapshot({ kbId: res.data.id, uploadQueue: [] });
       }
@@ -994,6 +1005,7 @@ export default function KnowledgePage() {
       if (selectedKbId === kbId) {
         setSearchResults(null);
         setSearchError(null);
+        setSearchNeedsReindex(false);
       }
       if (uploadTargetKbId === kbId && !uploading) {
         updateUploadSnapshot({ kbId: '', uploadQueue: [] });
@@ -1223,12 +1235,21 @@ export default function KnowledgePage() {
     const safeTopK = Math.max(1, Math.min(20, Number.isFinite(topK) ? Math.floor(topK) : 5));
     setSearching(true);
     setSearchError(null);
+    setSearchNeedsReindex(false);
     try {
       const res = await knowledgeApi.search(selectedKb.id, q, safeTopK);
       setSearchResults(res.data.results || []);
     } catch (err: unknown) {
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      const errMsg = getApiErrorMessage(err, '知识库检索失败');
       setSearchResults(null);
-      setSearchError(getApiErrorMessage(err, '知识库检索失败'));
+      setSearchError(errMsg);
+      const needsReindex = status === 409 || isIndexReindexError(errMsg);
+      setSearchNeedsReindex(needsReindex);
+      if (needsReindex) {
+        void loadKnowledgeBases(selectedKb.id);
+        void loadEmbeddingConfig();
+      }
     } finally {
       setSearching(false);
     }
@@ -1790,9 +1811,26 @@ export default function KnowledgePage() {
                     <AlertDescription>
                       <strong>索引模型与当前检索模型不一致：</strong>
                       该知识库的索引由「{selectedKb.embedding_model}」建立，当前检索模型为「{currentEmbeddingModel}」，
-                      继续使用会检索报错或结果不准。
-                      {canUploadKb ? '请先重建索引再上传，无需重新上传已有文档。' : '请联系管理员重建索引。'}
+                      当前已暂停上传与检索。
+                      {canUploadKb ? '请先重建索引后再使用，无需重新上传已有文档。' : '请联系管理员重建索引。'}
                     </AlertDescription>
+                    {canUploadKb && (
+                      <AlertAction>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          type="button"
+                          disabled={reindexStartBlocked}
+                          onClick={() => {
+                            setReindexNotice(null);
+                            setReindexConfirmKbId(selectedKb.id);
+                          }}
+                        >
+                          <RefreshCw />
+                          <span>立即重建索引</span>
+                        </Button>
+                      </AlertAction>
+                    )}
                   </Alert>
                 ) : null}
 
@@ -2016,6 +2054,22 @@ export default function KnowledgePage() {
                                       {item.status === 'error' && (
                                         <div className="flex flex-wrap items-center gap-2 text-xs break-words text-destructive">
                                           <span>{item.error}</span>
+                                          {canUploadKb && isIndexReindexError(item.error) && (
+                                            <Button
+                                              variant="soft"
+                                              size="sm"
+                                              type="button"
+                                              disabled={reindexStartBlocked}
+                                              onClick={() => {
+                                                setReindexNotice(null);
+                                                setReindexConfirmKbId(selectedKb.id);
+                                              }}
+                                              className="h-6 px-2 py-0"
+                                            >
+                                              <RefreshCw />
+                                              <span>重建索引</span>
+                                            </Button>
+                                          )}
                                           {canManageLlm && isEmbeddingConfigError(item.error) && (
                                             <Button
                                               variant="soft"
@@ -2235,7 +2289,10 @@ export default function KnowledgePage() {
                                   value={searchQuery}
                                   onChange={(e) => {
                                     setSearchQuery(e.target.value);
-                                    if (searchError) setSearchError(null);
+                                    if (searchError) {
+                                      setSearchError(null);
+                                      setSearchNeedsReindex(false);
+                                    }
                                   }}
                                   onKeyDown={(e) => {
                                     if (e.nativeEvent.isComposing) return;
@@ -2290,9 +2347,33 @@ export default function KnowledgePage() {
                           </div>
 
                           {searchError && (
-                            <Alert variant="danger">
-                              <AlertDescription>{searchError}</AlertDescription>
-                              {canManageLlm && isEmbeddingConfigError(searchError) && (
+                            <Alert
+                              variant={searchNeedsReindex || isIndexReindexError(searchError) ? 'warning' : 'danger'}
+                            >
+                              {(searchNeedsReindex || isIndexReindexError(searchError)) && <AlertTriangle />}
+                              <AlertDescription>
+                                {(searchNeedsReindex || isIndexReindexError(searchError)) && (
+                                  <strong>索引需重建：</strong>
+                                )}
+                                {searchError}
+                              </AlertDescription>
+                              {canUploadKb && (searchNeedsReindex || isIndexReindexError(searchError)) ? (
+                                <AlertAction>
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    type="button"
+                                    disabled={reindexStartBlocked}
+                                    onClick={() => {
+                                      setReindexNotice(null);
+                                      setReindexConfirmKbId(selectedKb.id);
+                                    }}
+                                  >
+                                    <RefreshCw />
+                                    <span>立即重建索引</span>
+                                  </Button>
+                                </AlertAction>
+                              ) : canManageLlm && isEmbeddingConfigError(searchError) ? (
                                 <AlertAction>
                                   <Button
                                     variant="danger"
@@ -2303,7 +2384,7 @@ export default function KnowledgePage() {
                                     去配置
                                   </Button>
                                 </AlertAction>
-                              )}
+                              ) : null}
                             </Alert>
                           )}
 

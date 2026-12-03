@@ -34,7 +34,7 @@ BidMaster Pro 面向招投标一线团队与个人标书编制者，基于 LLM�
 无需复杂配置，新用户按以下 3 步即可开始使用：
 
 1. **启动平台**
-   - **个人单机**：安装桌面端双击打开，或源码执行 `python start.py`（Windows 可双击 `start.bat`，macOS 可双击 `start.command`），免登录直接进入工作台。
+   - **个人单机**：安装桌面端双击打开，或源码执行 `python start.py`（Windows 可双击 `start.bat`，macOS 可在终端执行 `./start.sh` 或 `python3 start.py`），免登录直接进入工作台。
    - **团队服务端**：配置 `.env` 后执行 `docker compose up -d --build`，浏览器打开 `http://<server>:8000` 并使用初始管理员账号登录。
 2. **填 1 个对话模型 API Key 即可开写**
    - 进入 **「平台设置 → 模型配置」**，选择任意一家供应商（如 DeepSeek、硅基流动、阿里百炼、火山方舟、OpenAI）填入 API Key，并绑定为默认 **对话模型（LLM）** 即可立即开始招标解读与写标书。
@@ -225,8 +225,8 @@ pip install -e .
 # 3. 启动开发全栈（默认同时启动本地 SQLite FastAPI + Vite + Electron）
 python start.py
 # Windows：可直接双击 start.bat（自动校验 Python 3.12+ 并创建 .venv）
-# macOS：  终端执行 ./start.sh，或在访达中直接双击 start.command
-#          若下载压缩包后无执行权限，可先运行：chmod +x start.sh start.command
+# macOS：  终端执行 ./start.sh（自动校验 Python 3.12+ 并创建 .venv）或 python3 start.py
+#          若下载压缩包后无执行权限，可先运行：chmod +x start.sh
 # 仅浏览器调试 Web 端：python start.py --web-only  （或 ./start.sh --web-only）
 # 仅启动后端服务：      python start.py --backend-only（或 ./start.sh --backend-only）
 ```

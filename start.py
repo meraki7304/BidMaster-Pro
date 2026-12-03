@@ -137,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-pause",
         action="store_true",
-        help="供 start.bat / start.sh / start.command 使用：退出时不暂停等待按键",
+        help="供 start.bat / start.sh 使用：退出时不暂停等待按键",
     )
     return parser
 

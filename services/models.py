@@ -292,6 +292,10 @@ class MonitoringTask(Base):
     webhook_url = Column(String(500), default="")
     enabled = Column(Boolean, default=True)
     last_run_at = Column(DateTime, nullable=True)
+    last_attempt_at = Column(DateTime, nullable=True)
+    next_retry_at = Column(DateTime, nullable=True)
+    consecutive_failures = Column(Integer, default=0, nullable=False)
+    last_error = Column(String(500), default="")
     created_at = Column(DateTime, default=datetime.now)
 
 

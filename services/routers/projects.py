@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import errno
+import hashlib
+import logging
+import os
+import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Sequence
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from sqlalchemy import select
@@ -31,10 +37,13 @@ from services.project_ops import (
     status_str,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
+UPLOAD_CHUNK_SIZE = 1024 * 1024
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".wps", ".md"}
+STAGING_SUBDIR = "_staging"
 
 
 def _clean_filename(filename: str | None) -> str:
@@ -44,6 +53,93 @@ def _clean_filename(filename: str | None) -> str:
     name = Path(filename or "").name
     name = re.sub(r'[\\/:*?"<>|\s]+', "_", name)
     return name or f"upload_{uuid.uuid4().hex[:8]}"
+
+
+def _normalize_upload_filename(raw_filename: str | None) -> str:
+    cleaned = (raw_filename or "").strip().replace("\\", "/")
+    name = Path(cleaned).name.strip() if cleaned else ""
+    if not name or name in (".", ".."):
+        raise HTTPException(status_code=400, detail="上传文件名不能为空或非法")
+    return name
+
+
+def _format_size_limit(max_file_size: int) -> str:
+    if max_file_size >= 1024 * 1024:
+        return f"{max_file_size // 1024 // 1024}MB"
+    return f"{max_file_size}B"
+
+
+def _get_staging_root() -> Path:
+    return (get_settings().get_uploads_dir() / STAGING_SUBDIR).resolve()
+
+
+def _cleanup_staging_dir(batch_staging_dir: Path | None, staging_root: Path | None) -> None:
+    if batch_staging_dir is None or staging_root is None:
+        return
+    try:
+        resolved_root = staging_root.resolve()
+        resolved_batch = batch_staging_dir.resolve()
+        if resolved_root in resolved_batch.parents and resolved_batch.exists():
+            shutil.rmtree(resolved_batch)
+    except Exception as exc:
+        logger.warning("[项目上传暂存清理] 清理暂存目录失败(%s): %s", batch_staging_dir, exc)
+    try:
+        if staging_root.exists() and not any(staging_root.iterdir()):
+            staging_root.rmdir()
+    except OSError:
+        pass
+
+
+def _unlink_project_files(file_paths: Sequence[str | Path | None]) -> None:
+    projects_root = get_settings().get_projects_dir().resolve()
+    for raw_path in file_paths:
+        if not raw_path:
+            continue
+        try:
+            fp = Path(raw_path).resolve()
+            if projects_root in fp.parents and fp.is_file():
+                fp.unlink(missing_ok=True)
+        except Exception as exc:
+            logger.warning("[项目文档清理] 清理磁盘文件失败(%s): %s", raw_path, exc)
+
+
+def _cleanup_empty_project_dir(upload_dir: Path | None) -> None:
+    if upload_dir is None:
+        return
+    try:
+        projects_root = get_settings().get_projects_dir().resolve()
+        resolved_dir = upload_dir.resolve()
+        if projects_root in resolved_dir.parents and resolved_dir.is_dir():
+            if not any(resolved_dir.iterdir()):
+                resolved_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _place_staged_file(staged_path: Path, dest_path: Path) -> None:
+    """将暂存文件原子搬迁至正式项目目录；跨文件系统时先写临时文件再原子替换。"""
+    try:
+        os.replace(staged_path, dest_path)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+
+    part_path = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        shutil.copy2(staged_path, part_path)
+        os.replace(part_path, dest_path)
+    except BaseException:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
+        try:
+            staged_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 @router.get("/")
@@ -129,43 +225,118 @@ async def create_project(
     if len(cleaned_name) > 200:
         raise HTTPException(status_code=400, detail="项目名称不能超过 200 个字符")
 
-    file_content: bytes | None = None
-    if tender_file:
-        file_ext = Path(tender_file.filename).suffix.lower() if tender_file.filename else ""
-        if file_ext not in ALLOWED_EXTENSIONS:
-            raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file_ext}")
-        file_content = await tender_file.read()
-        if len(file_content) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=413, detail=f"文件大小超过限制({MAX_FILE_SIZE // 1024 // 1024}MB)")
+    staging_root: Path | None = None
+    batch_staging_dir: Path | None = None
+    staged_path: Path | None = None
+    orig_name: str = ""
+    safe_name: str = ""
+    staged_size: int = 0
+    content_sha256: str = ""
 
-    project = Project(name=cleaned_name, status=ProjectStatus.CREATED.value, user_id=current_user.id)
-    db.add(project)
-    await db.flush()
+    max_file_size = MAX_FILE_SIZE
+    chunk_size = UPLOAD_CHUNK_SIZE
 
-    if tender_file and file_content is not None:
-        upload_dir = get_settings().get_projects_dir() / str(project.id)
-        upload_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = _clean_filename(tender_file.filename)
-        file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-        with open(file_path, "wb") as f:
-            f.write(file_content)
+    try:
+        # 阶段 1：预检并写入独立暂存区（未触碰数据库与正式项目目录）
+        if tender_file is not None:
+            orig_name = _normalize_upload_filename(tender_file.filename)
+            file_ext = Path(orig_name).suffix.lower()
+            if file_ext not in ALLOWED_EXTENSIONS:
+                raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file_ext}")
 
-        doc = Document(
-            project_id=project.id,
-            type=DocumentType.TENDER.value,
-            file_path=str(file_path),
-            original_name=tender_file.filename,
-            file_size=len(file_content),
-        )
-        db.add(doc)
-        await db.flush()
-        project.tender_doc_id = doc.id
+            staging_root = _get_staging_root()
+            batch_staging_dir = staging_root / f"project_{uuid.uuid4().hex}"
+            batch_staging_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = _clean_filename(orig_name)
+            staged_path = batch_staging_dir / f"0000_{uuid.uuid4().hex[:8]}_{safe_name}"
 
-    await db.flush()
+            read_size = max(1, min(chunk_size, max_file_size + 1))
+            hasher = hashlib.sha256()
+            with open(staged_path, "wb") as out_f:
+                while True:
+                    chunk = await tender_file.read(read_size)
+                    if not chunk:
+                        break
+                    staged_size += len(chunk)
+                    if staged_size > max_file_size:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"文件大小超过限制({_format_size_limit(max_file_size)})",
+                        )
+                    out_f.write(chunk)
+                    hasher.update(chunk)
+
+            if staged_size == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"文件内容为空，请重新选择文件: {orig_name}",
+                )
+            content_sha256 = hasher.hexdigest()
+
+        # 阶段 2：创建项目、受控搬迁附件并显式提交；任一步骤异常则全量回滚且清理磁盘
+        upload_dir: Path | None = None
+        upload_dir_existed = False
+        newly_placed_paths: list[Path] = []
+        project_id_str = ""
+        resp_name = cleaned_name
+        resp_status = ProjectStatus.CREATED.value
+
+        try:
+            project = Project(
+                name=cleaned_name,
+                status=ProjectStatus.CREATED.value,
+                user_id=current_user.id,
+            )
+            db.add(project)
+            await db.flush()
+            project_id_str = str(project.id)
+
+            if tender_file is not None and staged_path is not None:
+                upload_dir = get_settings().get_projects_dir() / project_id_str
+                upload_dir_existed = upload_dir.exists()
+                upload_dir.mkdir(parents=True, exist_ok=True)
+                file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+                while file_path.exists():
+                    file_path = upload_dir / f"{uuid.uuid4().hex}_{safe_name}"
+                newly_placed_paths.append(file_path)
+                _place_staged_file(staged_path, file_path)
+
+                doc = Document(
+                    project_id=project.id,
+                    type=DocumentType.TENDER.value,
+                    file_path=str(file_path),
+                    original_name=orig_name,
+                    file_size=staged_size,
+                    doc_metadata={"content_sha256": content_sha256},
+                )
+                db.add(doc)
+                await db.flush()
+                project.tender_doc_id = doc.id
+
+            await db.flush()
+            resp_name = project.name
+            resp_status = status_str(project.status)
+            await db.commit()
+        except BaseException:
+            try:
+                await db.rollback()
+            except Exception as rollback_exc:
+                logger.warning(
+                    "[创建项目回滚] 数据库回滚失败(project=%s): %s",
+                    project_id_str or cleaned_name,
+                    rollback_exc,
+                )
+            _unlink_project_files(newly_placed_paths)
+            if not upload_dir_existed:
+                _cleanup_empty_project_dir(upload_dir)
+            raise
+    finally:
+        _cleanup_staging_dir(batch_staging_dir, staging_root)
+
     return {
-        "project_id": str(project.id),
-        "name": project.name,
-        "status": status_str(project.status),
+        "project_id": project_id_str,
+        "name": resp_name,
+        "status": resp_status,
         "workflow": _empty_workflow(has_tender_doc=bool(tender_file)),
     }
 

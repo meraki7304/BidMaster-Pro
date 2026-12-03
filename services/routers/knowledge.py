@@ -19,7 +19,14 @@ from services.middleware.rbac_middleware import get_current_user, require_permis
 from services.models import KnowledgeBase as KnowledgeBaseModel, User
 from services.llm_factory import get_llm_gateway
 from services.model_hub import resolve_capability
-from core.rag_engine import Embedder, VectorStore, HybridRetriever
+from core.rag_engine import (
+    Embedder,
+    HybridRetriever,
+    IndexModelMismatchError,
+    VectorStore,
+    parse_chroma_dimension_error,
+    validate_index_compatibility,
+)
 from core.rag_engine.embedder import EmbeddingError
 from core.settings import get_settings, normalize_embedding_protocol
 
@@ -108,11 +115,12 @@ def _get_retriever() -> HybridRetriever:
 
 
 def _explain_index_error(exc: Exception) -> str:
-    """向量库报维度不一致（更换过向量模型）时给出可操作的提示，其余错误原样返回。"""
-    msg = str(exc)
-    if "expecting embedding with dimension" in msg.lower():
+    """向量库报模型/维度不一致（更换过向量模型）时给出可操作的提示，其余错误原样返回。"""
+    if isinstance(exc, IndexModelMismatchError):
+        return str(exc)
+    if parse_chroma_dimension_error(exc) is not None:
         return "该知识库的索引由其他向量模型建立，与当前向量模型的维度不一致，请先在知识库页面点击「重建索引」后再试"
-    return msg
+    return str(exc)
 
 
 async def _reserve_kb_write(kb_id: str) -> AsyncIterator[None]:
@@ -266,17 +274,28 @@ def _smart_chunk(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[
 async def list_knowledge_bases(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(KnowledgeBaseModel).order_by(KnowledgeBaseModel.created_at.desc()))
     kbs = result.scalars().all()
-    return {"knowledge_bases": [
-        {
-            "id": str(kb.id),
-            "name": kb.name,
-            "doc_count": kb.doc_count,
-            "embedding_model": kb.embedding_model,
-            "collection_name": kb.collection_name,
-            "created_at": kb.created_at.isoformat() if kb.created_at else None,
-        }
-        for kb in kbs
-    ]}
+    vs = _get_vector_store()
+    items: list[dict[str, Any]] = []
+    for kb in kbs:
+        embedding_dim: int | None = None
+        if kb.collection_name:
+            try:
+                info = await vs.get_collection_index_info(kb.collection_name, probe_dim=True)
+                embedding_dim = info.get("embedding_dim")
+            except Exception:
+                embedding_dim = None
+        items.append(
+            {
+                "id": str(kb.id),
+                "name": kb.name,
+                "doc_count": kb.doc_count,
+                "embedding_model": kb.embedding_model,
+                "embedding_dim": embedding_dim,
+                "collection_name": kb.collection_name,
+                "created_at": kb.created_at.isoformat() if kb.created_at else None,
+            }
+        )
+    return {"knowledge_bases": items}
 
 
 @router.post("/")
@@ -302,7 +321,7 @@ async def create_knowledge_base(
     await db.flush()
 
     vs = _get_vector_store()
-    vs.get_or_create_collection(collection_name)
+    vs.get_or_create_collection(collection_name, embedding_model=effective_embedding_model)
 
     await record_audit(
         db,
@@ -606,7 +625,7 @@ async def _do_kb_upload_task(
     source_name: str,
     file_ext: str,
     content: bytes,
-    embedder: Embedder,
+    embedder: Embedder | None = None,
 ) -> dict:
     from pathlib import Path
     import tempfile
@@ -650,6 +669,9 @@ async def _do_kb_upload_task(
     if not chunks:
         raise RuntimeError("文档分块后无有效内容")
 
+    if embedder is None:
+        embedder = _get_embedder()
+
     total_chunks = len(chunks)
     task.meta.update({"chunks_done": 0, "chunks_total": total_chunks})
     task.progress = 0.25
@@ -663,6 +685,32 @@ async def _do_kb_upload_task(
     all_embeddings: list[list[float]] = []
 
     try:
+        index_info = await vs.get_collection_index_info(collection_name, probe_dim=True)
+        kb_db_model = ""
+        kb_db_doc_count: int | None = None
+        kb_db_name = ""
+        async with async_session()() as check_db:
+            kb_check = (
+                await check_db.execute(select(KnowledgeBaseModel).where(KnowledgeBaseModel.id == kb_id))
+            ).scalar_one_or_none()
+            if kb_check is not None:
+                kb_db_model = kb_check.embedding_model or ""
+                kb_db_doc_count = kb_check.doc_count
+                kb_db_name = kb_check.name or ""
+
+        validate_index_compatibility(
+            collection_name=collection_name,
+            indexed_count=index_info["count"],
+            db_doc_count=kb_db_doc_count,
+            db_embedding_model=kb_db_model,
+            collection_embedding_model=index_info["embedding_model"],
+            collection_embedding_dim=index_info["embedding_dim"],
+            current_model=embedder.model_name,
+            current_dim=None,
+            kb_id=kb_id,
+            kb_name=kb_db_name,
+        )
+
         for start in range(0, total_chunks, batch_size):
             if task.cancel_event.is_set():
                 raise asyncio.CancelledError()
@@ -675,6 +723,21 @@ async def _do_kb_upload_task(
 
         if task.cancel_event.is_set():
             raise asyncio.CancelledError()
+
+        embedding_dim = len(all_embeddings[0]) if all_embeddings and all_embeddings[0] else None
+        validate_index_compatibility(
+            collection_name=collection_name,
+            indexed_count=index_info["count"],
+            db_doc_count=kb_db_doc_count,
+            db_embedding_model=kb_db_model,
+            collection_embedding_model=index_info["embedding_model"],
+            collection_embedding_dim=index_info["embedding_dim"],
+            current_model=embedder.model_name,
+            current_dim=embedding_dim,
+            kb_id=kb_id,
+            kb_name=kb_db_name,
+        )
+
         task.progress = 0.88
         task.progress_message = "正在保存检索索引并更新同名文件..."
         await asyncio.sleep(0)
@@ -689,6 +752,8 @@ async def _do_kb_upload_task(
                 texts=chunks,
                 embeddings=all_embeddings,
                 metadatas=chunk_metadatas,
+                embedding_model=embedder.model_name,
+                embedding_dim=embedding_dim,
             )
         )
         removed_old_count = 0
@@ -698,6 +763,9 @@ async def _do_kb_upload_task(
             )
     except asyncio.CancelledError:
         raise
+    except IndexModelMismatchError as e:
+        logger.warning(f"资料入库拦截（模型或维度不匹配）[{source_name}]: {e}")
+        raise RuntimeError(str(e))
     except Exception as e:
         logger.error(f"资料建立索引失败 [{source_name}]: {e}", exc_info=True)
         raise RuntimeError(f"资料入库失败: {_explain_index_error(e)}")
@@ -711,7 +779,7 @@ async def _do_kb_upload_task(
         ).scalar_one_or_none()
         if kb_row is not None:
             other_chunks = max(0, (kb_row.doc_count or 0) - removed_old_count)
-            if other_chunks == 0:
+            if other_chunks == 0 or not (kb_row.embedding_model or "").strip():
                 # 库内没有其他资料时，索引完全由本次所用的模型建立，同步记录以便识别后续是否换过模型
                 kb_row.embedding_model = embedder.model_name
             kb_row.doc_count = other_chunks + total_chunks
@@ -763,8 +831,23 @@ async def upload_documents(
 
     _ensure_embedding_configured()
     embedder = _get_embedder()
-    if kb.doc_count and kb.embedding_model and kb.embedding_model != embedder.model_name:
-        raise HTTPException(status_code=409, detail="该知识库的索引模型与当前向量模型不一致，请先重建索引再上传")
+    vs = _get_vector_store()
+    index_info = await vs.get_collection_index_info(kb.collection_name or "", probe_dim=True)
+    try:
+        validate_index_compatibility(
+            collection_name=kb.collection_name or "",
+            indexed_count=index_info["count"],
+            db_doc_count=kb.doc_count,
+            db_embedding_model=kb.embedding_model,
+            collection_embedding_model=index_info["embedding_model"],
+            collection_embedding_dim=index_info["embedding_dim"],
+            current_model=embedder.model_name,
+            current_dim=None,
+            kb_id=str(kb.id),
+            kb_name=kb.name or "",
+        )
+    except IndexModelMismatchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     content = await file.read()
     if not content:
@@ -852,17 +935,23 @@ async def upload_documents(
                 kb.collection_name,
                 existing_ids,
             )
+    except IndexModelMismatchError as e:
+        logger.warning(f"向量入库拦截（模型或维度不匹配）[{source_name}]: {e}")
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except EmbeddingError as e:
         logger.warning(f"向量化失败 [{source_name}]: {e}")
         raise HTTPException(status_code=e.http_status, detail=str(e)) from e
     except HTTPException:
         raise
     except Exception as e:
+        if parse_chroma_dimension_error(e) is not None:
+            logger.warning(f"向量入库拦截（维度不匹配）[{source_name}]: {e}")
+            raise HTTPException(status_code=409, detail=_explain_index_error(e)) from e
         logger.error(f"向量入库失败 [{source_name}]: {e}", exc_info=True)
         raise HTTPException(status_code=502, detail=f"向量入库失败: {_explain_index_error(e)}") from e
 
     other_chunks = max(0, (kb.doc_count or 0) - removed_old_count)
-    if other_chunks == 0:
+    if other_chunks == 0 or not (kb.embedding_model or "").strip():
         kb.embedding_model = retriever.embedder.model_name
     kb.doc_count = other_chunks + len(chunks)
     await db.commit()
@@ -897,16 +986,42 @@ async def search_knowledge_base(
 
     retriever = _get_retriever()
 
+    if not kb.collection_name:
+        try:
+            validate_index_compatibility(
+                collection_name="",
+                indexed_count=0,
+                db_doc_count=kb.doc_count,
+                db_embedding_model=kb.embedding_model,
+                current_model=getattr(retriever.embedder, "model_name", ""),
+                kb_id=str(kb.id),
+                kb_name=kb.name or "",
+            )
+        except IndexModelMismatchError as e:
+            logger.warning("知识库检索拦截（模型不匹配）[kb_id=%s]: %s", kb_id, e)
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        return {"results": []}
+
     try:
         results = await retriever.retrieve(
             query=query,
             collection_name=kb.collection_name,
             top_k=top_k,
+            expected_model=kb.embedding_model,
+            db_doc_count=kb.doc_count,
+            kb_id=str(kb.id),
+            kb_name=kb.name or "",
         )
+    except IndexModelMismatchError as e:
+        logger.warning("知识库检索拦截（模型或维度不匹配）[kb_id=%s]: %s", kb_id, e)
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except EmbeddingError as e:
         logger.warning("知识库检索向量化失败 [kb_id=%s]: %s", kb_id, e)
         raise HTTPException(status_code=e.http_status, detail=str(e)) from e
     except Exception as e:
+        if parse_chroma_dimension_error(e) is not None:
+            logger.warning("知识库检索拦截（维度不匹配）[kb_id=%s]: %s", kb_id, e)
+            raise HTTPException(status_code=409, detail=_explain_index_error(e)) from e
         logger.error("知识库检索失败 [kb_id=%s]: %s", kb_id, e, exc_info=True)
         raise HTTPException(status_code=502, detail=f"知识库检索失败：{_explain_index_error(e)}") from e
 
@@ -914,8 +1029,20 @@ async def search_knowledge_base(
 
 
 async def _publish_rebuilt_index(
-    vs: VectorStore, kb_id: str, old_collection: str, new_collection: str, model: str, count: int
+    vs: VectorStore,
+    kb_id: str,
+    old_collection: str,
+    new_collection: str,
+    model: str,
+    count: int,
+    *,
+    embedding_dim: int | None = None,
 ) -> None:
+    await vs.set_collection_index_metadata(
+        new_collection,
+        embedding_model=model,
+        embedding_dim=embedding_dim,
+    )
     async with async_session()() as db:
         kb = await db.get(KnowledgeBaseModel, kb_id)
         if kb is None or kb.collection_name != old_collection:
@@ -940,11 +1067,18 @@ async def _do_kb_reindex_task(
     task.progress_message = "正在读取已收录资料..."
     total = await vs.count(old_collection)
     task.meta.update({"chunks_done": 0, "chunks_total": total})
+    rebuilt_dim: int | None = None
 
     try:
         # 目标集合名固定，先清掉上次中断可能遗留的半成品。
         await _settle_kb_write(vs.delete_collection(new_collection))
-        await _settle_kb_write(asyncio.to_thread(vs.get_or_create_collection, new_collection))
+        await _settle_kb_write(
+            asyncio.to_thread(
+                vs.get_or_create_collection,
+                new_collection,
+                embedding_model=embedder.model_name,
+            )
+        )
         done = 0
         while done < total:
             ids, texts, metadatas = await vs.read_chunks_page(
@@ -955,6 +1089,14 @@ async def _do_kb_reindex_task(
             for start in range(0, len(ids), embedder.batch_size):
                 end = min(start + embedder.batch_size, len(ids))
                 vectors = await embedder.embed(texts[start:end])
+                if vectors and vectors[0]:
+                    batch_dim = len(vectors[0])
+                    if rebuilt_dim is None:
+                        rebuilt_dim = batch_dim
+                    elif batch_dim != rebuilt_dim:
+                        raise RuntimeError(
+                            f"重建索引期间向量维度不一致（预期 {rebuilt_dim} 维，实际 {batch_dim} 维），已保留原索引"
+                        )
                 await _settle_kb_write(
                     vs.add_documents(
                         collection_name=new_collection,
@@ -962,6 +1104,8 @@ async def _do_kb_reindex_task(
                         texts=texts[start:end],
                         embeddings=vectors,
                         metadatas=metadatas[start:end],
+                        embedding_model=embedder.model_name,
+                        embedding_dim=rebuilt_dim,
                     )
                 )
                 done += end - start
@@ -969,6 +1113,13 @@ async def _do_kb_reindex_task(
                 task.progress = round(0.05 + 0.88 * min(1.0, done / max(total, 1)), 3)
                 task.progress_message = f"正在用「{embedder.model_name}」重建索引（{done}/{total} 段）..."
 
+        await _settle_kb_write(
+            vs.set_collection_index_metadata(
+                new_collection,
+                embedding_model=embedder.model_name,
+                embedding_dim=rebuilt_dim,
+            )
+        )
         if await vs.count(new_collection) != total or await vs.count(old_collection) != total:
             raise RuntimeError("索引切片数量校验失败，已保留原索引，请重新发起重建")
     except (Exception, asyncio.CancelledError):
@@ -983,7 +1134,15 @@ async def _do_kb_reindex_task(
     task.cancel_allowed = False
     # 开始提交后不能再删除新集合：即便提交结果未知，也必须以数据库中的指向为准。
     await _settle_kb_write(
-        _publish_rebuilt_index(vs, kb_id, old_collection, new_collection, embedder.model_name, total),
+        _publish_rebuilt_index(
+            vs,
+            kb_id,
+            old_collection,
+            new_collection,
+            embedder.model_name,
+            total,
+            embedding_dim=rebuilt_dim,
+        ),
         finish_on_cancel=True,
     )
     task.progress_message = f"索引重建完成（共 {total} 段资料）"
@@ -993,6 +1152,7 @@ async def _do_kb_reindex_task(
         "chunks_reindexed": total,
         "total_docs": total,
         "embedding_model": embedder.model_name,
+        "embedding_dim": rebuilt_dim,
     }
 
 

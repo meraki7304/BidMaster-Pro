@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
@@ -15,6 +16,24 @@ from enum import Enum
 from typing import Any, Callable, Coroutine
 
 logger = logging.getLogger(__name__)
+
+
+class TaskConcurrencyLimitError(RuntimeError):
+    """超出同类异步任务并发上限时抛出的结构化异常。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        max_concurrent: int,
+        active_tasks: list[AsyncTask],
+        code: str = "TASK_CONCURRENCY_LIMIT",
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.max_concurrent = max_concurrent
+        self.active_tasks = list(active_tasks)
+        self.code = code
 
 
 class TaskStatus(str, Enum):
@@ -200,6 +219,16 @@ class TaskManager:
         self._background_tasks: set[asyncio.Task] = set()
         self._bg_tasks: dict[str, asyncio.Task] = {}
         self._cleanup_runner: asyncio.Task | None = None
+        # 去重/并发配额提交互斥锁（按当前运行事件循环绑定，防跨 loop 复用异常与竞态）
+        self._submit_lock: asyncio.Lock | None = None
+        self._submit_lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_submit_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._submit_lock is None or self._submit_lock_loop is not loop:
+            self._submit_lock = asyncio.Lock()
+            self._submit_lock_loop = loop
+        return self._submit_lock
 
     @classmethod
     def instance(cls) -> TaskManager:
@@ -244,6 +273,7 @@ class TaskManager:
         terminal_only: bool = False,
         projectless_only: bool = False,
         max_age_seconds: float | None = None,
+        dedup_key: str | None = None,
     ) -> list[AsyncTask]:
         now = time.monotonic()
         pid = str(project_id) if project_id else None
@@ -261,6 +291,8 @@ class TaskManager:
                 if not (include_shared and task.owner_id is None and task.project_id is None):
                     continue
             if task_types and task.task_type not in task_types:
+                continue
+            if dedup_key is not None and (task.meta or {}).get("dedup_key") != dedup_key:
                 continue
             if active_only and task.status not in active_statuses:
                 bg = self._bg_tasks.get(task.task_id)
@@ -284,6 +316,7 @@ class TaskManager:
         owner_id: str | None = None,
         task_types: set[str] | None = None,
         projectless_only: bool = False,
+        dedup_key: str | None = None,
     ) -> AsyncTask | None:
         tasks = self.list_tasks(
             project_id=project_id,
@@ -291,6 +324,30 @@ class TaskManager:
             task_types=task_types,
             active_only=True,
             projectless_only=projectless_only,
+            dedup_key=dedup_key,
+        )
+        return tasks[0] if tasks else None
+
+    def get_active_task_by_dedup_key(
+        self,
+        dedup_key: str,
+        *,
+        owner_id: str | None = None,
+        project_id: str | None = None,
+        task_types: set[str] | None = None,
+        projectless_only: bool = False,
+    ) -> AsyncTask | None:
+        """按精确去重键查找仍在运行中的活跃任务（PENDING/RUNNING）。"""
+        key = str(dedup_key or "").strip()
+        if not key:
+            return None
+        tasks = self.list_tasks(
+            project_id=project_id,
+            owner_id=owner_id,
+            task_types=task_types,
+            active_only=True,
+            projectless_only=projectless_only,
+            dedup_key=key,
         )
         return tasks[0] if tasks else None
 
@@ -438,6 +495,97 @@ class TaskManager:
 
         bg.add_done_callback(_on_done)
         return task
+
+    async def submit_deduplicated(
+        self,
+        task_type: str,
+        coro_fn: Callable[..., Coroutine],
+        *args,
+        dedup_key: str,
+        pass_task: bool = False,
+        timeout: float | None = None,
+        owner_id: str | None = None,
+        project_id: str | None = None,
+        meta: dict[str, Any] | None = None,
+        dedup_task_types: set[str] | None = None,
+        projectless_only: bool = False,
+        max_concurrent: int | None = None,
+        concurrency_task_types: set[str] | None = None,
+        concurrency_projectless_only: bool | None = None,
+        concurrency_scope_project_id: str | None = None,
+        concurrency_code: str = "TASK_CONCURRENCY_LIMIT",
+        concurrency_message: str | None = None,
+        prepare_fn: Callable[[], Any] | None = None,
+        **kwargs,
+    ) -> tuple[AsyncTask, bool]:
+        """加锁原子化提交带精确去重键与并发上限保护的异步任务。
+
+        规则：
+        1. 若存在完全相同 dedup_key 的活跃任务（PENDING/RUNNING），作为幂等重试复用并返回 (task, True)；
+        2. 否则若设置了 max_concurrent 且当前作用域活跃任务数已达上限，抛出 TaskConcurrencyLimitError；
+        3. 仅在确认创建新任务时执行可选 prepare_fn（如落盘独立临时文件），并写入 meta["dedup_key"] 后提交。
+        """
+        key = str(dedup_key or "").strip()
+        if not key:
+            raise ValueError("dedup_key 不能为空")
+
+        async with self._get_submit_lock():
+            existing = self.get_active_task_by_dedup_key(
+                key,
+                owner_id=owner_id,
+                project_id=project_id,
+                task_types=dedup_task_types or {task_type},
+                projectless_only=projectless_only,
+            )
+            if existing is not None:
+                return existing, True
+
+            if max_concurrent is not None and max_concurrent >= 1:
+                active_in_scope = self.list_tasks(
+                    owner_id=owner_id,
+                    project_id=concurrency_scope_project_id,
+                    task_types=concurrency_task_types or {task_type},
+                    active_only=True,
+                    projectless_only=(
+                        projectless_only
+                        if concurrency_projectless_only is None
+                        else concurrency_projectless_only
+                    ),
+                )
+                if len(active_in_scope) >= max_concurrent:
+                    msg = concurrency_message or (
+                        f"当前已有 {len(active_in_scope)} 个任务正在执行（并发上限 {max_concurrent}），请稍候重试"
+                    )
+                    raise TaskConcurrencyLimitError(
+                        msg,
+                        max_concurrent=max_concurrent,
+                        active_tasks=active_in_scope,
+                        code=concurrency_code,
+                    )
+
+            call_kwargs = dict(kwargs)
+            if prepare_fn is not None:
+                prepared = prepare_fn()
+                if inspect.isawaitable(prepared):
+                    prepared = await prepared
+                if isinstance(prepared, dict):
+                    call_kwargs.update(prepared)
+
+            task_meta = dict(meta) if meta else {}
+            task_meta["dedup_key"] = key
+
+            task = await self.submit(
+                task_type,
+                coro_fn,
+                *args,
+                pass_task=pass_task,
+                timeout=timeout,
+                owner_id=owner_id,
+                project_id=project_id,
+                meta=task_meta,
+                **call_kwargs,
+            )
+            return task, False
 
     def _ensure_cleanup_runner(self):
         """启动周期清理协程（只启动一次）。"""

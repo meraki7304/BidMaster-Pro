@@ -54,6 +54,7 @@ from services.news.extractor import SPAN_CHOICES, build_structured_notice
 from services.news.guard import GLOBAL_BREAKER, is_browser_available
 from services.news.html_cleaner import clean_inline_text, clean_masked_field, strip_page_noise
 from services.news.identity import content_id
+from services.news.scheduler import record_task_success, reset_task_backoff
 
 logger = logging.getLogger(__name__)
 _ORIG_GET_LLM_GATEWAY = get_llm_gateway
@@ -702,6 +703,8 @@ def _is_html_intercept(data: bytes, content_type: str) -> bool:
 
 def _serialize_monitor_task(t: MonitoringTask, creator_name: str = "") -> dict[str, Any]:
     plain_nets, regions = _split_task_nets_and_regions(t.biz_nets)
+    last_attempt_at = getattr(t, "last_attempt_at", None)
+    next_retry_at = getattr(t, "next_retry_at", None)
     return {
         "id": str(t.id),
         "user_id": str(t.user_id) if t.user_id is not None else None,
@@ -719,6 +722,10 @@ def _serialize_monitor_task(t: MonitoringTask, creator_name: str = "") -> dict[s
         "webhook_url": getattr(t, "webhook_url", None) or "",
         "enabled": t.enabled,
         "last_run_at": t.last_run_at.isoformat() if t.last_run_at else None,
+        "last_attempt_at": last_attempt_at.isoformat() if last_attempt_at else None,
+        "next_retry_at": next_retry_at.isoformat() if next_retry_at else None,
+        "consecutive_failures": int(getattr(t, "consecutive_failures", 0) or 0),
+        "last_error": str(getattr(t, "last_error", "") or ""),
     }
 
 
@@ -794,6 +801,16 @@ async def update_monitor_task(
 
     is_cross_user = str(task.user_id) != str(current_user.id)
     previous_enabled = bool(task.enabled)
+    previous_crawl_signature = (
+        task.keywords or "",
+        task.exclude_keywords or "",
+        task.must_contain_keywords or "",
+        list(task.sites or []),
+        list(task.biz_nets or []),
+        int(task.lookback_hours or 72),
+        int(task.max_pages or 2),
+        int(task.interval_minutes or 60),
+    )
     if update.enabled is not None:
         task.enabled = update.enabled
     if update.name is not None:
@@ -819,6 +836,21 @@ async def update_monitor_task(
         task.interval_minutes = max(5, int(update.interval_minutes))
     if update.webhook_url is not None:
         task.webhook_url = update.webhook_url.strip()[:500]
+
+    current_crawl_signature = (
+        task.keywords or "",
+        task.exclude_keywords or "",
+        task.must_contain_keywords or "",
+        list(task.sites or []),
+        list(task.biz_nets or []),
+        int(task.lookback_hours or 72),
+        int(task.max_pages or 2),
+        int(task.interval_minutes or 60),
+    )
+    re_enabled = update.enabled is True and not previous_enabled
+    crawl_config_changed = current_crawl_signature != previous_crawl_signature
+    if re_enabled or crawl_config_changed:
+        reset_task_backoff(task)
 
     if is_cross_user or (update.enabled is not None and bool(task.enabled) != previous_enabled):
         await record_audit(
@@ -1138,7 +1170,7 @@ async def run_monitor_task(
 
     response_data = dict(skill_result.data or {}) if skill_result.data is not None else None
     if skill_result.success:
-        task.last_run_at = datetime.now()
+        record_task_success(task, datetime.now())
         items = (response_data or {}).get("results", [])
         saved_count = await _save_crawl_results(db, task_id, items)
         await db.flush()
@@ -2014,7 +2046,7 @@ async def refresh_today_hot(
                 items = skill_result.data.get("results", [])
                 saved = await _save_crawl_results(db, str(task.id), items)
                 total_new += saved
-                task.last_run_at = datetime.now()
+                record_task_success(task, datetime.now())
         except Exception as exc:
             logger.warning("刷新热点任务 %s 失败: %s", task.id, exc)
             continue
@@ -2442,7 +2474,7 @@ async def _run_incremental_crawl(
             )
         ).scalar_one_or_none()
         if task_row is not None:
-            task_row.last_run_at = datetime.now()
+            record_task_success(task_row, datetime.now())
             await final_db.commit()
 
         persisted_results = await _resolve_persisted_results(final_db, owner_user_id, all_filtered_items)
@@ -2777,7 +2809,7 @@ async def direct_crawl_notices(
     data = dict(skill_result.data or {})
     items = data.get("results", [])
     saved_count = await _save_crawl_results(db, used_task_id, items)
-    task.last_run_at = datetime.now()
+    record_task_success(task, datetime.now())
     await db.flush()
 
     data["results"] = await _resolve_persisted_results(db, str(task.user_id), items)

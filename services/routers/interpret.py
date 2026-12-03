@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+import errno
+import hashlib
 import logging
+import os
+import shutil
 import uuid
 from pathlib import Path
 from typing import Sequence
@@ -16,7 +21,6 @@ from services.llm_factory import get_agent_llm, get_llm_gateway
 from services.interpret.persistence import (
     StaleTenderVersionError,
     _merge_clean_dimensions,
-    compute_bytes_sha256,
     get_analysis_history,
     get_analysis_tender_version,
     has_valid_clean_dimensions,
@@ -38,7 +42,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
+UPLOAD_CHUNK_SIZE = 1024 * 1024
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".wps", ".md"}
+STAGING_SUBDIR = "_staging"
+
+
+@dataclass(slots=True)
+class _StagedUpload:
+    orig_name: str
+    norm_name: str
+    safe_name: str
+    staged_path: Path
+    file_size: int
+    content_sha256: str
 
 
 def clean_filename(filename: str | None) -> str:
@@ -48,6 +64,139 @@ def clean_filename(filename: str | None) -> str:
     name = Path(filename or "").name
     name = re.sub(r'[\\/:*?"<>|\s]+', "_", name)
     return name or f"upload_{uuid.uuid4().hex[:8]}"
+
+
+def _normalize_upload_filename(raw_filename: str | None) -> str:
+    """规范化上传文件名：去除首尾空白与路径前缀，阻断空文件名或目录名。"""
+    cleaned = (raw_filename or "").strip().replace("\\", "/")
+    name = Path(cleaned).name.strip() if cleaned else ""
+    if not name or name in (".", ".."):
+        raise HTTPException(status_code=400, detail="上传文件名不能为空或非法")
+    return name
+
+
+def _format_size_limit(max_file_size: int) -> str:
+    if max_file_size >= 1024 * 1024:
+        return f"{max_file_size // 1024 // 1024}MB"
+    return f"{max_file_size}B"
+
+
+def _get_staging_root() -> Path:
+    return (get_settings().get_uploads_dir() / STAGING_SUBDIR).resolve()
+
+
+def _cleanup_staging_dir(batch_staging_dir: Path | None, staging_root: Path) -> None:
+    """安全回收单次上传批次的临时暂存目录；若暂存根目录已空则一并清理。"""
+    if batch_staging_dir is None:
+        return
+    try:
+        resolved_root = staging_root.resolve()
+        resolved_batch = batch_staging_dir.resolve()
+        if resolved_root in resolved_batch.parents and resolved_batch.exists():
+            shutil.rmtree(resolved_batch)
+    except Exception as exc:
+        logger.warning("[上传暂存清理] 清理批次暂存目录失败(%s): %s", batch_staging_dir, exc)
+    try:
+        if staging_root.exists() and not any(staging_root.iterdir()):
+            staging_root.rmdir()
+    except OSError:
+        pass
+
+
+def _cleanup_empty_project_dir(upload_dir: Path) -> None:
+    """仅当目录位于 projects_dir 内且为空时回收，避免失败上传残留空项目目录。"""
+    try:
+        projects_root = get_settings().get_projects_dir().resolve()
+        resolved_dir = upload_dir.resolve()
+        if projects_root in resolved_dir.parents and resolved_dir.is_dir():
+            if not any(resolved_dir.iterdir()):
+                resolved_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _allocate_project_file_path(upload_dir: Path, safe_name: str, reserved: set[Path]) -> Path:
+    """分配项目目录下不冲突的新物理文件路径，避免覆盖已有附件或同批冲突。"""
+    for _ in range(16):
+        candidate = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+        if candidate not in reserved and not candidate.exists():
+            reserved.add(candidate)
+            return candidate
+    candidate = upload_dir / f"{uuid.uuid4().hex}_{safe_name}"
+    reserved.add(candidate)
+    return candidate
+
+
+def _place_staged_file(staged_path: Path, dest_path: Path) -> None:
+    """将暂存文件原子搬迁至正式项目目录；跨文件系统时先写同目录临时文件再原子替换。"""
+    try:
+        os.replace(staged_path, dest_path)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+
+    part_path = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        shutil.copy2(staged_path, part_path)
+        os.replace(part_path, dest_path)
+    except BaseException:
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
+        try:
+            staged_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+async def _stage_upload_file(
+    upload_file: UploadFile,
+    *,
+    index: int,
+    orig_name: str,
+    batch_staging_dir: Path,
+    max_file_size: int,
+    chunk_size: int,
+) -> _StagedUpload:
+    """流式读取单个上传文件至暂存目录，同时校验空文件与大小上限并计算 SHA-256。"""
+    safe_name = clean_filename(orig_name)
+    staged_path = batch_staging_dir / f"{index:04d}_{uuid.uuid4().hex[:8]}_{safe_name}"
+    read_size = max(1, min(chunk_size, max_file_size + 1))
+    hasher = hashlib.sha256()
+    total_bytes = 0
+
+    with open(staged_path, "wb") as out_f:
+        while True:
+            chunk = await upload_file.read(read_size)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_file_size:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"文件大小超过限制({_format_size_limit(max_file_size)}): {orig_name}",
+                )
+            out_f.write(chunk)
+            hasher.update(chunk)
+
+    if total_bytes == 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"文件内容为空，请重新选择文件: {orig_name}",
+        )
+
+    return _StagedUpload(
+        orig_name=orig_name,
+        norm_name=orig_name.strip(),
+        safe_name=safe_name,
+        staged_path=staged_path,
+        file_size=total_bytes,
+        content_sha256=hasher.hexdigest(),
+    )
 
 
 INTERPRET_TASK_TYPES = {
@@ -250,125 +399,164 @@ async def upload_tender_file(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """上传招标文件；若存在同名招标附件则按替换处理，并推进 tender_version、归档且失效旧分析。"""
+    """整批原子上传招标文件（All-or-Nothing）：若存在同名招标附件则按替换处理，推进 tender_version、归档且失效旧分析。"""
     project = await load_project_with_access(db, project_id, current_user)
     if not files:
         raise HTTPException(status_code=400, detail="请至少选择一个招标文件")
 
-    # 预先校验全部上传文件并计算内容哈希，避免半途报错留下脏文件
-    prepared_uploads: list[tuple[str, bytes, str]] = []
+    project_id_str = str(project.id)
+    max_file_size = MAX_FILE_SIZE
+    chunk_size = UPLOAD_CHUNK_SIZE
+
+    # ── 阶段 1：预检与暂存（全量校验文件名/扩展名/重名/空文件/大小上限并写入受控暂存区）──
+    validated_files: list[tuple[UploadFile, str]] = []
+    seen_batch_names: set[str] = set()
     for file in files:
-        orig_name = file.filename or ""
-        file_ext = Path(orig_name).suffix.lower() if orig_name else ""
+        orig_name = _normalize_upload_filename(file.filename)
+        file_ext = Path(orig_name).suffix.lower()
         if file_ext not in ALLOWED_EXTENSIONS:
             raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file_ext}")
-
-        content = await file.read()
-        if len(content) > MAX_FILE_SIZE:
+        if orig_name in seen_batch_names:
             raise HTTPException(
                 status_code=400,
-                detail=f"文件大小超过限制({MAX_FILE_SIZE // 1024 // 1024}MB)",
+                detail=f"同一批次包含重复文件名: {orig_name}，请去除重复文件后重试",
             )
-        prepared_uploads.append((orig_name, content, compute_bytes_sha256(content)))
+        seen_batch_names.add(orig_name)
+        validated_files.append((file, orig_name))
 
-    upload_dir = get_settings().get_projects_dir() / str(project.id)
-    upload_dir.mkdir(parents=True, exist_ok=True)
-
-    previous_tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
-    docs_by_name: dict[str, list[Document]] = {}
-    for existing_doc in previous_tender_docs:
-        norm = (existing_doc.original_name or "").strip()
-        if norm:
-            docs_by_name.setdefault(norm, []).append(existing_doc)
-
-    newly_written_paths: list[Path] = []
-    old_file_paths_to_unlink: list[str] = []
-    replaced_doc_ids: list[str] = []
-    replaced_names: list[str] = []
-    uploaded_by_id: dict[str, dict] = {}
-    uploaded_order: list[str] = []
+    staging_root = _get_staging_root()
+    batch_staging_dir = staging_root / f"batch_{uuid.uuid4().hex}"
+    staged_uploads: list[_StagedUpload] = []
 
     try:
-        for orig_name, content, content_sha256 in prepared_uploads:
-            norm_name = orig_name.strip()
-            matched_old = list(docs_by_name.get(norm_name, [])) if norm_name else []
-            replaced_primary = False
-
-            for old_doc in matched_old:
-                old_id_str = str(old_doc.id)
-                if str(project.tender_doc_id or "") == old_id_str:
-                    project.tender_doc_id = None
-                    replaced_primary = True
-                    await db.flush()
-                if old_doc.file_path:
-                    old_file_paths_to_unlink.append(old_doc.file_path)
-                replaced_doc_ids.append(old_id_str)
-                if old_doc.original_name and old_doc.original_name not in replaced_names:
-                    replaced_names.append(old_doc.original_name)
-                if old_id_str in uploaded_by_id:
-                    uploaded_by_id.pop(old_id_str, None)
-                    uploaded_order = [uid for uid in uploaded_order if uid != old_id_str]
-                await db.delete(old_doc)
-                await db.flush()
-
-            safe_name = clean_filename(orig_name)
-            file_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-            with open(file_path, "wb") as f:
-                f.write(content)
-            newly_written_paths.append(file_path)
-
-            doc = Document(
-                project_id=project.id,
-                type=DocumentType.TENDER.value,
-                file_path=str(file_path),
-                original_name=orig_name,
-                file_size=len(content),
-                doc_metadata={"content_sha256": content_sha256},
+        batch_staging_dir.mkdir(parents=True, exist_ok=True)
+        for idx, (file, orig_name) in enumerate(validated_files):
+            staged_uploads.append(
+                await _stage_upload_file(
+                    file,
+                    index=idx,
+                    orig_name=orig_name,
+                    batch_staging_dir=batch_staging_dir,
+                    max_file_size=max_file_size,
+                    chunk_size=chunk_size,
+                )
             )
-            db.add(doc)
-            await db.flush()
 
-            if norm_name:
-                docs_by_name[norm_name] = [doc]
+        # ── 阶段 2：受控搬迁与数据库事务（旧附件物理文件必须等 commit 真正成功后才删除）──
+        previous_tender_docs = await load_project_tender_docs(
+            db, project_id_str, populate_existing=True
+        )
+        docs_by_name: dict[str, list[Document]] = {}
+        for existing_doc in previous_tender_docs:
+            norm = (existing_doc.original_name or "").strip()
+            if norm:
+                docs_by_name.setdefault(norm, []).append(existing_doc)
 
-            if not project.tender_doc_id or replaced_primary:
-                project.tender_doc_id = doc.id
+        upload_dir = get_settings().get_projects_dir() / project_id_str
+        upload_dir_existed = upload_dir.exists()
+        newly_placed_paths: list[Path] = []
+        reserved_paths: set[Path] = set()
+        old_file_paths_to_unlink: list[str] = []
+        replaced_doc_ids: list[str] = []
+        uploaded: list[dict] = []
+
+        try:
+            upload_dir.mkdir(parents=True, exist_ok=True)
+
+            placed_uploads: list[tuple[_StagedUpload, Path]] = []
+            for item in staged_uploads:
+                dest_path = _allocate_project_file_path(upload_dir, item.safe_name, reserved_paths)
+                newly_placed_paths.append(dest_path)
+                _place_staged_file(item.staged_path, dest_path)
+                placed_uploads.append((item, dest_path))
+
+            for item, dest_path in placed_uploads:
+                matched_old = list(docs_by_name.get(item.norm_name, [])) if item.norm_name else []
+                replaced_primary = False
+
+                for old_doc in matched_old:
+                    old_id_str = str(old_doc.id)
+                    if str(project.tender_doc_id or "") == old_id_str:
+                        project.tender_doc_id = None
+                        replaced_primary = True
+                        await db.flush()
+                    if old_doc.file_path:
+                        old_file_paths_to_unlink.append(old_doc.file_path)
+                    replaced_doc_ids.append(old_id_str)
+                    await db.delete(old_doc)
+                    await db.flush()
+
+                doc = Document(
+                    project_id=project.id,
+                    type=DocumentType.TENDER.value,
+                    file_path=str(dest_path),
+                    original_name=item.orig_name,
+                    file_size=item.file_size,
+                    doc_metadata={"content_sha256": item.content_sha256},
+                )
+                db.add(doc)
                 await db.flush()
 
-            doc_id_str = str(doc.id)
-            uploaded_by_id[doc_id_str] = {
-                "document_id": doc_id_str,
-                "file_name": orig_name,
-                "file_size": len(content),
-                "replaced": bool(matched_old),
-            }
-            uploaded_order.append(doc_id_str)
+                if item.norm_name:
+                    docs_by_name[item.norm_name] = [doc]
 
-        current_tender_docs = await load_project_tender_docs(db, str(project.id), populate_existing=True)
-        if not project.tender_doc_id and current_tender_docs:
-            project.tender_doc_id = current_tender_docs[-1].id
-            await db.flush()
+                if not project.tender_doc_id or replaced_primary:
+                    project.tender_doc_id = doc.id
+                    await db.flush()
 
-        uploaded = [uploaded_by_id[uid] for uid in uploaded_order if uid in uploaded_by_id]
-        reason = "replaced" if replaced_doc_ids else "uploaded"
-        changed_files = [item["file_name"] for item in uploaded if item.get("file_name")]
+                uploaded.append(
+                    {
+                        "document_id": str(doc.id),
+                        "file_name": item.orig_name,
+                        "file_size": item.file_size,
+                        "replaced": bool(matched_old),
+                    }
+                )
 
-        change_info = await record_tender_change_and_invalidate(
-            db,
-            project,
-            previous_tender_docs=previous_tender_docs,
-            current_tender_docs=current_tender_docs,
-            reason=reason,
-            changed_files=changed_files,
-        )
-        await db.commit()
-    except Exception:
-        await db.rollback()
-        _unlink_project_files(newly_written_paths)
-        raise
+            current_tender_docs = await load_project_tender_docs(
+                db, project_id_str, populate_existing=True
+            )
+            if not project.tender_doc_id and current_tender_docs:
+                project.tender_doc_id = current_tender_docs[-1].id
+                await db.flush()
 
-    cancelled_tasks = _cancel_project_interpret_tasks(str(project.id))
-    _unlink_project_files(old_file_paths_to_unlink)
+            reason = "replaced" if replaced_doc_ids else "uploaded"
+            changed_files = [entry["file_name"] for entry in uploaded if entry.get("file_name")]
+
+            change_info = await record_tender_change_and_invalidate(
+                db,
+                project,
+                previous_tender_docs=previous_tender_docs,
+                current_tender_docs=current_tender_docs,
+                reason=reason,
+                changed_files=changed_files,
+            )
+            await db.commit()
+        except BaseException:
+            # ── 阶段 3：统一异常回滚与磁盘清理（完整保留既有附件与原 DB 状态）──
+            try:
+                await db.rollback()
+            except Exception as rollback_exc:
+                logger.warning(
+                    "[批量上传回滚] 数据库回滚失败(project=%s): %s",
+                    project_id_str,
+                    rollback_exc,
+                )
+            _unlink_project_files(newly_placed_paths)
+            if not upload_dir_existed:
+                _cleanup_empty_project_dir(upload_dir)
+            raise
+    finally:
+        _cleanup_staging_dir(batch_staging_dir, staging_root)
+
+    cancelled_tasks = _cancel_project_interpret_tasks(project_id_str)
+    placed_resolved = {p.resolve() for p in newly_placed_paths}
+    safe_old_paths = [
+        raw_p
+        for raw_p in old_file_paths_to_unlink
+        if raw_p and Path(raw_p).resolve() not in placed_resolved
+    ]
+    _unlink_project_files(safe_old_paths)
 
     return {
         "uploaded": uploaded,

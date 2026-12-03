@@ -5,7 +5,7 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from sqlalchemy import select
@@ -121,16 +121,108 @@ async def push_webhook_notification(
         return False
 
 
+DEFAULT_BASE_BACKOFF_MINUTES = 5
+DEFAULT_MAX_BACKOFF_MINUTES = 360
+MAX_LAST_ERROR_LENGTH = 500
+
+
+def _summarize_error(error: Any, default: str = "抓取失败") -> str:
+    raw = str(error or "").strip()
+    if not raw:
+        return default
+    return raw[:MAX_LAST_ERROR_LENGTH]
+
+
+def calculate_retry_backoff(
+    consecutive_failures: int,
+    *,
+    base_backoff_minutes: int = DEFAULT_BASE_BACKOFF_MINUTES,
+    max_backoff_minutes: int = DEFAULT_MAX_BACKOFF_MINUTES,
+) -> timedelta:
+    """计算带封顶上限的指数退避时长：base * 2^(failures - 1)，封顶于 max_backoff_minutes。"""
+    base = max(1, int(base_backoff_minutes))
+    cap = max(base, int(max_backoff_minutes))
+    failures = max(1, int(consecutive_failures))
+    exponent = min(failures - 1, 30)
+    delay_minutes = min(cap, base * (1 << exponent))
+    return timedelta(minutes=delay_minutes)
+
+
+def is_task_due(task: MonitoringTask, now: datetime) -> bool:
+    """判断监控任务在给定时刻 now 是否到期应执行。
+
+    - 若处于失败退避态（next_retry_at 非空）：仅在 now >= next_retry_at 时允许重试；
+    - 若处于正常态（next_retry_at 为空）：首次未运行或距上次成功已满 interval_minutes 时执行。
+    """
+    if task.next_retry_at is not None:
+        return now >= task.next_retry_at
+    interval_min = max(1, int(task.interval_minutes or 60))
+    if task.last_run_at is None:
+        return True
+    return (now - task.last_run_at) >= timedelta(minutes=interval_min)
+
+
+def record_task_success(task: MonitoringTask, now: datetime) -> None:
+    """记录任务抓取成功：更新尝试/成功时间并清零失败退避状态。"""
+    task.last_attempt_at = now
+    task.last_run_at = now
+    task.consecutive_failures = 0
+    task.next_retry_at = None
+    task.last_error = ""
+
+
+def record_task_failure(
+    task: MonitoringTask,
+    now: datetime,
+    error: Any,
+    *,
+    base_backoff_minutes: int = DEFAULT_BASE_BACKOFF_MINUTES,
+    max_backoff_minutes: int = DEFAULT_MAX_BACKOFF_MINUTES,
+) -> timedelta:
+    """记录任务抓取失败：递增连续失败计数并写入带上限的指数退避下次重试时间。"""
+    failures = int(task.consecutive_failures or 0) + 1
+    backoff = calculate_retry_backoff(
+        failures,
+        base_backoff_minutes=base_backoff_minutes,
+        max_backoff_minutes=max_backoff_minutes,
+    )
+    task.last_attempt_at = now
+    task.consecutive_failures = failures
+    task.next_retry_at = now + backoff
+    task.last_error = _summarize_error(error)
+    return backoff
+
+
+def reset_task_backoff(task: MonitoringTask) -> None:
+    """清理过期的失败退避状态（重新启用或更新采集配置时调用）。"""
+    task.consecutive_failures = 0
+    task.next_retry_at = None
+    task.last_error = ""
+
+
 class NewsMonitorScheduler:
     """进程内轻量异步定时监控调度器（无需 Redis / Celery 即可自动巡检）。"""
 
-    def __init__(self, poll_interval_seconds: float = 45.0) -> None:
+    def __init__(
+        self,
+        poll_interval_seconds: float = 45.0,
+        clock: Callable[[], datetime] | None = None,
+        *,
+        base_backoff_minutes: int = DEFAULT_BASE_BACKOFF_MINUTES,
+        max_backoff_minutes: int = DEFAULT_MAX_BACKOFF_MINUTES,
+    ) -> None:
         self.poll_interval_seconds = max(5.0, float(poll_interval_seconds))
+        self._clock: Callable[[], datetime] = clock or datetime.now
+        self.base_backoff_minutes = max(1, int(base_backoff_minutes))
+        self.max_backoff_minutes = max(self.base_backoff_minutes, int(max_backoff_minutes))
         self._running: bool = False
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._last_tick_at: datetime | None = None
         self._active_tasks_count: int = 0
+
+    def _now(self) -> datetime:
+        return self._clock()
 
     def start(self) -> None:
         if self._running and self._task is not None and not self._task.done():
@@ -174,10 +266,43 @@ class NewsMonitorScheduler:
             except asyncio.CancelledError:
                 break
 
+    async def _persist_failure_in_clean_session(
+        self,
+        session_factory: Any,
+        task_id: str,
+        attempt_at: datetime,
+        error: Any,
+    ) -> dict[str, Any]:
+        """在独立干净事务中持久化失败退避状态，防止异常回滚导致退避状态丢失。"""
+        async with session_factory() as err_db:
+            task = (
+                await err_db.execute(
+                    select(MonitoringTask).where(MonitoringTask.id == task_id)
+                )
+            ).scalar_one_or_none()
+            if task is None:
+                return {}
+            backoff = record_task_failure(
+                task,
+                attempt_at,
+                error,
+                base_backoff_minutes=self.base_backoff_minutes,
+                max_backoff_minutes=self.max_backoff_minutes,
+            )
+            await err_db.commit()
+            return {
+                "consecutive_failures": int(task.consecutive_failures or 0),
+                "last_attempt_at": task.last_attempt_at.isoformat() if task.last_attempt_at else None,
+                "next_retry_at": task.next_retry_at.isoformat() if task.next_retry_at else None,
+                "backoff_minutes": int(backoff.total_seconds() // 60),
+                "last_error": task.last_error or "",
+            }
+
     async def run_due_tasks_once(self) -> list[dict[str, Any]]:
         """执行一次到期巡检：抓取到期任务、去重入库、写入站内通知并推送 Webhook。"""
         async with self._lock:
-            self._last_tick_at = datetime.now()
+            tick_now = self._now()
+            self._last_tick_at = tick_now
             if not is_db_ready():
                 return []
 
@@ -197,17 +322,19 @@ class NewsMonitorScheduler:
                 if not enabled_tasks:
                     return []
 
-                now = datetime.now()
-                due_tasks: list[MonitoringTask] = []
+                due_meta: list[tuple[str, str, str]] = []
+                due_user_ids: set[str] = set()
                 for task in enabled_tasks:
-                    interval_min = max(1, int(task.interval_minutes or 60))
-                    if task.last_run_at is None or (now - task.last_run_at) >= timedelta(minutes=interval_min):
-                        due_tasks.append(task)
+                    if is_task_due(task, tick_now):
+                        tid = str(task.id)
+                        uid = str(task.user_id or "")
+                        due_meta.append((tid, str(task.name or ""), uid))
+                        if uid:
+                            due_user_ids.add(uid)
 
-                if not due_tasks:
+                if not due_meta:
                     return []
 
-                due_user_ids = {str(t.user_id) for t in due_tasks if t.user_id}
                 user_name_map: dict[str, str] = {}
                 if due_user_ids:
                     u_rows = (
@@ -217,100 +344,201 @@ class NewsMonitorScheduler:
                     ).all()
                     user_name_map = {str(uid): str(uname or "") for uid, uname in u_rows}
 
-                gateway = get_llm_gateway()
-                skill = NewsCrawlerSkill()
+            gateway = get_llm_gateway()
+            skill = NewsCrawlerSkill()
 
-                for task in due_tasks:
-                    task_uid = str(task.user_id or "")
-                    with usage_scope(
-                        user_id=task_uid,
-                        user_name=user_name_map.get(task_uid, ""),
-                        scene="news_monitor",
-                        source="scheduler",
-                        action=str(task.name or "")[:80],
-                        task_id=str(task.id),
-                    ):
+            for task_id, fallback_name, fallback_uid in due_meta:
+                task_name = fallback_name
+                task_uid = fallback_uid
+                is_skill_failure = False
+                failed_error: str | None = None
+                outcome_now: datetime | None = None
+                completed_entry: dict[str, Any] | None = None
+                webhook_job: tuple[str, str, str, int, list[dict[str, Any]]] | None = None
+
+                try:
+                    async with session_factory() as task_db:
                         try:
-                            existing_fps = await _get_global_fingerprints(db)
-                            ctx = SkillContext(
-                                project_id="",
-                                db=db,
-                                llm=gateway,
-                                parameters={
-                                    "task_id": str(task.id),
-                                    "keywords": task.keywords or "",
-                                    "exclude_keywords": task.exclude_keywords or "",
-                                    "must_contain_keywords": task.must_contain_keywords or "",
-                                    "sites": task.sites or [],
-                                    "biz_nets": task.biz_nets or [],
-                                    "lookback_hours": task.lookback_hours or 72,
-                                    "max_pages": task.max_pages or 2,
-                                    "strict_filter": True,
-                                    "existing_fingerprints": existing_fps,
-                                },
-                            )
-                            skill_result = await skill.safe_execute(ctx)
-                            if not skill_result.success:
-                                executed.append({
-                                    "task_id": str(task.id),
-                                    "name": task.name,
-                                    "status": "failed",
-                                    "saved_count": 0,
-                                    "error": skill_result.error,
-                                })
+                            task = (
+                                await task_db.execute(
+                                    select(MonitoringTask).where(MonitoringTask.id == task_id)
+                                )
+                            ).scalar_one_or_none()
+                            if task is None or not task.enabled:
+                                continue
+                            if not is_task_due(task, self._now()):
                                 continue
 
-                            data = skill_result.data or {}
-                            items = data.get("results", [])
-                            saved_count = await _save_crawl_results(db, str(task.id), items)
-                            task.last_run_at = datetime.now()
+                            task_name = str(task.name or "")
+                            task_uid = str(task.user_id or "")
 
-                            notified = False
-                            webhook_sent = False
-                            if saved_count > 0:
-                                notif_title = f"监控任务「{task.name}」发现 {saved_count} 条新标讯"
-                                summary_text = format_notice_summary(task.name, items, saved_count)
-                                await send_in_app_notification(
-                                    db,
-                                    task_uid,
-                                    title=notif_title,
-                                    content=summary_text,
+                            with usage_scope(
+                                user_id=task_uid,
+                                user_name=user_name_map.get(task_uid, ""),
+                                scene="news_monitor",
+                                source="scheduler",
+                                action=task_name[:80],
+                                task_id=task_id,
+                            ):
+                                existing_fps = await _get_global_fingerprints(task_db)
+                                ctx = SkillContext(
+                                    project_id="",
+                                    db=task_db,
+                                    llm=gateway,
+                                    parameters={
+                                        "task_id": task_id,
+                                        "keywords": task.keywords or "",
+                                        "exclude_keywords": task.exclude_keywords or "",
+                                        "must_contain_keywords": task.must_contain_keywords or "",
+                                        "sites": task.sites or [],
+                                        "biz_nets": task.biz_nets or [],
+                                        "lookback_hours": task.lookback_hours or 72,
+                                        "max_pages": task.max_pages or 2,
+                                        "strict_filter": True,
+                                        "existing_fingerprints": existing_fps,
+                                    },
                                 )
-                                notified = True
+                                skill_result = await skill.safe_execute(ctx)
+                                outcome_now = self._now()
 
-                                webhook_target = (
-                                    (getattr(task, "webhook_url", None) or "").strip()
-                                    or (os.getenv("BIDMASTER_WEBHOOK_URL") or "").strip()
-                                )
-                                if webhook_target:
-                                    webhook_sent = await push_webhook_notification(
-                                        webhook_target,
-                                        notif_title,
-                                        summary_text,
-                                        saved_count=saved_count,
-                                        items=items,
-                                    )
+                                if not skill_result.success:
+                                    await task_db.rollback()
+                                    is_skill_failure = True
+                                    failed_error = skill_result.error
+                                else:
+                                    data = skill_result.data or {}
+                                    items = data.get("results", [])
+                                    saved_count = await _save_crawl_results(task_db, task_id, items)
+                                    record_task_success(task, outcome_now)
 
-                            await db.commit()
-                            executed.append({
-                                "task_id": str(task.id),
-                                "name": task.name,
-                                "status": "completed",
-                                "crawled_count": int(data.get("total_crawled", len(items))),
-                                "saved_count": saved_count,
-                                "notified": notified,
-                                "webhook_sent": webhook_sent,
-                            })
-                        except Exception as exc:
-                            await db.rollback()
-                            logger.warning("定时监控任务 %s (%s) 执行异常: %s", task.id, task.name, exc)
-                            executed.append({
-                                "task_id": str(task.id),
-                                "name": task.name,
-                                "status": "error",
-                                "saved_count": 0,
-                                "error": str(exc)[:200],
-                            })
+                                    notified = False
+                                    if saved_count > 0:
+                                        notif_title = f"监控任务「{task_name}」发现 {saved_count} 条新标讯"
+                                        summary_text = format_notice_summary(task_name, items, saved_count)
+                                        await send_in_app_notification(
+                                            task_db,
+                                            task_uid,
+                                            title=notif_title,
+                                            content=summary_text,
+                                        )
+                                        notified = True
+
+                                        webhook_target = (
+                                            (getattr(task, "webhook_url", None) or "").strip()
+                                            or (os.getenv("BIDMASTER_WEBHOOK_URL") or "").strip()
+                                        )
+                                        if webhook_target:
+                                            webhook_job = (
+                                                webhook_target,
+                                                notif_title,
+                                                summary_text,
+                                                saved_count,
+                                                items,
+                                            )
+
+                                    await task_db.commit()
+                                    completed_entry = {
+                                        "task_id": task_id,
+                                        "name": task_name,
+                                        "status": "completed",
+                                        "crawled_count": int(data.get("total_crawled", len(items))),
+                                        "saved_count": saved_count,
+                                        "notified": notified,
+                                        "webhook_sent": False,
+                                        "last_attempt_at": outcome_now.isoformat(),
+                                        "last_run_at": outcome_now.isoformat(),
+                                        "consecutive_failures": 0,
+                                        "next_retry_at": None,
+                                    }
+                        except Exception:
+                            await task_db.rollback()
+                            raise
+                except Exception as exc:
+                    attempt_at = self._now()
+                    err_msg = _summarize_error(exc, default=exc.__class__.__name__)
+                    failure_meta: dict[str, Any] = {}
+                    try:
+                        failure_meta = await self._persist_failure_in_clean_session(
+                            session_factory,
+                            task_id,
+                            attempt_at,
+                            err_msg,
+                        )
+                    except Exception as persist_exc:
+                        logger.exception(
+                            "定时监控任务 %s (%s) 持久化失败退避状态异常: %s",
+                            task_id,
+                            task_name,
+                            persist_exc,
+                        )
+                    logger.warning(
+                        "定时监控任务 %s (%s) 执行异常（连续失败 %s 次，下次重试 %s）: %s",
+                        task_id,
+                        task_name,
+                        failure_meta.get("consecutive_failures"),
+                        failure_meta.get("next_retry_at"),
+                        exc,
+                    )
+                    executed.append({
+                        "task_id": task_id,
+                        "name": task_name,
+                        "status": "error",
+                        "saved_count": 0,
+                        "error": str(exc)[:200],
+                        "consecutive_failures": failure_meta.get("consecutive_failures"),
+                        "last_attempt_at": failure_meta.get("last_attempt_at"),
+                        "next_retry_at": failure_meta.get("next_retry_at"),
+                    })
+                    continue
+
+                if is_skill_failure:
+                    err_msg = _summarize_error(failed_error, default="抓取任务返回失败")
+                    failure_meta = {}
+                    try:
+                        failure_meta = await self._persist_failure_in_clean_session(
+                            session_factory,
+                            task_id,
+                            outcome_now or self._now(),
+                            err_msg,
+                        )
+                    except Exception as persist_exc:
+                        logger.exception(
+                            "定时监控任务 %s (%s) 持久化失败退避状态异常: %s",
+                            task_id,
+                            task_name,
+                            persist_exc,
+                        )
+                    logger.warning(
+                        "定时监控任务 %s (%s) 抓取失败（连续失败 %s 次，下次重试 %s）: %s",
+                        task_id,
+                        task_name,
+                        failure_meta.get("consecutive_failures"),
+                        failure_meta.get("next_retry_at"),
+                        err_msg[:200],
+                    )
+                    executed.append({
+                        "task_id": task_id,
+                        "name": task_name,
+                        "status": "failed",
+                        "saved_count": 0,
+                        "error": failed_error,
+                        "consecutive_failures": failure_meta.get("consecutive_failures"),
+                        "last_attempt_at": failure_meta.get("last_attempt_at"),
+                        "next_retry_at": failure_meta.get("next_retry_at"),
+                    })
+                    continue
+
+                if completed_entry is not None:
+                    if webhook_job is not None:
+                        w_target, w_title, w_summary, w_saved, w_items = webhook_job
+                        completed_entry["webhook_sent"] = await push_webhook_notification(
+                            w_target,
+                            w_title,
+                            w_summary,
+                            saved_count=w_saved,
+                            items=w_items,
+                        )
+                    executed.append(completed_entry)
 
             return executed
 

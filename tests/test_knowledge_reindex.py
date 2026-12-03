@@ -144,7 +144,7 @@ class KnowledgeReindexTest(unittest.IsolatedAsyncioTestCase):
 
         self.embedder = _FakeEmbedder("model-b", dim=5)
         r_search = await self.client.post(f"/api/knowledge/{kb_id}/search", params={"query": "售后响应"})
-        self.assertEqual(r_search.status_code, 502, r_search.text)
+        self.assertEqual(r_search.status_code, 409, r_search.text)
         self.assertIn("重建索引", r_search.json()["detail"])
 
         r = await self.client.post(f"/api/knowledge/{kb_id}/reindex")

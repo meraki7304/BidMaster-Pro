@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
+from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
@@ -14,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.settings import REPO_ROOT, get_bundle_root, get_settings
-from core.task_manager import AsyncTask, TaskManager
+from core.task_manager import AsyncTask, TaskConcurrencyLimitError, TaskManager
 from services.database import async_session, get_db
 from services.middleware.rbac_middleware import (
     get_current_user,
@@ -22,13 +26,192 @@ from services.middleware.rbac_middleware import (
     load_project_with_access,
     require_permission,
 )
-from services.models import User
+from services.models import Chapter, User
 from services.llm_factory import get_llm_gateway
 from core.skill_engine.base import SkillContext
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
+
+WORD_STANDALONE_TASK_TYPES: set[str] = {"doc_format", "doc_revision"}
+WORD_PROJECT_CHECK_TASK_TYPES: set[str] = {"project_format_check"}
+DEFAULT_WORD_TASK_MAX_CONCURRENT = 3
+WORD_TASK_BUSY_CODE = "WORD_TASK_BUSY"
+
+
+def get_word_task_max_concurrent() -> int:
+    """获取单用户 Word 异步任务并发上限（可通过 BMP_WORD_TASK_MAX_CONCURRENT 配置，最小为 1）。"""
+    raw = (os.getenv("BMP_WORD_TASK_MAX_CONCURRENT") or "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_WORD_TASK_MAX_CONCURRENT
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _normalize_doc_format_mode(mode: str | None) -> str:
+    raw = str(mode or "format").strip().lower()
+    if raw in ("format", "check", "diff", "beautify"):
+        return raw
+    return "format"
+
+
+def build_word_task_dedup_key(
+    *,
+    user_id: str,
+    operation: str,
+    content_hashes: dict[str, str],
+    template: str = "",
+    project_id: str | None = None,
+    params: dict[str, Any] | None = None,
+) -> str:
+    """构建确定性的 Word 异步任务去重键。
+
+    仅当用户、项目（如适用）、操作类型、文件内容 SHA-256、规范化模板与业务参数完全一致时，
+    才生成相同的去重键，杜绝不同文件/操作/模板/参数之间串单复用。
+    """
+    normalized_op = str(operation or "").strip().lower() or "format"
+    normalized_params: dict[str, Any] = {}
+    for key, val in (params or {}).items():
+        if val is None:
+            continue
+        normalized_params[str(key)] = val.strip() if isinstance(val, str) else val
+
+    payload = {
+        "v": 1,
+        "user_id": str(user_id or "").strip(),
+        "project_id": str(project_id or "").strip(),
+        "operation": normalized_op,
+        "content_hashes": {str(k): str(v) for k, v in sorted(content_hashes.items())},
+        "template": str(template or "").strip(),
+        "params": normalized_params,
+    }
+    serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return f"word:{normalized_op}:{digest}"
+
+
+async def _compute_project_check_snapshot_hash(db: AsyncSession, project: Any) -> str:
+    """计算项目当前章节内容与封面配置的确定性内容指纹。"""
+    ch_res = await db.execute(
+        select(Chapter)
+        .where(Chapter.project_id == project.id)
+        .order_by(Chapter.sort_order, Chapter.id)
+    )
+    chapters = list(ch_res.scalars().all())
+    snapshot = {
+        "project_name": str(getattr(project, "name", "") or ""),
+        "config": getattr(project, "config", None) if isinstance(getattr(project, "config", None), dict) else {},
+        "chapters": [
+            {
+                "id": str(ch.id),
+                "title": str(ch.title or ""),
+                "content": str(ch.content or ""),
+                "status": str(ch.status or ""),
+                "sort_order": int(ch.sort_order or 0),
+            }
+            for ch in chapters
+        ],
+    }
+    serialized = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _build_word_task_busy_response(exc: TaskConcurrencyLimitError) -> JSONResponse:
+    """将并发上限异常转为结构化 HTTP 409 忙碌响应，附带当前运行中任务摘要。"""
+    now = time.monotonic()
+    active_summaries: list[dict[str, Any]] = []
+    for task in exc.active_tasks:
+        meta = task.meta or {}
+        elapsed = round(now - task.started_at, 1) if task.started_at else 0.0
+        active_summaries.append(
+            {
+                "task_id": task.task_id,
+                "task_type": task.task_type,
+                "operation": meta.get("operation") or meta.get("tool") or task.task_type,
+                "tool": meta.get("tool") or meta.get("operation") or task.task_type,
+                "filename": meta.get("filename") or "",
+                "template": meta.get("template") or "",
+                "project_id": task.project_id,
+                "status": task.status.value,
+                "progress": task.progress,
+                "progress_message": task.progress_message,
+                "elapsed_seconds": elapsed,
+            }
+        )
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": exc.message,
+            "code": exc.code,
+            "max_concurrent": exc.max_concurrent,
+            "active_count": len(active_summaries),
+            "active_tasks": active_summaries,
+        },
+    )
+
+
+async def _submit_word_async_task(
+    *,
+    task_type: str,
+    operation: str,
+    coro_fn: Callable[..., Any],
+    dedup_key: str,
+    owner_id: str,
+    project_id: str | None = None,
+    projectless_only: bool = True,
+    meta: dict[str, Any] | None = None,
+    concurrency_task_types: set[str] | None = None,
+    prepare_fn: Callable[[], dict[str, Any]] | None = None,
+    **coro_kwargs: Any,
+) -> dict[str, Any] | JSONResponse:
+    """统一提交带精确去重键与并发上限保护的 Word 异步任务。"""
+    tm = TaskManager.instance()
+    max_concurrent = get_word_task_max_concurrent()
+    task_meta = dict(meta) if meta else {}
+    task_meta["operation"] = operation
+    task_meta["dedup_key"] = dedup_key
+    try:
+        bg_task, reused = await tm.submit_deduplicated(
+            task_type,
+            coro_fn,
+            dedup_key=dedup_key,
+            pass_task=True,
+            owner_id=owner_id,
+            project_id=project_id,
+            meta=task_meta,
+            dedup_task_types={task_type},
+            projectless_only=projectless_only,
+            max_concurrent=max_concurrent,
+            concurrency_task_types=concurrency_task_types or {task_type},
+            concurrency_projectless_only=projectless_only,
+            concurrency_scope_project_id=None,
+            concurrency_code=WORD_TASK_BUSY_CODE,
+            concurrency_message=(
+                f"当前已有其他 Word 处理任务正在执行（单用户并发上限 {max_concurrent} 个），"
+                "请等待当前任务完成或取消后再提交新任务"
+            ),
+            prepare_fn=prepare_fn,
+            **coro_kwargs,
+        )
+    except TaskConcurrencyLimitError as exc:
+        return _build_word_task_busy_response(exc)
+
+    return {
+        "task_id": bg_task.task_id,
+        "task_type": bg_task.task_type,
+        "operation": operation,
+        "status": bg_task.status.value,
+        "already_running": reused,
+    }
 
 
 _DOCX_ZIP_MAGICS: tuple[bytes, ...] = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
@@ -176,11 +359,11 @@ def _get_standalone_export_dir(user_id: str, *, ensure: bool = False) -> Path:
 
 
 def _safe_upload_path(filename: str, prefix: str = "", user_id: str | None = None) -> Path:
-    """清洗上传文件名并加唯一前缀，防路径穿越与同名覆盖。"""
+    """清洗上传文件名并加随机唯一前缀，防路径穿越与并发同名覆盖。"""
     name = Path(filename).name  # 去掉任何目录部分
     name = re.sub(r'[\\/:*?"<>|\s]+', "_", name) or "upload.docx"
     base_dir = _get_user_upload_dir(user_id, ensure=True) if user_id else _get_upload_dir(ensure=True)
-    return base_dir / f"{prefix}{uuid.uuid4().hex[:8]}_{name}"
+    return base_dir / f"{prefix}{uuid.uuid4().hex[:12]}_{name}"
 
 
 def _clean_template_name(name: str) -> str:
@@ -680,41 +863,49 @@ async def format_document(
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
+    op_mode = _normalize_doc_format_mode(mode)
+    normalized_tpl = "" if op_mode == "beautify" else normalize_template_name(template)
+
     if async_mode:
-        tm = TaskManager.instance()
-        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
-        if existing is not None:
-            return {
-                "task_id": existing.task_id,
-                "task_type": existing.task_type,
-                "status": existing.status.value,
-                "already_running": True,
-            }
-        temp_path = _safe_upload_path(orig_name, user_id=uid)
-        with open(temp_path, "wb") as f:
-            f.write(content)
-        bg_task = await tm.submit(
-            "doc_format",
-            _do_doc_format_task,
-            temp_path=temp_path,
-            template=template,
-            mode=mode,
-            orig_filename=orig_name,
-            pass_task=True,
+        file_sha256 = _sha256_bytes(content)
+        dedup_key = build_word_task_dedup_key(
+            user_id=uid,
+            operation=op_mode,
+            content_hashes={"file": file_sha256},
+            template=normalized_tpl,
+        )
+
+        def _prepare_upload() -> dict[str, Any]:
+            path = _safe_upload_path(orig_name, prefix=f"{op_mode}_", user_id=uid)
+            path.write_bytes(content)
+            return {"temp_path": path}
+
+        task_meta: dict[str, Any] = {
+            "tool": op_mode,
+            "filename": orig_name,
+            "content_sha256": file_sha256,
+        }
+        if normalized_tpl:
+            task_meta["template"] = normalized_tpl
+
+        return await _submit_word_async_task(
+            task_type="doc_format",
+            operation=op_mode,
+            coro_fn=_do_doc_format_task,
+            dedup_key=dedup_key,
             owner_id=uid,
             project_id=None,
-            meta={"tool": mode or "format", "filename": orig_name, "template": normalize_template_name(template)},
+            projectless_only=True,
+            meta=task_meta,
+            concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
+            prepare_fn=_prepare_upload,
+            template=normalized_tpl,
+            mode=op_mode,
+            orig_filename=orig_name,
         )
-        return {
-            "task_id": bg_task.task_id,
-            "task_type": bg_task.task_type,
-            "status": bg_task.status.value,
-            "already_running": False,
-        }
 
-    temp_path = _safe_upload_path(orig_name, user_id=uid)
-    with open(temp_path, "wb") as f:
-        f.write(content)
+    temp_path = _safe_upload_path(orig_name, prefix=f"{op_mode}_", user_id=uid)
+    temp_path.write_bytes(content)
 
     skill = DocxFormatSkill()
     ctx = SkillContext(
@@ -724,8 +915,8 @@ async def format_document(
         parameters={
             "file_path": str(temp_path),
             "template": normalize_template_name(template),
-            "mode": mode,
-            "auto_detect_template": mode in ("check", "diff"),
+            "mode": op_mode,
+            "auto_detect_template": op_mode in ("check", "diff"),
         },
     )
     skill_result = await skill.safe_execute(ctx)
@@ -761,41 +952,45 @@ async def check_format(
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
+    normalized_tpl = normalize_template_name(template)
+
     if async_mode:
-        tm = TaskManager.instance()
-        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
-        if existing is not None:
-            return {
-                "task_id": existing.task_id,
-                "task_type": existing.task_type,
-                "status": existing.status.value,
-                "already_running": True,
-            }
-        temp_path = _safe_upload_path(orig_name, prefix="check_", user_id=uid)
-        with open(temp_path, "wb") as f:
-            f.write(content)
-        bg_task = await tm.submit(
-            "doc_format",
-            _do_doc_format_task,
-            temp_path=temp_path,
-            template=template,
-            mode="check",
-            orig_filename=orig_name,
-            pass_task=True,
+        file_sha256 = _sha256_bytes(content)
+        dedup_key = build_word_task_dedup_key(
+            user_id=uid,
+            operation="check",
+            content_hashes={"file": file_sha256},
+            template=normalized_tpl,
+        )
+
+        def _prepare_upload() -> dict[str, Any]:
+            path = _safe_upload_path(orig_name, prefix="check_", user_id=uid)
+            path.write_bytes(content)
+            return {"temp_path": path}
+
+        return await _submit_word_async_task(
+            task_type="doc_format",
+            operation="check",
+            coro_fn=_do_doc_format_task,
+            dedup_key=dedup_key,
             owner_id=uid,
             project_id=None,
-            meta={"tool": "check", "filename": orig_name, "template": normalize_template_name(template)},
+            projectless_only=True,
+            meta={
+                "tool": "check",
+                "filename": orig_name,
+                "template": normalized_tpl,
+                "content_sha256": file_sha256,
+            },
+            concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
+            prepare_fn=_prepare_upload,
+            template=normalized_tpl,
+            mode="check",
+            orig_filename=orig_name,
         )
-        return {
-            "task_id": bg_task.task_id,
-            "task_type": bg_task.task_type,
-            "status": bg_task.status.value,
-            "already_running": False,
-        }
 
     temp_path = _safe_upload_path(orig_name, prefix="check_", user_id=uid)
-    with open(temp_path, "wb") as f:
-        f.write(content)
+    temp_path.write_bytes(content)
 
     skill = DocxFormatSkill()
     ctx = SkillContext(
@@ -804,7 +999,7 @@ async def check_format(
         llm=None,
         parameters={
             "file_path": str(temp_path),
-            "template": normalize_template_name(template),
+            "template": normalized_tpl,
             "mode": "check",
             "auto_detect_template": True,
         },
@@ -831,41 +1026,45 @@ async def diff_format(
 
     from services.format.skills.docx_format_skill import DocxFormatSkill, normalize_template_name
 
+    normalized_tpl = normalize_template_name(template)
+
     if async_mode:
-        tm = TaskManager.instance()
-        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
-        if existing is not None:
-            return {
-                "task_id": existing.task_id,
-                "task_type": existing.task_type,
-                "status": existing.status.value,
-                "already_running": True,
-            }
-        temp_path = _safe_upload_path(orig_name, prefix="diff_", user_id=uid)
-        with open(temp_path, "wb") as f:
-            f.write(content)
-        bg_task = await tm.submit(
-            "doc_format",
-            _do_doc_format_task,
-            temp_path=temp_path,
-            template=template,
-            mode="diff",
-            orig_filename=orig_name,
-            pass_task=True,
+        file_sha256 = _sha256_bytes(content)
+        dedup_key = build_word_task_dedup_key(
+            user_id=uid,
+            operation="diff",
+            content_hashes={"file": file_sha256},
+            template=normalized_tpl,
+        )
+
+        def _prepare_upload() -> dict[str, Any]:
+            path = _safe_upload_path(orig_name, prefix="diff_", user_id=uid)
+            path.write_bytes(content)
+            return {"temp_path": path}
+
+        return await _submit_word_async_task(
+            task_type="doc_format",
+            operation="diff",
+            coro_fn=_do_doc_format_task,
+            dedup_key=dedup_key,
             owner_id=uid,
             project_id=None,
-            meta={"tool": "diff", "filename": orig_name, "template": normalize_template_name(template)},
+            projectless_only=True,
+            meta={
+                "tool": "diff",
+                "filename": orig_name,
+                "template": normalized_tpl,
+                "content_sha256": file_sha256,
+            },
+            concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
+            prepare_fn=_prepare_upload,
+            template=normalized_tpl,
+            mode="diff",
+            orig_filename=orig_name,
         )
-        return {
-            "task_id": bg_task.task_id,
-            "task_type": bg_task.task_type,
-            "status": bg_task.status.value,
-            "already_running": False,
-        }
 
     temp_path = _safe_upload_path(orig_name, prefix="diff_", user_id=uid)
-    with open(temp_path, "wb") as f:
-        f.write(content)
+    temp_path.write_bytes(content)
 
     skill = DocxFormatSkill()
     ctx = SkillContext(
@@ -874,7 +1073,7 @@ async def diff_format(
         llm=None,
         parameters={
             "file_path": str(temp_path),
-            "template": normalize_template_name(template),
+            "template": normalized_tpl,
             "mode": "diff",
             "auto_detect_template": True,
         },
@@ -901,40 +1100,41 @@ async def beautify_document(
     from services.format.skills.docx_format_skill import DocxFormatSkill
 
     if async_mode:
-        tm = TaskManager.instance()
-        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
-        if existing is not None:
-            return {
-                "task_id": existing.task_id,
-                "task_type": existing.task_type,
-                "status": existing.status.value,
-                "already_running": True,
-            }
-        temp_path = _safe_upload_path(orig_name, user_id=uid)
-        with open(temp_path, "wb") as f:
-            f.write(content)
-        bg_task = await tm.submit(
-            "doc_format",
-            _do_doc_format_task,
-            temp_path=temp_path,
+        file_sha256 = _sha256_bytes(content)
+        dedup_key = build_word_task_dedup_key(
+            user_id=uid,
+            operation="beautify",
+            content_hashes={"file": file_sha256},
+            template="",
+        )
+
+        def _prepare_upload() -> dict[str, Any]:
+            path = _safe_upload_path(orig_name, prefix="beautify_", user_id=uid)
+            path.write_bytes(content)
+            return {"temp_path": path}
+
+        return await _submit_word_async_task(
+            task_type="doc_format",
+            operation="beautify",
+            coro_fn=_do_doc_format_task,
+            dedup_key=dedup_key,
+            owner_id=uid,
+            project_id=None,
+            projectless_only=True,
+            meta={
+                "tool": "beautify",
+                "filename": orig_name,
+                "content_sha256": file_sha256,
+            },
+            concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
+            prepare_fn=_prepare_upload,
             template="",
             mode="beautify",
             orig_filename=orig_name,
-            pass_task=True,
-            owner_id=uid,
-            project_id=None,
-            meta={"tool": "beautify", "filename": orig_name},
         )
-        return {
-            "task_id": bg_task.task_id,
-            "task_type": bg_task.task_type,
-            "status": bg_task.status.value,
-            "already_running": False,
-        }
 
-    temp_path = _safe_upload_path(orig_name, user_id=uid)
-    with open(temp_path, "wb") as f:
-        f.write(content)
+    temp_path = _safe_upload_path(orig_name, prefix="beautify_", user_id=uid)
+    temp_path.write_bytes(content)
 
     skill = DocxFormatSkill()
     ctx = SkillContext(
@@ -968,39 +1168,43 @@ async def export_uploaded_docx_to_pdf(
     content = await _read_upload_limited(file)
     orig_name = _validate_docx_upload(file.filename, content)
     uid = str(current_user.id)
-    normalized_template = normalize_template_name(template)
+    raw_tpl = (template or "").strip()
+    normalized_template = "none" if raw_tpl.lower() == "none" else normalize_template_name(raw_tpl)
 
     if async_mode:
-        tm = TaskManager.instance()
-        existing = tm.get_active_task(owner_id=uid, task_types={"doc_format"}, projectless_only=True)
-        if existing is not None:
-            return {
-                "task_id": existing.task_id,
-                "task_type": existing.task_type,
-                "status": existing.status.value,
-                "already_running": True,
-            }
-        temp_path = _safe_upload_path(orig_name, prefix="pdf_", user_id=uid)
-        with open(temp_path, "wb") as f:
-            f.write(content)
-        bg_task = await tm.submit(
-            "doc_format",
-            _do_export_pdf_task,
-            temp_path=temp_path,
-            template=template,
-            uid=uid,
-            orig_filename=orig_name,
-            pass_task=True,
+        file_sha256 = _sha256_bytes(content)
+        dedup_key = build_word_task_dedup_key(
+            user_id=uid,
+            operation="pdf",
+            content_hashes={"file": file_sha256},
+            template=normalized_template,
+        )
+
+        def _prepare_upload() -> dict[str, Any]:
+            path = _safe_upload_path(orig_name, prefix="pdf_", user_id=uid)
+            path.write_bytes(content)
+            return {"temp_path": path}
+
+        return await _submit_word_async_task(
+            task_type="doc_format",
+            operation="pdf",
+            coro_fn=_do_export_pdf_task,
+            dedup_key=dedup_key,
             owner_id=uid,
             project_id=None,
-            meta={"tool": "pdf", "filename": orig_name, "template": normalized_template},
+            projectless_only=True,
+            meta={
+                "tool": "pdf",
+                "filename": orig_name,
+                "template": normalized_template,
+                "content_sha256": file_sha256,
+            },
+            concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
+            prepare_fn=_prepare_upload,
+            template=normalized_template,
+            uid=uid,
+            orig_filename=orig_name,
         )
-        return {
-            "task_id": bg_task.task_id,
-            "task_type": bg_task.task_type,
-            "status": bg_task.status.value,
-            "already_running": False,
-        }
 
     temp_path = _safe_upload_path(orig_name, prefix="pdf_", user_id=uid)
     with open(temp_path, "wb") as f:
@@ -1263,37 +1467,40 @@ async def check_project_format(
     req_tpl = template or (payload.template if payload else None)
     if not req_tpl and isinstance(project.config, dict):
         req_tpl = project.config.get("export_template")
-    target_tpl = normalize_template_name(req_tpl) if req_tpl != "none" else "通用标准标书"
-    copy_type = payload.copy_type if payload and payload.copy_type else None
+    target_tpl = normalize_template_name(req_tpl) if (req_tpl or "").strip().lower() != "none" else "通用标准标书"
+    copy_type = payload.copy_type.strip() if (payload and payload.copy_type and payload.copy_type.strip()) else None
 
     if async_mode:
-        tm = TaskManager.instance()
+        uid = str(current_user.id)
         pid = str(project.id)
-        existing = tm.get_active_task(project_id=pid, task_types={"project_format_check"})
-        if existing is not None:
-            return {
-                "task_id": existing.task_id,
-                "task_type": existing.task_type,
-                "status": existing.status.value,
-                "already_running": True,
-            }
-        bg_task = await tm.submit(
-            "project_format_check",
-            _do_project_format_check_task,
+        snapshot_sha256 = await _compute_project_check_snapshot_hash(db, project)
+        dedup_key = build_word_task_dedup_key(
+            user_id=uid,
+            project_id=pid,
+            operation="project_format_check",
+            content_hashes={"project_snapshot": snapshot_sha256},
+            template=target_tpl,
+            params={"copy_type": copy_type or ""},
+        )
+        return await _submit_word_async_task(
+            task_type="project_format_check",
+            operation="project_format_check",
+            coro_fn=_do_project_format_check_task,
+            dedup_key=dedup_key,
+            owner_id=uid,
+            project_id=pid,
+            projectless_only=False,
+            meta={
+                "template": target_tpl,
+                "copy_type": copy_type or "",
+                "project_name": str(getattr(project, "name", "") or ""),
+                "content_sha256": snapshot_sha256,
+            },
+            concurrency_task_types=WORD_PROJECT_CHECK_TASK_TYPES,
             target_project_id=pid,
             target_tpl=target_tpl,
             copy_type=copy_type,
-            pass_task=True,
-            owner_id=str(current_user.id),
-            project_id=pid,
-            meta={"template": target_tpl, "copy_type": copy_type or ""},
         )
-        return {
-            "task_id": bg_task.task_id,
-            "task_type": bg_task.task_type,
-            "status": bg_task.status.value,
-            "already_running": False,
-        }
 
     export_params: dict = {
         "project_id": project_id,
@@ -1363,45 +1570,49 @@ async def compare_docx_revisions(
     rev_name = _validate_docx_upload(revised.filename, rev_bytes, label="修改版文档")
 
     uid = str(current_user.id)
+    normalized_author = (author or "").strip() or "BidMaster-Pro"
 
     if async_mode:
-        tm = TaskManager.instance()
-        existing = tm.get_active_task(owner_id=uid, task_types={"doc_revision"}, projectless_only=True)
-        if existing is not None:
-            return {
-                "task_id": existing.task_id,
-                "task_type": existing.task_type,
-                "status": existing.status.value,
-                "already_running": True,
-            }
-        orig_path = _safe_upload_path(orig_name, prefix="rev_orig_", user_id=uid)
-        rev_path = _safe_upload_path(rev_name, prefix="rev_new_", user_id=uid)
-        orig_path.write_bytes(orig_bytes)
-        rev_path.write_bytes(rev_bytes)
-        bg_task = await tm.submit(
-            "doc_revision",
-            _do_revision_task,
-            orig_path=orig_path,
-            rev_path=rev_path,
-            uid=uid,
-            author=author,
-            orig_filename=orig_name,
-            pass_task=True,
+        orig_sha256 = _sha256_bytes(orig_bytes)
+        rev_sha256 = _sha256_bytes(rev_bytes)
+        dedup_key = build_word_task_dedup_key(
+            user_id=uid,
+            operation="revision",
+            content_hashes={"original": orig_sha256, "revised": rev_sha256},
+            template="",
+            params={"author": normalized_author},
+        )
+
+        def _prepare_revision_uploads() -> dict[str, Any]:
+            op = _safe_upload_path(orig_name, prefix="rev_orig_", user_id=uid)
+            rp = _safe_upload_path(rev_name, prefix="rev_new_", user_id=uid)
+            op.write_bytes(orig_bytes)
+            rp.write_bytes(rev_bytes)
+            return {"orig_path": op, "rev_path": rp}
+
+        return await _submit_word_async_task(
+            task_type="doc_revision",
+            operation="revision",
+            coro_fn=_do_revision_task,
+            dedup_key=dedup_key,
             owner_id=uid,
             project_id=None,
+            projectless_only=True,
             meta={
                 "tool": "revision",
                 "filename": f"{orig_name} vs {rev_name}",
                 "orig_filename": orig_name,
                 "rev_filename": rev_name,
+                "author": normalized_author,
+                "original_sha256": orig_sha256,
+                "revised_sha256": rev_sha256,
             },
+            concurrency_task_types=WORD_STANDALONE_TASK_TYPES,
+            prepare_fn=_prepare_revision_uploads,
+            uid=uid,
+            author=normalized_author,
+            orig_filename=orig_name,
         )
-        return {
-            "task_id": bg_task.task_id,
-            "task_type": bg_task.task_type,
-            "status": bg_task.status.value,
-            "already_running": False,
-        }
 
     orig_path = _safe_upload_path(orig_name, prefix="rev_orig_", user_id=uid)
     rev_path = _safe_upload_path(rev_name, prefix="rev_new_", user_id=uid)
@@ -1418,7 +1629,7 @@ async def compare_docx_revisions(
                 "original_path": str(orig_path),
                 "revised_path": str(rev_path),
                 "output_dir": str(_get_user_upload_dir(uid, ensure=True)),
-                "author": author,
+                "author": normalized_author,
             },
         )
     )

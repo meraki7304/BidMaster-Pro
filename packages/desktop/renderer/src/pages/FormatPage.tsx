@@ -32,7 +32,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Spinner } from '@/components/ui/spinner';
 import { Input } from '@/components/ui/input';
-import { Alert, AlertAction, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Alert, AlertAction, AlertDescription, AlertHeader, AlertTitle } from '@/components/ui/alert';
 import { Card } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
@@ -64,6 +64,64 @@ interface FormatTaskProgress {
   message: string;
   elapsedSeconds: number;
   filename?: string;
+}
+
+interface BusyWordTaskSummary {
+  task_id: string;
+  task_type?: string;
+  operation?: string;
+  tool?: string;
+  filename?: string;
+  template?: string;
+  status?: string;
+  progress?: number;
+  progress_message?: string;
+  elapsed_seconds?: number;
+}
+
+interface WordTaskBusyState {
+  message: string;
+  maxConcurrent: number;
+  activeTasks: BusyWordTaskSummary[];
+}
+
+const WORD_TOOL_LABELS: Record<string, string> = {
+  format: '一键排版',
+  check: '格式检查',
+  diff: '前后对比',
+  beautify: '深度精细美化',
+  pdf: '排版转 PDF',
+  revision: '双版本修订对比',
+};
+
+function getWordToolLabel(raw?: string): string {
+  const key = String(raw || '').toLowerCase();
+  return WORD_TOOL_LABELS[key] || '文档处理';
+}
+
+function doesToolMatchTab(tool: FormatMode | 'revision', tab: PageTab): boolean {
+  if (tab === 'check') return tool === 'check';
+  if (tab === 'diff') return tool === 'diff';
+  if (tab === 'revision') return tool === 'revision';
+  return tool === 'format' || tool === 'pdf' || tool === 'beautify';
+}
+
+function extractWordTaskBusyState(err: unknown): WordTaskBusyState | null {
+  const resp = (err as { response?: { status?: number; data?: Record<string, unknown> } })?.response;
+  if (!resp || resp.status !== 409 || !resp.data || typeof resp.data !== 'object') return null;
+  if (resp.data.code !== 'WORD_TASK_BUSY') return null;
+  const activeTasks = Array.isArray(resp.data.active_tasks)
+    ? (resp.data.active_tasks as BusyWordTaskSummary[])
+    : [];
+  const message =
+    typeof resp.data.detail === 'string' && resp.data.detail.trim()
+      ? resp.data.detail.trim()
+      : '当前已有其他 Word 处理任务正在执行，请等待完成或取消后再提交新任务';
+  const maxConcurrent =
+    typeof resp.data.max_concurrent === 'number' && resp.data.max_concurrent >= 1
+      ? resp.data.max_concurrent
+      : Math.max(activeTasks.length, 1);
+  return { message, maxConcurrent, activeTasks };
 }
 
 interface FormatWorkspaceSnapshot {
@@ -161,6 +219,7 @@ export default function FormatPage() {
   const initialTab = rawUrlTab
     ? parseInitialTab(rawUrlTab)
     : parseInitialTab(initialSnapshot?.pageTab);
+  const initialTabRef = useRef<PageTab>(initialTab);
   const initialSubMode: FormatSubMode = initialSnapshot?.formatSubMode ?? 'format';
   const [pageTab, setPageTab] = useState<PageTab>(initialTab);
   const [formatSubMode, setFormatSubMode] = useState<FormatSubMode>(initialSubMode);
@@ -212,6 +271,9 @@ export default function FormatPage() {
   const [revTaskProgress, setRevTaskProgress] = useState<FormatTaskProgress | null>(
     initialSnapshot?.revTaskProgress ?? null,
   );
+  const [busyState, setBusyState] = useState<WordTaskBusyState | null>(null);
+  const [revBusyState, setRevBusyState] = useState<WordTaskBusyState | null>(null);
+  const [cancellingTaskId, setCancellingTaskId] = useState<string | null>(null);
   const revOrigInputRef = useRef<HTMLInputElement>(null);
   const revNewInputRef = useRef<HTMLInputElement>(null);
   const docPollTokenRef = useRef(0);
@@ -512,15 +574,115 @@ export default function FormatPage() {
       if (isRevision) {
         setRevLoading(false);
         setRevTaskProgress(null);
+        setRevBusyState(null);
         patchWorkspaceSnapshot({ revLoading: false, revTaskProgress: null });
       } else {
         setLoading(false);
         setTaskProgress(null);
+        setBusyState(null);
         patchWorkspaceSnapshot({ loading: false, taskProgress: null });
       }
     },
     [patchWorkspaceSnapshot],
   );
+
+  const handleCancelBusyTask = useCallback(
+    async (taskId: string) => {
+      if (!taskId || cancellingTaskId) return;
+      setCancellingTaskId(taskId);
+      try {
+        await tasksApi.cancel(taskId);
+      } catch {
+        // 忽略已终态任务取消异常
+      } finally {
+        useTaskStore.getState().markTaskConsumed(taskId);
+        if (mountedRef.current) {
+          setCancellingTaskId(null);
+          if (taskProgress?.taskId === taskId) {
+            docPollTokenRef.current += 1;
+            setLoading(false);
+            setTaskProgress(null);
+            patchWorkspaceSnapshot({ loading: false, taskProgress: null });
+          }
+          if (revTaskProgress?.taskId === taskId) {
+            revPollTokenRef.current += 1;
+            setRevLoading(false);
+            setRevTaskProgress(null);
+            patchWorkspaceSnapshot({ revLoading: false, revTaskProgress: null });
+          }
+          setBusyState((prev) => {
+            if (!prev) return null;
+            const remaining = prev.activeTasks.filter((item) => item.task_id !== taskId);
+            return remaining.length > 0 ? { ...prev, activeTasks: remaining } : null;
+          });
+          setRevBusyState((prev) => {
+            if (!prev) return null;
+            const remaining = prev.activeTasks.filter((item) => item.task_id !== taskId);
+            return remaining.length > 0 ? { ...prev, activeTasks: remaining } : null;
+          });
+        }
+      }
+    },
+    [cancellingTaskId, patchWorkspaceSnapshot, revTaskProgress?.taskId, taskProgress?.taskId],
+  );
+
+  const renderBusyAlert = (state: WordTaskBusyState | null) => {
+    if (!state) return null;
+    return (
+      <Alert variant="warning" layout="stacked" role="alert">
+        <AlertHeader>
+          <AlertTitle>
+            <AlertTriangle />
+            <span>
+              Word 处理任务繁忙（单用户并发上限 {state.maxConcurrent} 个）
+            </span>
+          </AlertTitle>
+        </AlertHeader>
+        <div className="text-xs leading-relaxed">{state.message}</div>
+        {state.activeTasks.length > 0 && (
+          <div className="flex flex-col gap-1.5 rounded-md border border-warning-border/60 bg-card/70 p-2.5 text-xs text-foreground">
+            <div className="font-medium text-muted-foreground">当前正在执行的任务（互不串单，可等待完成或取消后重试）：</div>
+            {state.activeTasks.map((item) => {
+              const pct = Math.min(100, Math.max(5, Math.round((item.progress ?? 0.1) * 100)));
+              const label = getWordToolLabel(item.operation || item.tool);
+              return (
+                <div
+                  key={item.task_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-background/80 px-2.5 py-1.5"
+                >
+                  <div className="flex min-w-0 flex-[1_1_180px] flex-wrap items-center gap-1.5">
+                    <Badge variant="warning">{label}</Badge>
+                    <span className="truncate font-medium" title={item.filename || item.task_id}>
+                      {item.filename || '未命名文档'}
+                    </span>
+                    {item.template ? (
+                      <span className="text-muted-foreground">· {item.template}</span>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Badge variant="neutral" className="tabular-nums">
+                      {pct}%
+                    </Badge>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      type="button"
+                      disabled={cancellingTaskId === item.task_id}
+                      onClick={() => void handleCancelBusyTask(item.task_id)}
+                      className="h-6 px-2 py-0"
+                    >
+                      <X />
+                      <span>{cancellingTaskId === item.task_id ? '取消中...' : '取消'}</span>
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Alert>
+    );
+  };
 
   // 挂载时自动恢复后台进行中或刚完成的 doc_format / doc_revision 任务
   useEffect(() => {
@@ -535,7 +697,10 @@ export default function FormatPage() {
         const activeTasks = Array.isArray(res.data?.active_tasks) ? res.data.active_tasks : [];
         const latestByType = res.data?.latest_by_type || {};
 
-        const activeDoc = activeTasks.find((t) => t.task_type === 'doc_format');
+        const activeDocTasks = activeTasks.filter((t) => t.task_type === 'doc_format');
+        const activeDoc =
+          activeDocTasks.find((t) => doesToolMatchTab(normalizeFormatTool(t.meta?.tool), initialTabRef.current)) ||
+          activeDocTasks[0];
         if (activeDoc?.task_id) {
           const tool = normalizeFormatTool(activeDoc.meta?.tool);
           const initProg: FormatTaskProgress = {
@@ -675,6 +840,8 @@ export default function FormatPage() {
       nextTab === 'check' ? 'check' : nextTab === 'diff' ? 'diff' : nextTab === 'format' ? formatSubMode : mode;
     setPageTab(nextTab);
     setError('');
+    setBusyState(null);
+    setRevBusyState(null);
     setMode(nextMode);
     patchWorkspaceSnapshot({ pageTab: nextTab, mode: nextMode, error: '' });
 
@@ -687,6 +854,7 @@ export default function FormatPage() {
     setFormatSubMode(sub);
     setMode(sub);
     setError('');
+    setBusyState(null);
     patchWorkspaceSnapshot({ formatSubMode: sub, mode: sub, error: '' });
   };
 
@@ -716,12 +884,15 @@ export default function FormatPage() {
       patchWorkspaceSnapshot({ error: msg });
       return;
     }
-    // 重选文件时递增请求序号并重置 loading，防止旧文件在途请求返回后覆写新文件结果
+    // 重选文件时递增请求序号并脱离旧任务轮询，防止旧文件在途请求返回后覆写新文件结果
     formatExecSeq += 1;
+    docPollTokenRef.current += 1;
     cachedFormatFiles.file = selected;
     setFile(selected);
     setLoading(false);
+    setTaskProgress(null);
     setError('');
+    setBusyState(null);
     setCheckResult(null);
     setDiffResult(null);
     setFormatResult(null);
@@ -731,6 +902,7 @@ export default function FormatPage() {
       fileName: selected.name,
       fileSize: selected.size,
       loading: false,
+      taskProgress: null,
       error: '',
       checkResult: null,
       diffResult: null,
@@ -758,6 +930,7 @@ export default function FormatPage() {
       return;
     }
     formatRevSeq += 1;
+    revPollTokenRef.current += 1;
     if (slot === 'orig') {
       cachedFormatFiles.revOrigFile = selected;
       setRevOrigFile(selected);
@@ -766,13 +939,16 @@ export default function FormatPage() {
       setRevNewFile(selected);
     }
     setRevLoading(false);
+    setRevTaskProgress(null);
     setRevError('');
+    setRevBusyState(null);
     setRevResult(null);
     patchWorkspaceSnapshot({
       ...(slot === 'orig'
         ? { revOrigFileName: selected.name, revOrigFileSize: selected.size }
         : { revNewFileName: selected.name, revNewFileSize: selected.size }),
       revLoading: false,
+      revTaskProgress: null,
       revError: '',
       revResult: null,
     });
@@ -821,6 +997,7 @@ export default function FormatPage() {
     setAppliedTemplate(targetTemplate);
     setLoading(true);
     setError('');
+    setBusyState(null);
     setCheckResult(null);
     setDiffResult(null);
     setFormatResult(null);
@@ -858,12 +1035,15 @@ export default function FormatPage() {
       const body = (res.data || {}) as Record<string, unknown>;
       if (typeof body.task_id === 'string' && body.task_id) {
         const taskId = body.task_id;
+        const reused = body.already_running === true;
         useTaskStore.getState().notifyTaskStarted({
           task_id: taskId,
           task_type: 'doc_format',
           status: (body.status as BackgroundTaskResponse['status']) || 'running',
           progress: 0.08,
-          progress_message: '正在提交文档处理任务...',
+          progress_message: reused
+            ? '检测到相同文档与参数的任务正在处理中，已自动接续进度...'
+            : '正在提交文档处理任务...',
           project_id: null,
           meta: { tool: targetMode, filename: targetFile.name },
         });
@@ -871,7 +1051,9 @@ export default function FormatPage() {
           taskId,
           tool: targetMode,
           progress: 0.08,
-          message: '正在初始化文档处理任务...',
+          message: reused
+            ? '检测到相同文档与参数的任务正在处理中，已自动接续进度...'
+            : '正在初始化文档处理任务...',
           elapsedSeconds: 0,
           filename: targetFile.name,
         };
@@ -883,9 +1065,21 @@ export default function FormatPage() {
       applyDocFormatCompleted(targetMode, body);
     } catch (e: unknown) {
       if (formatExecSeq !== seq) return;
+      const busy = extractWordTaskBusyState(e);
+      if (busy) {
+        patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: '' });
+        if (mountedRef.current) {
+          setBusyState(busy);
+          setError('');
+          setLoading(false);
+          setTaskProgress(null);
+        }
+        return;
+      }
       const errMsg = getApiErrorMessage(e, '操作失败');
       patchWorkspaceSnapshot({ loading: false, taskProgress: null, error: errMsg });
       if (mountedRef.current) {
+        setBusyState(null);
         setError(errMsg);
         setLoading(false);
         setTaskProgress(null);
@@ -899,8 +1093,10 @@ export default function FormatPage() {
     { key: 'beautify', label: '深度精细美化', icon: <Palette className="size-3.5" />, desc: '清理重复编号、精修多级小标题与段落缩进' },
   ];
 
+  const isCurrentTabLoading = loading && (!taskProgress || doesToolMatchTab(taskProgress.tool, pageTab));
+
   const getExecuteLabel = (): string => {
-    if (loading) return '处理中...';
+    if (isCurrentTabLoading) return '处理中...';
     if (mode === 'check') return '开始格式检查';
     if (mode === 'diff') return '执行前后对比';
     if (mode === 'pdf') return '排版并导出 PDF';
@@ -988,7 +1184,7 @@ export default function FormatPage() {
                     variant="primary"
                     size="sm"
                     type="button"
-                    disabled={loading || !file}
+                    disabled={isCurrentTabLoading || !file}
                     onClick={handleOneClickFormatFix}
                   >
                     <Wand2 />
@@ -1080,7 +1276,7 @@ export default function FormatPage() {
                     variant="primary"
                     size="sm"
                     type="button"
-                    disabled={loading || !file}
+                    disabled={isCurrentTabLoading || !file}
                     onClick={handleOneClickFormatFix}
                   >
                     <Wand2 />
@@ -1324,23 +1520,23 @@ export default function FormatPage() {
           />
 
           <div
-            className={cn('rounded-lg px-4 py-6 text-center transition-all', isDraggingMain ? 'border-[1.5px] border-dashed border-primary bg-primary-soft' : file ? 'border-[1.5px] border-success-border bg-success-soft/50' : 'border-[1.5px] border-dashed border-input bg-muted/50', loading ? 'opacity-72 cursor-not-allowed' : 'opacity-100 cursor-pointer')}
+            className={cn('rounded-lg px-4 py-6 text-center transition-all', isDraggingMain ? 'border-[1.5px] border-dashed border-primary bg-primary-soft' : file ? 'border-[1.5px] border-success-border bg-success-soft/50' : 'border-[1.5px] border-dashed border-input bg-muted/50', isCurrentTabLoading ? 'opacity-72 cursor-not-allowed' : 'opacity-100 cursor-pointer')}
             role="button"
-            tabIndex={loading ? -1 : 0}
-            aria-disabled={loading}
+            tabIndex={isCurrentTabLoading ? -1 : 0}
+            aria-disabled={isCurrentTabLoading}
             aria-label={file ? `替换 Word 文件（当前：${file.name}）` : '选择 .docx Word 文件'}
             onClick={() => {
-              if (!loading) fileInputRef.current?.click();
+              if (!isCurrentTabLoading) fileInputRef.current?.click();
             }}
             onKeyDown={(e) => {
               if (e.key !== 'Enter' && e.key !== ' ') return;
               e.preventDefault();
-              if (!loading) fileInputRef.current?.click();
+              if (!isCurrentTabLoading) fileInputRef.current?.click();
             }}
             onDragOver={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              if (!loading) setIsDraggingMain(true);
+              if (!isCurrentTabLoading) setIsDraggingMain(true);
             }}
             onDragLeave={(e) => {
               e.preventDefault();
@@ -1351,7 +1547,7 @@ export default function FormatPage() {
               e.preventDefault();
               e.stopPropagation();
               setIsDraggingMain(false);
-              if (!loading && e.dataTransfer.files?.[0]) {
+              if (!isCurrentTabLoading && e.dataTransfer.files?.[0]) {
                 acceptMainDocxFile(e.dataTransfer.files[0]);
               }
             }}
@@ -1371,7 +1567,7 @@ export default function FormatPage() {
               {file ? `${(file.size / 1024).toFixed(1)} KB（点击或拖入替换）` : '支持拖拽上传，仅限 .docx 格式'}
             </div>
           </div>
-          <input className="hidden" ref={fileInputRef} type="file" accept=".docx" disabled={loading} onChange={handleFileChange} />
+          <input className="hidden" ref={fileInputRef} type="file" accept=".docx" disabled={isCurrentTabLoading} onChange={handleFileChange} />
 
           {pageTab === 'format' && formatSubMode === 'beautify' ? (
             <div className="text-xs text-muted-foreground">
@@ -1478,7 +1674,7 @@ export default function FormatPage() {
             size="lg"
             type="button"
             onClick={() => void handleExecute()}
-            disabled={loading || !file}
+            disabled={isCurrentTabLoading || !file}
             className="w-full"
           >
             {pageTab === 'check' ? <CheckCircle /> : pageTab === 'diff' ? <Eye /> : <Wand2 />}
@@ -1517,6 +1713,8 @@ export default function FormatPage() {
             )}
           </div>
 
+          {renderBusyAlert(busyState)}
+
           {error && (
             <Alert variant="danger">
               <AlertTriangle />
@@ -1524,15 +1722,43 @@ export default function FormatPage() {
             </Alert>
           )}
 
-          {loading && (() => {
+          {loading && !isCurrentTabLoading && taskProgress && (() => {
+            const pct = Math.min(100, Math.max(5, Math.round((taskProgress.progress ?? 0.1) * 100)));
+            const toolLabel = getWordToolLabel(taskProgress.tool);
+            return (
+              <Alert variant="info">
+                <Spinner className="size-4" aria-hidden="true" />
+                <AlertDescription>
+                  后台正在执行「{toolLabel}」{taskProgress.filename ? `（${taskProgress.filename}）` : ''} · {pct}%；
+                  当前页签的新任务将独立隔离执行，不会串单。
+                </AlertDescription>
+                <AlertAction>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    onClick={() => void handleCancelFormatTask(taskProgress.taskId, false)}
+                    className="h-6 px-2 py-0"
+                  >
+                    <X />
+                    <span>取消后台任务</span>
+                  </Button>
+                </AlertAction>
+              </Alert>
+            );
+          })()}
+
+          {isCurrentTabLoading && (() => {
             const pct = Math.min(100, Math.max(5, Math.round((taskProgress?.progress ?? 0.1) * 100)));
+            const activeToolLabel = getWordToolLabel(taskProgress?.tool || mode);
             return (
               <div
                 className="flex flex-col gap-2.5 rounded-lg border border-primary-border bg-primary-soft/50 p-4"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex min-w-0 flex-[1_1_240px] items-center gap-2 text-sm font-semibold text-primary-strong">
+                  <div className="flex min-w-0 flex-[1_1_240px] flex-wrap items-center gap-2 text-sm font-semibold text-primary-strong">
                     <Spinner className="size-4" aria-hidden="true" />
+                    <Badge variant="primary">{activeToolLabel}</Badge>
                     <span>{taskProgress?.message || '正在后台处理文档，请稍候...'}</span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1559,14 +1785,17 @@ export default function FormatPage() {
                   </div>
                 </div>
                 <Progress value={pct} tone="primary" aria-label="文档处理进度" />
-                <div className="text-xs text-muted-foreground">
-                  后台处理中，切换页面不中断。
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span className="truncate" title={taskProgress?.filename || file?.name}>
+                    {taskProgress?.filename ? `正在处理：${taskProgress.filename}` : '后台处理中，切换页面不中断。'}
+                  </span>
+                  <span>任务独立隔离，切换页签不中断。</span>
                 </div>
               </div>
             );
           })()}
 
-          {!hasAnyResult && !error && !loading && (
+          {!hasAnyResult && !error && !busyState && !isCurrentTabLoading && (
             <Empty className="flex-none px-6 py-14">
               <EmptyHeader>
                 <EmptyMedia className="mb-1.5">
@@ -1604,6 +1833,7 @@ export default function FormatPage() {
     const author = revAuthor.trim() || DEFAULT_REVISION_AUTHOR;
     setRevLoading(true);
     setRevError('');
+    setRevBusyState(null);
     setRevResult(null);
     patchWorkspaceSnapshot({
       revLoading: true,
@@ -1622,12 +1852,15 @@ export default function FormatPage() {
       const body = (res.data || {}) as Record<string, unknown>;
       if (typeof body.task_id === 'string' && body.task_id) {
         const taskId = body.task_id;
+        const reused = body.already_running === true;
         useTaskStore.getState().notifyTaskStarted({
           task_id: taskId,
           task_type: 'doc_revision',
           status: (body.status as BackgroundTaskResponse['status']) || 'running',
           progress: 0.08,
-          progress_message: '正在提交双版本修订对比任务...',
+          progress_message: reused
+            ? '检测到相同的双版本对比任务正在执行，已自动接续进度...'
+            : '正在提交双版本修订对比任务...',
           project_id: null,
           meta: { tool: 'revision', filename: `${orig.name} vs ${revised.name}` },
         });
@@ -1635,7 +1868,9 @@ export default function FormatPage() {
           taskId,
           tool: 'revision',
           progress: 0.08,
-          message: '正在加载原版与修改版 Word 文档...',
+          message: reused
+            ? '检测到相同的双版本对比任务正在执行，已自动接续进度...'
+            : '正在加载原版与修改版 Word 文档...',
           elapsedSeconds: 0,
           filename: `${orig.name} vs ${revised.name}`,
         };
@@ -1660,9 +1895,21 @@ export default function FormatPage() {
       }
     } catch (e: unknown) {
       if (formatRevSeq !== seq) return;
+      const busy = extractWordTaskBusyState(e);
+      if (busy) {
+        patchWorkspaceSnapshot({ revLoading: false, revTaskProgress: null, revError: '' });
+        if (mountedRef.current) {
+          setRevBusyState(busy);
+          setRevError('');
+          setRevLoading(false);
+          setRevTaskProgress(null);
+        }
+        return;
+      }
       const errMsg = getApiErrorMessage(e, '生成修订对比文档失败');
       patchWorkspaceSnapshot({ revLoading: false, revTaskProgress: null, revError: errMsg });
       if (mountedRef.current) {
+        setRevBusyState(null);
         setRevError(errMsg);
         setRevLoading(false);
         setRevTaskProgress(null);
@@ -1836,6 +2083,8 @@ export default function FormatPage() {
       <Card asChild className="min-h-55 min-w-0 max-w-full px-4 md:min-h-90 md:px-5"><section>
         <SectionHeader icon={<FileText />} title="修订对比结果" />
 
+        {renderBusyAlert(revBusyState)}
+
         {revError && (
           <Alert variant="danger">
             <AlertTriangle />
@@ -1850,8 +2099,9 @@ export default function FormatPage() {
               className="flex flex-col gap-2.5 rounded-lg border border-primary-border bg-primary-soft/50 p-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex min-w-0 flex-[1_1_240px] items-center gap-2 text-sm font-semibold text-primary-strong">
+                <div className="flex min-w-0 flex-[1_1_240px] flex-wrap items-center gap-2 text-sm font-semibold text-primary-strong">
                   <Spinner className="size-4" aria-hidden="true" />
+                  <Badge variant="primary">双版本修订对比</Badge>
                   <span>{revTaskProgress?.message || '正在后台生成修订对比文档，请稍候...'}</span>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1878,14 +2128,17 @@ export default function FormatPage() {
                 </div>
               </div>
               <Progress value={pct} tone="primary" aria-label="修订对比进度" />
-              <div className="text-xs text-muted-foreground">
-                后台对比中，切换页面不中断。
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span className="truncate" title={revTaskProgress?.filename}>
+                  {revTaskProgress?.filename ? `正在对比：${revTaskProgress.filename}` : '后台对比中，切换页面不中断。'}
+                </span>
+                <span>任务独立隔离，切换页签不中断。</span>
               </div>
             </div>
           );
         })()}
 
-        {!revResult && !revError && !revLoading && (
+        {!revResult && !revError && !revBusyState && !revLoading && (
           <Empty className="flex-none px-6 py-14">
             <EmptyHeader>
               <EmptyMedia className="mb-1.5">

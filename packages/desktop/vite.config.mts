@@ -10,7 +10,7 @@ export default defineConfig({
   root: 'renderer',
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, './renderer/src'),
+      '@': path.resolve(import.meta.dirname, './renderer/src'),
     },
   },
   server: {
@@ -28,7 +28,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: path.resolve(__dirname, './dist'),
+    outDir: path.resolve(import.meta.dirname, './dist'),
     emptyOutDir: true,
   },
 });

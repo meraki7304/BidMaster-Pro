@@ -13,7 +13,7 @@ RUN REGISTRY_CLEAN="${NPM_REGISTRY%/}" \
     && sed -i -E "s#https://registry\.(npmjs\.org|npmmirror\.com)/#${REGISTRY_CLEAN}/#g" package-lock.json \
     && npm ci --registry="${REGISTRY_CLEAN}"
 
-COPY packages/desktop/tsconfig.json packages/desktop/vite.config.ts ./
+COPY packages/desktop/tsconfig.json packages/desktop/vite.config.mts ./
 COPY packages/desktop/renderer/ renderer/
 RUN npm run build
 

@@ -671,7 +671,7 @@ export interface BidCoverConfig {
 }
 
 export interface ChapterExpandRequest {
-  mode: 'expand' | 'polish' | 'condense' | 'quantify';
+  mode: 'expand' | 'polish' | 'condense' | 'quantify' | 'rewrite';
   selection?: string;
   instruction?: string;
   target_words?: number;

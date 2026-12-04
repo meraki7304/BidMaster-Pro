@@ -99,6 +99,7 @@ import {
   formatCoverageRowScore,
   resolveChapterTopGenerateAction,
 } from '../utils/tenderStructure';
+import { buildParagraphDiff } from '../utils/textDiff';
 import { useAppStore } from '../stores/appStore';
 import { useAssistantContextStore } from '../stores/assistantContextStore';
 import { serializeOutlineNodesForAssistant } from '../components/company/companyHelpers';
@@ -266,12 +267,48 @@ function getPipelineGateLabel(gate?: string | null, fallbackLabel?: string | nul
   return cleanedFallback || gate || '阶段审核';
 }
 
-const QUICK_REVISION_CHIPS = [
-  '强化评分细则逐点响应',
-  '增加 ★/▲ 参数点对点响应表',
-  '补充具体实施步骤与里程碑',
-  '精简通用套话、突出量化承诺',
-  '扩充技术细节与篇幅',
+type ChapterExpandMode = 'expand' | 'polish' | 'condense' | 'quantify' | 'rewrite';
+
+interface ChapterRewriteDiff {
+  chapterId: string;
+  original: string;
+  revised: string;
+  backupVersionId?: string | null;
+  scope: 'chapter' | 'subsections' | 'single_subsection';
+  subNodeId?: string;
+  label: string;
+  instruction?: string;
+}
+
+const QUICK_REVISION_CHIPS: Array<{ label: string; text: string }> = [
+  {
+    label: '扩写充实',
+    text: '扩写充实技术实现细节、执行步骤与佐证要点，使内容更加详实有力',
+  },
+  {
+    label: '专业润色',
+    text: '专业润色语言表达，消除空洞套话，提升标书专业度与说服力',
+  },
+  {
+    label: '精简去水',
+    text: '精简冗余套话与重复表述，保留核心参数、量化指标与实质性承诺',
+  },
+  {
+    label: '量化指标',
+    text: '补充可量化指标、响应时效、标准号与明确责任承诺（缺真实数据标【待补】）',
+  },
+  {
+    label: '强化评分细则逐点响应',
+    text: '强化评分细则逐点响应',
+  },
+  {
+    label: '增加 ★/▲ 参数点对点响应表',
+    text: '增加 ★/▲ 参数点对点响应表',
+  },
+  {
+    label: '补充具体实施步骤与里程碑',
+    text: '补充具体实施步骤与里程碑',
+  },
 ];
 
 const QUICK_OUTLINE_REVISION_CHIPS = [
@@ -455,7 +492,7 @@ function getConfirmDialogCopy(action: PendingConfirmAction | null): {
       return { title: '确认从零重新生成本小节', cancelLabel: '取消', confirmLabel: '确认从零重新生成' };
     case 'generate_outline':
       if (action.feedback) {
-        return { title: '确认按意见重写目录', cancelLabel: '取消', confirmLabel: '确认覆盖并按意见重写' };
+        return { title: '重新生成目录确认', cancelLabel: '取消', confirmLabel: '确认重新生成' };
       }
       return { title: '覆盖目录确认', cancelLabel: '取消', confirmLabel: '确认覆盖并重新生成' };
     default:
@@ -1721,6 +1758,9 @@ function ScoreCoveragePanel({
               </span>
             )}
           </span>
+          {!hasScores && totalItemsCount > 0 && (
+            <span className="text-muted-foreground">（标书未设单项分值，按项数统计）</span>
+          )}
         </div>
       </div>
 
@@ -1774,7 +1814,7 @@ function ScoreCoveragePanel({
               <TableHead className="w-23">状态</TableHead>
               <TableHead className="w-22">类别</TableHead>
               <TableHead className="w-42.5">评分项名称</TableHead>
-              <TableHead className="w-18.5">分值</TableHead>
+              {hasScores && <TableHead className="w-18.5">分值</TableHead>}
               <TableHead>评分标准要求</TableHead>
               <TableHead className="w-55">对应目录章节 / 建议补充章节</TableHead>
               <TableHead className="w-31 text-center">操作</TableHead>
@@ -1784,7 +1824,7 @@ function ScoreCoveragePanel({
             {filteredRows.map((row) => {
               const targetTitle = (row.suggested_section || row.score_item).trim();
               const alreadyInOutline = !row.covered && existingTitles.has(targetTitle.toLowerCase());
-              const formattedScore = formatCoverageRowScore(row.score);
+              const formattedScore = hasScores ? formatCoverageRowScore(row.score) : null;
               const resolvedParent = !row.covered
                 ? resolveSuggestedParentNode(
                     outlineNodes,
@@ -1818,15 +1858,17 @@ function ScoreCoveragePanel({
                   <TableCell className="align-top leading-normal font-semibold text-foreground">
                     {row.score_item}
                   </TableCell>
-                  <TableCell className="align-top">
-                    {formattedScore ? (
-                      <Badge variant="primary" className="tabular-nums">
-                        {formattedScore}
-                      </Badge>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">-</span>
-                    )}
-                  </TableCell>
+                  {hasScores && (
+                    <TableCell className="align-top">
+                      {formattedScore ? (
+                        <Badge variant="primary" className="tabular-nums">
+                          {formattedScore}
+                        </Badge>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">-</span>
+                      )}
+                    </TableCell>
+                  )}
                   <TableCell className="align-top text-xs leading-normal text-muted-foreground">
                     {row.criteria || <span className="text-muted-foreground">-</span>}
                   </TableCell>
@@ -2073,14 +2115,21 @@ export default function GeneratePage() {
   const [activeToolDrawer, setActiveToolDrawer] = useState<GenerateToolDrawer>(
     () => (requestedJumpDrawer ? 'revision' : 'none'),
   );
-  // 统一「按意见重写」面板处理方式（融合原扩写/润色/精简/量化）与内嵌「本章补充素材」折叠态
-  const [revisionWorkMode, setRevisionWorkMode] = useState<
-    'rewrite' | 'expand' | 'polish' | 'condense' | 'quantify'
-  >('rewrite');
+  // 内嵌「本章补充素材」折叠态与编辑区局部框选状态
   const [supplementCollapsibleOpen, setSupplementCollapsibleOpen] = useState<boolean>(
     () => requestedJumpDrawer === 'supplement',
   );
   const [editorSelectionLength, setEditorSelectionLength] = useState<number>(0);
+  // 重写/重新生成完成后的新旧对比状态（保留新版或一键回退原稿）
+  const [rewriteDiff, setRewriteDiff] = useState<ChapterRewriteDiff | null>(null);
+  const [rewriteDiffReverting, setRewriteDiffReverting] = useState(false);
+  const [diffViewMode, setDiffViewMode] = useState<'changes' | 'all'>('changes');
+  const completedRewriteDiffByChapterRef = useRef<Record<string, ChapterRewriteDiff>>({});
+  const lastStreamSyncRef = useRef<{
+    chapterId: string;
+    content: string;
+    latestVersionId: string | null;
+  } | null>(null);
   const [showPlaceholderMenu, setShowPlaceholderMenu] = useState(false);
   const [placeholderMenuTab, setPlaceholderMenuTab] = useState<'company' | 'cert'>('company');
   // 手机端目录行“更多操作”菜单里选了重命名 / 添加子章节：菜单关闭后把焦点交给新出现的章节名输入框
@@ -2093,10 +2142,8 @@ export default function GeneratePage() {
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
-  // AI 扩写 / 润色 / 精简 / 量化
-  const [expandMode, setExpandMode] = useState<'expand' | 'polish' | 'condense' | 'quantify'>('expand');
-  const [expandInstruction, setExpandInstruction] = useState('');
-  const [expandTargetWords, setExpandTargetWords] = useState('');
+  // 选区改写 / 一键量化精修对比预览状态
+  const [expandMode, setExpandMode] = useState<ChapterExpandMode>('rewrite');
   const [expandLoading, setExpandLoading] = useState(false);
   const [expandApplying, setExpandApplying] = useState(false);
   const [expandPreview, setExpandPreview] = useState<ChapterExpandData | null>(null);
@@ -2116,7 +2163,7 @@ export default function GeneratePage() {
       {
         preview: ChapterExpandData;
         selectionRange: { start: number; end: number } | null;
-        mode?: 'expand' | 'polish' | 'condense' | 'quantify';
+        mode?: ChapterExpandMode;
       }
     >
   >({});
@@ -2192,7 +2239,7 @@ export default function GeneratePage() {
     chapterId: string;
     preview: ChapterExpandData | null;
     selectionRange: { start: number; end: number } | null;
-    mode?: 'expand' | 'polish' | 'condense' | 'quantify';
+    mode?: ChapterExpandMode;
   } | null>(null);
   const manualEditorRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -3982,11 +4029,7 @@ export default function GeneratePage() {
         selectedProjectIdRef.current !== projectId;
 
       const initMeta = (initialTask?.meta || {}) as Record<string, unknown>;
-      const taskMode = String(initMeta.mode || initMeta.action || 'expand') as
-        | 'expand'
-        | 'polish'
-        | 'condense'
-        | 'quantify';
+      const taskMode = String(initMeta.mode || initMeta.action || 'rewrite') as ChapterExpandMode;
       const toPct = (raw: unknown): number => {
         const n = Number(raw ?? 0);
         if (!Number.isFinite(n) || n <= 0) return 0;
@@ -4061,12 +4104,11 @@ export default function GeneratePage() {
                 setExpandSelectionRange(selRange);
                 setExpandPreview(previewData);
                 setExpandMode(taskMode);
-                setRevisionWorkMode(taskMode);
-                setActiveToolDrawer('revision');
+                setDiffViewMode('changes');
               } else {
                 setChapterSaveMsg({
                   type: 'success',
-                  text: '后台 AI 章节精修已完成，切回对应章节即可直接查看精修对比预览！',
+                  text: '后台 AI 改写已完成，切回对应章节即可查看新旧对比预览！',
                 });
               }
               return;
@@ -4445,6 +4487,9 @@ export default function GeneratePage() {
       setExpandApplying(false);
       setExpandPreview(null);
       setExpandSelectionRange(null);
+      setRewriteDiff(null);
+      delete completedRewriteDiffByChapterRef.current[reqChapterId];
+      lastStreamSyncRef.current = null;
       setChapterLint(null);
       setError('');
 
@@ -4632,6 +4677,16 @@ export default function GeneratePage() {
           if (activeSseChapterIdRef.current === reqChapterId || isChapterStale()) return;
           const ch = detailRes.data?.chapter;
           if (ch) {
+            const versions = Array.isArray(ch.versions) ? ch.versions : [];
+            const authoritativeContent =
+              typeof ch.content === 'string' && (ch.content.trim() || !receivedContent.trim())
+                ? ch.content || ''
+                : receivedContent;
+            lastStreamSyncRef.current = {
+              chapterId: reqChapterId,
+              content: authoritativeContent,
+              latestVersionId: versions[0]?.id || null,
+            };
             if (
               syncFullContent &&
               typeof ch.content === 'string' &&
@@ -4645,7 +4700,7 @@ export default function GeneratePage() {
             }
             setChapterHints(ch.chapter_hints || null);
             setRevisionHistory(Array.isArray(ch.revision_history) ? ch.revision_history : []);
-            setChapterVersions(Array.isArray(ch.versions) ? ch.versions : []);
+            setChapterVersions(versions);
             const illUrl = String(
               (ch as typeof ch & { illustration_data_url?: string | null }).illustration_data_url ||
                 '',
@@ -4947,18 +5002,16 @@ export default function GeneratePage() {
           }
         }
 
-        // 6) AI 章节精修（扩写/润色/精简/量化）任务恢复 / 刚完成对比预览回显
+        // 6) AI 章节选区改写 / 量化精修任务恢复与对比预览回显
         if (activeExpand) {
           const expandCid = String(activeExpand.meta?.chapter_id || '').trim();
           const activeExpMode = String(
-            activeExpand.meta?.mode || activeExpand.meta?.action || 'expand',
-          ) as 'expand' | 'polish' | 'condense' | 'quantify';
+            activeExpand.meta?.mode || activeExpand.meta?.action || 'rewrite',
+          ) as ChapterExpandMode;
           if (expandCid) {
             const focusCid = selectedChapterIdRef.current || snapChapterId || '';
             if (focusCid === expandCid) {
               setExpandMode(activeExpMode);
-              setRevisionWorkMode(activeExpMode);
-              setActiveToolDrawer('revision');
             }
             void pollExpandTask(projectId, expandCid, activeExpand.task_id, reqSeq, activeExpand, null);
           }
@@ -4966,7 +5019,7 @@ export default function GeneratePage() {
           const latestExpand = latestByType.chapter_expand;
           if (latestExpand && !isTaskConsumed(latestExpand.task_id)) {
             if (!latestExpand.success && latestExpand.status !== 'cancelled') {
-              setError(latestExpand.error || '后台 AI 章节精修失败，请重试');
+              setError(latestExpand.error || '后台 AI 改写失败，请重试');
               markTaskConsumed(latestExpand.task_id);
             } else if (latestExpand.status === 'completed') {
               try {
@@ -4981,8 +5034,8 @@ export default function GeneratePage() {
                   expData?.chapter_id || latestExpand.meta?.chapter_id || '',
                 ).trim();
                 const expModeVal = String(
-                  expData?.mode || latestExpand.meta?.mode || latestExpand.meta?.action || 'expand',
-                ) as 'expand' | 'polish' | 'condense' | 'quantify';
+                  expData?.mode || latestExpand.meta?.mode || latestExpand.meta?.action || 'rewrite',
+                ) as ChapterExpandMode;
                 if (expData && typeof expData.revised === 'string' && expCid) {
                   completedExpandByChapterRef.current[expCid] = {
                     preview: expData,
@@ -4994,12 +5047,11 @@ export default function GeneratePage() {
                     setExpandPreview(expData);
                     setExpandSelectionRange(null);
                     setExpandMode(expModeVal);
-                    setRevisionWorkMode(expModeVal);
-                    setActiveToolDrawer('revision');
+                    setDiffViewMode('changes');
                   }
                 }
               } catch {
-                // 忽略拉取精修结果失败
+                // 忽略拉取结果失败
               }
               markTaskConsumed(latestExpand.task_id);
             } else {
@@ -5192,9 +5244,11 @@ export default function GeneratePage() {
     setChapterHasIllustration(false);
     setChapterIllustrationUrl('');
     setActiveToolDrawer('none');
-    setRevisionWorkMode('rewrite');
     setSupplementCollapsibleOpen(false);
     setEditorSelectionLength(0);
+    setRewriteDiff(null);
+    setRewriteDiffReverting(false);
+    completedRewriteDiffByChapterRef.current = {};
     setContentDirty(false);
     setSupplementDirty(false);
     setManualEditMode(false);
@@ -5223,7 +5277,7 @@ export default function GeneratePage() {
           selectedChapterId?: string;
           expandPreview?: ChapterExpandData | null;
           expandSelectionRange?: { start: number; end: number } | null;
-          expandMode?: 'expand' | 'polish' | 'condense' | 'quantify';
+          expandMode?: ChapterExpandMode;
           activeToolDrawer?: 'none' | 'hints' | 'supplement' | 'revision' | 'expand' | 'illustration' | 'versions';
           showPipelinePanel?: boolean;
           genMode?: string;
@@ -5276,11 +5330,9 @@ export default function GeneratePage() {
     if (snap?.activeToolDrawer && !requestedJumpDrawer) {
       if (snap.activeToolDrawer === 'supplement') {
         setActiveToolDrawer('revision');
-        setRevisionWorkMode('rewrite');
         setSupplementCollapsibleOpen(true);
       } else if (snap.activeToolDrawer === 'expand') {
         setActiveToolDrawer('revision');
-        setRevisionWorkMode(snap.expandMode || 'expand');
       } else {
         setActiveToolDrawer(snap.activeToolDrawer);
       }
@@ -5489,10 +5541,8 @@ export default function GeneratePage() {
         if (resolvedDrawer) {
           if (resolvedDrawer === 'supplement') {
             setSupplementCollapsibleOpen(true);
-            setRevisionWorkMode('rewrite');
             setActiveToolDrawer('revision');
           } else {
-            setRevisionWorkMode('rewrite');
             setActiveToolDrawer('revision');
           }
         }
@@ -5717,10 +5767,8 @@ export default function GeneratePage() {
         if (streamingJumpIntent.drawer) {
           if (streamingJumpIntent.drawer === 'supplement') {
             setSupplementCollapsibleOpen(true);
-            setRevisionWorkMode('rewrite');
             setActiveToolDrawer('revision');
           } else {
-            setRevisionWorkMode('rewrite');
             setActiveToolDrawer('revision');
           }
         }
@@ -5824,20 +5872,15 @@ export default function GeneratePage() {
     setExpandPreview(null);
     setExpandSelectionRange(null);
     setEditorSelectionLength(0);
+    setRewriteDiff(completedRewriteDiffByChapterRef.current[reqChapterId] || null);
+    setRewriteDiffReverting(false);
+    setDiffViewMode('changes');
     setChapterLint(null);
     const hasCachedBgExpand = Boolean(completedExpandByChapterRef.current[reqChapterId]);
     if (jumpIntent?.drawer === 'supplement') {
       setSupplementCollapsibleOpen(true);
-      setRevisionWorkMode('rewrite');
-    } else if (jumpIntent?.drawer === 'revision') {
-      setSupplementCollapsibleOpen(false);
-      setRevisionWorkMode('rewrite');
-    } else if (hasCachedBgExpand) {
-      setSupplementCollapsibleOpen(false);
-      setRevisionWorkMode(completedExpandByChapterRef.current[reqChapterId]?.mode || 'expand');
     } else {
       setSupplementCollapsibleOpen(false);
-      setRevisionWorkMode('rewrite');
     }
     setActiveToolDrawer((prev) => {
       const resolved = resolveToolDrawerAfterChapterSwitch(prev, {
@@ -5876,21 +5919,17 @@ export default function GeneratePage() {
         setContentDirty(false);
         setSupplementDirty(false);
         void loadChapterSubsections(reqProjectId, reqChapterId, reqProjSeq, reqSeq);
-        // 若从快照或后台异步精修缓存恢复了当前章节的扩写预览，同步还原
+        // 若从快照或后台异步改写缓存恢复了当前章节的对比预览，同步还原
         const cachedBgExpand = completedExpandByChapterRef.current[reqChapterId];
         if (cachedBgExpand) {
           setExpandPreview(cachedBgExpand.preview);
           setExpandSelectionRange(cachedBgExpand.selectionRange);
-          const restoredMode = cachedBgExpand.mode || 'expand';
-          setExpandMode(restoredMode);
-          setRevisionWorkMode(restoredMode);
-          setActiveToolDrawer('revision');
+          setExpandMode(cachedBgExpand.mode || 'rewrite');
         } else if (restoredExpandRef.current && restoredExpandRef.current.chapterId === reqChapterId) {
           setExpandPreview(restoredExpandRef.current.preview);
           setExpandSelectionRange(restoredExpandRef.current.selectionRange);
           if (restoredExpandRef.current.mode) {
             setExpandMode(restoredExpandRef.current.mode);
-            setRevisionWorkMode(restoredExpandRef.current.mode);
           }
           restoredExpandRef.current = null;
         }
@@ -5969,8 +6008,8 @@ export default function GeneratePage() {
         setOverwriteMsg(
           isRewrite
             ? genCount > 0
-              ? `当前项目已有一版目录，其中 ${genCount} 个章节已生成正文/草稿。\n系统将基于当前编辑器中的最新目录按您的修改意见做增量调整：\n「${feedbackPreview}」\n\n未涉及的章节、二三级子节及已生成正文将按稳定节点 ID 自动保留，且修改前会自动备份当前目录到「历史版本」。\n\n确定要按意见修改目录吗？`
-              : `系统将基于当前编辑器中的最新目录按您的修改意见做增量调整：\n「${feedbackPreview}」\n\n未涉及章节与子节将原样保留，且修改前会自动备份当前目录到「历史版本」，确定继续吗？`
+              ? `当前项目已有一版目录，其中 ${genCount} 个章节已生成正文/草稿。\n系统将基于当前编辑器中的最新目录按您的要求重新生成调整：\n「${feedbackPreview}」\n\n未涉及的章节、二三级子节及已生成正文将按稳定节点 ID 自动保留，且生成前会自动备份当前目录到「历史版本」。\n\n确定要重新生成吗？`
+              : `系统将基于当前编辑器中的最新目录按您的要求重新生成调整：\n「${feedbackPreview}」\n\n未涉及章节与子节将原样保留，且生成前会自动备份当前目录到「历史版本」，确定继续吗？`
             : genCount > 0
               ? `当前项目已有一版目录，其中 ${genCount} 个章节已生成正文/草稿。\n重新生成将覆盖现有目录（旧版会自动存入「历史版本」），标题发生变化的章节其正文可能被清除。\n\n确定要重新生成吗？`
               : '当前项目已有一版目录，重新生成将覆盖它（旧版会自动备份至「历史版本」）。\n\n确定要继续吗？',
@@ -6976,6 +7015,8 @@ export default function GeneratePage() {
         setContentDirty(false);
         setSubsectionDirty(false);
         setPreviewVersionId(null);
+        delete completedRewriteDiffByChapterRef.current[reqChapterId];
+        setRewriteDiff(null);
         void loadChapterSubsections(projectId, reqChapterId, reqSeq, reqChapterSeq);
         setChapterSaveMsg({
           type: 'success',
@@ -6998,6 +7039,140 @@ export default function GeneratePage() {
     }
   };
 
+  const handleDismissRewriteDiff = () => {
+    if (selectedChapterId) {
+      delete completedRewriteDiffByChapterRef.current[selectedChapterId];
+    }
+    setRewriteDiff(null);
+  };
+
+  const handleRevertRewriteDiff = async () => {
+    if (!selectedProjectId || !selectedChapterId || !rewriteDiff || rewriteDiffReverting) return;
+    const projectId = selectedProjectId;
+    const reqChapterId = selectedChapterId;
+    const reqSeq = projectSeqRef.current;
+    const reqChapterSeq = chapterLoadSeqRef.current;
+    const targetDiff = rewriteDiff;
+    const isProjectStale = () =>
+      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
+    const isChapterStale = () =>
+      isProjectStale() ||
+      reqChapterSeq !== chapterLoadSeqRef.current ||
+      selectedChapterIdRef.current !== reqChapterId;
+
+    setRewriteDiffReverting(true);
+    setError('');
+    try {
+      if (targetDiff.scope === 'single_subsection' && targetDiff.subNodeId) {
+        const res = await api.put<{
+          success?: boolean;
+          chapter?: ChapterInfo & {
+            content?: string;
+            versions?: ChapterVersionItem[];
+            revision_history?: RevisionHistoryItem[];
+          };
+          subsection?: ParsedSubsectionItem | null;
+          subsections?: ParsedSubsectionItem[];
+        }>(
+          `/generate/${projectId}/content/${reqChapterId}/subsection/${encodeURIComponent(targetDiff.subNodeId)}`,
+          { content: targetDiff.original },
+        );
+        if (isProjectStale()) return;
+        if (!isChapterStale()) {
+          const savedCh = res.data?.chapter;
+          if (savedCh) {
+            setStreamContent(savedCh.content || '');
+            if (Array.isArray(savedCh.versions)) setChapterVersions(savedCh.versions);
+            if (Array.isArray(savedCh.revision_history)) setRevisionHistory(savedCh.revision_history);
+          }
+          if (Array.isArray(res.data?.subsections)) {
+            setChapterSubsections(res.data.subsections);
+          }
+          if (selectedSubsectionIdRef.current === targetDiff.subNodeId) {
+            setSubsectionContent(res.data?.subsection?.content ?? targetDiff.original);
+            setSubsectionDirty(false);
+          }
+          setContentDirty(false);
+          delete completedRewriteDiffByChapterRef.current[reqChapterId];
+          setRewriteDiff(null);
+          setChapterSaveMsg({
+            type: 'success',
+            text: '已回退至重新生成前的小节原稿',
+          });
+          setTimeout(() => {
+            if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+              setChapterSaveMsg(null);
+            }
+          }, 4000);
+        }
+        await loadChapters(projectId);
+        return;
+      }
+
+      const matchedBackup =
+        (targetDiff.backupVersionId
+          ? chapterVersions.find((v) => v.id === targetDiff.backupVersionId)
+          : undefined) || chapterVersions[0];
+      const canUseVersionRestore = Boolean(
+        matchedBackup && (matchedBackup.content || '').trim() === targetDiff.original.trim(),
+      );
+
+      if (canUseVersionRestore && matchedBackup) {
+        const res = await generateApi.restoreChapterVersion(projectId, reqChapterId, matchedBackup.id);
+        if (isProjectStale()) return;
+        if (!isChapterStale()) {
+          const ch = res.data?.chapter;
+          if (ch) {
+            setStreamContent(ch.content || targetDiff.original);
+            setChapterVersions(Array.isArray(ch.versions) ? ch.versions : []);
+            if (Array.isArray(ch.revision_history)) setRevisionHistory(ch.revision_history);
+            if (ch.has_illustration !== undefined) setChapterHasIllustration(Boolean(ch.has_illustration));
+          } else {
+            setStreamContent(targetDiff.original);
+          }
+        }
+      } else {
+        const res = await generateApi.saveChapterContent(projectId, reqChapterId, {
+          content: targetDiff.original,
+          supplement: chapterSupplement,
+        });
+        if (isProjectStale()) return;
+        if (!isChapterStale()) {
+          const savedCh = res.data?.chapter;
+          setStreamContent(savedCh?.content ?? targetDiff.original);
+          if (Array.isArray(savedCh?.versions)) setChapterVersions(savedCh.versions);
+          if (Array.isArray(savedCh?.revision_history)) setRevisionHistory(savedCh.revision_history);
+        }
+      }
+
+      if (!isChapterStale()) {
+        setContentDirty(false);
+        setSubsectionDirty(false);
+        delete completedRewriteDiffByChapterRef.current[reqChapterId];
+        setRewriteDiff(null);
+        void loadChapterSubsections(projectId, reqChapterId, reqSeq, reqChapterSeq);
+        setChapterSaveMsg({
+          type: 'success',
+          text: '已回退至重新生成前的原稿（新版也已自动留存至历史版本）',
+        });
+        setTimeout(() => {
+          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+            setChapterSaveMsg(null);
+          }
+        }, 4000);
+      }
+      await loadChapters(projectId);
+    } catch (e: unknown) {
+      if (!isChapterStale()) {
+        setError(getApiErrorMessage(e, '回退原稿失败，请重试'));
+      }
+    } finally {
+      if (!isChapterStale()) {
+        setRewriteDiffReverting(false);
+      }
+    }
+  };
+
   const handleStreamGenerate = async (
     chapterId: string,
     opts?: {
@@ -7015,14 +7190,16 @@ export default function GeneratePage() {
     const targetSubIds = Array.isArray(opts?.targetSubNodeIds)
       ? opts.targetSubNodeIds.map((id) => id.trim()).filter(Boolean)
       : [];
-    const hasExisting = Boolean(streamContent.trim());
+    const preGenerateContent =
+      selectedChapterIdRef.current === chapterId ? streamContentRef.current : '';
+    const hasExisting = Boolean(preGenerateContent.trim());
     const effectiveUseExisting =
       opts?.useExistingContent !== undefined
         ? opts.useExistingContent
         : (Boolean(trimmedRevision) || targetSubIds.length > 0) && hasExisting;
     const existingOrDraft =
       (effectiveUseExisting || contentDirty || targetSubIds.length > 0) && hasExisting
-        ? streamContent
+        ? preGenerateContent
         : undefined;
     const ok = await runStreamOnce(chapterId, {
       mode: genMode,
@@ -7033,36 +7210,65 @@ export default function GeneratePage() {
       currentContent: existingOrDraft,
       targetSubNodeIds: targetSubIds.length > 0 ? targetSubIds : undefined,
     });
-    if (
-      ok &&
-      reqSeq === projectSeqRef.current &&
-      reqChapterSeq === chapterLoadSeqRef.current &&
-      selectedProjectIdRef.current === projectId &&
-      selectedChapterIdRef.current === chapterId
-    ) {
-      if (trimmedRevision) {
-        setRevisionInstruction('');
+    if (ok && reqSeq === projectSeqRef.current && selectedProjectIdRef.current === projectId) {
+      const synced =
+        lastStreamSyncRef.current?.chapterId === chapterId ? lastStreamSyncRef.current : null;
+      const nextContent =
+        synced?.content ??
+        (selectedChapterIdRef.current === chapterId ? streamContentRef.current : '');
+      const nextDiff: ChapterRewriteDiff | null =
+        hasExisting && nextContent.trim() && nextContent.trim() !== preGenerateContent.trim()
+          ? {
+              chapterId,
+              original: preGenerateContent,
+              revised: nextContent,
+              backupVersionId: synced?.latestVersionId || null,
+              scope: targetSubIds.length > 0 ? 'subsections' : 'chapter',
+              label:
+                targetSubIds.length > 0
+                  ? `已选 ${targetSubIds.length} 个小节重新生成对比`
+                  : '重新生成对比',
+              instruction: trimmedRevision || undefined,
+            }
+          : null;
+      if (nextDiff) {
+        completedRewriteDiffByChapterRef.current[chapterId] = nextDiff;
       }
-      if (targetSubIds.length > 0) {
-        setSelectedTargetSubNodeIds([]);
-      }
-      if (!lastStreamWarningRef.current) {
-        setChapterSaveMsg({
-          type: 'success',
-          text:
-            targetSubIds.length > 0
-              ? trimmedRevision
-                ? `已按修改建议定向重写选中的 ${targetSubIds.length} 个小节并自动保存（同章其余小节原样保留）`
-                : `已定向生成选中的 ${targetSubIds.length} 个小节并自动保存（同章其余小节原样保留）`
-              : trimmedRevision
-                ? '已按修改建议重新生成本章正文并自动保存，本轮建议已记入多轮上下文记忆'
-                : '本章正文已生成完成并自动保存',
-        });
-        setTimeout(() => {
-          if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
-            setChapterSaveMsg(null);
-          }
-        }, 4000);
+
+      if (
+        reqChapterSeq === chapterLoadSeqRef.current &&
+        selectedChapterIdRef.current === chapterId
+      ) {
+        if (nextDiff) {
+          setRewriteDiff(nextDiff);
+          setDiffViewMode('changes');
+        }
+        if (trimmedRevision) {
+          setRevisionInstruction('');
+        }
+        if (targetSubIds.length > 0) {
+          setSelectedTargetSubNodeIds([]);
+        }
+        if (!lastStreamWarningRef.current) {
+          setChapterSaveMsg({
+            type: 'success',
+            text:
+              targetSubIds.length > 0
+                ? trimmedRevision
+                  ? `已按要求重新生成选中的 ${targetSubIds.length} 个小节并自动保存（同章其余小节原样保留）`
+                  : `已定向生成选中的 ${targetSubIds.length} 个小节并自动保存（同章其余小节原样保留）`
+                : trimmedRevision
+                  ? '已按要求重新生成本章正文并自动保存，可在下方对比原稿或一键回退'
+                  : hasExisting
+                    ? '已重新生成本章正文并自动保存，可在下方对比原稿或一键回退'
+                    : '本章正文已生成完成并自动保存',
+          });
+          setTimeout(() => {
+            if (projectSeqRef.current === reqSeq && chapterLoadSeqRef.current === reqChapterSeq) {
+              setChapterSaveMsg(null);
+            }
+          }, 4000);
+        }
       }
     }
   };
@@ -7645,6 +7851,7 @@ export default function GeneratePage() {
     const reqChapterSeq = chapterLoadSeqRef.current;
     const activeSub = chapterSubsections.find((s) => s.sub_node_id === reqSubId);
     const subTitle = activeSub?.title || '本小节';
+    const preSubContent = subsectionContent;
     const revText = (options?.revisionInstruction ?? subsectionRevisionInstruction).trim();
     const isChapterStale = () =>
       reqSeq !== projectSeqRef.current ||
@@ -7702,18 +7909,40 @@ export default function GeneratePage() {
             selectedSubsectionIdRef.current,
           )
         ) {
-          if (res.data?.subsection) {
-            setSubsectionContent(res.data.subsection.content || '');
-          } else if (typeof res.data?.content === 'string') {
-            setSubsectionContent(res.data.content);
+          const nextSubContent = res.data?.subsection
+            ? res.data.subsection.content || ''
+            : typeof res.data?.content === 'string'
+              ? res.data.content
+              : '';
+          if (res.data?.subsection || typeof res.data?.content === 'string') {
+            setSubsectionContent(nextSubContent);
+          }
+          if (
+            preSubContent.trim() &&
+            nextSubContent.trim() &&
+            preSubContent.trim() !== nextSubContent.trim()
+          ) {
+            const subDiff: ChapterRewriteDiff = {
+              chapterId: reqChapterId,
+              original: preSubContent,
+              revised: nextSubContent,
+              backupVersionId: savedCh?.versions?.[0]?.id || null,
+              scope: 'single_subsection',
+              subNodeId: reqSubId,
+              label: `小节《${subTitle}》重新生成对比`,
+              instruction: revText || undefined,
+            };
+            completedRewriteDiffByChapterRef.current[reqChapterId] = subDiff;
+            setRewriteDiff(subDiff);
+            setDiffViewMode('changes');
           }
           setSubsectionDirty(false);
           setContentDirty(false);
           if (revText) setSubsectionRevisionInstruction('');
           setChapterSaveMsg({
             type: 'success',
-            text: revText
-              ? `已按意见重写小节《${subTitle}》（同章其他小节原样保留，原稿已备份至历史版本）`
+            text: preSubContent.trim()
+              ? `已重新生成小节《${subTitle}》（同章其他小节原样保留，可在下方对比原稿或一键回退）`
               : `已单独生成小节《${subTitle}》（同章其他小节原样保留）`,
           });
         } else {
@@ -9308,7 +9537,10 @@ export default function GeneratePage() {
     }
   };
 
-  const handleRunChapterExpand = async (modeOverride?: 'expand' | 'polish' | 'condense' | 'quantify') => {
+  const handleRunChapterExpand = async (
+    modeOverride?: ChapterExpandMode,
+    instructionOverride?: string,
+  ) => {
     if (!selectedProjectId || !selectedChapterId || !streamContent.trim() || expandLoading) return;
     const projectId = selectedProjectId;
     const reqChapterId = selectedChapterId;
@@ -9322,7 +9554,8 @@ export default function GeneratePage() {
       selectedProjectIdRef.current !== projectId ||
       selectedChapterIdRef.current !== reqChapterId;
 
-    const targetMode = modeOverride || expandMode;
+    const targetMode: ChapterExpandMode = modeOverride || expandMode || 'rewrite';
+    const effectiveInstruction = (instructionOverride ?? revisionInstruction).trim();
     setExpandMode(targetMode);
     setExpandLoading(true);
     setExpandPreview(null);
@@ -9342,15 +9575,13 @@ export default function GeneratePage() {
           }
         }
       }
-      const targetNum = parseInt(expandTargetWords, 10);
       const res = await generateApi.expandChapter(
         projectId,
         reqChapterId,
         {
           mode: targetMode,
           ...(selectionText ? { selection: selectionText } : {}),
-          ...(expandInstruction.trim() ? { instruction: expandInstruction.trim() } : {}),
-          ...(Number.isFinite(targetNum) && targetNum > 0 ? { target_words: targetNum } : {}),
+          ...(effectiveInstruction ? { instruction: effectiveInstruction } : {}),
         },
         { asyncMode: true },
       );
@@ -9412,6 +9643,7 @@ export default function GeneratePage() {
       };
       setExpandSelectionRange(selRange);
       setExpandPreview(previewObj);
+      setDiffViewMode('changes');
       setExpandLoading(false);
     } catch (e: unknown) {
       if (isStale()) return;
@@ -9478,9 +9710,11 @@ export default function GeneratePage() {
           setRevisionHistory(savedCh.revision_history);
         }
         delete completedExpandByChapterRef.current[reqChapterId];
+        delete completedRewriteDiffByChapterRef.current[reqChapterId];
         setContentDirty(false);
         setExpandPreview(null);
         setExpandSelectionRange(null);
+        setRewriteDiff(null);
         setChapterSaveMsg({
           type: 'success',
           text: `已应用 AI 精修结果并自动保存版本快照（当前 ${nextContent.trim().length} 字）`,
@@ -10030,8 +10264,8 @@ export default function GeneratePage() {
                         </Tooltip>
                       )}
                       <Tooltip
-                        title="按意见修改 / 重新生成目录"
-                        content="输入修改意见，AI 将基于当前编辑器中的最新目录（含未保存修改）做增量修改，未涉及章节与子节原样保留。"
+                        title="重新生成"
+                        content="展开后留空可直接重新生成目录；填写要求则基于当前目录按要求调整（未涉及章节原样保留）。"
                       >
                         <Button
                           variant={showRegenBar ? 'soft' : 'secondary'}
@@ -10042,13 +10276,7 @@ export default function GeneratePage() {
                           disabled={loading || !selectedProjectId}
                         >
                           {loading ? <Spinner aria-hidden="true" className="size-3.5" /> : <RefreshCw />}
-                          <span>
-                            {loading
-                              ? outlineRewriteRunning
-                                ? '修改中...'
-                                : '生成中...'
-                              : '按意见修改 / 重生成'}
-                          </span>
+                          <span>{loading ? '生成中...' : '重新生成'}</span>
                           {!loading && outlineFeedback.trim() && (
                             <span
                               className="size-1.5 rounded-full bg-primary"
@@ -10307,7 +10535,7 @@ export default function GeneratePage() {
               </div>
             )}
 
-            {/* 按需展开的「按意见修改大纲 / 重新生成目录」内联面板（支持基于当前内存未保存目录直接增量修改） */}
+            {/* 按需展开的「重新生成」内联面板（留空直接重新生成，填写要求时基于当前目录增量调整） */}
             {showRegenBar && outlineNodes.length > 0 && (
               <div
                 className="mb-3 flex flex-col gap-2.5 rounded-lg border bg-muted/50 px-4 py-3.5"
@@ -10340,43 +10568,20 @@ export default function GeneratePage() {
                         清空
                       </Button>
                     )}
-                    {outlineFeedback.trim() ? (
-                      <>
-                        <Tooltip content="忽略修改意见，按所选方式直接重新生成目录">
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            type="button"
-                            onClick={() => void handleGenerateOutline({ feedback: '' })}
-                            disabled={loading || outlineGenChecking || !selectedProjectId}
-                          >
-                            <Sparkles />
-                            <span>直接重新生成目录</span>
-                          </Button>
-                        </Tooltip>
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          type="button"
-                          onClick={() => void handleGenerateOutline({ feedback: outlineFeedback.trim() })}
-                          disabled={loading || outlineGenChecking || !selectedProjectId}
-                        >
-                          <RefreshCw />
-                          <span>按意见重写目录</span>
-                        </Button>
-                      </>
-                    ) : (
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        type="button"
-                        onClick={() => void handleGenerateOutline({ feedback: '' })}
-                        disabled={loading || outlineGenChecking || !selectedProjectId}
-                      >
-                        <Sparkles />
-                        <span>直接重新生成目录</span>
-                      </Button>
-                    )}
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      type="button"
+                      onClick={() => void handleGenerateOutline({ feedback: outlineFeedback.trim() })}
+                      disabled={loading || outlineGenChecking || !selectedProjectId}
+                    >
+                      {outlineGenChecking ? (
+                        <Spinner aria-hidden="true" className="size-3.5" />
+                      ) : (
+                        <RefreshCw />
+                      )}
+                      <span>重新生成</span>
+                    </Button>
                   </div>
                   <Tooltip content="收起面板" wrapperClassName="md:-ml-1">
                     <Button
@@ -10384,7 +10589,7 @@ export default function GeneratePage() {
                       size="icon-sm"
                       type="button"
                       onClick={() => setShowRegenBar(false)}
-                      aria-label="收起按意见重写面板"
+                      aria-label="收起重新生成面板"
                     >
                       <X />
                     </Button>
@@ -10413,7 +10618,7 @@ export default function GeneratePage() {
                   value={outlineFeedback}
                   disabled={loading}
                   onChange={(e) => setOutlineFeedback(e.target.value)}
-                  placeholder="输入目录修改意见（支持直接说明某文件第几页到第几页，例如“把采购需求第 12 页到第 25 页的标题作为大纲”或“增加应急保障章节、精简三级子目录”）..."
+                  placeholder="选填：留空直接重新生成目录；填写则按要求调整（支持说明某文件页码，例如“把采购需求第 12 页到第 25 页的标题作为大纲”或“增加应急保障章节、精简三级子目录”）..."
                   className="min-h-17"
                 />
               </div>
@@ -11887,16 +12092,14 @@ export default function GeneratePage() {
                               revisionInstruction: subsectionRevisionInstruction,
                             });
                             const subButtonLabel =
-                              subTopAction === 'rewrite_with_instruction'
-                                ? '按意见重写本小节'
-                                : subTopAction === 'confirm_overwrite_fresh'
-                                  ? '重新生成本小节'
-                                  : 'AI 撰写本小节';
+                              hasExistingSubContent
+                                ? '重新生成本小节'
+                                : 'AI 撰写本小节';
                             const subTooltipContent =
                               subTopAction === 'rewrite_with_instruction'
-                                ? '已检测到您输入的修改意见，将保留当前小节正文并在此基础上按意见增量改写（同章其他小节原样保留，修改前自动备份整章版本）。'
+                                ? '已检测到您输入的修改要求，将保留当前小节正文并按要求改写，完成后展示新旧对比（同章其他小节原样保留）。'
                                 : subTopAction === 'confirm_overwrite_fresh'
-                                  ? '当前小节已有正文，从零重新生成将弹出二次确认以防误覆旧稿；若需保留正文微调，请打开「按意见重写」。'
+                                  ? '当前小节已有正文，留空重新生成将弹出二次确认，完成后可查看新旧对比或一键回退；若需按要求改写，请先打开「重新生成」面板填写要求。'
                                   : '结合招标要点与补充素材单独生成本小节正文，同章其余小节原样保留。';
                             return (
                               <Tooltip title={subButtonLabel} content={subTooltipContent}>
@@ -11922,7 +12125,7 @@ export default function GeneratePage() {
                                           chapterId: selectedChapterId,
                                           subNodeId: activeSubsection.sub_node_id,
                                         },
-                                        '当前小节已有正文，直接从零重新生成将覆盖现有内容（同章其他小节原样保留，历史版本可在版本记录中找回）。若需在现有正文基础上调整，请使用「按意见重写」。',
+                                        '当前小节已有正文，直接从零重新生成将覆盖现有内容（完成后可对比原稿或一键回退）。若需在现有正文基础上调整，请打开「重新生成」面板输入要求。',
                                       );
                                     } else {
                                       void handleGenerateSubsection({
@@ -11991,22 +12194,18 @@ export default function GeneratePage() {
                               revisionInstruction,
                             });
                             const buttonLabel = hasTargetSubs
-                              ? revisionInstruction.trim()
-                                ? `按意见重写已选 (${validTargetSubNodeIds.length})`
-                                : hasSelectedSubContent
-                                  ? `重新生成已选 (${validTargetSubNodeIds.length})`
-                                  : `AI 生成已选 (${validTargetSubNodeIds.length})`
-                              : topAction === 'rewrite_with_instruction'
-                                ? '按意见重写本章'
-                                : topAction === 'confirm_overwrite_fresh'
-                                  ? '重新生成本章'
-                                  : 'AI 撰写本章';
+                              ? hasSelectedSubContent
+                                ? `重新生成已选 (${validTargetSubNodeIds.length})`
+                                : `AI 生成已选 (${validTargetSubNodeIds.length})`
+                              : hasExistingContent
+                                ? '重新生成本章'
+                                : 'AI 撰写本章';
                             const tooltipContent = hasTargetSubs
-                              ? `仅定向${revisionInstruction.trim() ? '按意见重写' : hasSelectedSubContent ? '重新生成' : '生成'}左侧勾选的 ${validTargetSubNodeIds.length} 个小节，同章其他小节逐字原样保留。`
+                              ? `仅定向${hasSelectedSubContent ? '重新生成' : '生成'}左侧勾选的 ${validTargetSubNodeIds.length} 个小节，同章其他小节逐字原样保留，完成后可对比原稿。`
                               : topAction === 'rewrite_with_instruction'
-                                ? '已检测到您输入的修改意见，将保留当前正文并在此基础上按意见增量改写（修改前自动备份旧稿）。'
+                                ? '已检测到您输入的修改要求，将保留当前正文并按要求改写，完成后自动展示新旧对比并支持一键回退原稿。'
                                 : topAction === 'confirm_overwrite_fresh'
-                                  ? '当前章节已有正文，从零重新生成将弹出二次确认以防误覆旧稿；若需保留正文微调，请打开「按意见重写」。'
+                                  ? '当前章节已有正文，留空重新生成将弹出二次确认，完成后可查看新旧对比或一键回退；若需按要求改写，请先打开「重新生成」面板输入要求。'
                                   : '结合招标要点与补充素材生成本章正文。';
                             return (
                               <Tooltip title={buttonLabel} content={tooltipContent}>
@@ -12030,7 +12229,7 @@ export default function GeneratePage() {
                                     } else if (topAction === 'confirm_overwrite_fresh') {
                                       openConfirmDialog(
                                         { type: 'regenerate_chapter_fresh', chapterId: selectedChapterId },
-                                        '当前章节已有正文，直接从零重新生成将覆盖现有内容（历史版本可在版本记录中找回）。若需在现有正文基础上调整，请使用「按意见重写」。',
+                                        '当前章节已有正文，直接从零重新生成将覆盖现有内容（完成后可对比原稿或一键回退）。若需在现有正文基础上按要求调整，请打开「重新生成」面板输入要求。',
                                       );
                                     } else {
                                       void handleStreamGenerate(selectedChapterId, {
@@ -12041,7 +12240,7 @@ export default function GeneratePage() {
                                   }}
                                 >
                                   {(hasTargetSubs && (Boolean(revisionInstruction.trim()) || hasSelectedSubContent)) ||
-                                  (!hasTargetSubs && topAction === 'rewrite_with_instruction') ? (
+                                  (!hasTargetSubs && hasExistingContent) ? (
                                     <RefreshCw />
                                   ) : (
                                     <Sparkles />
@@ -12089,11 +12288,11 @@ export default function GeneratePage() {
                       </Tooltip>
 
                       <Tooltip
-                        title="按意见重写"
+                        title="重新生成"
                         content={
                           activeSubsection
-                            ? '输入本小节修改意见或补充素材，AI 仅重写当前小节，同章其他小节保持不变。'
-                            : '统一工作区：支持按意见生成/定向多小节重写、扩写/润色/精简/量化精修、本章补充素材与历史建议记忆。'
+                            ? '展开后留空直接重新生成本小节，或输入要求（扩写/润色/精简/量化等）按要求改写，完成后自动对比原稿。'
+                            : '展开后留空直接重新生成本章，或输入要求（扩写/润色/精简/量化等）、勾选小节/框选段落改写，并管理本章补充素材，完成后自动展示新旧对比。'
                         }
                       >
                         <Button
@@ -12108,10 +12307,10 @@ export default function GeneratePage() {
                           className={TOOL_TOGGLE_CLASS}
                         >
                           <RefreshCw className="size-3.5" />
-                          <span>按意见重写</span>
-                          {expandPreview && (
+                          <span>重新生成</span>
+                          {(expandPreview || rewriteDiff) && (
                             <TabsCount className="bg-primary-soft text-primary">
-                              待确认
+                              新旧对比
                             </TabsCount>
                           )}
                           {supplementDirty ? (
@@ -12394,8 +12593,6 @@ export default function GeneratePage() {
 
                   {activeToolDrawer === 'revision' && (() => {
                     const isSubMode = Boolean(activeSubsection);
-                    const effectiveWorkMode = isSubMode ? 'rewrite' : revisionWorkMode;
-                    const isRefineMode = effectiveWorkMode !== 'rewrite';
                     const activeRevText = isSubMode ? subsectionRevisionInstruction : revisionInstruction;
                     const setActiveRevText = isSubMode
                       ? setSubsectionRevisionInstruction
@@ -12404,7 +12601,8 @@ export default function GeneratePage() {
                       ? Boolean(subsectionContent.trim())
                       : Boolean(streamContent.trim());
                     const activeDirty = isSubMode ? subsectionDirty : contentDirty;
-                    const isRevBusy = isCurrentChapterStreaming || (isSubMode && subsectionGenerating);
+                    const isRevBusy =
+                      isCurrentChapterStreaming || (isSubMode && subsectionGenerating) || expandLoading;
                     const hasTargetSubs = !isSubMode && validTargetSubNodeIds.length > 0;
                     const hasSelectedSubContent =
                       hasTargetSubs &&
@@ -12412,14 +12610,22 @@ export default function GeneratePage() {
                         (id) =>
                           selectedChapterSubsections.find((s) => s.sub_node_id === id)?.has_content,
                       );
-                    const canSubmitRevision = Boolean(activeRevText.trim()) || hasTargetSubs;
-                    const submitButtonLabel = hasTargetSubs
-                      ? activeRevText.trim()
-                        ? `按意见重写已选 (${validTargetSubNodeIds.length})`
-                        : hasSelectedSubContent
+                    const hasEditorSelection =
+                      !isSubMode &&
+                      manualEditMode &&
+                      editorSelectionLength > 0 &&
+                      Boolean(streamContent.trim());
+                    const submitButtonLabel = hasEditorSelection
+                      ? expandLoading
+                        ? '改写中...'
+                        : '改写选中段落'
+                      : hasTargetSubs
+                        ? hasSelectedSubContent
                           ? `重新生成已选 (${validTargetSubNodeIds.length})`
                           : `AI 生成已选 (${validTargetSubNodeIds.length})`
-                      : '开始重写';
+                        : activeHasContent
+                          ? '重新生成'
+                          : 'AI 撰写';
 
                     const supplementCharCount = chapterSupplement.trim().length;
 
@@ -12429,13 +12635,9 @@ export default function GeneratePage() {
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2.5">
                           <div className="flex flex-wrap items-center gap-2">
-                            {isRefineMode ? (
-                              <Wand2 className="size-4 text-primary" />
-                            ) : (
-                              <RefreshCw className="size-4 text-primary" />
-                            )}
+                            <RefreshCw className="size-4 text-primary" />
                             <span className="text-sm font-semibold text-foreground">
-                              {isSubMode ? '按意见重写本小节' : '按意见重写'}
+                              {isSubMode ? '重新生成本小节' : '重新生成'}
                             </span>
                             {hasTargetSubs && (
                               <span className="inline-flex items-center gap-1 rounded-full border border-primary-border bg-primary-soft py-0.5 pr-1 pl-2 text-2xs leading-tight font-medium text-primary-strong tabular-nums">
@@ -12452,118 +12654,110 @@ export default function GeneratePage() {
                                 </button>
                               </span>
                             )}
+                            {hasEditorSelection && (
+                              <Badge variant="primary" size="sm" className="tabular-nums">
+                                已框选 {editorSelectionLength.toLocaleString()} 字（仅改写选区）
+                              </Badge>
+                            )}
                             {isSubMode && (
                               <span className="text-2xs text-muted-foreground">
-                                仅重写当前小节，同章其他小节保持不变
+                                仅更新当前小节，同章其他小节保持不变，完成后可对比原稿
                               </span>
                             )}
                           </div>
                           <div className="flex items-center gap-1.5">
-                            {isRefineMode ? (
-                              <>
-                                {expandInstruction.trim() && (
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    type="button"
-                                    onClick={() => setExpandInstruction('')}
-                                    disabled={expandLoading}
-                                  >
-                                    清空
-                                  </Button>
-                                )}
-                                <Button
-                                  variant="primary"
-                                  size="sm"
-                                  type="button"
-                                  disabled={expandLoading || !streamContent.trim()}
-                                  onClick={() => void handleRunChapterExpand(effectiveWorkMode)}
-                                  className="shrink-0"
-                                >
-                                  {expandLoading ? (
-                                    <Spinner aria-hidden="true" className="size-3" />
-                                  ) : (
-                                    <Sparkles />
-                                  )}
-                                  <span>{expandLoading ? '精修中...' : '开始精修'}</span>
-                                </Button>
-                              </>
-                            ) : (
-                              <>
-                                {activeRevText.trim() && (
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    type="button"
-                                    onClick={() => setActiveRevText('')}
-                                    disabled={isRevBusy}
-                                  >
-                                    清空
-                                  </Button>
-                                )}
-                                <Tooltip
-                                  content={
-                                    hasTargetSubs
-                                      ? activeRevText.trim()
-                                        ? `仅按您的修改意见定向重写左侧勾选的 ${validTargetSubNodeIds.length} 个小节，同章其他小节逐字原样保留`
-                                        : `仅生成/更新左侧勾选的 ${validTargetSubNodeIds.length} 个小节，同章其他小节逐字原样保留`
-                                      : activeRevText.trim()
-                                        ? isSubMode
-                                          ? activeHasContent
-                                            ? '基于当前小节已有正文，按您的修改建议定向重写本小节（同章其他小节保持不变）'
-                                            : '按您的写作建议单独生成本小节正文'
-                                          : activeHasContent
-                                            ? '基于当前已有正文，按您的修改建议重写完整章节'
-                                            : '按您的写作建议生成本章正文'
-                                        : '请先输入修改意见、点选快捷建议，或在左侧章节树勾选需要定向生成的小节'
-                                  }
-                                >
-                                  <Button
-                                    variant="primary"
-                                    size="sm"
-                                    type="button"
-                                    disabled={
-                                      isRevBusy ||
-                                      batchRunning ||
-                                      !selectedChapterId ||
-                                      !canSubmitRevision
-                                    }
-                                    onClick={() => {
-                                      if (isSubMode) {
-                                        void handleGenerateSubsection({
-                                          revisionInstruction: activeRevText.trim(),
-                                        });
-                                      } else {
-                                        void handleStreamGenerate(selectedChapterId, {
-                                          revisionInstruction: activeRevText.trim() || undefined,
-                                          useExistingContent: Boolean(streamContent.trim()),
-                                          targetSubNodeIds:
-                                            validTargetSubNodeIds.length > 0
-                                              ? validTargetSubNodeIds
-                                              : undefined,
-                                        });
-                                      }
-                                    }}
-                                  >
-                                    {isSubMode && subsectionGenerating ? (
-                                      <Spinner aria-hidden="true" className="size-3" />
-                                    ) : hasTargetSubs && !activeRevText.trim() && !hasSelectedSubContent ? (
-                                      <Sparkles />
-                                    ) : (
-                                      <RefreshCw />
-                                    )}
-                                    {submitButtonLabel}
-                                  </Button>
-                                </Tooltip>
-                              </>
+                            {activeRevText.trim() && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                type="button"
+                                onClick={() => setActiveRevText('')}
+                                disabled={isRevBusy}
+                              >
+                                清空
+                              </Button>
                             )}
+                            <Tooltip
+                              content={
+                                hasEditorSelection
+                                  ? '仅改写「编辑」模式下框选的段落，完成后先展示新旧对比，确认后才替换正文'
+                                  : hasTargetSubs
+                                    ? `仅定向重新生成左侧勾选的 ${validTargetSubNodeIds.length} 个小节，同章其他小节逐字原样保留，完成后自动展示新旧对比`
+                                    : activeRevText.trim()
+                                      ? activeHasContent
+                                        ? '基于当前正文按要求重新生成，完成后自动展示新旧对比并支持一键回退原稿'
+                                        : '按输入要求生成本章正文'
+                                      : activeHasContent
+                                        ? '留空将弹出二次确认后从零重新生成本章，完成后同样展示新旧对比并支持一键回退原稿'
+                                        : '结合招标要点与补充素材生成本章正文'
+                              }
+                            >
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                type="button"
+                                disabled={isRevBusy || batchRunning || !selectedChapterId}
+                                onClick={() => {
+                                  const trimmed = activeRevText.trim();
+                                  if (hasEditorSelection) {
+                                    void handleRunChapterExpand('rewrite', trimmed);
+                                    return;
+                                  }
+                                  if (isSubMode && activeSubsection) {
+                                    if (activeHasContent && !trimmed) {
+                                      openConfirmDialog(
+                                        {
+                                          type: 'regenerate_subsection_fresh',
+                                          chapterId: selectedChapterId,
+                                          subNodeId: activeSubsection.sub_node_id,
+                                        },
+                                        '当前小节已有正文，直接从零重新生成将覆盖现有内容（完成后可对比原稿或一键回退）。若需在现有正文基础上调整，请先填写修改要求。',
+                                      );
+                                    } else {
+                                      void handleGenerateSubsection({
+                                        revisionInstruction: trimmed,
+                                      });
+                                    }
+                                    return;
+                                  }
+                                  if (hasTargetSubs) {
+                                    void handleStreamGenerate(selectedChapterId, {
+                                      revisionInstruction: trimmed || undefined,
+                                      useExistingContent: Boolean(streamContent.trim()),
+                                      targetSubNodeIds: validTargetSubNodeIds,
+                                    });
+                                    return;
+                                  }
+                                  if (activeHasContent && !trimmed) {
+                                    openConfirmDialog(
+                                      { type: 'regenerate_chapter_fresh', chapterId: selectedChapterId },
+                                      '当前章节已有正文，直接从零重新生成将覆盖现有内容（完成后可对比原稿或一键回退）。若需在现有正文基础上调整，请先输入修改要求或点选快捷建议。',
+                                    );
+                                    return;
+                                  }
+                                  void handleStreamGenerate(selectedChapterId, {
+                                    revisionInstruction: trimmed || undefined,
+                                    useExistingContent: Boolean(trimmed && streamContent.trim()),
+                                  });
+                                }}
+                              >
+                                {expandLoading || (isSubMode && subsectionGenerating) ? (
+                                  <Spinner aria-hidden="true" className="size-3" />
+                                ) : !activeHasContent && !hasSelectedSubContent ? (
+                                  <Sparkles />
+                                ) : (
+                                  <RefreshCw />
+                                )}
+                                {submitButtonLabel}
+                              </Button>
+                            </Tooltip>
                             <Tooltip content="收起面板">
                               <Button
                                 variant="ghost"
                                 size="icon-sm"
                                 type="button"
                                 onClick={() => setActiveToolDrawer('none')}
-                                aria-label="收起按意见重写"
+                                aria-label="收起重新生成面板"
                               >
                                 <X />
                               </Button>
@@ -12571,258 +12765,41 @@ export default function GeneratePage() {
                           </div>
                         </div>
 
-                        {/* ① 处理方式切换条：融合按意见生成/改写与扩写/润色/精简/量化 */}
-                        {!isSubMode && (
-                          <div className="flex flex-wrap items-center gap-2">
-                            <ToggleGroup
-                              type="single"
-                              variant="segmented"
-                              rovingFocus={false}
-                              aria-label="选择重写或精修方式"
-                              value={effectiveWorkMode}
-                              disabled={isRevBusy || expandLoading}
-                              onValueChange={(next) => {
-                                if (!next) return;
-                                const mode = next as typeof revisionWorkMode;
-                                setRevisionWorkMode(mode);
-                                if (mode !== 'rewrite') {
-                                  setExpandMode(mode);
-                                }
-                              }}
-                              className="max-w-full overflow-x-auto no-scrollbar"
-                            >
-                              {([
-                                {
-                                  key: 'rewrite' as const,
-                                  label: '按意见生成/改写',
-                                  desc: '按修改意见重写整章，或在左侧章节树勾选二/三/四级小节局部定向生成',
-                                },
-                                {
-                                  key: 'expand' as const,
-                                  label: '扩写充实',
-                                  desc: '补充技术细节与实施步骤，对比确认后应用',
-                                },
-                                {
-                                  key: 'polish' as const,
-                                  label: '专业润色',
-                                  desc: '提升标书规范表达与可读性，对比确认后应用',
-                                },
-                                {
-                                  key: 'condense' as const,
-                                  label: '精简去水',
-                                  desc: '去除冗余套话、保留干货，对比确认后应用',
-                                },
-                                {
-                                  key: 'quantify' as const,
-                                  label: '量化指标',
-                                  desc: '补充响应时效、数据指标与标准号承诺，对比确认后应用',
-                                },
-                              ]).map((m) => (
-                                <Tooltip key={m.key} content={m.desc} wrapperClassName="shrink-0">
-                                  <ToggleGroupItem value={m.key} className="px-2.5 text-xs">
-                                    <span>{m.label}</span>
-                                  </ToggleGroupItem>
-                                </Tooltip>
-                              ))}
-                            </ToggleGroup>
-                          </div>
-                        )}
-
-                        {!isRefineMode ? (
-                          <>
-                            {/* 快捷修改建议胶囊 */}
-                            <div className="flex flex-wrap gap-1.5">
-                              {QUICK_REVISION_CHIPS.map((chip) => (
-                                <Button
-                                  key={chip}
-                                  variant="chip"
-                                  size="sm"
-                                  type="button"
-                                  disabled={isRevBusy}
-                                  onClick={() => handleAppendRevisionChip(chip)}
-                                >
-                                  <Plus className="size-3" />
-                                  <span>{chip}</span>
-                                </Button>
-                              ))}
-                            </div>
-
-                            <Textarea
-                              rows={2}
-                              value={activeRevText}
+                        {/* 统一快捷要求胶囊（融合扩写充实 / 专业润色 / 精简去水 / 量化指标与标书高分要点，支持自由组合） */}
+                        <div className="flex flex-wrap gap-1.5">
+                          {QUICK_REVISION_CHIPS.map((chip) => (
+                            <Button
+                              key={chip.label}
+                              variant="chip"
+                              size="sm"
+                              type="button"
                               disabled={isRevBusy}
-                              onChange={(e) => setActiveRevText(e.target.value)}
-                              placeholder={
-                                isSubMode
-                                  ? '输入本小节修改要求（可直接说明参考某文件第几页到第几页，如“参考技术规范书第 5-10 页补充高可用切换流程与 SLA 指标”）...'
-                                  : '输入修改要求（可在左侧章节树勾选二/三/四级小节限定范围，或直接自然语言说明，如“重写 3.2.1.1 和 3.2.1.2，参考技术规范书第 5-10 页补充双活容灾指标”）...'
-                              }
-                              className="min-h-17"
-                            />
+                              onClick={() => handleAppendRevisionChip(chip.text)}
+                            >
+                              <Plus className="size-3" />
+                              <span>{chip.label}</span>
+                            </Button>
+                          ))}
+                        </div>
 
-                            {activeDirty && activeHasContent && (
-                              <div className="flex items-center gap-1.5 text-2xs text-warning-strong">
-                                <Info className="size-3 shrink-0" />
-                                <span>有未保存编辑，重写前将自动备份原稿。</span>
-                              </div>
-                            )}
+                        <Textarea
+                          rows={2}
+                          value={activeRevText}
+                          disabled={isRevBusy}
+                          onChange={(e) => setActiveRevText(e.target.value)}
+                          placeholder={
+                            isSubMode
+                              ? '选填：留空直接重新生成本小节；填写则按要求改写（如“参考技术规范书第 5-10 页补充高可用切换流程与 SLA 指标”），完成后自动展示新旧对比...'
+                              : '选填：留空直接重新生成本章；填写则保留原稿按要求改写（可点选上方扩写/润色/精简/量化胶囊、在左侧勾选小节，或在「编辑」模式框选段落局部改写，完成后自动展示新旧对比）...'
+                          }
+                          className="min-h-17"
+                        />
 
-                            {expandPreview && (
-                              <Alert variant="info" size="sm">
-                                <Wand2 />
-                                <AlertDescription className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                                  <span>本章有一份待确认的 AI 精修对比结果，切换至精修页签即可预览或应用。</span>
-                                  <Button
-                                    variant="soft"
-                                    size="sm"
-                                    type="button"
-                                    onClick={() => setRevisionWorkMode(expandMode)}
-                                    className="h-6 px-2 text-2xs"
-                                  >
-                                    查看精修对比
-                                  </Button>
-                                </AlertDescription>
-                              </Alert>
-                            )}
-                          </>
-                        ) : (
-                          <>
-                            {/* 扩写充实 / 专业润色 / 精简去水 / 量化指标 同面板一体化精修区 */}
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Input
-                                size="sm"
-                                type="number"
-                                min={200}
-                                max={20000}
-                                value={expandTargetWords}
-                                onChange={(e) => setExpandTargetWords(e.target.value)}
-                                placeholder="目标字数（可选）"
-                                className="w-full md:w-36"
-                              />
-                              <div className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground">
-                                <Info className="size-3.5 shrink-0 text-primary" />
-                                <span className="truncate">
-                                  {manualEditMode && editorSelectionLength > 0
-                                    ? `已框选编辑器局部文本（${editorSelectionLength.toLocaleString()} 字），本次将仅针对选区精修`
-                                    : '未框选局部文本，将针对当前整章精修（切换至「编辑」框选段落可局部精修）'}
-                                </span>
-                              </div>
-                            </div>
-
-                            <Textarea
-                              rows={2}
-                              value={expandInstruction}
-                              disabled={expandLoading}
-                              onChange={(e) => setExpandInstruction(e.target.value)}
-                              placeholder="输入精修意见或附加要求（可选，如：补充等保三级具体指标、突出 7×24 响应时效与备品备件承诺）..."
-                              className="min-h-15"
-                            />
-
-                            {!streamContent.trim() && (
-                              <div className="text-xs text-muted-foreground">
-                                请先生成本章正文后再使用精修功能。
-                              </div>
-                            )}
-
-                            {expandProgress && (
-                              <Alert variant="info">
-                                <Spinner aria-hidden="true" />
-                                <AlertDescription className="text-xs font-semibold">
-                                  {expandTaskChapterId && expandTaskChapterId !== selectedChapterId
-                                    ? '后台正在精修另一章节...'
-                                    : expandProgress.message}
-                                </AlertDescription>
-                                <AlertAction className="gap-2.5">
-                                  <span className="text-xs font-semibold tabular-nums">
-                                    {expandProgress.progress}%
-                                    {expandProgress.elapsed > 0 ? ` · ${expandProgress.elapsed}s` : ''}
-                                  </span>
-                                  <Button
-                                    variant="danger"
-                                    size="sm"
-                                    type="button"
-                                    onClick={() => void handleCancelExpandTask()}
-                                    className="h-6 px-2 py-0 text-2xs"
-                                  >
-                                    <Square /> 取消精修
-                                  </Button>
-                                </AlertAction>
-                                <Progress
-                                  aria-label="精修进度"
-                                  value={Math.min(100, Math.max(10, expandProgress.progress))}
-                                  className="col-span-full mt-1 h-1.25"
-                                />
-                              </Alert>
-                            )}
-
-                            {expandPreview && (
-                              <div className="flex flex-col gap-2.5 rounded-lg border border-primary-border bg-card px-3.5 py-3">
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                                    <Badge variant="primary">
-                                      {expandSelectionRange ? '局部选区精修预览' : '精修对比预览'}
-                                    </Badge>
-                                    <span className="text-muted-foreground">
-                                      原文 {(expandPreview.original || '').length.toLocaleString()} 字 → 精修后{' '}
-                                      <strong>{(expandPreview.word_count || (expandPreview.revised || '').length).toLocaleString()} 字</strong>
-                                    </span>
-                                  </div>
-                                  <div className="flex flex-wrap gap-2">
-                                    <Button
-                                      variant="secondary"
-                                      size="sm"
-                                      type="button"
-                                      onClick={() => {
-                                        if (selectedChapterId) {
-                                          delete completedExpandByChapterRef.current[selectedChapterId];
-                                        }
-                                        setExpandPreview(null);
-                                        setExpandSelectionRange(null);
-                                      }}
-                                      disabled={expandApplying}
-                                    >
-                                      放弃
-                                    </Button>
-                                    <Button
-                                      variant="primary"
-                                      size="sm"
-                                      type="button"
-                                      onClick={() => void handleApplyExpandPreview()}
-                                      disabled={expandApplying}
-                                    >
-                                      <Check />
-                                      <span>
-                                        {expandApplying
-                                          ? '应用中...'
-                                          : expandSelectionRange
-                                            ? '确认替换选区并保存版本'
-                                            : '确认应用并保存版本'}
-                                      </span>
-                                    </Button>
-                                  </div>
-                                </div>
-
-                                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                                  <div>
-                                    <div className="mb-1 text-xs font-semibold text-muted-foreground">
-                                      原文片段
-                                    </div>
-                                    <pre className="m-0 max-h-60 overflow-y-auto rounded-sm border bg-muted/50 p-2.5 text-xs leading-relaxed whitespace-pre-wrap">
-                                      {expandPreview.original}
-                                    </pre>
-                                  </div>
-                                  <div>
-                                    <div className="mb-1 text-xs font-semibold text-primary">
-                                      精修后预览（尚未覆盖正文）
-                                    </div>
-                                    <pre className="m-0 max-h-60 overflow-y-auto rounded-sm border border-primary-border bg-primary-soft/50 p-2.5 text-xs leading-relaxed whitespace-pre-wrap">
-                                      {expandPreview.revised}
-                                    </pre>
-                                  </div>
-                                </div>
-                              </div>
-                            )}
-                          </>
+                        {activeDirty && activeHasContent && (
+                          <div className="flex items-center gap-1.5 text-2xs text-warning-strong">
+                            <Info className="size-3 shrink-0" />
+                            <span>有未保存编辑，重新生成前将自动备份原稿并在完成后提供对比与一键回退。</span>
+                          </div>
                         )}
 
                         {/* ② 内嵌折叠式「本章补充素材（自有产品/团队/业绩资料）」 */}
@@ -13460,10 +13437,7 @@ export default function GeneratePage() {
                               type="button"
                               disabled={expandLoading || !streamContent.trim()}
                               onClick={() => {
-                                setActiveToolDrawer('revision');
-                                setRevisionWorkMode('quantify');
-                                setExpandMode('quantify');
-                                void handleRunChapterExpand('quantify');
+                                void handleRunChapterExpand('quantify', '');
                               }}
                             >
                               <Wand2 />
@@ -13622,6 +13596,240 @@ export default function GeneratePage() {
                     </div>
                   )}
 
+                  {/* 4.6 统一新旧对比预览（涵盖整章/小节重新生成、局部框选段落改写与一键量化精修） */}
+                  {expandProgress && (
+                    <div className="px-3.5 pt-3 pb-0 md:px-5">
+                      <Alert variant="info">
+                        <Spinner aria-hidden="true" />
+                        <AlertDescription className="text-xs font-semibold">
+                          {expandTaskChapterId && expandTaskChapterId !== selectedChapterId
+                            ? '后台正在改写另一章节...'
+                            : expandProgress.message}
+                        </AlertDescription>
+                        <AlertAction className="gap-2.5">
+                          <span className="text-xs font-semibold tabular-nums">
+                            {expandProgress.progress}%
+                            {expandProgress.elapsed > 0 ? ` · ${expandProgress.elapsed}s` : ''}
+                          </span>
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            type="button"
+                            onClick={() => void handleCancelExpandTask()}
+                            className="h-6 px-2 py-0 text-2xs"
+                          >
+                            <Square /> 取消改写
+                          </Button>
+                        </AlertAction>
+                        <Progress
+                          aria-label="改写进度"
+                          value={Math.min(100, Math.max(10, expandProgress.progress))}
+                          className="col-span-full mt-1 h-1.25"
+                        />
+                      </Alert>
+                    </div>
+                  )}
+
+                  {!isSelectedChapterStreaming && (expandPreview || rewriteDiff) && (() => {
+                    const isPendingExpand = Boolean(expandPreview);
+                    const originalText = isPendingExpand
+                      ? expandPreview?.original || ''
+                      : rewriteDiff?.original || '';
+                    const revisedText = isPendingExpand
+                      ? expandPreview?.revised || ''
+                      : rewriteDiff?.revised || '';
+                    const compareLabel = isPendingExpand
+                      ? expandSelectionRange
+                        ? '局部选区改写对比'
+                        : 'AI 精修对比预览'
+                      : rewriteDiff?.label || '重新生成对比';
+                    const compareInstruction = isPendingExpand
+                      ? undefined
+                      : rewriteDiff?.instruction;
+                    const diff = buildParagraphDiff(originalText, revisedText);
+                    const canToggleDiffMode = diff.sameCount > 0 && diff.changedCount > 0;
+                    const activeDiffRows =
+                      canToggleDiffMode && diffViewMode === 'changes'
+                        ? diff.changedOnlyRows
+                        : diff.rows;
+                    const deltaPrefix = diff.deltaChars > 0 ? '+' : '';
+
+                    return (
+                      <div className="mx-3.5 mt-3 mb-0 flex flex-col gap-2.5 rounded-lg border border-primary-border bg-card px-3.5 py-3 md:mx-5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <Badge variant="primary">{compareLabel}</Badge>
+                            <span className="text-muted-foreground tabular-nums">
+                              原稿 {diff.originalChars.toLocaleString()} 字 → 新稿{' '}
+                              <strong className="text-foreground">
+                                {diff.revisedChars.toLocaleString()} 字
+                              </strong>
+                              {diff.deltaChars !== 0 && (
+                                <span
+                                  className={cn(
+                                    'ml-1 font-medium',
+                                    diff.deltaChars > 0 ? 'text-success-strong' : 'text-warning-strong',
+                                  )}
+                                >
+                                  （{deltaPrefix}
+                                  {diff.deltaChars.toLocaleString()} 字）
+                                </span>
+                              )}
+                            </span>
+                            {diff.changedCount > 0 && (
+                              <Badge variant="neutral" size="sm" className="tabular-nums">
+                                变更 {diff.changedCount} 处
+                              </Badge>
+                            )}
+                            {canToggleDiffMode && (
+                              <ToggleGroup
+                                type="single"
+                                variant="segmented"
+                                size="sm"
+                                rovingFocus={false}
+                                aria-label="对比视图模式"
+                                value={diffViewMode}
+                                onValueChange={(next) => {
+                                  if (next === 'changes' || next === 'all') {
+                                    setDiffViewMode(next);
+                                  }
+                                }}
+                              >
+                                <ToggleGroupItem value="changes" className="h-6 px-2 text-2xs">
+                                  仅看变更
+                                </ToggleGroupItem>
+                                <ToggleGroupItem value="all" className="h-6 px-2 text-2xs">
+                                  查看全文
+                                </ToggleGroupItem>
+                              </ToggleGroup>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {isPendingExpand ? (
+                              <>
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() => {
+                                    if (selectedChapterId) {
+                                      delete completedExpandByChapterRef.current[selectedChapterId];
+                                    }
+                                    setExpandPreview(null);
+                                    setExpandSelectionRange(null);
+                                  }}
+                                  disabled={expandApplying}
+                                >
+                                  放弃
+                                </Button>
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() => void handleApplyExpandPreview()}
+                                  disabled={expandApplying}
+                                >
+                                  <Check />
+                                  <span>
+                                    {expandApplying
+                                      ? '应用中...'
+                                      : expandSelectionRange
+                                        ? '确认替换选区并保存'
+                                        : '确认应用并保存版本'}
+                                  </span>
+                                </Button>
+                              </>
+                            ) : (
+                              <>
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() => void handleRevertRewriteDiff()}
+                                  disabled={rewriteDiffReverting}
+                                >
+                                  {rewriteDiffReverting ? (
+                                    <Spinner aria-hidden="true" className="size-3" />
+                                  ) : (
+                                    <RotateCcw />
+                                  )}
+                                  <span>{rewriteDiffReverting ? '回退中...' : '回退原稿'}</span>
+                                </Button>
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  type="button"
+                                  onClick={handleDismissRewriteDiff}
+                                  disabled={rewriteDiffReverting}
+                                >
+                                  <Check />
+                                  <span>保留新版</span>
+                                </Button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {compareInstruction && (
+                          <div className="line-clamp-1 text-2xs text-muted-foreground">
+                            本次要求：{compareInstruction}
+                          </div>
+                        )}
+
+                        <div className="max-h-72 overflow-y-auto rounded-sm border bg-muted/20 text-xs leading-relaxed">
+                          <div className="sticky top-0 z-10 grid grid-cols-1 border-b bg-muted/95 font-semibold backdrop-blur-xs md:grid-cols-2">
+                            <div className="px-3 py-1.5 text-muted-foreground md:border-r">
+                              原稿（修改前）
+                            </div>
+                            <div className="hidden px-3 py-1.5 text-primary md:block">
+                              {isPendingExpand ? '新稿预览（确认后覆盖正文）' : '新稿（已自动保存）'}
+                            </div>
+                          </div>
+                          {activeDiffRows.map((row, rIdx) =>
+                            row.kind === 'ellipsis' ? (
+                              <div
+                                key={`ell-${rIdx}`}
+                                className="border-b bg-muted/40 px-3 py-1 text-center text-2xs text-muted-foreground last:border-b-0"
+                              >
+                                ⋯ 省略 {row.omittedCount} 处未变更内容 ⋯
+                              </div>
+                            ) : (
+                              <div
+                                key={`row-${rIdx}`}
+                                className="grid grid-cols-1 border-b last:border-b-0 md:grid-cols-2"
+                              >
+                                <div
+                                  className={cn(
+                                    'px-3 py-1.5 whitespace-pre-wrap break-words md:border-r',
+                                    row.kind === 'removed' || row.kind === 'changed'
+                                      ? 'bg-destructive-soft/45 text-body'
+                                      : row.kind === 'added'
+                                        ? 'bg-muted/25 text-muted-foreground/50'
+                                        : 'text-muted-foreground',
+                                  )}
+                                >
+                                  {row.left !== undefined ? (row.left || '\u00A0') : '—'}
+                                </div>
+                                <div
+                                  className={cn(
+                                    'px-3 py-1.5 whitespace-pre-wrap break-words',
+                                    row.kind === 'added' || row.kind === 'changed'
+                                      ? 'bg-success-soft/45 text-foreground'
+                                      : row.kind === 'removed'
+                                        ? 'bg-muted/25 text-muted-foreground/50'
+                                        : 'text-muted-foreground',
+                                  )}
+                                >
+                                  {row.right !== undefined ? (row.right || '\u00A0') : '—'}
+                                </div>
+                              </div>
+                            ),
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* 4.7 批量任务后台配图非阻断温和状态条 */}
                   {isSelectedChapterBatchIllustrating &&
                     !chapterIllustrationUrl &&
@@ -13735,11 +13943,10 @@ export default function GeneratePage() {
                           variant="ghost"
                           type="button"
                           onClick={() => {
-                            setRevisionWorkMode('rewrite');
                             setActiveToolDrawer('revision');
                           }}
                         >
-                          <BookOpen /> 按意见 / 指定小节撰写
+                          <BookOpen /> 按要求 / 指定小节生成
                         </Button>
                       </EmptyContent>
                     </Empty>

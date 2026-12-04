@@ -15,6 +15,7 @@ import {
   resolveDocumentStructure,
   resolveFormatSpec,
 } from '../renderer/src/utils/tenderStructure';
+import { buildParagraphDiff } from '../renderer/src/utils/textDiff';
 
 const rendererSrcRoot = path.resolve(process.cwd(), 'renderer/src');
 
@@ -297,6 +298,39 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
       genSrc.includes('outlineFeedback.trim() ? { feedback: outlineFeedback.trim() } : undefined'),
       '首次 AI 生成目录必须透传非空 outlineFeedback 作为 feedback',
     );
+    // 已有目录的顶部按钮与展开面板统一收口为单个「重新生成」按钮（留空直接重新生成，填写则按要求调整）
+    assert.strictEqual(
+      genSrc.includes('按意见修改 / 重生成'),
+      false,
+      '编排标书目录顶栏按钮应精简为「重新生成」，不再显示「按意见修改 / 重生成」',
+    );
+    const regenBarStart = genSrc.indexOf('{showRegenBar && outlineNodes.length > 0 && (');
+    const regenBarEnd = genSrc.indexOf('{/* 大纲生成 / 按意见重写实时进度提示条 */}');
+    assert.ok(regenBarStart > 0 && regenBarEnd > regenBarStart, '应定位到目录重新生成展开面板区块');
+    const regenBarBlock = genSrc.slice(regenBarStart, regenBarEnd);
+    assert.strictEqual(
+      regenBarBlock.includes('<span>按意见重写目录</span>'),
+      false,
+      '目录重新生成面板内不应再拆分独立的「按意见重写目录」按钮',
+    );
+    assert.strictEqual(
+      regenBarBlock.includes('<span>直接重新生成目录</span>'),
+      false,
+      '目录重新生成面板内不应再出现冗余的「直接重新生成目录」按钮',
+    );
+    assert.strictEqual(
+      (regenBarBlock.match(/handleGenerateOutline\(/g) || []).length,
+      1,
+      '目录重新生成面板内应仅保留一个触发重新生成的按钮',
+    );
+    assert.ok(
+      regenBarBlock.includes('<span>重新生成</span>'),
+      '目录重新生成面板内应提供统一的「重新生成」按钮',
+    );
+    assert.ok(
+      regenBarBlock.includes('handleGenerateOutline({ feedback: outlineFeedback.trim() })'),
+      '目录重新生成面板的统一按钮应透传 outlineFeedback.trim()（留空即直接重生成）',
+    );
 
     // 2) 多级小节作用范围树迁回左侧章节目录树（默认全收起，按需展开 2/3/4 级复选框树）+ 右侧保持 100% 统一整章工作台与轻量徽标回显
     assert.strictEqual(
@@ -366,18 +400,26 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
       '右侧轻量徽标应提供一键清空小节选择按钮',
     );
     assert.ok(genSrc.includes('AI 生成已选 (${validTargetSubNodeIds.length})'));
-    assert.ok(genSrc.includes('按意见重写已选 (${validTargetSubNodeIds.length})'));
     assert.ok(genSrc.includes('重新生成已选 (${validTargetSubNodeIds.length})'));
-    assert.ok(genSrc.includes('按意见 / 指定小节撰写'));
+    assert.strictEqual(
+      genSrc.includes('按意见重写已选 (${validTargetSubNodeIds.length})'),
+      false,
+      '勾选小节按钮文案应统一为「重新生成已选 / AI 生成已选」',
+    );
+    assert.strictEqual(
+      genSrc.includes('按意见重写本章'),
+      false,
+      '整章主按钮文案应统一为「重新生成本章 / AI 撰写本章」',
+    );
+    assert.ok(genSrc.includes('按要求 / 指定小节生成'));
     assert.ok(genSrc.includes('resolveChapterTopGenerateAction'));
     assert.ok(genSrc.includes('currentContent: existingOrDraft'));
     assert.ok(genSrc.includes("type: 'regenerate_chapter_fresh'"));
     assert.ok(genSrc.includes("type: 'regenerate_subsection_fresh'"));
     assert.ok(
-      genSrc.includes('当前章节已有正文，直接从零重新生成将覆盖现有内容（历史版本可在版本记录中找回）。若需在现有正文基础上调整，请使用「按意见重写」。'),
+      genSrc.includes('当前章节已有正文，直接从零重新生成将覆盖现有内容（完成后可对比原稿或一键回退）。'),
       '无修改意见直接覆盖正文前必须弹出明确的二次确认提示',
     );
-    assert.ok(genSrc.includes('按意见重写本章'));
     assert.ok(genSrc.includes('setSelectedTargetSubNodeIds([resolvedSubNodeId])'));
 
     // 左侧章节目录树本身不进入旧版 selectedSubsectionId 单小节独立视图
@@ -422,7 +464,7 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
     // 5) 无原生 confirm
     assert.strictEqual(genSrc.includes('window.confirm'), false);
 
-    // 6) 正文二级工具条整合（移除独立补充素材与扩写/润色按钮）+ 统一「按意见重写」面板（含四级小节层级选择、精修切换与内嵌补充素材）
+    // 6) 正文二级工具条整合为单一「重新生成」面板（彻底移除 5 个重复页签，将扩写/润色/精简/量化收口为快捷胶囊）+ 统一新旧对比与一键回退原稿
     assert.strictEqual(
       genSrc.includes("aria-expanded={activeToolDrawer === 'supplement'}"),
       false,
@@ -443,7 +485,21 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
       false,
       '不应再渲染独立的 expand 抽屉块',
     );
-    assert.ok(genSrc.includes('按意见生成/改写'));
+    assert.strictEqual(
+      revisionDrawerBlock.includes('按意见生成/改写'),
+      false,
+      '正文「重新生成」面板不应再拆分为 5 个重复的处理方式 tab',
+    );
+    assert.strictEqual(
+      revisionDrawerBlock.includes('选择重写或精修方式'),
+      false,
+      '正文「重新生成」面板不应再包含旧版 5 tab 切换条',
+    );
+    assert.strictEqual(
+      genSrc.includes('<span>按意见重写</span>'),
+      false,
+      '正文二级工具条按钮应由「按意见重写」统一为「重新生成」',
+    );
     assert.ok(genSrc.includes('扩写充实'));
     assert.ok(genSrc.includes('专业润色'));
     assert.ok(genSrc.includes('精简去水'));
@@ -453,6 +509,11 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
     assert.ok(genSrc.includes('setSupplementCollapsibleOpen(true)'));
     assert.ok(genSrc.includes('buildChapterSubtreeSelectorItems'));
     assert.ok(genSrc.includes('toggleGroupLeafSelection'));
+    assert.ok(genSrc.includes('buildParagraphDiff'), '正文重写/局部改写应使用 buildParagraphDiff 渲染新旧对比');
+    assert.ok(genSrc.includes('handleRevertRewriteDiff'), '正文重写对比应支持一键回退原稿');
+    assert.ok(genSrc.includes('保留新版'), '正文重写对比应提供「保留新版」确认收起按钮');
+    assert.ok(genSrc.includes('回退原稿'), '正文重写对比应提供「回退原稿」按钮');
+    assert.ok(genSrc.includes('仅看变更'), '正文重写对比应支持「仅看变更 / 查看全文」切换');
 
     // 7) 目录页「评分项漏项核对」接入双层 AI 语义核对与父章挂入建议，并同步实时上下文到全局小助手
     assert.ok(genSrc.includes('AI 语义核对中...'));
@@ -463,5 +524,57 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
     assert.ok(genSrc.includes('resolveSuggestedParentNode'));
     assert.ok(genSrc.includes('evaluateCoverage(selectedProjectId, outlineNodes, false, false, false, true)'));
     assert.ok(genSrc.includes('useAssistantContextStore'));
+  });
+
+  it('buildParagraphDiff 正确计算逐行并排差异、字数变化与局部重写折叠省略行', () => {
+    const oldText = [
+      '## 1.1 总体架构',
+      '第一段未改动',
+      '第二段未改动',
+      '第三段未改动',
+      '## 1.2 核心指标',
+      '原指标：响应时间较快。',
+      '## 1.3 运维保障',
+      '尾段未改动',
+      '末行未改动',
+    ].join('\n');
+    const newText = [
+      '## 1.1 总体架构',
+      '第一段未改动',
+      '第二段未改动',
+      '第三段未改动',
+      '## 1.2 核心指标',
+      '新指标：7×24 小时响应，故障 15 分钟内定位，SLA ≥ 99.99%。',
+      '补充量化验收条款：按 GB/T 22239 等保三级标准验收。',
+      '## 1.3 运维保障',
+      '尾段未改动',
+      '末行未改动',
+    ].join('\n');
+
+    const diff = buildParagraphDiff(oldText, newText);
+    assert.strictEqual(diff.changedCount, 2, '应识别 1 处改写 + 1 处新增');
+    assert.strictEqual(diff.sameCount, 8, '其余 8 行保持未变更');
+    assert.ok(diff.deltaChars > 0, '扩写后字数变化应为正值');
+    assert.ok(
+      diff.rows.some(
+        (r) =>
+          r.kind === 'changed' &&
+          r.left === '原指标：响应时间较快。' &&
+          r.right?.includes('SLA ≥ 99.99%'),
+      ),
+      '紧邻删除与新增应配对为左右并排 changed 行',
+    );
+    assert.ok(
+      diff.rows.some((r) => r.kind === 'added' && r.right?.includes('GB/T 22239')),
+      '多余新增行应标记为 added',
+    );
+    assert.ok(
+      diff.changedOnlyRows.some((r) => r.kind === 'ellipsis' && (r.omittedCount || 0) >= 2),
+      '仅看变更视图应折叠远离修改点的未变更段落',
+    );
+    assert.ok(
+      diff.changedOnlyRows.length < diff.rows.length,
+      '仅看变更视图行数应少于全文行数',
+    );
   });
 });

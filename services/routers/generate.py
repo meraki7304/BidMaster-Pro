@@ -1811,6 +1811,192 @@ def _apply_score_mappings_to_outline_tree(
     return new_tree, dirty
 
 
+def _apply_recovered_scores_to_analysis(
+    analysis: Analysis,
+    recovered_scores: list[dict[str, Any]],
+    fallback_matrix: dict[str, Any] | None = None,
+) -> bool:
+    """将恢复出的真实分值持久化回写至 Analysis.scoring_matrix 与 Analysis.dimensions['_key_points']。
+
+    始终使用深拷贝整体重新赋值字典，确保 SQLAlchemy 正确触发 JSON 列 dirty tracking。
+    """
+    import copy
+
+    from services.check.skills._passage_matcher import _norm_table_item_name, coerce_score
+
+    if analysis is None or not recovered_scores:
+        return False
+
+    by_name: dict[str, float] = {}
+    by_norm: dict[str, float] = {}
+    by_sp_id: dict[str, float] = {}
+    by_idx: dict[int, float] = {}
+
+    for rec in recovered_scores:
+        if not isinstance(rec, dict):
+            continue
+        sc = round(coerce_score(rec.get("score")), 2)
+        if not (0 < sc <= 100):
+            continue
+        name = str(rec.get("item_name") or rec.get("item") or rec.get("name") or "").strip()
+        if name:
+            low = name.lower()
+            by_name.setdefault(low, sc)
+            norm = _norm_table_item_name(name)
+            if norm:
+                by_norm.setdefault(norm, sc)
+        sp_id = str(rec.get("sp_id") or rec.get("id") or "").strip().lower()
+        if sp_id:
+            by_sp_id.setdefault(sp_id, sc)
+        raw_idx = rec.get("idx")
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx > 0:
+            by_idx.setdefault(raw_idx, sc)
+
+    if not (by_name or by_norm or by_sp_id or by_idx):
+        return False
+
+    def _lookup_recovered(
+        row: dict[str, Any],
+        *,
+        row_pos: int | None = None,
+        allow_idx: bool = False,
+    ) -> float:
+        raw_name = str(row.get("item") or row.get("name") or "").strip()
+        if raw_name:
+            low = raw_name.lower()
+            if low in by_name:
+                return by_name[low]
+            norm = _norm_table_item_name(raw_name)
+            if norm and norm in by_norm:
+                return by_norm[norm]
+        raw_id = str(row.get("sp_id") or row.get("id") or "").strip().lower()
+        if raw_id and raw_id in by_sp_id:
+            return by_sp_id[raw_id]
+        if allow_idx:
+            seq_val = row.get("seq")
+            if isinstance(seq_val, int) and not isinstance(seq_val, bool) and seq_val in by_idx:
+                return by_idx[seq_val]
+            if row_pos is not None and row_pos in by_idx:
+                return by_idx[row_pos]
+        return 0.0
+
+    any_dirty = False
+
+    # 1) 回写 Analysis.scoring_matrix，并重新计算 total_score 与 category_scores
+    base_matrix = (
+        analysis.scoring_matrix
+        if isinstance(analysis.scoring_matrix, dict) and analysis.scoring_matrix
+        else (fallback_matrix if isinstance(fallback_matrix, dict) and fallback_matrix else None)
+    )
+    if base_matrix is not None:
+        matrix_copy = copy.deepcopy(base_matrix)
+        matrix_dirty = False
+
+        std_rows: list[Any] | None = None
+        for std_key in ("rows", "items", "scoring_points"):
+            val = matrix_copy.get(std_key)
+            if isinstance(val, list):
+                std_rows = val
+                break
+
+        if std_rows is not None:
+            for pos, r in enumerate(std_rows, start=1):
+                if not isinstance(r, dict):
+                    continue
+                if coerce_score(r.get("score")) > 0:
+                    continue
+                rec_val = _lookup_recovered(r, row_pos=pos, allow_idx=True)
+                if 0 < rec_val <= 100:
+                    r["score"] = round(rec_val, 2)
+                    if coerce_score(r.get("max_score")) <= 0:
+                        r["max_score"] = round(rec_val, 2)
+                    matrix_dirty = True
+            if matrix_dirty:
+                total_score = round(
+                    sum(max(0.0, coerce_score(r.get("score"))) for r in std_rows if isinstance(r, dict)),
+                    2,
+                )
+                category_scores: dict[str, float] = {}
+                for r in std_rows:
+                    if not isinstance(r, dict):
+                        continue
+                    cat = str(r.get("category") or "未分类").strip() or "未分类"
+                    sc = max(0.0, coerce_score(r.get("score")))
+                    category_scores[cat] = round(category_scores.get(cat, 0.0) + sc, 2)
+                matrix_copy["total_score"] = total_score
+                matrix_copy["category_scores"] = category_scores
+                matrix_copy["row_count"] = len(std_rows)
+        else:
+            # 兼容嵌套分类字典旧结构
+            row_counter = 0
+            total_acc = 0.0
+            cat_acc: dict[str, float] = {}
+
+            def _walk_nested(obj: Any, cat_hint: str = "") -> None:
+                nonlocal matrix_dirty, row_counter, total_acc
+                if isinstance(obj, list):
+                    for item in obj:
+                        if not isinstance(item, dict):
+                            continue
+                        row_counter += 1
+                        cur_sc = coerce_score(item.get("score"))
+                        if cur_sc <= 0:
+                            rec_val = _lookup_recovered(item, row_pos=row_counter, allow_idx=True)
+                            if 0 < rec_val <= 100:
+                                item["score"] = round(rec_val, 2)
+                                if coerce_score(item.get("max_score")) <= 0:
+                                    item["max_score"] = round(rec_val, 2)
+                                cur_sc = round(rec_val, 2)
+                                matrix_dirty = True
+                        if cur_sc > 0:
+                            total_acc += cur_sc
+                            cat_key = str(item.get("category") or cat_hint or "未分类").strip() or "未分类"
+                            cat_acc[cat_key] = round(cat_acc.get(cat_key, 0.0) + cur_sc, 2)
+                elif isinstance(obj, dict):
+                    for k, v in obj.items():
+                        if k in ("warnings", "errors", "notes", "category_scores"):
+                            continue
+                        _walk_nested(v, cat_hint=cat_hint or str(k))
+
+            _walk_nested(matrix_copy)
+            if matrix_dirty:
+                matrix_copy["total_score"] = round(total_acc, 2)
+                matrix_copy["category_scores"] = cat_acc
+
+        if matrix_dirty:
+            analysis.scoring_matrix = matrix_copy
+            any_dirty = True
+
+    # 2) 同步回写 Analysis.dimensions["_key_points"]["scoring_points"] 并重算 summary
+    if (
+        isinstance(analysis.dimensions, dict)
+        and isinstance(analysis.dimensions.get("_key_points"), dict)
+        and isinstance(analysis.dimensions["_key_points"].get("scoring_points"), list)
+    ):
+        dims_copy = copy.deepcopy(analysis.dimensions)
+        kp_copy = dims_copy["_key_points"]
+        kp_dirty = False
+        for pos, sp in enumerate(kp_copy["scoring_points"], start=1):
+            if not isinstance(sp, dict):
+                continue
+            if coerce_score(sp.get("score")) > 0:
+                continue
+            rec_val = _lookup_recovered(sp, row_pos=pos, allow_idx=False)
+            if 0 < rec_val <= 100:
+                sp["score"] = round(rec_val, 2)
+                if coerce_score(sp.get("max_score")) <= 0:
+                    sp["max_score"] = round(rec_val, 2)
+                kp_dirty = True
+        if kp_dirty:
+            from services.interpret.skills.key_points_skill import compute_key_points_summary
+
+            kp_copy["summary"] = compute_key_points_summary(kp_copy)
+            analysis.dimensions = dims_copy
+            any_dirty = True
+
+    return any_dirty
+
+
 async def _evaluate_score_coverage_impl(
     project_id: str,
     db: AsyncSession,
@@ -1819,6 +2005,8 @@ async def _evaluate_score_coverage_impl(
     auto_save: bool = False,
     use_ai: bool = False,
 ) -> dict:
+    import copy
+
     project = await load_project_with_access(db, project_id, current_user)
 
     analysis_result = await db.execute(
@@ -1836,11 +2024,13 @@ async def _evaluate_score_coverage_impl(
     scoring_points = analysis_ctx.get("scoring_points") or []
     key_points = analysis_ctx.get("key_points")
 
-    def _matrix_rows_info(matrix: Any) -> tuple[int, float]:
+    def _matrix_rows_info(matrix: Any) -> tuple[int, int, float]:
+        """返回 (总行数, 有效正分行数, 总分之和)。"""
         if not matrix:
-            return 0, 0.0
+            return 0, 0, 0.0
         rows: list[Any] = []
         count = 0
+        scored_count = 0
         total = 0.0
         if isinstance(matrix, list):
             rows = matrix
@@ -1852,56 +2042,80 @@ async def _evaluate_score_coverage_impl(
                     break
             else:
                 for k, v in matrix.items():
-                    if k in ("warnings", "errors", "notes"):
+                    if k in ("warnings", "errors", "notes", "category_scores"):
                         continue
                     if isinstance(v, list):
                         rows.extend(v)
                     elif isinstance(v, dict):
-                        sc, ss = _matrix_rows_info(v)
+                        sc, ssc, ss = _matrix_rows_info(v)
                         count += sc
+                        scored_count += ssc
                         total += ss
         for r in rows:
             if isinstance(r, dict):
                 count += 1
                 val = coerce_score(r.get("score"))
                 if val > 0:
+                    scored_count += 1
                     total += val
             elif isinstance(r, str) and r.strip():
                 count += 1
-        return count, round(total, 2)
+        return count, scored_count, round(total, 2)
 
-    def matrix_score_sum(matrix: Any) -> float:
-        return _matrix_rows_info(matrix)[1]
+    def _matrix_has_unscored(matrix: Any) -> bool:
+        if not matrix:
+            return True
+        t_cnt, s_cnt, t_sum = _matrix_rows_info(matrix)
+        return t_cnt == 0 or s_cnt < t_cnt or t_sum <= 0
+
+    def _should_refresh_matrix(current: Any, candidate: Any) -> bool:
+        if not candidate:
+            return False
+        c_total, c_scored, c_sum = _matrix_rows_info(candidate)
+        if c_total == 0:
+            return False
+        if not current:
+            return True
+        cur_total, cur_scored, cur_sum = _matrix_rows_info(current)
+        if cur_total == 0:
+            return True
+        if cur_sum <= 0 and c_sum > 0:
+            return True
+        if c_scored > cur_scored and c_sum > cur_sum:
+            return True
+        if cur_scored < cur_total and c_total >= cur_total and (c_scored > cur_scored or c_sum > cur_sum):
+            return True
+        if c_total >= cur_total and c_scored >= cur_scored and c_sum > cur_sum:
+            return True
+        return False
 
     scoring_matrix = analysis.scoring_matrix if analysis and analysis.scoring_matrix else None
     if scoring_matrix and _matrix_rows_info(scoring_matrix)[0] == 0:
         scoring_matrix = None
 
+    analysis_dirty = False
+
     if scoring_points:
-        # 优先从 scoring_points 推导评分矩阵；若库内旧矩阵为空或全 0 分脏缓存且新矩阵有有效分值，立即刷新并回写
+        # 优先从 scoring_points 推导评分矩阵；只要存在 score<=0 条目或候选矩阵有效计分项更多/总分更高，立即刷新并回写
         candidate_from_sp = build_matrix_from_scoring_points(scoring_points)
-        if candidate_from_sp and (
-            not scoring_matrix
-            or (matrix_score_sum(scoring_matrix) <= 0 and matrix_score_sum(candidate_from_sp) > 0)
-        ):
+        if _should_refresh_matrix(scoring_matrix, candidate_from_sp):
             scoring_matrix = candidate_from_sp
             if analysis is not None:
-                analysis.scoring_matrix = scoring_matrix
+                analysis.scoring_matrix = copy.deepcopy(scoring_matrix)
+                analysis_dirty = True
                 await db.flush()
 
-    if (not scoring_matrix or matrix_score_sum(scoring_matrix) <= 0) and analysis and analysis.dimensions:
-        # 兜底/修复：旧 0 分脏缓存或解读仅产出 15 维度 dimensions 时，从 scoring 维度重新推导评分矩阵并回写
+    if (not scoring_matrix or _matrix_has_unscored(scoring_matrix)) and analysis and analysis.dimensions:
+        # 兜底/修复：存在 score<=0 条目或解读仅产出 15 维度 dimensions 时，从 scoring 维度重新推导并按需刷新
         from services.interpret.skills.scoring_matrix_skill import build_matrix_from_dimensions
 
         candidate_from_dims = build_matrix_from_dimensions(
             analysis_ctx.get("clean_dims") or analysis.dimensions
         )
-        if candidate_from_dims and (
-            not scoring_matrix
-            or (matrix_score_sum(scoring_matrix) <= 0 and matrix_score_sum(candidate_from_dims) > 0)
-        ):
+        if _should_refresh_matrix(scoring_matrix, candidate_from_dims):
             scoring_matrix = candidate_from_dims
-            analysis.scoring_matrix = scoring_matrix
+            analysis.scoring_matrix = copy.deepcopy(scoring_matrix)
+            analysis_dirty = True
             await db.flush()
 
     if not scoring_matrix and not scoring_points:
@@ -1909,6 +2123,36 @@ async def _evaluate_score_coverage_impl(
             status_code=400,
             detail="暂无评分矩阵数据：请先在「招标解读」页完成解读（需提取到评分细则），或确认招标文件包含评分办法",
         )
+
+    # 当仍存在 score <= 0 的条目时，回溯项目多文档招标原文提取评分相关片段，供表格确定性恢复与 AI 顺带补分使用
+    has_unscored_items = (
+        (bool(scoring_matrix) and _matrix_has_unscored(scoring_matrix))
+        or any(
+            isinstance(sp, dict) and coerce_score(sp.get("score")) <= 0
+            for sp in scoring_points
+        )
+    )
+    tender_scoring_context = ""
+    if has_unscored_items:
+        try:
+            tender_corpus, _ = await _get_project_multi_doc_corpus(db, project)
+            if (tender_corpus or "").strip():
+                from services.interpret.skills.key_points_skill import build_topic_context
+                from services.interpret.skills.scoring_matrix_skill import (
+                    _SCORING_HEADINGS,
+                    _SCORING_KEYWORDS,
+                )
+
+                tender_scoring_context = build_topic_context(
+                    text=tender_corpus,
+                    keywords=_SCORING_KEYWORDS,
+                    heading_keywords=_SCORING_HEADINGS,
+                    budget=24000,
+                    table_boost=True,
+                )
+        except Exception as corpus_err:
+            logger.warning(f"[评分覆盖率] 提取招标评分原文片段失败，跳过原文补分: {corpus_err}")
+            tender_scoring_context = ""
 
     outline_sections: list = []
     saved_outline = False
@@ -1984,9 +2228,44 @@ async def _evaluate_score_coverage_impl(
             "key_points": key_points,
             "outline_sections": outline_sections,
             "use_ai": effective_use_ai,
+            "tender_scoring_context": tender_scoring_context,
         },
     )
     skill_result = await skill.safe_execute(ctx)
+
+    needs_commit = analysis_dirty
+
+    # 若本次从招标原文表格 / AI 核对 / 增强解析中恢复出了真实分值，持久化回写 Analysis.scoring_matrix 与 _key_points
+    if (
+        skill_result.success
+        and isinstance(skill_result.data, dict)
+        and analysis is not None
+    ):
+        recovered_scores = skill_result.data.get("recovered_scores")
+        if isinstance(recovered_scores, list) and recovered_scores:
+            if _apply_recovered_scores_to_analysis(
+                analysis,
+                recovered_scores,
+                fallback_matrix=scoring_matrix if isinstance(scoring_matrix, dict) else None,
+            ):
+                needs_commit = True
+        elif analysis_dirty and isinstance(scoring_matrix, dict):
+            pre_recovered = [
+                {
+                    "idx": pos,
+                    "sp_id": str(r.get("id") or r.get("sp_id") or ""),
+                    "item_name": str(r.get("item") or r.get("name") or ""),
+                    "score": coerce_score(r.get("score")),
+                }
+                for pos, r in enumerate(scoring_matrix.get("rows") or [], start=1)
+                if isinstance(r, dict) and coerce_score(r.get("score")) > 0
+            ]
+            if pre_recovered and _apply_recovered_scores_to_analysis(
+                analysis,
+                pre_recovered,
+                fallback_matrix=scoring_matrix,
+            ):
+                needs_commit = True
 
     # AI 语义核对成功后，将更新后的节点 score_mapping 缓存回写到 Outline.tree 并 commit（下次普通打开 0 延迟秒读）
     if (
@@ -2007,7 +2286,10 @@ async def _evaluate_score_coverage_impl(
             )
             if dirty:
                 db_outline.tree = updated_tree
-                await db.commit()
+                needs_commit = True
+
+    if needs_commit:
+        await db.commit()
 
     resp = {
         "success": skill_result.success,

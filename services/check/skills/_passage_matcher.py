@@ -131,49 +131,553 @@ _EXPLICIT_SCORE_FIELDS: tuple[str, ...] = (
     "score",
     "max_score",
     "full_score",
+    "standard_score",
+    "item_score",
+    "sub_score",
     "points",
     "分值",
     "满分",
+    "标准分",
+    "配分",
+    "赋分",
+    "得分",
     "分数",
     "weight",
     "权重",
 )
 _WEIGHT_SCORE_FIELDS: frozenset[str] = frozenset({"weight", "权重"})
 
+# 排除“分钟/分贝/分包/分册/分米”等非分值计量或结构词
+_NON_SCORE_FEN_FOLLOW = (
+    r"(?!钟|贝|包|册|部|期|批|米|升|克|秒|寸|毫|厘|别|布|析|解|离|割|享|担|工|歧|水|野|店|厂|院|校|局|站|所|队|支|社|馆|行|号|辨)"
+)
+
 _PURE_SCORE_VAL_RE = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\s*(?:分|pts?|points?)?\s*$",
     re.IGNORECASE,
 )
 _SIMPLE_SCORE_RANGE_RE = re.compile(
-    r"^\s*(?:得|计)?\s*(\d+(?:\.\d+)?)\s*[-~～至—]+\s*(\d+(?:\.\d+)?)\s*(?:分|pts?|points?)?\s*$",
+    r"^\s*(?:得|计|赋)?\s*(\d+(?:\.\d+)?)\s*[-~～至—]+\s*(\d+(?:\.\d+)?)\s*(?:分|pts?|points?)?\s*$",
     re.IGNORECASE,
 )
 _TITLE_TRAILING_PAREN_SCORE_RE = re.compile(
-    r"[（(\[【]\s*(?:(?:满分|分值|最高)\s*[：:为]?\s*)?(\d+(?:\.\d+)?)\s*分\s*[）)\]】]\s*$"
+    rf"[（(\[【]\s*(?:(?:本项|满分|分值|最高|标准分|配分|赋分|总计)\s*[：:为]?\s*)?(\d+(?:\.\d+)?)\s*分{_NON_SCORE_FEN_FOLLOW}\s*[）)\]】]\s*[。.;；]?\s*$"
 )
 _EXPLICIT_MAX_SCORE_ANCHOR_RE = re.compile(
-    r"(?:本项(?:满分|最高(?:(?:可)?得)?)?|满分(?:为)?|最高(?:分(?:为)?|(?:可)?得|不超过|为)?|最多(?:(?:可)?得)?|上限(?:为)?|分值(?:为)?|总计(?:最高)?)\s*[：:为]?\s*(\d+(?:\.\d+)?)\s*分"
+    rf"(?:本项(?:满分|标准分|配分|赋分|分值|最高(?:(?:可)?得)?)?|满分(?:为)?|最高(?:分(?:为)?|(?:可)?得|不超过|为)?|最多(?:(?:可)?得)?|上限(?:为)?|分值(?:为)?|总计(?:最高)?|标准分(?:为)?|配分(?:为)?|赋分(?:为)?|基准分(?:为)?|基础分(?:为)?|封顶(?:为)?|限得|累计(?:最高)?不超过|合计(?:最高)?不超过|共计(?:最高)?)\s*[：:为]?\s*(\d+(?:\.\d+)?)\s*分{_NON_SCORE_FEN_FOLLOW}"
+)
+_SUFFIX_CAP_SCORE_RE = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*分{_NON_SCORE_FEN_FOLLOW}\s*封顶"
+)
+_EXPLICIT_COLON_SCORE_ANCHOR_RE = re.compile(
+    r"(?:本项(?:满分|标准分|配分|赋分|分值)|满分|标准分|配分|赋分|分值)\s*[：:]\s*(?:\d+(?:\.\d+)?\s*[-~～至—]+\s*)?(\d+(?:\.\d+)?)(?!\d|\.\d|\s*[%％])"
 )
 _ZERO_RANGE_SCORE_RE = re.compile(
-    r"(?:^|[：:，,；;\s（(\[【]|得|计)\s*0(?:\.0+)?\s*[-~～至—]+\s*(\d+(?:\.\d+)?)\s*分"
+    rf"(?:^|[：:，,；;\s（(\[【]|得|计|赋)\s*0(?:\.0+)?\s*[-~～至—]+\s*(\d+(?:\.\d+)?)\s*分{_NON_SCORE_FEN_FOLLOW}"
 )
 _LEADING_SCORE_DECL_RE = re.compile(
-    r"^\s*(\d+(?:\.\d+)?)\s*分\s*[，,。；;：:]"
+    rf"^\s*(\d+(?:\.\d+)?)\s*分{_NON_SCORE_FEN_FOLLOW}\s*[，,。；;：:]"
 )
+_LEADING_BASE_SCORE_RE = re.compile(
+    rf"(?:得|计|赋|为)\s*(\d+(?:\.\d+)?)(?:\s*[-~～至—]+\s*(\d+(?:\.\d+)?))?\s*分{_NON_SCORE_FEN_FOLLOW}"
+)
+_FIRST_PER_OR_DEDUCT_RE = re.compile(r"[每扣]")
 _MULTI_TIER_SCORE_RE = re.compile(
-    r"(?:优|良|中|差|一般|好|较差|第一档|第二档|第三档|第四档|一档|二档|三档|四档)[^0-9\n]{0,12}?(?:得|计|[（(\[【])?\s*(?:\d+(?:\.\d+)?\s*[-~～至—]+\s*)?(\d+(?:\.\d+)?)\s*分"
+    rf"(?:优|良|中|差|一般|好|较差|第一档|第二档|第三档|第四档|一档|二档|三档|四档)[^0-9\n]{{0,12}}?(?:得|计|赋|[（(\[【])?\s*(?:\d+(?:\.\d+)?\s*[-~～至—]+\s*)?(\d+(?:\.\d+)?)\s*分{_NON_SCORE_FEN_FOLLOW}"
 )
+_GENERIC_AWARD_SCORE_RE = re.compile(
+    rf"(?:得|计|赋)\s*(\d+(?:\.\d+)?)(?:\s*[-~～至—]+\s*(\d+(?:\.\d+)?))?\s*分{_NON_SCORE_FEN_FOLLOW}"
+)
+_GENERIC_RANGE_SCORE_RE = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*[-~～至—]+\s*(\d+(?:\.\d+)?)\s*分{_NON_SCORE_FEN_FOLLOW}"
+)
+_ANY_FEN_SCORE_RE = re.compile(rf"(\d+(?:\.\d+)?)\s*分{_NON_SCORE_FEN_FOLLOW}")
 _LOW_TIER_PREFIX_RE = re.compile(
-    r"(?:差|较差|一般|第三档|第四档|三档|四档|末档|最低档)[^0-9\n]{0,8}$"
+    r"(?:差|较差|一般|不满足|不符合|第三档|第四档|三档|四档|末档|最低档)[^0-9\n]{0,8}$"
 )
 _INCREMENTAL_DEDUCT_CHARS: tuple[str, ...] = ("每", "扣", "加")
+
+# 管道表格分值匹配辅助正则
+_TABLE_SEP_CELL_RE = re.compile(r"^[:\-\s=]+$")
+_TABLE_PURE_INT_RE = re.compile(r"^\s*\d+\s*$")
+_TABLE_SCORE_CELL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*分?\s*$")
+_TABLE_PAGE_BRIDGE_RE = re.compile(
+    r"^(?:\[\[(?:P|DOC):[^\]]+\]\]|\[(?:文件：|第\s*\d+)[^\]]*\])$"
+)
+_SCORING_COL_PRIMARY_HEADER_RE = re.compile(r"分值|标准分|满分|配分|赋分|分数|得分|分项分")
+_SCORING_COL_WEIGHT_HEADER_RE = re.compile(r"权重")
+_SCORING_NAME_COL_HEADER_RE = re.compile(
+    r"评分项|评审项|评审因素|评分因素|评审项目|评分项目|评审内容|评分内容|考核内容|评审指标|评分指标|子项|细项|指标"
+)
+_NON_SCORING_HEADER_RE = re.compile(
+    r"数量|单价|合价|总价|型号|规格|品牌|偏离|响应情况|页码|联系方式|地址|投标人名称|交货期"
+)
+_TABLE_SUMMARY_ROW_RE = re.compile(r"^(?:总分|总计|合计|小计|汇总|满分|总合计)$|(?:小计|合计|总计)$")
+_BROAD_CATEGORY_CELL_RE = re.compile(
+    r"^(?:技术|商务|价格|报价|服务|资信|业绩|综合|主观|客观)(?:部分|评审|评分|分|项|类|指标)?$"
+)
+_TABLE_NAME_PREFIX_RE = re.compile(
+    r"^(?:(?:第[一二三四五六七八九十百零\d]+[章节部分款条项])|"
+    r"(?:[一二三四五六七八九十百零]+[、.．])|"
+    r"(?:[（(][一二三四五六七八九十百零\d]+[）)])|"
+    r"(?:\d+(?:\.\d+)*[、.．)\s]))+"
+)
+_TABLE_NAME_PUNCT_RE = re.compile(r"[\s:：、.．,，;；\-—()（）【】\[\]《》/·•*`_<>]+")
+_MD_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+
+def _norm_table_item_name(text: str) -> str:
+    """将评分项或表格单元格名称归一化为紧凑核心串，便于跨格式比对。"""
+    s = _MD_BR_RE.sub(" ", str(text or "")).strip()
+    if not s:
+        return ""
+    s = _TITLE_TRAILING_PAREN_SCORE_RE.sub("", s).strip()
+    s = _TABLE_NAME_PREFIX_RE.sub("", s).strip() or s
+    return _TABLE_NAME_PUNCT_RE.sub("", s).lower()
+
+
+def _extract_table_core_bigrams(norm_text: str) -> set[str]:
+    if len(norm_text) < 2:
+        return set()
+    return {norm_text[i : i + 2] for i in range(len(norm_text) - 1)}
+
+
+def _score_table_name_match(query_name: str, cell_text: str) -> float:
+    """对评分项名称与表格单元格文本做确定性相似度打分（0 表示不命中）。"""
+    q_norm = _norm_table_item_name(query_name)
+    c_norm = _norm_table_item_name(cell_text)
+    if not q_norm or not c_norm:
+        return 0.0
+    if _TABLE_SUMMARY_ROW_RE.search(c_norm):
+        return 0.0
+
+    # 1) 归一化完全一致
+    if q_norm == c_norm and len(q_norm) >= 2:
+        return 100.0
+
+    # 2) 核心子串包含（过滤过短停用词与宽泛大类标题误匹配）
+    if q_norm in c_norm or c_norm in q_norm:
+        shorter = q_norm if len(q_norm) <= len(c_norm) else c_norm
+        longer = c_norm if len(q_norm) <= len(c_norm) else q_norm
+        ratio = len(shorter) / max(len(longer), 1)
+        if len(shorter) >= 2 and shorter not in _STOP_WORDS:
+            if c_norm == shorter and _BROAD_CATEGORY_CELL_RE.fullmatch(c_norm) and ratio < 0.7:
+                return 0.0
+            if len(shorter) == 2 and ratio >= 0.5:
+                return 70.0 + 25.0 * ratio
+            if len(shorter) >= 3 and (ratio >= 0.35 or len(shorter) >= 4):
+                return 70.0 + 25.0 * ratio
+
+    # 3) 双字词组 Dice 重合（容忍前缀/修饰词差异，如“拟派项目团队配置” vs “项目团队配置”）
+    if len(q_norm) >= 4 and len(c_norm) >= 4:
+        if _BROAD_CATEGORY_CELL_RE.fullmatch(c_norm):
+            return 0.0
+        q_bg = _extract_table_core_bigrams(q_norm)
+        c_bg = _extract_table_core_bigrams(c_norm)
+        overlap = len(q_bg & c_bg)
+        if overlap >= 2:
+            dice = (2.0 * overlap) / max(len(q_bg) + len(c_bg), 1)
+            if dice >= 0.62:
+                return 50.0 + 19.0 * dice
+
+    return 0.0
+
+
+def _split_pipe_cells(line: str) -> list[str]:
+    s = line.strip()
+    if "|" not in s:
+        return []
+    inner = s
+    if inner.startswith("|"):
+        inner = inner[1:]
+    if inner.endswith("|"):
+        inner = inner[:-1]
+    return [c.strip() for c in inner.split("|")]
+
+
+def _is_separator_row(cells: list[str]) -> bool:
+    if not cells:
+        return True
+    non_empty = [c for c in cells if c]
+    if not non_empty:
+        return True
+    return all(bool(_TABLE_SEP_CELL_RE.fullmatch(c)) for c in non_empty)
+
+
+def _parse_table_score_cell(
+    cell: str,
+    *,
+    allow_range: bool = True,
+    allow_text_anchor: bool = False,
+) -> float:
+    """解析表格分值单元格，严格忽略纯百分比（如 30%）并约束在 (0, 100]。"""
+    s = _MD_BR_RE.sub(" ", str(cell or "")).replace("**", "").strip()
+    if not s:
+        return 0.0
+    if ("%" in s or "％" in s) and "分" not in s:
+        return 0.0
+    m_pure = _TABLE_SCORE_CELL_RE.match(s)
+    if m_pure:
+        val = float(m_pure.group(1))
+        return round(val, 2) if 0 < val <= 100 else 0.0
+    if allow_range:
+        m_rng = _SIMPLE_SCORE_RANGE_RE.match(s)
+        if m_rng:
+            hi = max(float(m_rng.group(1)), float(m_rng.group(2)))
+            return round(hi, 2) if 0 < hi <= 100 else 0.0
+    if allow_text_anchor and "分" in s:
+        val = _extract_score_from_texts([s], [s])
+        return round(val, 2) if 0 < val <= 100 else 0.0
+    return 0.0
+
+
+def _extract_score_from_pipe_quote(
+    quote: str,
+    item_name: str,
+    seq: Any = None,
+    clause_no: str = "",
+) -> float:
+    """从 source.quote 管道表格行中提取当前评分项对应的纯数字分值列。"""
+    if not quote or "|" not in quote:
+        return 0.0
+    clean_item = str(item_name or "").strip()
+    if not clean_item:
+        return 0.0
+
+    pipe_lines = [ln.strip() for ln in quote.splitlines() if ln.strip().count("|") >= 2]
+    if not pipe_lines:
+        return 0.0
+
+    # 若 quote 含表头+数据行（>= 2 行），优先复用确定性表格匹配器
+    if len(pipe_lines) >= 2:
+        table_hit = recover_scores_from_tender_text(
+            [{"idx": 1, "item_name": clean_item, "score": 0}],
+            quote,
+        )
+        if 1 in table_hit and 0 < table_hit[1] <= 100:
+            return round(table_hit[1], 2)
+
+    seq_tokens: set[str] = set()
+    for raw_seq in (seq, clause_no):
+        s_tok = str(raw_seq or "").strip()
+        if s_tok:
+            seq_tokens.add(s_tok)
+
+    for ln in pipe_lines:
+        cells = _split_pipe_cells(ln)
+        if len(cells) < 3 or _is_separator_row(cells):
+            continue
+
+        best_title_col: int | None = None
+        best_title_score = 0.0
+        for c_idx, cell in enumerate(cells):
+            sc = _score_table_name_match(clean_item, cell)
+            if sc > best_title_score:
+                best_title_score = sc
+                best_title_col = c_idx
+
+        if best_title_col is None:
+            continue
+
+        # 优先紧邻标题列右侧，其次右侧其他列，最后左侧非序号列
+        cand_cols: list[int] = []
+        if best_title_col + 1 < len(cells):
+            cand_cols.append(best_title_col + 1)
+        cand_cols.extend(range(best_title_col + 2, len(cells)))
+        cand_cols.extend(range(0, best_title_col))
+
+        for c_idx in cand_cols:
+            raw_cell = _MD_BR_RE.sub(" ", cells[c_idx]).replace("**", "").strip()
+            if not raw_cell:
+                continue
+            # 排除第 0 列纯整数序号（尤其是当标题在右侧或数值等于 seq/clause_no 时）
+            if c_idx == 0 and _TABLE_PURE_INT_RE.match(raw_cell):
+                continue
+            if c_idx < best_title_col and raw_cell in seq_tokens and _TABLE_PURE_INT_RE.match(raw_cell):
+                continue
+            val = _parse_table_score_cell(raw_cell, allow_range=False, allow_text_anchor=False)
+            if 0 < val <= 100:
+                return val
+
+    return 0.0
+
+
+def recover_scores_from_tender_text(
+    items: list[dict[str, Any]],
+    tender_text: str,
+) -> dict[int, float]:
+    """确定性扫描招标原文中的 Markdown 管道评分表，为缺失分值的评分项恢复真实分值。
+
+    返回 dict[key, score]：当条目含整数 `idx` 键时以 `idx` 为键，否则以条目列表 0-based 下标为键。
+    """
+    if not items or not tender_text or "|" not in tender_text:
+        return {}
+
+    pending: list[tuple[int, str, str, str]] = []
+    for pos, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        if coerce_score(item.get("score")) > 0:
+            continue
+        item_name = str(item.get("item_name") or item.get("item") or item.get("name") or "").strip()
+        if not item_name:
+            continue
+        raw_idx = item.get("idx")
+        key = raw_idx if (isinstance(raw_idx, int) and not isinstance(raw_idx, bool)) else pos
+        criteria = str(
+            item.get("criteria") or item.get("full_score_criteria") or item.get("description") or ""
+        ).strip()
+        category = str(item.get("category") or "").strip()
+        pending.append((key, item_name, criteria, category))
+
+    if not pending:
+        return {}
+
+    lines = tender_text.splitlines()
+    n = len(lines)
+
+    # 1) 扫描连续管道表格块（自动跨越分页标记 [[P:n]] / [文件：... | 第n页] 与单空行）
+    table_blocks: list[list[list[str]]] = []
+    cur_block: list[list[str]] = []
+
+    def _flush_block() -> None:
+        nonlocal cur_block
+        if cur_block:
+            table_blocks.append(cur_block)
+            cur_block = []
+
+    i = 0
+    while i < n:
+        st = lines[i].strip()
+        if st.count("|") >= 2:
+            cells = _split_pipe_cells(st)
+            if len(cells) >= 3:
+                cur_block.append(cells)
+            else:
+                _flush_block()
+            i += 1
+            continue
+
+        # 跨分页标记或单空行时，若下一行仍为管道表格行且列数相容则桥接延续
+        if cur_block and (not st or _TABLE_PAGE_BRIDGE_RE.match(st)):
+            j = i + 1
+            while j < n and (not lines[j].strip() or _TABLE_PAGE_BRIDGE_RE.match(lines[j].strip())):
+                j += 1
+            if j < n and lines[j].strip().count("|") >= 2:
+                next_cells = _split_pipe_cells(lines[j].strip())
+                if len(next_cells) >= 3 and abs(len(next_cells) - len(cur_block[-1])) <= 1:
+                    i = j
+                    continue
+        _flush_block()
+        i += 1
+    _flush_block()
+
+    if not table_blocks:
+        return {}
+
+    # 2) 解析各表格块为结构化候选行
+    # 每条记录: (has_header, name_candidates, score_val, row_text)
+    parsed_rows: list[tuple[bool, list[str], float, str]] = []
+    # 供跨页断表复用的上一次评分表头映射: (col_count, sc_col, name_cols)
+    last_scoring_header: tuple[int, int, list[int]] | None = None
+
+    for block in table_blocks:
+        # 查找前 3 个非分隔行中的表头
+        header_idx: int | None = None
+        sc_col: int | None = None
+        name_cols: list[int] = []
+        is_explicit_non_scoring = False
+
+        non_sep_positions = [idx for idx, row in enumerate(block) if not _is_separator_row(row)]
+        if not non_sep_positions:
+            continue
+
+        for probe_pos in non_sep_positions[:3]:
+            row = block[probe_pos]
+            primary_sc = [
+                c_idx for c_idx, cell in enumerate(row)
+                if _SCORING_COL_PRIMARY_HEADER_RE.search(cell)
+            ]
+            weight_sc = [
+                c_idx for c_idx, cell in enumerate(row)
+                if _SCORING_COL_WEIGHT_HEADER_RE.search(cell)
+            ]
+            cand_names = [
+                c_idx for c_idx, cell in enumerate(row)
+                if _SCORING_NAME_COL_HEADER_RE.search(cell)
+            ]
+            if primary_sc or weight_sc:
+                header_idx = probe_pos
+                sc_col = primary_sc[0] if primary_sc else weight_sc[0]
+                name_cols = [c for c in cand_names if c != sc_col]
+                break
+
+        if header_idx is None:
+            # 检查是否为显式非评分表（带 Markdown 分隔行且表头属于设备/报价/偏离/通讯等非评分表）
+            first_idx = non_sep_positions[0]
+            has_sep_after_first = (first_idx + 1 < len(block) and _is_separator_row(block[first_idx + 1]))
+            if has_sep_after_first:
+                header_joined = " ".join(block[first_idx])
+                if _NON_SCORING_HEADER_RE.search(header_joined) or not any(
+                    _parse_table_score_cell(c, allow_range=False) > 0 for c in block[first_idx]
+                ):
+                    is_explicit_non_scoring = True
+
+        if is_explicit_non_scoring:
+            last_scoring_header = None
+            continue
+
+        if header_idx is not None and sc_col is not None:
+            data_rows = [
+                r for r_idx, r in enumerate(block)
+                if r_idx > header_idx and not _is_separator_row(r)
+            ]
+            # 若选中的权重列全是百分比（无有效正分值），跳过此列
+            col_scores = [
+                _parse_table_score_cell(r[sc_col], allow_range=True, allow_text_anchor=True)
+                for r in data_rows
+                if sc_col < len(r)
+            ]
+            if not any(v > 0 for v in col_scores):
+                continue
+
+            last_scoring_header = (len(block[header_idx]), sc_col, list(name_cols))
+            for r in data_rows:
+                if sc_col >= len(r):
+                    continue
+                val = _parse_table_score_cell(r[sc_col], allow_range=True, allow_text_anchor=True)
+                if not (0 < val <= 100):
+                    continue
+                # 优先取表头识别出的名称列；若为空则回退同行非分值/非纯序号文本列
+                cands: list[str] = []
+                for nc in name_cols:
+                    if nc < len(r) and r[nc].strip():
+                        cands.append(r[nc].strip())
+                if not cands:
+                    for c_idx, cell in enumerate(r):
+                        st_cell = cell.strip()
+                        if not st_cell or c_idx == sc_col:
+                            continue
+                        if c_idx == 0 and _TABLE_PURE_INT_RE.match(st_cell):
+                            continue
+                        if _TABLE_SCORE_CELL_RE.match(st_cell):
+                            continue
+                        cands.append(st_cell)
+                if cands:
+                    parsed_rows.append((True, cands, val, " ".join(r)))
+            continue
+
+        # 无表头表格块：若列数与前一个评分表一致则沿用其列映射，否则按标题列右侧纯分值列解析
+        data_rows = [r for r in block if not _is_separator_row(r)]
+        if last_scoring_header is not None:
+            hdr_cols, prev_sc_col, prev_name_cols = last_scoring_header
+            if data_rows and len(data_rows[0]) == hdr_cols:
+                for r in data_rows:
+                    if prev_sc_col >= len(r):
+                        continue
+                    val = _parse_table_score_cell(r[prev_sc_col], allow_range=True, allow_text_anchor=True)
+                    if not (0 < val <= 100):
+                        continue
+                    cands = [r[nc].strip() for nc in prev_name_cols if nc < len(r) and r[nc].strip()]
+                    if not cands:
+                        cands = [
+                            cell.strip()
+                            for c_idx, cell in enumerate(r)
+                            if cell.strip()
+                            and c_idx != prev_sc_col
+                            and not (c_idx == 0 and _TABLE_PURE_INT_RE.match(cell.strip()))
+                            and not _TABLE_SCORE_CELL_RE.match(cell.strip())
+                        ]
+                    if cands:
+                        parsed_rows.append((True, cands, val, " ".join(r)))
+                continue
+
+        # 纯无表头块回退：逐行检查每个文本单元格与其紧邻右侧的纯分值列
+        for r in data_rows:
+            for c_idx in range(len(r) - 1):
+                cell_text = r[c_idx].strip()
+                if not cell_text or _TABLE_PURE_INT_RE.match(cell_text) or _TABLE_SCORE_CELL_RE.match(cell_text):
+                    continue
+                right_val = _parse_table_score_cell(r[c_idx + 1], allow_range=False, allow_text_anchor=False)
+                if 0 < right_val <= 100:
+                    parsed_rows.append((False, [cell_text], right_val, " ".join(r)))
+
+    if not parsed_rows:
+        return {}
+
+    # 3) 对每个待补分条目选择最高置信度匹配行
+    recovered: dict[int, float] = {}
+    for key, item_name, criteria, category in pending:
+        best_priority = 0.0
+        best_val = 0.0
+        crit_norm = _norm_table_item_name(criteria)[:24] if criteria else ""
+
+        for has_header, name_cands, score_val, row_text in parsed_rows:
+            row_best = 0.0
+            for cand in name_cands:
+                m_sc = _score_table_name_match(item_name, cand)
+                if m_sc > row_best:
+                    row_best = m_sc
+            if row_best <= 0.0:
+                continue
+
+            priority = row_best + (10.0 if has_header else 0.0)
+            if category and category != "未分类" and category in row_text:
+                priority += 2.0
+            if crit_norm and len(crit_norm) >= 4:
+                row_norm = _norm_table_item_name(row_text)
+                if crit_norm[:8] in row_norm:
+                    priority += 3.0
+
+            if priority > best_priority:
+                best_priority = priority
+                best_val = score_val
+
+        if best_priority > 0.0 and 0 < best_val <= 100:
+            recovered[key] = round(best_val, 2)
+
+    return recovered
+
+
+def _extract_max_generic_score(text: str) -> float:
+    """从不含“每”字的非累加评判细则中提取所有“得X分 / X-Y分”的最大正分值（0 < val <= 100）。"""
+    best = 0.0
+    for m in _GENERIC_AWARD_SCORE_RE.finditer(text):
+        v1 = float(m.group(1))
+        v2 = float(m.group(2)) if m.group(2) else v1
+        val = max(v1, v2)
+        if 0 < val <= 100 and val > best:
+            best = val
+    for m in _GENERIC_RANGE_SCORE_RE.finditer(text):
+        val = max(float(m.group(1)), float(m.group(2)))
+        if 0 < val <= 100 and val > best:
+            best = val
+    return round(best, 2) if best > 0 else 0.0
+
+
+def _extract_explicit_anchor_from_group(texts: list[str]) -> float:
+    best_anchor = 0.0
+    for text in texts:
+        for regex in (_EXPLICIT_MAX_SCORE_ANCHOR_RE, _SUFFIX_CAP_SCORE_RE, _EXPLICIT_COLON_SCORE_ANCHOR_RE):
+            for m in regex.finditer(text):
+                val = float(m.group(1))
+                if val > best_anchor:
+                    best_anchor = val
+    return round(best_anchor, 2) if best_anchor > 0 else 0.0
 
 
 def _extract_score_from_texts(
     title_texts: list[str],
     criteria_texts: list[str],
+    quote_texts: list[str] | None = None,
+    *,
+    item_name: str = "",
+    seq: Any = None,
+    clause_no: str = "",
 ) -> float:
-    """从标题与评判细则文本中按严格优先级提取本项满分，杜绝误提年限/人数/单次加扣分。"""
+    """从标题、评判细则与原文引用中按严格优先级提取本项满分，杜绝误提年限/人数/单次加扣分。"""
+    q_texts = list(quote_texts or [])
+
     # 1) 标题末尾括号分值（如 "总体架构设计（10分）" -> 10.0）
     for text in title_texts:
         m = _TITLE_TRAILING_PAREN_SCORE_RE.search(text)
@@ -182,23 +686,56 @@ def _extract_score_from_texts(
             if val > 0:
                 return round(val, 2)
 
-    # 2) 明确满分/上限锚点（优先于普通“得X分”，如 "每提供一个得2分，最高得6分" -> 6.0）
+    # 2) 标题/细则中的明确满分/标准分/配分/封顶/冒号分值锚点（优先于普通“得X分”）
     for group in (title_texts, criteria_texts):
-        best_anchor = 0.0
-        for text in group:
-            for m in _EXPLICIT_MAX_SCORE_ANCHOR_RE.finditer(text):
-                val = float(m.group(1))
-                if val > best_anchor:
-                    best_anchor = val
+        best_anchor = _extract_explicit_anchor_from_group(group)
         if best_anchor > 0:
-            return round(best_anchor, 2)
+            return best_anchor
 
-    all_texts = title_texts + [t for t in criteria_texts if t not in title_texts]
+    # 3) source.quote 管道表格行直接提取纯数字分值列（优先于原文引用中的泛文本）
+    effective_item = item_name or (title_texts[0] if title_texts else "")
+    for qt in q_texts:
+        if "|" in qt:
+            pipe_val = _extract_score_from_pipe_quote(
+                qt,
+                effective_item,
+                seq=seq,
+                clause_no=clause_no,
+            )
+            if pipe_val > 0:
+                return pipe_val
 
-    # 3) 零起点分值区间上限（如 "（0-8分）" / "得0～5分" -> 8.0 / 5.0）
+    # 4) 原文引用中的明确满分/上限锚点
+    if q_texts:
+        best_q_anchor = _extract_explicit_anchor_from_group(q_texts)
+        if best_q_anchor > 0:
+            return best_q_anchor
+
+    # 5) 评判细则 / 原文引用末尾括号分值（如 "每缺一项扣1分，扣完为止（5分）" -> 5.0）
+    #    防止将多档位末尾低档如 "优（10分）；差（1分）" 误判为满分
+    for text in criteria_texts + [t for t in q_texts if t not in criteria_texts]:
+        m = _TITLE_TRAILING_PAREN_SCORE_RE.search(text)
+        if m:
+            val = float(m.group(1))
+            if 0 < val <= 100:
+                prefix = text[max(0, m.start() - 10) : m.start()]
+                all_fen = [float(x.group(1)) for x in _ANY_FEN_SCORE_RE.finditer(text) if float(x.group(1)) <= 100]
+                if not any(w in text for w in ("每", "扣")) and (
+                    _LOW_TIER_PREFIX_RE.search(prefix) or (all_fen and max(all_fen) > val)
+                ):
+                    continue
+                return round(val, 2)
+
+    all_texts: list[str] = []
+    for t in title_texts + criteria_texts + q_texts:
+        if t and t not in all_texts:
+            all_texts.append(t)
+
+    # 6) 零起点分值区间上限（如 "（0-8分）" / "得0～5分" -> 8.0 / 5.0），避开多档位末尾低档（如 "一般得0-2分"）
     best_zero_range = 0.0
     for text in all_texts:
         tier_matches = list(_MULTI_TIER_SCORE_RE.finditer(text))
+        generic_max = _extract_max_generic_score(text) if "每" not in text else 0.0
         for m in _ZERO_RANGE_SCORE_RE.finditer(text):
             val = float(m.group(1))
             if val <= 0:
@@ -206,30 +743,60 @@ def _extract_score_from_texts(
             prefix = text[max(0, m.start() - 10) : m.start()]
             if len(tier_matches) >= 2 and _LOW_TIER_PREFIX_RE.search(prefix):
                 continue
+            if generic_max > val:
+                continue
             if val > best_zero_range:
                 best_zero_range = val
     if best_zero_range > 0:
         return round(best_zero_range, 2)
 
-    # 4) 描述句首分值声明（如 "5分，方案科学合理..." -> 5.0）
-    for text in criteria_texts + [t for t in title_texts if t not in criteria_texts]:
+    # 7) 描述句首分值声明（如 "5分，方案科学合理..." -> 5.0）
+    for text in criteria_texts + title_texts + q_texts:
         m = _LEADING_SCORE_DECL_RE.match(text)
         if m:
             val = float(m.group(1))
             if val > 0:
                 return round(val, 2)
 
-    # 5) 多档位并列取最高档（当未命中上述规则且不含“每/扣/加”等累加扣减词时）
+    # 8) 前导满分+扣分模式（如 "完全满足要求得10分，每有一项负偏离扣2分" -> 10.0）
+    for text in criteria_texts + title_texts + q_texts:
+        m_cut = _FIRST_PER_OR_DEDUCT_RE.search(text)
+        if not m_cut or m_cut.start() == 0:
+            continue
+        prefix = text[: m_cut.start()]
+        suffix = text[m_cut.start() :]
+        # 若为无上限累加加分（含“加”而不含“扣/减”），前导值仅为底分而非满分
+        if "扣" not in text and "减" not in text and "加" in suffix:
+            continue
+        lead_vals: list[float] = []
+        for m in _LEADING_BASE_SCORE_RE.finditer(prefix):
+            v1 = float(m.group(1))
+            v2 = float(m.group(2)) if m.group(2) else v1
+            val = max(v1, v2)
+            if 0 < val <= 100:
+                lead_vals.append(val)
+        if lead_vals:
+            return round(max(lead_vals), 2)
+
+    # 9) 多档位并列取最高档（当未命中上述规则且不含“每/扣/加”等累加扣减词时）
     for text in all_texts:
         if any(w in text for w in _INCREMENTAL_DEDUCT_CHARS):
             continue
         tier_vals = [
             float(m.group(1))
             for m in _MULTI_TIER_SCORE_RE.finditer(text)
-            if float(m.group(1)) > 0
+            if 0 < float(m.group(1)) <= 100
         ]
         if len(tier_vals) >= 2:
             return round(max(tier_vals), 2)
+
+    # 10) 通用非累加“得X分 / X-Y分”提取（文本不含“每”字，严格要求带“分”字且 0 < val <= 100）
+    for text in all_texts:
+        if "每" in text:
+            continue
+        val = _extract_max_generic_score(text)
+        if val > 0:
+            return val
 
     return 0.0
 
@@ -268,7 +835,7 @@ def _parse_explicit_score_value(value: Any, *, is_weight_field: bool = False) ->
 
     if has_fen:
         if not any(w in s for w in _INCREMENTAL_DEDUCT_CHARS):
-            m_fen = re.search(r"(\d+(?:\.\d+)?)\s*分", s)
+            m_fen = _ANY_FEN_SCORE_RE.search(s)
             if m_fen:
                 val = float(m_fen.group(1))
                 if val > 0:
@@ -283,7 +850,7 @@ def _parse_explicit_score_value(value: Any, *, is_weight_field: bool = False) ->
 
 
 def extract_scoring_item_score(raw: dict[str, Any] | str | None) -> float:
-    """多源智能分值提取：按 显式分值字段 -> score_tiers 分档 -> 标题/细则文本锚点 顺序提取正满分。
+    """多源智能分值提取：按 显式分值字段 -> score_tiers 分档 -> 标题/细则/原文引用文本与表格行 顺序提取正满分。
 
     若 score 字段为 0 / 0.0 / None / ""，绝不提前短路返回 0.0，继续回退检查后续字段与文本。
     """
@@ -329,7 +896,7 @@ def extract_scoring_item_score(raw: dict[str, Any] | str | None) -> float:
         if best_tier > 0:
             return round(best_tier, 2)
 
-    # (c) 从标题与评判标准文本中精准提取本项满分
+    # (c) 从标题、评判标准与原文引用（含 source.quote 管道表格行）精准提取本项满分
     title_texts: list[str] = []
     for key in ("item", "name"):
         v = raw.get(key)
@@ -346,8 +913,27 @@ def extract_scoring_item_score(raw: dict[str, Any] | str | None) -> float:
             if s and s not in criteria_texts:
                 criteria_texts.append(s)
 
-    if title_texts or criteria_texts:
-        val = _extract_score_from_texts(title_texts, criteria_texts)
+    quote_texts: list[str] = []
+    raw_sq = raw.get("source_quote")
+    if isinstance(raw_sq, str) and raw_sq.strip():
+        quote_texts.append(raw_sq.strip())
+    raw_src = raw.get("source")
+    if isinstance(raw_src, dict):
+        src_q = raw_src.get("quote")
+        if isinstance(src_q, str):
+            sq = src_q.strip()
+            if sq and sq not in quote_texts:
+                quote_texts.append(sq)
+
+    if title_texts or criteria_texts or quote_texts:
+        val = _extract_score_from_texts(
+            title_texts,
+            criteria_texts,
+            quote_texts,
+            item_name=title_texts[0] if title_texts else "",
+            seq=raw.get("seq"),
+            clause_no=str(raw.get("clause_no") or "").strip(),
+        )
         if val > 0:
             return round(val, 2)
 
@@ -938,6 +1524,8 @@ def build_matrix_from_scoring_points(scoring_points: list[dict[str, Any]]) -> di
             row_obj["is_subjective"] = _coerce_bool(sp["is_subjective"])
         if isinstance(sp.get("source"), dict):
             row_obj["source"] = dict(sp["source"])
+        if isinstance(sp.get("source_quote"), str) and sp["source_quote"].strip():
+            row_obj["source_quote"] = sp["source_quote"].strip()
         rows.append(row_obj)
 
     if not rows:
@@ -1201,6 +1789,8 @@ def _normalize_scoring_points(
                 sp_entry["is_subjective"] = _coerce_bool(sp["is_subjective"])
             if isinstance(sp.get("source"), dict):
                 sp_entry["source"] = dict(sp["source"])
+            if isinstance(sp.get("source_quote"), str) and sp["source_quote"].strip():
+                sp_entry["source_quote"] = sp["source_quote"].strip()
             out.append(sp_entry)
         if out:
             return out
@@ -1237,6 +1827,8 @@ def _normalize_scoring_points(
                     row_entry["is_subjective"] = _coerce_bool(r["is_subjective"])
                 if isinstance(r.get("source"), dict):
                     row_entry["source"] = dict(r["source"])
+                if isinstance(r.get("source_quote"), str) and r["source_quote"].strip():
+                    row_entry["source_quote"] = r["source_quote"].strip()
                 out.append(row_entry)
             if out:
                 return out
@@ -1254,7 +1846,7 @@ def _normalize_scoring_points(
                     score_v = extract_scoring_item_score(r)
                     explicit_max = _parse_explicit_score_value(r.get("max_score"))
                     max_score_v = explicit_max if explicit_max > 0 else score_v
-                    out.append({
+                    dim_entry: dict[str, Any] = {
                         "id": f"SP-{idx:03d}",
                         "clause_no": str(r.get("clause_no") or ""),
                         "category": str(r.get("category") or "未分类"),
@@ -1264,7 +1856,12 @@ def _normalize_scoring_points(
                         "full_score_criteria": str(r.get("description") or r.get("criteria") or ""),
                         "evidence_or_focus": str(r.get("evidence_or_focus") or ""),
                         "suggested_section": str(r.get("suggested_section") or r.get("response_section") or ""),
-                    })
+                    }
+                    if isinstance(r.get("source"), dict):
+                        dim_entry["source"] = dict(r["source"])
+                    if isinstance(r.get("source_quote"), str) and r["source_quote"].strip():
+                        dim_entry["source_quote"] = r["source_quote"].strip()
+                    out.append(dim_entry)
                 elif isinstance(r, str) and r.strip():
                     raw_text = r.strip()
                     score_v = extract_scoring_item_score({"name": raw_text, "description": raw_text})

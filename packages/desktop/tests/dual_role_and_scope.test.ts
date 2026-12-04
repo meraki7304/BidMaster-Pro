@@ -597,7 +597,8 @@ describe('Phase 2 全局外壳与核心 3 步流水线体验与权限回归', ()
     assert.strictEqual(generateSrc.includes('闸门'), false);
     assert.ok(generateSrc.includes('handleCancelOutlineTask'));
     assert.ok(generateSrc.includes('handleCancelPipelineTask'));
-    assert.ok(generateSrc.includes('开始精修'));
+    assert.ok(generateSrc.includes('handleCancelExpandTask'));
+    assert.ok(generateSrc.includes('改写选中段落'));
     assert.ok(generateSrc.includes("hasPermission(user, 'settings.llm', authRequired)"));
     assert.ok(generateSrc.includes("hasPermission(user, 'company.write', authRequired)"));
   });

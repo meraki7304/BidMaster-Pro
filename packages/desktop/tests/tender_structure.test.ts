@@ -197,4 +197,78 @@ describe('评分项漏项核对展示指标与分值格式化纯函数', () => {
       false,
     );
   });
+
+  it('ScoreCoveragePanel 在无分值标书（!hasScores）时隐藏分值列并展示按项数统计提示', () => {
+    const genSrc = readRenderer('pages/GeneratePage.tsx');
+    const panelStart = genSrc.indexOf('function ScoreCoveragePanel(');
+    const panelEnd = genSrc.indexOf('export default function GeneratePage()');
+    assert.ok(panelStart > 0 && panelEnd > panelStart, '应定位到 ScoreCoveragePanel 组件源码');
+    const panelSrc = genSrc.slice(panelStart, panelEnd);
+
+    // 1) 表头「分值」列与行内分值单元格必须受 hasScores 条件控制，!hasScores 时不渲染整列 '-'
+    assert.ok(
+      panelSrc.includes('{hasScores && <TableHead className="w-18.5">分值</TableHead>}'),
+      '表头分值列必须仅在 hasScores 为真时渲染',
+    );
+    assert.match(
+      panelSrc,
+      /\{hasScores\s*&&\s*\(\s*<TableCell className="align-top">\s*\{formattedScore\s*\?\s*\(\s*<Badge variant="primary" className="tabular-nums">\s*\{formattedScore\}\s*<\/Badge>\s*\)\s*:\s*\(\s*<span className="text-xs text-muted-foreground">-<\/span>\s*\)\}\s*<\/TableCell>\s*\)\}/,
+      '表体分值单元格必须受 hasScores 控制，且在 hasScores 为真时保留主色 Badge 与 "-" 兜底',
+    );
+    assert.equal(
+      /^\s*<TableHead className="w-18\.5">分值<\/TableHead>/m.test(panelSrc),
+      false,
+      '不应再无条件渲染分值列表头',
+    );
+
+    // 2) 顶部覆盖统计栏在 !hasScores && totalItemsCount > 0 时给出按项数统计说明
+    assert.match(
+      panelSrc,
+      /\{!hasScores\s*&&\s*totalItemsCount\s*>\s*0\s*&&\s*\(\s*<span className="text-muted-foreground">（标书未设单项分值，按项数统计）<\/span>\s*\)\}/,
+      '无分值且有评审项时必须在统计栏展示「（标书未设单项分值，按项数统计）」提示',
+    );
+
+    // 3) 指标判定逻辑校验：定性无分值、空列表与常规有分值三种情形
+    const qualitativeMetrics = computeScoreCoverageViewMetrics(
+      {
+        coverage_rate: 85.0,
+        covered_score: 0,
+        total_score: 0,
+        has_scores: false,
+      },
+      17,
+      3,
+    );
+    assert.equal(qualitativeMetrics.hasScores, false);
+    assert.equal(qualitativeMetrics.totalItemsCount > 0, true);
+    assert.equal(!qualitativeMetrics.hasScores && qualitativeMetrics.totalItemsCount > 0, true);
+
+    const emptyMetrics = computeScoreCoverageViewMetrics(
+      {
+        coverage_rate: 0,
+        covered_score: 0,
+        total_score: 0,
+        has_scores: false,
+        total_items: 0,
+      },
+      0,
+      0,
+    );
+    assert.equal(emptyMetrics.hasScores, false);
+    assert.equal(emptyMetrics.totalItemsCount, 0);
+    assert.equal(!emptyMetrics.hasScores && emptyMetrics.totalItemsCount > 0, false);
+
+    const scoredMetrics = computeScoreCoverageViewMetrics(
+      {
+        coverage_rate: 90,
+        covered_score: 90,
+        total_score: 100,
+        has_scores: true,
+      },
+      9,
+      1,
+    );
+    assert.equal(scoredMetrics.hasScores, true);
+    assert.equal(!scoredMetrics.hasScores && scoredMetrics.totalItemsCount > 0, false);
+  });
 });

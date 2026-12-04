@@ -38,6 +38,7 @@ from services.check.skills._passage_matcher import (
     build_matrix_from_scoring_points,
     extract_analysis_context,
     extract_scoring_item_score,
+    recover_scores_from_tender_text,
 )
 from services.interpret.skills.scoring_matrix_skill import (
     build_matrix_from_dimensions,
@@ -1827,6 +1828,304 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
         for u in d_zero["uncovered_detail"]:
             self.assertNotIn("0分", u["suggestion"])
 
+    async def test_score_coverage_api_recovers_zero_scores_from_tender_table_and_ai_with_db_persistence(self) -> None:
+        # 场景 1：历史项目 31 项评分项在 Analysis 中全为 0 且 description 不含数字，
+        # 但项目 Document.parsed_content 含跨页 Markdown 评分表 -> 规则表格恢复 31 项真实分值并持久化回写 DB
+        table_lines_p1 = [
+            "[[P:18]]",
+            "第五章 评标办法与评分标准",
+            "| 序号 | 评审因素 | 分值 | 评审标准 |",
+            "| --- | --- | --- | --- |",
+        ]
+        table_lines_p2 = ["[[P:19]]"]
+        expected_scores_31: list[float] = []
+        raw_rows_31: list[dict[str, Any]] = []
+        raw_kp_31: list[dict[str, Any]] = []
+
+        for i in range(1, 32):
+            if i <= 28:
+                item_name = f"核心评审指标{i:02d}"
+                cat = "技术" if i <= 20 else "商务"
+                true_sc = 3.0
+            elif i == 29:
+                item_name = "本地化售后网点证明"
+                cat = "售后"
+                true_sc = 5.0
+            elif i == 30:
+                item_name = "等保三级密码应用"
+                cat = "技术"
+                true_sc = 5.0
+            else:
+                item_name = "应急演练灾备能力"
+                cat = "售后"
+                true_sc = 6.0
+
+            expected_scores_31.append(true_sc)
+            row_line = f"| {i} | {item_name} | {true_sc:g} | 响应完整且措施切实可行 |"
+            if i <= 15:
+                table_lines_p1.append(row_line)
+            else:
+                table_lines_p2.append(row_line)
+            raw_rows_31.append({
+                "seq": i,
+                "id": f"SP-{i:03d}",
+                "item": item_name,
+                "category": cat,
+                "score": 0,
+                "max_score": 0,
+                "criteria": "响应完整且措施切实可行",
+            })
+            raw_kp_31.append({
+                "id": f"SP-{i:03d}",
+                "item": item_name,
+                "category": cat,
+                "score": 0,
+                "max_score": 0,
+                "full_score_criteria": "响应完整且措施切实可行",
+            })
+
+        self.assertEqual(sum(expected_scores_31), 100.0)
+        tender_table_doc = "\n".join(
+            [
+                "[[P:1]]",
+                "第一章 招标公告",
+                "某省智慧政务一期采购项目。",
+                "[[P:5]]",
+                "第二章 硬件设备清单",
+                "| 序号 | 设备名称 | 数量 | 单位 |",
+                "| --- | --- | --- | --- |",
+                "| 1 | 核心评审指标01演示设备 | 16 | 台 |",
+            ]
+            + table_lines_p1
+            + table_lines_p2
+        )
+
+        async with async_session()() as db:
+            user = (await db.execute(select(User).limit(1))).scalar_one()
+            proj_tbl = Project(name="历史31项0分表格自动恢复项目", user_id=user.id, config={})
+            db.add(proj_tbl)
+            await db.flush()
+            pid_tbl = str(proj_tbl.id)
+            db.add(
+                Document(
+                    project_id=proj_tbl.id,
+                    type=DocumentType.TENDER.value,
+                    file_path="/tmp/评分表招标文件.pdf",
+                    original_name="评分表招标文件.pdf",
+                    parsed_content=tender_table_doc,
+                    doc_metadata={"page_count": 20},
+                )
+            )
+            db.add(
+                Analysis(
+                    project_id=proj_tbl.id,
+                    dimensions={
+                        "_key_points": {
+                            "scoring_points": raw_kp_31,
+                            "summary": {
+                                "total_points": 31,
+                                "scoring_items_count": 31,
+                                "total_score": 0.0,
+                            },
+                        }
+                    },
+                    scoring_matrix={
+                        "rows": raw_rows_31,
+                        "total_score": 0.0,
+                        "category_scores": {"技术": 0.0, "商务": 0.0, "售后": 0.0},
+                        "row_count": 31,
+                    },
+                    risk_flags={},
+                )
+            )
+            await db.commit()
+
+        outline_28 = [
+            {
+                "id": f"ch_{i}",
+                "title": f"第{i}章 核心评审指标{i:02d}方案",
+                "level": 1,
+                "score_mapping": [f"SP-{i:03d}"],
+                "children": [],
+            }
+            for i in range(1, 29)
+        ]
+        await self.client.put(f"/api/generate/{pid_tbl}/outline", json={"nodes": outline_28})
+
+        with patch.object(
+            generate_router,
+            "get_agent_llm",
+            new=AsyncMock(side_effect=AssertionError("规则表格补分不应调用 LLM")),
+        ):
+            r_tbl = await self.client.get(f"/api/generate/{pid_tbl}/score-coverage")
+        self.assertEqual(r_tbl.status_code, 200, r_tbl.text)
+        d_tbl = r_tbl.json()["data"]
+        self.assertEqual(d_tbl["total_items"], 31)
+        self.assertEqual(d_tbl["covered_items"], 28)
+        self.assertEqual(d_tbl["uncovered_items"], 3)
+        self.assertEqual(d_tbl["total_score"], 100.0)
+        self.assertEqual(d_tbl["covered_score"], 84.0)
+        self.assertEqual(d_tbl["coverage_rate"], 84.0)
+        self.assertTrue(d_tbl["has_scores"])
+        self.assertEqual(d_tbl["score_mode"], "weighted")
+        self.assertEqual(len(d_tbl["recovered_scores"]), 31)
+
+        uncov_map = {u["score_item"]: u for u in d_tbl["uncovered_detail"]}
+        self.assertEqual(uncov_map["本地化售后网点证明"]["score"], 5.0)
+        self.assertEqual(uncov_map["等保三级密码应用"]["score"], 5.0)
+        self.assertEqual(uncov_map["应急演练灾备能力"]["score"], 6.0)
+        self.assertIn("（6分）", uncov_map["应急演练灾备能力"]["suggestion"])
+
+        # 验证真实分值已持久化回写至 Analysis.scoring_matrix 与 Analysis.dimensions["_key_points"]
+        async with async_session()() as db:
+            saved_tbl = (
+                await db.execute(select(Analysis).where(Analysis.project_id == pid_tbl))
+            ).scalar_one()
+            self.assertEqual(saved_tbl.scoring_matrix["total_score"], 100.0)
+            self.assertEqual(
+                [r["score"] for r in saved_tbl.scoring_matrix["rows"]],
+                expected_scores_31,
+            )
+            self.assertEqual(
+                saved_tbl.scoring_matrix["category_scores"],
+                {"技术": 65.0, "商务": 24.0, "售后": 11.0},
+            )
+            saved_kp = saved_tbl.dimensions["_key_points"]
+            self.assertEqual(
+                [sp["score"] for sp in saved_kp["scoring_points"]],
+                expected_scores_31,
+            )
+            self.assertEqual(
+                [sp["max_score"] for sp in saved_kp["scoring_points"]],
+                expected_scores_31,
+            )
+            self.assertEqual(saved_kp["summary"]["total_score"], 100.0)
+
+        # 场景 2：原文非标准数字表格（大类总分×权重百分比表述）+ 部分条目已有正分 -> 单次 use_ai=True 同源补分并落库
+        prose_tender_doc = "\n".join([
+            "[[P:1]]",
+            "第五章 评标办法与评分标准",
+            "本项目采用综合评分法，评标总分100分。",
+            "技术大类总分60分，包含核心架构设计与核心算法研发两项，各占技术大类权重50%。",
+            "售后大类总分40分，包含全天候驻场服务与应急备件储备两项，各占售后大类权重50%。",
+        ])
+
+        async with async_session()() as db:
+            user = (await db.execute(select(User).limit(1))).scalar_one()
+            proj_ai = Project(name="历史0分AI单次核对顺带补分项目", user_id=user.id, config={})
+            db.add(proj_ai)
+            await db.flush()
+            pid_ai = str(proj_ai.id)
+            db.add(
+                Document(
+                    project_id=proj_ai.id,
+                    type=DocumentType.TENDER.value,
+                    file_path="/tmp/权重法招标文件.pdf",
+                    original_name="权重法招标文件.pdf",
+                    parsed_content=prose_tender_doc,
+                    doc_metadata={"page_count": 5},
+                )
+            )
+            db.add(
+                Analysis(
+                    project_id=proj_ai.id,
+                    dimensions={
+                        "_key_points": {
+                            "scoring_points": [
+                                {"id": "SP-001", "item": "核心架构设计", "category": "技术", "score": 30, "max_score": 30, "full_score_criteria": "架构先进合理"},
+                                {"id": "SP-002", "item": "核心算法研发", "category": "技术", "score": 0, "max_score": 0, "full_score_criteria": "算法指标领先"},
+                                {"id": "SP-003", "item": "全天候驻场服务", "category": "售后", "score": 0, "max_score": 0, "full_score_criteria": "响应及时可靠"},
+                                {"id": "SP-004", "item": "应急备件储备", "category": "售后", "score": 0, "max_score": 0, "full_score_criteria": "备件储备充足"},
+                            ],
+                            "summary": {"total_points": 4, "scoring_items_count": 4, "total_score": 30.0},
+                        }
+                    },
+                    scoring_matrix={
+                        "rows": [
+                            {"seq": 1, "id": "SP-001", "item": "核心架构设计", "category": "技术", "score": 30, "max_score": 30, "criteria": "架构先进合理"},
+                            {"seq": 2, "id": "SP-002", "item": "核心算法研发", "category": "技术", "score": 0, "max_score": 0, "criteria": "算法指标领先"},
+                            {"seq": 3, "id": "SP-003", "item": "全天候驻场服务", "category": "售后", "score": 0, "max_score": 0, "criteria": "响应及时可靠"},
+                            {"seq": 4, "id": "SP-004", "item": "应急备件储备", "category": "售后", "score": 0, "max_score": 0, "criteria": "备件储备充足"},
+                        ],
+                        "total_score": 30.0,
+                        "category_scores": {"技术": 30.0, "售后": 0.0},
+                        "row_count": 4,
+                    },
+                    risk_flags={},
+                )
+            )
+            await db.commit()
+
+        await self.client.put(
+            f"/api/generate/{pid_ai}/outline",
+            json={
+                "nodes": [
+                    {"id": "n_arch", "title": "第一章 核心架构设计方案", "level": 1, "children": []},
+                    {"id": "n_ops", "title": "第二章 现场维保与响应承诺", "level": 1, "children": []},
+                ]
+            },
+        )
+
+        ai_seen_messages: list[list[dict[str, Any]]] = []
+
+        def _ai_recover_handler(messages: list[dict[str, Any]], _call_no: int, _kwargs: dict[str, Any]) -> dict[str, Any]:
+            ai_seen_messages.append(messages)
+            return {
+                "results": [
+                    {"idx": 1, "covered": True, "matched_node_id": "n_arch", "matched_section": "第一章 核心架构设计方案", "score": 30},
+                    {"idx": 2, "covered": False, "suggested_section": "核心算法研发方案", "suggested_parent_id": "", "suggested_parent_title": "", "score": 30},
+                    {"idx": 3, "covered": True, "matched_node_id": "n_ops", "matched_section": "第二章 现场维保与响应承诺", "score": 20},
+                    {"idx": 4, "covered": False, "suggested_section": "应急备件储备保障", "suggested_parent_id": "n_ops", "suggested_parent_title": "第二章 现场维保与响应承诺", "score": 20},
+                ]
+            }
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_ScriptedLLM(_ai_recover_handler))):
+            r_ai = await self.client.post(
+                f"/api/generate/{pid_ai}/score-coverage",
+                json={"use_ai": True},
+            )
+        self.assertEqual(r_ai.status_code, 200, r_ai.text)
+        # 仅单次 LLM 请求，同时附带招标评分原文片段与缺失分值回溯指令
+        self.assertEqual(len(ai_seen_messages), 1)
+        self.assertIn("真实满分数字", ai_seen_messages[0][0]["content"])
+        self.assertIn("【招标文件评标办法与评分标准原文片段】", ai_seen_messages[0][1]["content"])
+        self.assertIn("技术大类总分60分", ai_seen_messages[0][1]["content"])
+
+        d_ai = r_ai.json()["data"]
+        self.assertTrue(d_ai["used_ai"])
+        self.assertEqual(d_ai["total_score"], 100.0)
+        self.assertEqual(d_ai["covered_score"], 50.0)
+        self.assertEqual(d_ai["coverage_rate"], 50.0)
+        self.assertTrue(d_ai["has_scores"])
+        self.assertEqual(d_ai["score_mode"], "weighted")
+        self.assertEqual(len(d_ai["recovered_scores"]), 3)
+        self.assertEqual(d_ai["node_score_mappings"]["n_ops"][0]["score"], 20.0)
+
+        # 验证 AI 补回的分值持久化回写至 Analysis.scoring_matrix 与 _key_points
+        async with async_session()() as db:
+            saved_ai = (
+                await db.execute(select(Analysis).where(Analysis.project_id == pid_ai))
+            ).scalar_one()
+            self.assertEqual(saved_ai.scoring_matrix["total_score"], 100.0)
+            self.assertEqual(
+                [r["score"] for r in saved_ai.scoring_matrix["rows"]],
+                [30.0, 30.0, 20.0, 20.0],
+            )
+            self.assertEqual(
+                saved_ai.scoring_matrix["category_scores"],
+                {"技术": 60.0, "售后": 40.0},
+            )
+            saved_ai_kp = saved_ai.dimensions["_key_points"]
+            self.assertEqual(
+                [sp["score"] for sp in saved_ai_kp["scoring_points"]],
+                [30.0, 30.0, 20.0, 20.0],
+            )
+            self.assertEqual(
+                [sp["max_score"] for sp in saved_ai_kp["scoring_points"]],
+                [30.0, 30.0, 20.0, 20.0],
+            )
+            self.assertEqual(saved_ai_kp["summary"]["total_score"], 100.0)
+
     async def test_four_level_subsection_e2e_targeted_rewrite_and_insert(self) -> None:
         pid = await self._create_project_with_multi_docs("四级小节全链路定向重写与补写测试")
         nodes = [
@@ -2287,6 +2586,13 @@ class TestScoreCoverageAndFourLevelUnitSpecs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extract_scoring_item_score({"score": None, "points": "7.5"}), 7.5)
         self.assertEqual(extract_scoring_item_score({"score": "", "分值": "9.5分"}), 9.5)
         self.assertEqual(extract_scoring_item_score({"score": 0, "满分": 8}), 8.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "standard_score": 5}), 5.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "item_score": "6.5分"}), 6.5)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "sub_score": 4}), 4.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "标准分": "5分"}), 5.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "配分": "6分"}), 6.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "赋分": 7}), 7.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "得分": "3分"}), 3.0)
         self.assertEqual(extract_scoring_item_score({"score": 0, "weight": "30%"}), 0.0)
         self.assertEqual(extract_scoring_item_score({"score": 0, "权重": "40%"}), 0.0)
         self.assertEqual(extract_scoring_item_score({"score": 0, "weight": "20%（10分）"}), 10.0)
@@ -2372,7 +2678,148 @@ class TestScoreCoverageAndFourLevelUnitSpecs(unittest.IsolatedAsyncioTestCase):
             10.0,
         )
 
-        # 5) 严格防误提：“近3年”“不少于5人”“每提供一个得2分（无上限）”均不得误判为满分
+        # 4.5) 扩展中文评分表述：单条件得X分、非零区间、前导基准+扣分、criteria末尾括号、扩展锚点、source.quote 管道表格行
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "质量体系认证",
+                "criteria": "提供ISO9001证书得2分",
+            }),
+            2.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "总体实施方案",
+                "criteria": "方案科学合理得5-6分；基本可行得3-4分；一般得1-2分",
+            }),
+            6.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "项目组织方案",
+                "criteria": "方案科学合理得5-6分；基本可行得3-4分；不满足得0-1分",
+            }),
+            6.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "响应程度",
+                "criteria": "完全满足得4分，部分满足得2分，不满足得0分",
+            }),
+            4.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "技术参数偏离",
+                "criteria": "完全满足得10分，每缺一项扣2分",
+            }),
+            10.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "关键条款偏离",
+                "criteria": "完全满足要求得10分，每有一项负偏离扣2分",
+            }),
+            10.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "偏离扣分项",
+                "criteria": "优得10分，每出现1项负偏离扣2分",
+            }),
+            10.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "完整性扣分项",
+                "criteria": "每缺一项扣1分，扣完为止（5分）",
+            }),
+            5.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "多档括号项",
+                "criteria": "优（10分）；良（7分）；差（1分）",
+            }),
+            10.0,
+        )
+        for anchor_expr, exp_val in (
+            ("标准分5分，方案完整", 5.0),
+            ("配分5分，提供相关证明", 5.0),
+            ("赋分5分，满足全部需求", 5.0),
+            ("基础分5分，按偏离扣分", 5.0),
+            ("基准分5分，按偏离扣分", 5.0),
+            ("每提供一项得2分，封顶6分", 6.0),
+            ("每提供一项得2分，限得6分", 6.0),
+            ("每提供一项得2分，累计不超过6分", 6.0),
+            ("每提供一项得2分，合计不超过6分", 6.0),
+            ("共计6分，分项考核", 6.0),
+            ("满分：6，方案科学可行", 6.0),
+            ("标准分: 7.5，响应完整", 7.5),
+        ):
+            self.assertEqual(
+                extract_scoring_item_score({"score": 0, "item": "测试项", "criteria": anchor_expr}),
+                exp_val,
+                f"锚点提取失败: {anchor_expr}",
+            )
+
+        # source.quote / source_quote 管道表格行分值提取与序号列排除
+        self.assertEqual(
+            extract_scoring_item_score({
+                "seq": 1,
+                "item": "总体方案",
+                "score": 0,
+                "criteria": "方案科学合理",
+                "source": {"quote": "| 1 | 总体方案 | 5 | 方案科学合理 |"},
+            }),
+            5.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "seq": 5,
+                "item": "总体方案",
+                "score": 0,
+                "source_quote": "| 5 | 总体方案 | 5 | 方案科学合理 |",
+            }),
+            5.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "seq": 2,
+                "item": "项目团队",
+                "score": 0,
+                "source": {"quote": "| 2 | 项目团队 | 人员配置齐全 | 8分 |"},
+            }),
+            8.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "seq": 3,
+                "item": "定性审查项",
+                "score": 0,
+                "source": {"quote": "| 3 | 定性审查项 | 满足基本需求即可 |"},
+            }),
+            0.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "seq": 4,
+                "item": "纯权重占比项",
+                "score": 0,
+                "source": {"quote": "| 4 | 纯权重占比项 | 30% | 满足需求 |"},
+            }),
+            0.0,
+        )
+
+        # 5) 严格防误提：“近3年”“不少于5人”“每提供一个得2分（无上限）”“纯扣分”“无上限加分”“百分比”“分钟/分贝/分包”均不得误判为满分
         self.assertEqual(
             extract_scoring_item_score({
                 "score": 0,
@@ -2392,10 +2839,72 @@ class TestScoreCoverageAndFourLevelUnitSpecs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             extract_scoring_item_score({
                 "score": 0,
-                "item": "偏离扣分项",
-                "criteria": "优得10分，每出现1项负偏离扣2分",
+                "item": "纯扣分项",
+                "criteria": "提供基础方案，每出现1项负偏离扣2分",
             }),
             0.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "无上限加分项",
+                "criteria": "基本满足要求得5分，每多提供一个证书加2分",
+            }),
+            0.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "百分比分值项",
+                "criteria": "分值：30%",
+            }),
+            0.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "非分值单位项",
+                "criteria": "响应时间5-10分钟，噪音控制在30-40分贝，覆盖1-3分包",
+            }),
+            0.0,
+        )
+
+        # 5.5) recover_scores_from_tender_text 确定性表格匹配（带表头/跨页/无表头回退）与防误提测试
+        sample_tender_tables = "\n".join([
+            "## 设备清单表",
+            "| 序号 | 设备名称 | 数量 | 单位 |",
+            "| --- | --- | --- | --- |",
+            "| 1 | GPU推理服务器 | 16 | 台 |",
+            "",
+            "## 评分权重说明表",
+            "| 序号 | 评审因素 | 权重 | 评审标准 |",
+            "| --- | --- | --- | --- |",
+            "| 1 | 纯百分比项 | 30% | 仅展示百分比权重 |",
+            "",
+            "## 综合评分标准表",
+            "| 序号 | 评审因素 | 分值 | 评审标准 |",
+            "| --- | --- | --- | --- |",
+            "| 1 | 总体技术方案 | 12 | 架构完整、性能达标 |",
+            "[[P:19]]",
+            "| 2 | 售后服务与应急响应 | 8分 | 7x24小时响应 |",
+            "| 合计 | | 20 | |",
+        ])
+        recovered_tbl = recover_scores_from_tender_text(
+            [
+                {"idx": 1, "item_name": "总体技术方案", "score": 0},
+                {"idx": 2, "item_name": "售后服务与应急响应", "score": 0},
+                {"idx": 3, "item_name": "纯百分比项", "score": 0},
+                {"idx": 4, "item_name": "GPU推理服务器", "score": 0},
+            ],
+            sample_tender_tables,
+        )
+        self.assertEqual(recovered_tbl, {1: 12.0, 2: 8.0})
+
+        # 无表头管道表格回退：读取标题列紧邻右侧纯数字分值列，支持按列表 0-based 下标返回
+        headerless_tbl = "| 1 | 培训与知识转移 | 4 | 培训计划清晰完整 |"
+        self.assertEqual(
+            recover_scores_from_tender_text([{"item": "培训与知识转移", "score": 0}], headerless_tbl),
+            {0: 4.0},
         )
 
         # 6) 各构建器统一接入验证

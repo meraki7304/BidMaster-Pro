@@ -10,6 +10,7 @@ from core.skill_engine.base import Skill, SkillContext, SkillResult
 from services.check.skills._passage_matcher import (
     _parse_explicit_score_value,
     extract_scoring_item_score,
+    recover_scores_from_tender_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -715,6 +716,7 @@ class ScoreCoverageSkill(Skill):
         key_points = ctx.parameters.get("key_points")
         outline_sections = ctx.parameters.get("outline_sections", [])
         use_ai = bool(ctx.parameters.get("use_ai", False))
+        tender_scoring_context = str(ctx.parameters.get("tender_scoring_context") or "").strip()
 
         if not scoring_points and isinstance(key_points, dict):
             scoring_points = key_points.get("scoring_points")
@@ -733,6 +735,7 @@ class ScoreCoverageSkill(Skill):
 
         # 标准化评分项列表（安全分值 + 规范 sp_id + 序号对齐）
         normalized_items: list[dict[str, Any]] = []
+        recovered_by_idx: dict[int, float] = {}
         for item in score_items:
             if not isinstance(item, dict):
                 continue
@@ -746,7 +749,13 @@ class ScoreCoverageSkill(Skill):
                 sp_order_idx = idx_1based
             canonical_sp_id = raw_sp_id or f"SP-{sp_order_idx:03d}"
             category = str(item.get("category") or "未分类").strip() or "未分类"
+            had_zero_stored_score = (
+                ("_raw_stored_score" in item and float(item.get("_raw_stored_score") or 0.0) <= 0)
+                or ("score" in item and _parse_explicit_score_value(item.get("score")) <= 0)
+            )
             item_score = extract_scoring_item_score(item)
+            if had_zero_stored_score and 0 < item_score <= 100:
+                recovered_by_idx[idx_1based] = item_score
             criteria = str(
                 item.get("criteria")
                 or item.get("full_score_criteria")
@@ -776,10 +785,22 @@ class ScoreCoverageSkill(Skill):
         if not normalized_items:
             return SkillResult(success=False, error="无评分矩阵或评分细则数据")
 
+        # 第一步（规则表格恢复）：当仍有 score <= 0 条目且传入了招标评分原文片段时，确定性匹配原文评分表补分
+        if tender_scoring_context and any(e["score"] <= 0 for e in normalized_items):
+            unscored_entries = [e for e in normalized_items if e["score"] <= 0]
+            table_recovered = recover_scores_from_tender_text(unscored_entries, tender_scoring_context)
+            if table_recovered:
+                for entry in normalized_items:
+                    if entry["score"] <= 0 and entry["idx"] in table_recovered:
+                        val = round(float(table_recovered[entry["idx"]]), 2)
+                        if 0 < val <= 100:
+                            entry["score"] = val
+                            recovered_by_idx[entry["idx"]] = val
+
         outline_nodes = self._collect_section_nodes(outline_sections)
         binding_index = self._build_score_mapping_index(outline_nodes)
 
-        # 第二层：按需轻量 AI 语义对齐（失败或未启用时自动回退第一层高精度规则）
+        # 第二步（轻量 AI 语义核对 + 同源顺带补分，零额外 LLM 请求开销）
         used_ai = False
         ai_by_idx: dict[int, dict[str, Any]] = {}
         if use_ai and ctx.llm is not None and hasattr(ctx.llm, "collect_json") and outline_nodes:
@@ -787,7 +808,17 @@ class ScoreCoverageSkill(Skill):
                 ctx=ctx,
                 normalized_items=normalized_items,
                 outline_nodes=outline_nodes,
+                tender_scoring_context=tender_scoring_context,
             )
+
+        if used_ai and ai_by_idx:
+            for entry in normalized_items:
+                if entry["score"] <= 0:
+                    ai_dec = ai_by_idx.get(entry["idx"])
+                    ai_sc = float(ai_dec.get("score") or 0.0) if isinstance(ai_dec, dict) else 0.0
+                    if 0 < ai_sc <= 100:
+                        entry["score"] = round(ai_sc, 2)
+                        recovered_by_idx[entry["idx"]] = entry["score"]
 
         coverage_map: dict[str, str] = {}
         covered_items: list[dict[str, Any]] = []
@@ -904,6 +935,17 @@ class ScoreCoverageSkill(Skill):
             coverage_rate = round(rate_val * 100, 1)
             score_mode = "mixed"
 
+        recovered_scores: list[dict[str, Any]] = [
+            {
+                "idx": entry["idx"],
+                "sp_id": entry["sp_id"],
+                "item_name": entry["item_name"],
+                "score": entry["score"],
+            }
+            for entry in normalized_items
+            if entry["idx"] in recovered_by_idx and entry["score"] > 0
+        ]
+
         return SkillResult(
             success=True,
             data={
@@ -920,6 +962,7 @@ class ScoreCoverageSkill(Skill):
                 "uncovered_detail": uncovered_items,
                 "used_ai": used_ai,
                 "node_score_mappings": node_score_mappings,
+                "recovered_scores": recovered_scores,
             },
         )
 
@@ -956,6 +999,7 @@ class ScoreCoverageSkill(Skill):
                 "id": sp_id,
                 "sp_id": sp_id,
                 "_sp_order_idx": sp_idx,
+                "_raw_stored_score": _parse_explicit_score_value(sp.get("score")),
                 "name": name,
                 "item": name,
                 "category": str(sp.get("category") or "未分类"),
@@ -968,6 +1012,10 @@ class ScoreCoverageSkill(Skill):
             }
             if isinstance(sp.get("score_tiers"), list):
                 entry["score_tiers"] = list(sp["score_tiers"])
+            if isinstance(sp.get("source"), dict):
+                entry["source"] = dict(sp["source"])
+            if isinstance(sp.get("source_quote"), str) and sp["source_quote"].strip():
+                entry["source_quote"] = sp["source_quote"].strip()
             items.append(entry)
         return items
 
@@ -992,6 +1040,7 @@ class ScoreCoverageSkill(Skill):
             if not isinstance(item, dict):
                 continue
             copy_item = dict(item)
+            copy_item.setdefault("_raw_stored_score", _parse_explicit_score_value(item.get("score")))
             name_key = str(copy_item.get("item") or copy_item.get("name") or "").strip().lower()
             matched_sp = sp_by_name.get(name_key)
             if not matched_sp and name_key:
@@ -1020,6 +1069,10 @@ class ScoreCoverageSkill(Skill):
                     copy_item["clause_no"] = sp.get("clause_no") or ""
                 if not copy_item.get("score_tiers") and isinstance(sp.get("score_tiers"), list):
                     copy_item["score_tiers"] = list(sp["score_tiers"])
+                if not copy_item.get("source") and isinstance(sp.get("source"), dict):
+                    copy_item["source"] = dict(sp["source"])
+                if not copy_item.get("source_quote") and isinstance(sp.get("source_quote"), str) and sp["source_quote"].strip():
+                    copy_item["source_quote"] = sp["source_quote"].strip()
                 if cur_score <= 0:
                     sp_score = extract_scoring_item_score(sp)
                     if sp_score > 0:
@@ -1444,8 +1497,9 @@ class ScoreCoverageSkill(Skill):
         ctx: SkillContext,
         normalized_items: list[dict[str, Any]],
         outline_nodes: list[dict[str, Any]],
+        tender_scoring_context: str = "",
     ) -> tuple[dict[int, dict[str, Any]], bool]:
-        """第二层：将评分项与 1~4 级目录树组装为紧凑 JSON Prompt，调用 AI 做招投标语义覆盖核对。"""
+        """第二层：将评分项与 1~4 级目录树组装为紧凑 JSON Prompt，调用 AI 做招投标语义覆盖核对（缺分时同源顺带查明满分）。"""
         items_payload = [
             {
                 "idx": e["idx"],
@@ -1480,6 +1534,40 @@ class ScoreCoverageSkill(Skill):
             if tc and tc not in node_by_core:
                 node_by_core[tc] = n
 
+        clean_scoring_ctx = (tender_scoring_context or "").strip()
+        need_score_recovery = bool(clean_scoring_ctx and any(e["score"] <= 0 for e in normalized_items))
+
+        score_recovery_instruction = ""
+        json_schema_example = (
+            '{"results": [{"idx": 1, "covered": true, "matched_node_id": "节点ID", '
+            '"matched_section": "命中的目录标题", "suggested_section": "", '
+            '"suggested_parent_id": "", "suggested_parent_title": ""}]}'
+        )
+        if need_score_recovery:
+            score_recovery_instruction = (
+                "5. 若【评分项清单】中有 score 为 0 的条目，请同时对照【招标文件评标办法与评分标准原文片段】"
+                "查明该项在原招标评分表中的真实满分数字并在对应结果对象中返回 `\"score\": 数字`"
+                "（若原文为大类总分×权重百分比请折算出具体分值；若招标文件确属合格制/定性评审未设单项分值则返回 0；"
+                "已有正分值的条目保持原分值）。\n"
+            )
+            json_schema_example = (
+                '{"results": [{"idx": 1, "covered": true, "matched_node_id": "节点ID", '
+                '"matched_section": "命中的目录标题", "suggested_section": "", '
+                '"suggested_parent_id": "", "suggested_parent_title": "", "score": 10}]}'
+            )
+
+        user_content = (
+            "【评分项清单】\n"
+            f"{json.dumps(items_payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+            "【当前投标目录树（1~4级）】\n"
+            f"{json.dumps(outline_payload, ensure_ascii=False, separators=(',', ':'))}"
+        )
+        if need_score_recovery:
+            user_content += (
+                "\n\n【招标文件评标办法与评分标准原文片段】\n"
+                f"{clean_scoring_ctx[:20000]}"
+            )
+
         messages = [
             {
                 "role": "system",
@@ -1495,20 +1583,14 @@ class ScoreCoverageSkill(Skill):
                     "返回该现有父章的 `suggested_parent_id` 与 `suggested_parent_title`；\n"
                     "   - 若应独立新建一级章，则 `suggested_parent_id` 与 `suggested_parent_title` 均返回空字符串 \"\"；\n"
                     "4. 严禁编造目录树中不存在的 node_id。\n"
+                    f"{score_recovery_instruction}"
                     "只返回标准 JSON，不要输出任何额外文字：\n"
-                    '{"results": [{"idx": 1, "covered": true, "matched_node_id": "节点ID", '
-                    '"matched_section": "命中的目录标题", "suggested_section": "", '
-                    '"suggested_parent_id": "", "suggested_parent_title": ""}]}'
+                    f"{json_schema_example}"
                 ),
             },
             {
                 "role": "user",
-                "content": (
-                    "【评分项清单】\n"
-                    f"{json.dumps(items_payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
-                    "【当前投标目录树（1~4级）】\n"
-                    f"{json.dumps(outline_payload, ensure_ascii=False, separators=(',', ':'))}"
-                ),
+                "content": user_content,
             },
         ]
 
@@ -1573,8 +1655,13 @@ class ScoreCoverageSkill(Skill):
             else:
                 is_covered = bool(resolved_node is not None)
 
+            raw_ai_score = row.get("score")
+            ai_score = _parse_explicit_score_value(raw_ai_score) if raw_ai_score is not None else 0.0
+            if not (0 < ai_score <= 100):
+                ai_score = 0.0
+
             if is_covered and resolved_node is not None:
-                parsed[item_idx] = {
+                entry_parsed: dict[str, Any] = {
                     "covered": True,
                     "matched_node": resolved_node,
                 }
@@ -1589,7 +1676,7 @@ class ScoreCoverageSkill(Skill):
                 else:
                     sp_id = ""
                     sp_title = ""
-                parsed[item_idx] = {
+                entry_parsed = {
                     "covered": False,
                     "matched_node": None,
                     "suggested_section": s_sec,
@@ -1598,10 +1685,13 @@ class ScoreCoverageSkill(Skill):
                 }
             else:
                 # AI 宣称 covered=True 但给出的节点不存在，标记为 covered=True & matched_node=None 触发单项规则回退
-                parsed[item_idx] = {
+                entry_parsed = {
                     "covered": True,
                     "matched_node": None,
                 }
+            if ai_score > 0:
+                entry_parsed["score"] = round(ai_score, 2)
+            parsed[item_idx] = entry_parsed
 
         if not parsed:
             logger.warning("[ScoreCoverageSkill] AI 语义核对未能解析出有效条目，自动回退高精度规则匹配")

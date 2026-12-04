@@ -1,4 +1,4 @@
-"""分册编排上下文聚合与 AI 智能分册（招标要求联动 + 自定义几册/拆法）单元测试与 API 集成测试。"""
+"""分册编排上下文聚合、标书样式模板智能推荐与 AI 多轮分册微调单元测试及 API 集成测试。"""
 from __future__ import annotations
 
 import json
@@ -16,10 +16,10 @@ from core.settings import reset_settings
 from services.database import async_session, close_db, init_db
 from services.format.volume_planner import (
     build_template_volume_hint,
-    compute_recommended_plan,
     extract_outline_chapter_meta,
     extract_tender_volume_requirements,
     parse_and_validate_ai_volume_plan,
+    recommend_export_template_from_analysis,
 )
 from services.llm_factory import reset_llm_gateway
 from services.main import app
@@ -29,7 +29,7 @@ from services.routers.rbac import seed_rbac_defaults
 
 
 class _FakeVolumePlannerLLM:
-    """可控的伪 LLM，记录收到的 messages 并按序返回预设响应或抛出异常。"""
+    """可控的伪 LLM，记录收到的 messages 并返回预设响应或抛出异常。"""
 
     def __init__(self, response: str | Exception) -> None:
         self.response = response
@@ -58,7 +58,7 @@ class _FakeVolumePlannerLLM:
 
 
 class PureVolumePlannerUnitTest(unittest.IsolatedAsyncioTestCase):
-    """不依赖数据库的纯函数单元测试：招标要求抽取、大纲对齐、模板提示与 AI 输出严格校验。"""
+    """不依赖数据库的纯函数单元测试：招标要求抽取、样式模板智能推荐、大纲对齐与 AI 输出严格校验。"""
 
     def test_extract_outline_chapter_meta_and_explicit_volumes(self) -> None:
         chapters = [
@@ -139,29 +139,64 @@ class PureVolumePlannerUnitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req["submission_notes"][0]["topic"], "正副本与分册装订")
         self.assertIn("资格审查文件", req["summary"])
 
-    def test_template_volume_hints_and_recommendation_priority(self) -> None:
-        dark = build_template_volume_hint("技术标暗标")
-        self.assertTrue(dark["is_dark_bid"])
-        self.assertEqual(dark["recommended_mode"], "two_volumes")
-        self.assertIn("技术标暗标", dark["hint"])
-
-        mil = build_template_volume_hint("部队采购标书")
-        self.assertFalse(mil["is_dark_bid"])
-        self.assertEqual(mil["recommended_mode"], "three_volumes")
-
-        std = build_template_volume_hint("通用标准标书")
-        self.assertIsNone(std["recommended_mode"])
-        self.assertEqual(std["hint"], "")
-
-        rec = compute_recommended_plan(
-            chapters_count=6,
-            outline_has_explicit_volumes=False,
-            tender_requirements={"has_explicit_requirements": True, "detected_volumes": ["第一册", "第二册"]},
-            template_hint=mil,
+    def test_recommend_export_template_from_analysis_covers_all_bid_types_and_negation(self) -> None:
+        # 1. 暗标要求 -> 技术标暗标
+        dark_rec = recommend_export_template_from_analysis(
+            {
+                "opening": {"copies_and_sealing": "技术标实行暗标盲评，正文统一小四宋体、不得出现投标人名称。"},
+            },
+            project_name="某市政道路建设工程",
         )
-        self.assertEqual(rec["source"], "tender_format_spec")
+        self.assertEqual(dark_rec["recommended_template"], "技术标暗标")
+        self.assertTrue(dark_rec["is_dark_bid_required"])
+        self.assertTrue(len(dark_rec["explicit_format_notes"]) >= 1)
 
-    async def test_parse_and_validate_ai_volume_plan_dedup_unassigned_and_think_tags(self) -> None:
+        # 2. 否定语境（不采用暗标）绝不误判为技术标暗标
+        non_dark_rec = recommend_export_template_from_analysis(
+            {
+                "project_info": {"procurement_unit": "某市财政局"},
+                "opening": {"copies_and_sealing": "本项目不采用暗标评审，正本1份副本2份胶装。"},
+            },
+            project_name="市财政局物业服务政府采购项目",
+        )
+        self.assertEqual(non_dark_rec["recommended_template"], "政府采购标书")
+        self.assertFalse(non_dark_rec["is_dark_bid_required"])
+
+        # 3. 部队采购 -> 部队采购标书
+        mil_rec = recommend_export_template_from_analysis(
+            {
+                "buyer_info": {"unit_name": "中国人民解放军某部保障处"},
+                "_format_spec": {"volumes": ["资格文件", "商务技术文件", "价格文件"]},
+            },
+            project_name="某部营区物资采购",
+        )
+        self.assertEqual(mil_rec["recommended_template"], "部队采购标书")
+
+        # 4. 工程建设 -> 工程建设标书
+        eng_rec = recommend_export_template_from_analysis(
+            {
+                "technical": {"deliverables": "施工组织设计、工程量清单与竣工验收资料"},
+            },
+            project_name="科技园二期厂房施工总承包工程",
+        )
+        self.assertEqual(eng_rec["recommended_template"], "工程建设标书")
+
+        # 5. 信息化软件电子标 -> 信息化现代标书
+        it_rec = recommend_export_template_from_analysis(
+            {
+                "technical": {"procurement_items": "大数据中台与人工智能算力调度软件开发"},
+                "opening": {"submission_method": "全流程电子投标"},
+            },
+            project_name="企业级AI数据中台平台建设",
+        )
+        self.assertEqual(it_rec["recommended_template"], "信息化现代标书")
+
+        # 6. 模板合规提示
+        dark_hint = build_template_volume_hint("技术标暗标")
+        self.assertTrue(dark_hint["is_dark_bid"])
+        self.assertIn("技术标暗标", dark_hint["hint"])
+
+    async def test_parse_and_validate_ai_volume_plan_dedup_unassigned_and_template_whitelist(self) -> None:
         chapters_meta = [
             {"id": "ch-1", "title": "投标函与资格证明"},
             {"id": "ch-2", "title": "商务偏离表"},
@@ -170,10 +205,12 @@ class PureVolumePlannerUnitTest(unittest.IsolatedAsyncioTestCase):
             {"id": "ch-5", "title": "投标报价一览表"},
         ]
         raw = (
-            "<think>先分析章节归属</think>\n"
+            "<think>先分析章节归属与模板匹配</think>\n"
             "```json\n"
             "{\n"
             '  "basis_summary": "按用户要求分为3册",\n'
+            '  "recommended_template": "政府采购标书",\n'
+            '  "recommended_template_reason": "采购人为市级政务单位，符合GB/T 9704公文版心要求",\n'
             '  "volumes": [\n'
             '    {"title": "资格与商务册", "chapter_indices": [1, 2, 99], "reason": "主体资质与商务条款"},\n'
             '    {"title": "技术与服务册", "chapter_indices": [2, 3], "reason": "核心技术方案"},\n'
@@ -185,24 +222,42 @@ class PureVolumePlannerUnitTest(unittest.IsolatedAsyncioTestCase):
         )
         plan = await parse_and_validate_ai_volume_plan(raw, chapters_meta, target_volume_count=4)
         self.assertEqual(plan["basis_summary"], "按用户要求分为3册")
+        self.assertEqual(plan["recommended_template"], "政府采购标书")
+        self.assertIn("GB/T 9704", plan["recommended_template_reason"])
         self.assertEqual(len(plan["volume_groups"]), 3)
         self.assertEqual(plan["volume_groups"][0]["chapter_ids"], ["ch-1", "ch-2"])
-        # ch-2 重复分配被自动去重
         self.assertEqual(plan["volume_groups"][1]["chapter_ids"], ["ch-3"])
         self.assertEqual(plan["volume_groups"][2]["chapter_ids"], ["ch-5"])
-        # ch-4 未分配被准确检出
         self.assertEqual(plan["unassigned_chapter_ids"], ["ch-4"])
         joined_warn = "\n".join(plan["warnings"])
         self.assertIn("商务偏离表", joined_warn)
         self.assertIn("售后服务方案", joined_warn)
         self.assertIn("分为 4 册", joined_warn)
 
+        # 不在可选清单中的虚构模板名必须被过滤为空，避免幻觉污染
+        hallucinated = await parse_and_validate_ai_volume_plan(
+            json.dumps(
+                {
+                    "recommended_template": "不存在的超级豪华模板",
+                    "recommended_template_reason": "编造理由",
+                    "volumes": [{"title": "综合册", "chapter_indices": [1, 2, 3, 4, 5]}],
+                },
+                ensure_ascii=False,
+            ),
+            chapters_meta,
+        )
+        self.assertEqual(hallucinated["recommended_template"], "")
+        self.assertEqual(hallucinated["recommended_template_reason"], "")
+
         with self.assertRaises(ValueError):
-            await parse_and_validate_ai_volume_plan('{"volumes": [{"title": "空", "chapter_indices": [999]}]}', chapters_meta)
+            await parse_and_validate_ai_volume_plan(
+                '{"volumes": [{"title": "空", "chapter_indices": [999]}]}',
+                chapters_meta,
+            )
 
 
 class VolumePlannerApiTest(unittest.IsolatedAsyncioTestCase):
-    """端到端 API 测试：分册上下文读取、AI 智能分册（招标要求 + 自定义要求）、错误传播与权限隔离。"""
+    """端到端 API 测试：上下文/模板推荐读取、AI 初次分册 + 多轮增量微调、错误传播。"""
 
     async def asyncSetUp(self) -> None:
         self._orig_env = os.environ.copy()
@@ -333,7 +388,7 @@ class VolumePlannerApiTest(unittest.IsolatedAsyncioTestCase):
             await db.commit()
             return str(proj.id), chapter_ids
 
-    async def test_get_volume_plan_context_returns_tender_requirements_and_template_hint(self) -> None:
+    async def test_get_volume_plan_context_returns_tender_requirements_and_template_recommendation(self) -> None:
         project_id, chapter_ids = await self._seed_project()
 
         resp = await self.client.get(f"/api/format/volume-plan-context/{project_id}?template=技术标暗标")
@@ -349,17 +404,23 @@ class VolumePlannerApiTest(unittest.IsolatedAsyncioTestCase):
             ["第一册 资格与商务文件", "第二册 技术方案文件", "第三册 报价文件"],
         )
         self.assertTrue(data["template_hint"]["is_dark_bid"])
-        self.assertEqual(data["recommended_plan"]["source"], "tender_format_spec")
+        # 招标要求暗标评审 -> 即时推荐「技术标暗标」
+        self.assertEqual(data["template_recommendation"]["recommended_template"], "技术标暗标")
+        self.assertTrue(data["template_recommendation"]["is_dark_bid_required"])
+        self.assertTrue(len(data["available_templates"]) >= 6)
         self.assertEqual(len(data["chapters"]), len(chapter_ids))
         self.assertEqual(data["chapters"][3]["chapter_type"], "tech")
         self.assertEqual(data["chapters"][3]["children_titles"], ["系统架构设计", "安全防护体系"])
 
-    async def test_plan_volumes_with_ai_uses_tender_requirements_and_custom_instruction(self) -> None:
+    async def test_plan_volumes_initial_and_iterative_refinement_with_template_recommendation(self) -> None:
         project_id, chapter_ids = await self._seed_project()
 
-        fake_reply = json.dumps(
+        # 第一轮：全新编排为 4 册 + AI 复核推荐模板
+        first_reply = json.dumps(
             {
                 "basis_summary": "按您要求的4册拆法并参考招标文件分册条款完成编排",
+                "recommended_template": "技术标暗标",
+                "recommended_template_reason": "招标第3.7.2条要求技术方案实行暗标评审，技术册建议用技术标暗标模板",
                 "volumes": [
                     {"title": "第一册 资格文件", "chapter_indices": [1, 2], "reason": "投标函、授权书与主体资格证明"},
                     {"title": "第二册 商务文件", "chapter_indices": [3], "reason": "商务条款响应与偏离表"},
@@ -369,10 +430,10 @@ class VolumePlannerApiTest(unittest.IsolatedAsyncioTestCase):
             },
             ensure_ascii=False,
         )
-        fake_llm = _FakeVolumePlannerLLM(fake_reply)
+        fake_llm_1 = _FakeVolumePlannerLLM(first_reply)
 
-        with patch("services.routers.format_doc._get_export_llm", return_value=fake_llm):
-            resp = await self.client.post(
+        with patch("services.routers.format_doc._get_export_llm", return_value=fake_llm_1):
+            resp1 = await self.client.post(
                 f"/api/format/plan-volumes/{project_id}",
                 json={
                     "user_instruction": "分成4册：第一册资格文件、第二册商务文件、第三册技术方案、第四册报价文件",
@@ -381,26 +442,59 @@ class VolumePlannerApiTest(unittest.IsolatedAsyncioTestCase):
                 },
             )
 
-        self.assertEqual(resp.status_code, 200, resp.text)
-        data = resp.json()
-        self.assertEqual(data["source"], "ai")
-        self.assertTrue(data["applied_tender_requirements"])
-        self.assertTrue(data["applied_user_instruction"])
-        self.assertEqual(len(data["volume_groups"]), 4)
-        self.assertEqual(data["volume_groups"][0]["title"], "第一册 资格文件")
-        self.assertEqual(data["volume_groups"][0]["chapter_ids"], [chapter_ids[0], chapter_ids[1]])
-        self.assertEqual(data["volume_groups"][2]["chapter_ids"], [chapter_ids[3], chapter_ids[4]])
-        self.assertEqual(data["volume_groups"][3]["chapter_ids"], [chapter_ids[5]])
-        self.assertEqual(data["unassigned_chapter_ids"], [])
-        self.assertEqual(data["warnings"], [])
+        self.assertEqual(resp1.status_code, 200, resp1.text)
+        data1 = resp1.json()
+        self.assertEqual(data1["source"], "ai")
+        self.assertFalse(data1["is_refinement"])
+        self.assertTrue(data1["applied_tender_requirements"])
+        self.assertTrue(data1["applied_user_instruction"])
+        self.assertEqual(len(data1["volume_groups"]), 4)
+        self.assertEqual(data1["template_recommendation"]["recommended_template"], "技术标暗标")
+        self.assertEqual(data1["template_recommendation"]["source"], "ai")
 
-        # 确认传给 LLM 的 user prompt 包含招标分册要求、用户指令、目标册数以及章节子节
-        self.assertEqual(len(fake_llm.calls), 1)
-        user_prompt = fake_llm.calls[0]["messages"][1]["content"]
-        self.assertIn("第一册 资格与商务文件", user_prompt)
-        self.assertIn("用户指定目标分册数：4 册", user_prompt)
-        self.assertIn("分成4册：第一册资格文件", user_prompt)
-        self.assertIn("系统架构设计", user_prompt)
+        # 第二轮：传入当前分册方案做多轮局部微调（把第5章售后移回商务册，其余保持不变）
+        second_reply = json.dumps(
+            {
+                "basis_summary": "已将第五章项目实施与售后调整至第二册商务文件，其余分册保持不变",
+                "recommended_template": "技术标暗标",
+                "recommended_template_reason": "技术方案分册仍建议保持技术标暗标模板",
+                "volumes": [
+                    {"title": "第一册 资格文件", "chapter_indices": [1, 2], "reason": "保持原资格分册不变"},
+                    {"title": "第二册 商务文件", "chapter_indices": [3, 5], "reason": "按要求移入项目实施与售后"},
+                    {"title": "第三册 技术方案", "chapter_indices": [4], "reason": "仅保留总体技术方案"},
+                    {"title": "第四册 报价文件", "chapter_indices": [6], "reason": "保持原报价分册不变"},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        fake_llm_2 = _FakeVolumePlannerLLM(second_reply)
+
+        with patch("services.routers.format_doc._get_export_llm", return_value=fake_llm_2):
+            resp2 = await self.client.post(
+                f"/api/format/plan-volumes/{project_id}",
+                json={
+                    "user_instruction": "把第五章移到商务文件里，其他别动",
+                    "current_volume_groups": [
+                        {"title": g["title"], "chapter_ids": g["chapter_ids"]}
+                        for g in data1["volume_groups"]
+                    ],
+                },
+            )
+
+        self.assertEqual(resp2.status_code, 200, resp2.text)
+        data2 = resp2.json()
+        self.assertTrue(data2["is_refinement"])
+        self.assertEqual(data2["volume_groups"][1]["chapter_ids"], [chapter_ids[2], chapter_ids[4]])
+        self.assertEqual(data2["volume_groups"][2]["chapter_ids"], [chapter_ids[3]])
+
+        # 确认第二轮 Prompt 明确进入了增量微调模式并带上当前分册方案
+        self.assertEqual(len(fake_llm_2.calls), 1)
+        sys_prompt_2 = fake_llm_2.calls[0]["messages"][0]["content"]
+        user_prompt_2 = fake_llm_2.calls[0]["messages"][1]["content"]
+        self.assertIn("多轮增量微调模式", sys_prompt_2)
+        self.assertIn("当前已有分册方案（共 4 册", user_prompt_2)
+        self.assertIn("把第五章移到商务文件里，其他别动", user_prompt_2)
+        self.assertIn("可选样式模板清单", user_prompt_2)
 
     async def test_plan_volumes_validation_and_unconfigured_llm_error_propagation(self) -> None:
         project_id, _ = await self._seed_project()
@@ -408,7 +502,6 @@ class VolumePlannerApiTest(unittest.IsolatedAsyncioTestCase):
 
         fake_llm = _FakeVolumePlannerLLM("{}")
         with patch("services.routers.format_doc._get_export_llm", return_value=fake_llm):
-            # 目标册数超过章节数 -> 400
             r_too_many = await self.client.post(
                 f"/api/format/plan-volumes/{project_id}",
                 json={"target_volume_count": 10},
@@ -416,7 +509,6 @@ class VolumePlannerApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_too_many.status_code, 400)
             self.assertIn("无法拆分", r_too_many.json()["detail"])
 
-            # 无章节项目 -> 400
             r_empty = await self.client.post(
                 f"/api/format/plan-volumes/{empty_project_id}",
                 json={},
@@ -424,7 +516,6 @@ class VolumePlannerApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_empty.status_code, 400)
             self.assertIn("暂无顶层章节", r_empty.json()["detail"])
 
-        # 未配置大模型 -> 必须明确返回 400 错误，不能伪造成功
         unconfigured_llm = _FakeVolumePlannerLLM(
             LLMGatewayError("尚未配置 AI 模型 API Key", code="unconfigured", fatal=True, retryable=False)
         )

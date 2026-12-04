@@ -296,6 +296,7 @@ class PlanVolumesPayload(BaseModel):
     user_instruction: str | None = None
     target_volume_count: int | None = None
     template: str | None = None
+    current_volume_groups: list[VolumeGroupItem] | None = None
 
 
 class ExportVolumesPayload(BaseModel):
@@ -2347,6 +2348,11 @@ async def plan_project_volumes_route(
             user_instruction=req.user_instruction or "",
             target_volume_count=req.target_volume_count,
             template=req.template,
+            current_volume_groups=(
+                [g.model_dump() for g in req.current_volume_groups]
+                if req.current_volume_groups is not None
+                else None
+            ),
         )
     except (AgentDisabledError, LLMGatewayError, JsonRepairError):
         raise

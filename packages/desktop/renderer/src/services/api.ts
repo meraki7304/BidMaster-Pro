@@ -1965,8 +1965,17 @@ export interface VolumePlanTenderRequirements {
 export interface VolumePlanTemplateHint {
   template: string;
   is_dark_bid: boolean;
-  recommended_mode: 'per_chapter' | 'three_volumes' | 'two_volumes' | null;
   hint: string;
+}
+
+export interface VolumePlanTemplateRecommendation {
+  recommended_template: string;
+  reason: string;
+  source: 'ai' | 'tender_analysis' | 'project_name' | 'default' | string;
+  confidence: 'high' | 'medium' | 'low' | string;
+  matched_signals?: string[];
+  explicit_format_notes?: string[];
+  is_dark_bid_required?: boolean;
 }
 
 export interface VolumePlanChapterMeta {
@@ -1988,11 +1997,8 @@ export interface VolumePlanContextResponse {
   outline_has_explicit_volumes: boolean;
   tender_requirements: VolumePlanTenderRequirements;
   template_hint: VolumePlanTemplateHint;
-  recommended_plan: {
-    source: string;
-    recommended_mode: 'per_chapter' | 'three_volumes' | 'two_volumes' | null;
-    reason: string;
-  };
+  template_recommendation?: VolumePlanTemplateRecommendation;
+  available_templates?: Array<{ name: string; description: string }>;
   chapters: VolumePlanChapterMeta[];
 }
 
@@ -2006,11 +2012,13 @@ export interface PlanVolumesPayload {
   user_instruction?: string;
   target_volume_count?: number;
   template?: string;
+  current_volume_groups?: ExportVolumeGroup[];
 }
 
 export interface PlanVolumesResponse {
   project_id: string;
   source: string;
+  is_refinement?: boolean;
   basis_summary: string;
   applied_tender_requirements: boolean;
   applied_user_instruction: boolean;
@@ -2019,6 +2027,7 @@ export interface PlanVolumesResponse {
   warnings: string[];
   tender_requirements?: VolumePlanTenderRequirements;
   template_hint?: VolumePlanTemplateHint;
+  template_recommendation?: VolumePlanTemplateRecommendation;
 }
 
 export interface ExportVolumeItem {

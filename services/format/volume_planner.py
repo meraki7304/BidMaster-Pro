@@ -1,4 +1,4 @@
-"""标书分册独立导出规划模块：聚合招标分册要求、大纲结构与模板提示，并提供 AI 智能分册编排。"""
+"""标书分册独立导出规划模块：聚合招标分册/版式要求、智能推荐样式模板，并提供多轮 AI 分册编排与微调。"""
 from __future__ import annotations
 
 import logging
@@ -26,6 +26,33 @@ _CHAPTER_TYPE_LABELS: dict[str, str] = {
     "pricing": "报价/价格",
 }
 
+_BUILTIN_STYLE_TEMPLATES: list[dict[str, str]] = [
+    {
+        "name": "通用标准标书",
+        "description": "仿宋小四正文+黑体标题+五号表格，通用企业商务与技术标规范",
+    },
+    {
+        "name": "政府采购标书",
+        "description": "GB/T 9704党政机关公文版心+黑楷仿宋分级+五号页码表格，政采与公文规范",
+    },
+    {
+        "name": "部队采购标书",
+        "description": "部队采购三部分制式（资格/商务技术/价格）标准版式，安全公文字体+紧凑表格",
+    },
+    {
+        "name": "工程建设标书",
+        "description": "宋体紧凑正文(23磅)+黑体标题+2.8cm装订余量与宽表版心，施工组织与工程建设规范",
+    },
+    {
+        "name": "技术标暗标",
+        "description": "全篇黑体+宋体+固定28磅+无页码+自动脱敏去封面去页眉，盲评防废标专用",
+    },
+    {
+        "name": "信息化现代标书",
+        "description": "微软雅黑+Arial无衬线现代商务视觉+11pt正文22磅行距+10pt紧凑表，软件/算力/电子标屏幕评标规范",
+    },
+]
+
 _VOLUME_BINDING_KEYWORDS_RE = re.compile(
     r"分册|独立成册|分别装订|单独装订|分开装订|分别编制|分开编制|单独封装|分别封装|"
     r"分包封装|信封|第一部分|第二部分|第三部分|两册|三册|四册|多册|"
@@ -37,6 +64,33 @@ _EXPLICIT_SPLIT_SIGNAL_RE = re.compile(
     r"分册|独立成册|分别装订|单独装订|分开装订|分别编制|分开编制|单独封装|分别封装|"
     r"第一信封|第二信封|双信封|两册|三册|四册|多册|"
     r"资格文件|资格审查文件|资格标|商务技术文件|商务标|技术标|价格文件|报价文件|暗标"
+)
+
+_EXPLICIT_FORMAT_NOTE_RE = re.compile(
+    r"字体|字号|行距|页边距|装订线|A4|页码|页眉|页脚|黑体|宋体|仿宋|楷体|微软雅黑|"
+    r"小四|五号|三号|固定值|双面打印|暗标|盲评|胶装|不得出现.{0,8}(?:名称|标识|标志)"
+)
+
+_DARK_BID_NEGATED_RE = re.compile(
+    r"(?:不采用|非|无|不实行|取消|不设)\s*暗标|(?:非|不采用|不实行)\s*盲评"
+)
+_DARK_BID_POSITIVE_RE = re.compile(
+    r"暗标|盲评|匿名评审|隐去投标人|不得出现投标人名称|不得出现.{0,6}(?:单位名称|公司名称|企业标识)"
+)
+_MILITARY_SIGNAL_RE = re.compile(
+    r"军队采购|部队采购|武警|解放军|战区|军委|联勤保障|军事|军工|某部|部队|军队供应商"
+)
+_ENGINEERING_SIGNAL_RE = re.compile(
+    r"施工组织设计|施工总承包|建设工程|工程量清单|房建|市政工程|土建|机电安装|EPC|"
+    r"工程施工|装饰装修工程|装修工程|水利工程|公路工程|桥梁工程|监理|建筑工程|改扩建工程|维修改造工程"
+)
+_IT_MODERN_SIGNAL_RE = re.compile(
+    r"软件开发|信息系统|平台建设|系统集成|智慧.{0,6}(?:平台|系统|城市|园区|校园)|大数据|云计算|"
+    r"算力|人工智能|数据中台|数字化|信创|网络安全|弱电智能化|信息化|政务云|SaaS|运维服务平台|应用系统"
+)
+_GOV_PROCUREMENT_SIGNAL_RE = re.compile(
+    r"政府采购|党政机关|财政局|政府采购网|政务服务|管委会|委员会|公安局|教育局|卫健委|"
+    r"医保局|税务局|法院|检察院|街道办|人民政府|事业单位|公立医院|中心医院|大学|学院|中学|小学"
 )
 
 _NORM_TITLE_PREFIX_RE = re.compile(
@@ -78,6 +132,31 @@ def _stringify_field_value(value: Any, max_len: int = 600) -> str:
     if len(text) > max_len:
         return text[: max_len - 1].rstrip() + "…"
     return text
+
+
+def list_available_style_templates() -> list[dict[str, str]]:
+    """列出当前可用的全部样式模板（含内置 6 款与用户自定义模板）。"""
+    from core.settings import get_bundle_root, get_settings
+    from services.format.skills.docx_format_skill import (
+        BUILTIN_TEMPLATE_NAMES,
+        LEGACY_TEMPLATE_ALIASES,
+    )
+
+    result = [dict(item) for item in _BUILTIN_STYLE_TEMPLATES]
+    seen = {item["name"] for item in result}
+    skip = set(BUILTIN_TEMPLATE_NAMES) | set(LEGACY_TEMPLATE_ALIASES.keys())
+
+    dirs = [get_bundle_root() / "templates", get_settings().get_uploads_dir() / "templates"]
+    for tpl_dir in dirs:
+        if not tpl_dir.is_dir():
+            continue
+        for tpl_file in sorted(tpl_dir.glob("*.yaml")):
+            name = tpl_file.stem
+            if name in seen or name in skip:
+                continue
+            seen.add(name)
+            result.append({"name": name, "description": "用户自定义排版样式模板"})
+    return result
 
 
 def _extract_outline_top_nodes(outline_tree: Any) -> list[dict[str, Any]]:
@@ -131,7 +210,6 @@ def extract_outline_chapter_meta(
             if norm and norm in by_norm_title:
                 matched = by_norm_title[norm]
             elif len(top_nodes) == len(chapters):
-                # 章节数与大纲顶层数一致时，可检查同位节点是否匹配
                 cand = top_nodes[idx]
                 cand_norm = _normalize_title_key(str(cand.get("title") or ""))
                 if not norm or not cand_norm or norm in cand_norm or cand_norm in norm:
@@ -182,7 +260,6 @@ def extract_tender_volume_requirements(
     """从 Analysis.dimensions 中汇总与分册、装订、封装直接相关的招标文件要求。"""
     dims = dimensions if isinstance(dimensions, dict) else {}
 
-    # 1. _format_spec（《投标文件组成/格式》抽取结果）
     raw_spec = dims.get("_format_spec")
     spec = raw_spec if isinstance(raw_spec, dict) else {}
     has_strict_format = bool(spec.get("has_strict_format"))
@@ -205,13 +282,11 @@ def extract_tender_volume_requirements(
             if len(required_chapters) >= 20:
                 break
 
-    # 2. opening 维度中的分册装订与密封要求
     raw_opening = dims.get("opening")
     opening = raw_opening if isinstance(raw_opening, dict) else {}
     copies_and_sealing = _stringify_field_value(opening.get("copies_and_sealing"), max_len=400)
     sealing_requirements = _stringify_field_value(opening.get("sealing_requirements"), max_len=300)
 
-    # 3. _key_points.submission_format 中的分册装订/封装条目
     raw_kp = dims.get("_key_points")
     kp = raw_kp if isinstance(raw_kp, dict) else {}
     raw_sf = kp.get("submission_format")
@@ -241,7 +316,6 @@ def extract_tender_volume_requirements(
         else:
             submission_notes = submission_notes[:6]
 
-    # 判断是否存在明确的分册/装订依据
     binding_texts = [copies_and_sealing, sealing_requirements] + [
         n["requirement"] for n in submission_notes
     ]
@@ -255,7 +329,6 @@ def extract_tender_volume_requirements(
         or has_binding_split_signal
     )
 
-    # 组装简洁直观的一句话摘要
     summary_parts: list[str] = []
     if len(detected_volumes) >= 2:
         joined = "、".join(detected_volumes[:6])
@@ -287,8 +360,207 @@ def extract_tender_volume_requirements(
     }
 
 
+def _has_affirmative_dark_bid(text: str) -> bool:
+    """判断文本是否包含肯定语境的暗标/盲评要求（排除“非暗标/不采用暗标”等否定表述）。"""
+    if not text:
+        return False
+    cleaned = _DARK_BID_NEGATED_RE.sub("", text)
+    return bool(_DARK_BID_POSITIVE_RE.search(cleaned))
+
+
+def recommend_export_template_from_analysis(
+    dimensions: Any,
+    *,
+    project_name: str = "",
+    tender_requirements: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """根据招标解读结果与项目信息智能推荐最合适的导出样式模板，并提取原文版式约束提示。"""
+    dims = dimensions if isinstance(dimensions, dict) else {}
+    t_req = tender_requirements if isinstance(tender_requirements, dict) else extract_tender_volume_requirements(dims)
+
+    project_info = dims.get("project_info") if isinstance(dims.get("project_info"), dict) else {}
+    buyer_info = dims.get("buyer_info") if isinstance(dims.get("buyer_info"), dict) else {}
+    opening = dims.get("opening") if isinstance(dims.get("opening"), dict) else {}
+    evaluation = dims.get("evaluation") if isinstance(dims.get("evaluation"), dict) else {}
+    disqualification = dims.get("disqualification") if isinstance(dims.get("disqualification"), dict) else {}
+    technical = dims.get("technical") if isinstance(dims.get("technical"), dict) else {}
+
+    # 收集显式排版/装订/暗标条款提示
+    explicit_format_notes: list[str] = []
+    seen_notes: set[str] = set()
+
+    def _collect_note(raw_val: Any) -> None:
+        text = _stringify_field_value(raw_val, max_len=180)
+        if not text or text in seen_notes:
+            return
+        if _EXPLICIT_FORMAT_NOTE_RE.search(text):
+            seen_notes.add(text)
+            explicit_format_notes.append(text)
+
+    _collect_note(t_req.get("copies_and_sealing"))
+    _collect_note(t_req.get("sealing_requirements"))
+    for note in t_req.get("submission_notes") or []:
+        _collect_note(note.get("requirement"))
+    _collect_note(disqualification.get("substantive_requirements"))
+    if isinstance(disqualification.get("disqualification_clauses"), list):
+        for cl in disqualification.get("disqualification_clauses")[:12]:
+            _collect_note(cl)
+    explicit_format_notes = explicit_format_notes[:4]
+
+    # 分域聚合待检测文本
+    dark_probe = " ".join(
+        filter(
+            None,
+            [
+                _stringify_field_value(opening, max_len=600),
+                _stringify_field_value(evaluation, max_len=600),
+                _stringify_field_value(disqualification, max_len=800),
+                " ".join(n.get("requirement", "") for n in (t_req.get("submission_notes") or [])),
+            ],
+        )
+    )
+    identity_probe = " ".join(
+        filter(
+            None,
+            [
+                project_name,
+                _stringify_field_value(project_info, max_len=800),
+                _stringify_field_value(buyer_info, max_len=400),
+                " ".join(t_req.get("detected_volumes") or []),
+                " ".join(t_req.get("required_chapters") or []),
+                t_req.get("copies_and_sealing") or "",
+            ],
+        )
+    )
+    tech_probe = " ".join(
+        filter(
+            None,
+            [
+                project_name,
+                _stringify_field_value(project_info.get("project_name"), max_len=200),
+                _stringify_field_value(project_info.get("project_overview"), max_len=400),
+                _stringify_field_value(technical.get("procurement_items"), max_len=600),
+                _stringify_field_value(technical.get("deliverables"), max_len=400),
+                _stringify_field_value(technical.get("technical_standards"), max_len=300),
+            ],
+        )
+    )
+
+    has_analysis_data = bool(dims)
+    source = "tender_analysis" if has_analysis_data else ("project_name" if project_name.strip() else "default")
+
+    # 1. 暗标 / 盲评（最高防废标优先级）
+    is_dark_bid_required = _has_affirmative_dark_bid(dark_probe) or _has_affirmative_dark_bid(project_name)
+    if is_dark_bid_required:
+        return {
+            "recommended_template": "技术标暗标",
+            "reason": "招标文件包含暗标/盲评要求，建议技术标选用「技术标暗标」以自动隐藏封面、页眉与企业身份信息（明标商务/资格册可单独选用常规或政采模板）。",
+            "source": source,
+            "confidence": "high",
+            "matched_signals": ["暗标/盲评防废标"],
+            "explicit_format_notes": explicit_format_notes,
+            "is_dark_bid_required": True,
+        }
+
+    # 2. 部队 / 军队采购
+    detected_vol_str = " ".join(t_req.get("detected_volumes") or [])
+    has_military_three = (
+        "资格文件" in detected_vol_str
+        and "商务技术文件" in detected_vol_str
+        and "价格文件" in detected_vol_str
+    )
+    if _MILITARY_SIGNAL_RE.search(identity_probe) or (
+        has_military_three and ("保密" in identity_probe or "廉洁" in identity_probe)
+    ):
+        signals = ["部队/军队采购"]
+        if has_military_three:
+            signals.append("三部分分册制式")
+        return {
+            "recommended_template": "部队采购标书",
+            "reason": "招标文件体现部队/军队采购特征，建议选用「部队采购标书」（安全公文字体、2.8cm 装订余量，适配资格/商务技术/价格分册）。",
+            "source": source,
+            "confidence": "high",
+            "matched_signals": signals,
+            "explicit_format_notes": explicit_format_notes,
+            "is_dark_bid_required": False,
+        }
+
+    # 3. 工程建设 / 施工
+    if _ENGINEERING_SIGNAL_RE.search(f"{identity_probe} {tech_probe}"):
+        return {
+            "recommended_template": "工程建设标书",
+            "reason": "项目属于工程建设/施工类采购，建议选用「工程建设标书」（2.8cm 装订余量、宽表版心与紧凑正文，适配工程量/进度/设备清单）。",
+            "source": source,
+            "confidence": "high" if has_analysis_data else "medium",
+            "matched_signals": ["工程建设/施工类"],
+            "explicit_format_notes": explicit_format_notes,
+            "is_dark_bid_required": False,
+        }
+
+    # 4. 信息化软件 / 算力电子标 vs 政府采购
+    has_it = bool(_IT_MODERN_SIGNAL_RE.search(f"{identity_probe} {tech_probe}"))
+    has_gov = bool(_GOV_PROCUREMENT_SIGNAL_RE.search(identity_probe))
+    is_electronic_bid = "电子标" in dark_probe or "电子投标" in dark_probe or "网上开标" in dark_probe
+
+    if has_it and not has_gov:
+        signals = ["信息化/软件系统"]
+        if is_electronic_bid:
+            signals.append("电子标屏读")
+        return {
+            "recommended_template": "信息化现代标书",
+            "reason": "项目属于软件开发/信息系统/数字化类采购，建议选用「信息化现代标书」（无衬线现代版式，适配屏幕评标与架构/SLA 紧凑表格）。",
+            "source": source,
+            "confidence": "high" if has_analysis_data else "medium",
+            "matched_signals": signals,
+            "explicit_format_notes": explicit_format_notes,
+            "is_dark_bid_required": False,
+        }
+
+    if has_it and has_gov:
+        if is_electronic_bid:
+            return {
+                "recommended_template": "信息化现代标书",
+                "reason": "项目为政府信息化电子标，建议选用「信息化现代标书」提升屏幕评标与技术架构表可读性（若采购人要求党政公文版心可选「政府采购标书」）。",
+                "source": source,
+                "confidence": "medium",
+                "matched_signals": ["政府信息化", "电子标屏读"],
+                "explicit_format_notes": explicit_format_notes,
+                "is_dark_bid_required": False,
+            }
+        return {
+            "recommended_template": "政府采购标书",
+            "reason": "采购主体属于政府机关/事业单位且为信息化采购，建议优先选用「政府采购标书」符合公文规范（如为纯线上屏幕评标也可切换「信息化现代标书」）。",
+            "source": source,
+            "confidence": "medium",
+            "matched_signals": ["政府采购", "信息化项目"],
+            "explicit_format_notes": explicit_format_notes,
+            "is_dark_bid_required": False,
+        }
+
+    if has_gov:
+        return {
+            "recommended_template": "政府采购标书",
+            "reason": "采购主体或招标文件体现政府采购/事业单位规范特征，建议选用「政府采购标书」（GB/T 9704 公文版心与黑楷仿宋分级）。",
+            "source": source,
+            "confidence": "high" if has_analysis_data else "medium",
+            "matched_signals": ["政府采购/公文规范"],
+            "explicit_format_notes": explicit_format_notes,
+            "is_dark_bid_required": False,
+        }
+
+    return {
+        "recommended_template": "通用标准标书",
+        "reason": "招标文件未检出暗标、部队或特定行业版式限制，建议选用「通用标准标书」（仿宋小四正文+黑体标题，通用稳妥）。",
+        "source": "default",
+        "confidence": "low",
+        "matched_signals": ["通用商务与技术标"],
+        "explicit_format_notes": explicit_format_notes,
+        "is_dark_bid_required": False,
+    }
+
+
 def build_template_volume_hint(template_name: str | None) -> dict[str, Any]:
-    """根据所选导出样式模板生成分册参考提示（样式模板不强制分册，仅作合规与习惯提示）。"""
+    """根据当前已选样式模板生成合规提示（如暗标去封面提醒）。"""
     from services.format.skills.bid_docx_export_skill import normalize_export_template
     from services.format.skills.docx_format_skill import DocxFormatSkill
 
@@ -300,10 +572,9 @@ def build_template_volume_hint(template_name: str | None) -> dict[str, Any]:
         return {
             "template": effective_template,
             "is_dark_bid": True,
-            "recommended_mode": "two_volumes",
             "hint": (
-                "当前选用「技术标暗标」样式模板：建议将技术方案类章节独立成册（导出时自动无封面并拦截企业身份信息）；"
-                "资格、商务与报价类明标章节建议另册或改用常规模板导出。"
+                "当前样式模板为「技术标暗标」：导出时自动无封面、无页眉并拦截企业身份词，"
+                "建议让 AI 将技术方案类章节单独拆册；明标商务/资格/报价册请改用常规模板导出。"
             ),
         }
 
@@ -311,73 +582,16 @@ def build_template_volume_hint(template_name: str | None) -> dict[str, Any]:
         return {
             "template": effective_template,
             "is_dark_bid": False,
-            "recommended_mode": "three_volumes",
             "hint": (
-                "当前选用「部队采购标书」样式模板：军队采购通常分为「资格文件」「商务技术文件」「价格文件」三册独立编排，"
-                "具体分册名称与归属仍以招标文件原文为准。"
+                "当前样式模板为「部队采购标书」：军队采购常见「资格文件 / 商务技术文件 / 价格文件」三部分独立成册，"
+                "具体分册数量与名称以招标文件原文为准。"
             ),
         }
 
     return {
         "template": effective_template,
         "is_dark_bid": False,
-        "recommended_mode": None,
         "hint": "",
-    }
-
-
-def compute_recommended_plan(
-    *,
-    chapters_count: int,
-    outline_has_explicit_volumes: bool,
-    tender_requirements: dict[str, Any],
-    template_hint: dict[str, Any],
-) -> dict[str, Any]:
-    """计算推荐的分册来源优先级，向前端说明当前最合理的分册方式。"""
-    if chapters_count == 0:
-        return {
-            "source": "empty",
-            "recommended_mode": "per_chapter",
-            "reason": "当前项目暂无顶层章节。",
-        }
-
-    if outline_has_explicit_volumes:
-        return {
-            "source": "outline_volumes",
-            "recommended_mode": "per_chapter",
-            "reason": f"当前目录顶层已按招标格式/结构模板划分为 {chapters_count} 个独立分册，推荐直接「按顶层每章成册」。",
-        }
-
-    detected_vols = tender_requirements.get("detected_volumes") or []
-    if len(detected_vols) >= 2:
-        return {
-            "source": "tender_format_spec",
-            "recommended_mode": None,
-            "reason": (
-                f"招标文件明确列出了 {len(detected_vols)} 个分册（{' / '.join(detected_vols[:5])}），"
-                "建议点击「AI 智能分册」按招标要求自动编排各章归属。"
-            ),
-        }
-
-    if tender_requirements.get("has_explicit_requirements"):
-        return {
-            "source": "tender_binding_requirement",
-            "recommended_mode": None,
-            "reason": "招标文件在装订/封装要求中提到了分册规则，建议点击「AI 智能分册」结合条款编排。",
-        }
-
-    tpl_mode = template_hint.get("recommended_mode")
-    if tpl_mode:
-        return {
-            "source": "template_hint",
-            "recommended_mode": tpl_mode,
-            "reason": str(template_hint.get("hint") or ""),
-        }
-
-    return {
-        "source": "preset",
-        "recommended_mode": None,
-        "reason": "招标解读中暂未检出明确分册要求，可直接使用快捷预设、手动调整，或在下方告诉 AI 分成几册及怎么分。",
     }
 
 
@@ -387,7 +601,7 @@ async def collect_volume_plan_context(
     *,
     template: str | None = None,
 ) -> dict[str, Any]:
-    """聚合项目分册编排上下文：招标分册要求 + 大纲章节元数据 + 样式模板提示 + 推荐策略。"""
+    """聚合项目分册与样式模板上下文：招标分册/版式要求、推荐样式模板、大纲章节元数据与可用模板列表。"""
     from services.models import Analysis, Chapter, Outline, Project
 
     pid = str(project_id or "").strip()
@@ -422,18 +636,19 @@ async def collect_volume_plan_context(
     an_res = await db.execute(select(Analysis).where(Analysis.project_id == pid))
     analysis = an_res.scalar_one_or_none()
     has_analysis = analysis is not None and isinstance(analysis.dimensions, dict) and bool(analysis.dimensions)
+    dimensions = analysis.dimensions if has_analysis else None
 
     tender_requirements = extract_tender_volume_requirements(
-        analysis.dimensions if has_analysis else None,
+        dimensions,
         outline_volume_titles=outline_volume_titles if outline_has_explicit_volumes else None,
     )
     template_hint = build_template_volume_hint(raw_template or None)
-    recommended_plan = compute_recommended_plan(
-        chapters_count=len(chapters),
-        outline_has_explicit_volumes=outline_has_explicit_volumes,
+    template_recommendation = recommend_export_template_from_analysis(
+        dimensions,
+        project_name=str(project.name or ""),
         tender_requirements=tender_requirements,
-        template_hint=template_hint,
     )
+    available_templates = list_available_style_templates()
 
     return {
         "project_id": str(project.id),
@@ -442,9 +657,45 @@ async def collect_volume_plan_context(
         "outline_has_explicit_volumes": outline_has_explicit_volumes,
         "tender_requirements": tender_requirements,
         "template_hint": template_hint,
-        "recommended_plan": recommended_plan,
+        "template_recommendation": template_recommendation,
+        "available_templates": available_templates,
         "chapters": chapter_meta,
     }
+
+
+def _normalize_current_groups_for_prompt(
+    current_volume_groups: Any,
+    chapters_meta: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """将前端传入的当前已有分册方案规范化为基于章节 1-based 编号的描述结构，供多轮增量微调使用。"""
+    if not isinstance(current_volume_groups, (list, tuple)) or len(current_volume_groups) == 0:
+        return []
+    id_to_idx = {item["id"]: idx for idx, item in enumerate(chapters_meta, start=1) if item.get("id")}
+    id_to_title = {item["id"]: item["title"] for item in chapters_meta if item.get("id")}
+
+    normalized: list[dict[str, Any]] = []
+    for raw_g in current_volume_groups:
+        if isinstance(raw_g, dict):
+            raw_title = str(raw_g.get("title") or "").strip()
+            raw_ids = raw_g.get("chapter_ids") or []
+        else:
+            raw_title = str(getattr(raw_g, "title", "") or "").strip()
+            raw_ids = getattr(raw_g, "chapter_ids", None) or []
+        if not isinstance(raw_ids, (list, tuple)):
+            continue
+        entries: list[tuple[int, str]] = []
+        for raw_cid in raw_ids:
+            cid = str(raw_cid or "").strip()
+            if cid in id_to_idx:
+                entries.append((id_to_idx[cid], id_to_title.get(cid, cid)))
+        if entries:
+            normalized.append(
+                {
+                    "title": raw_title or f"第{len(normalized) + 1}分册",
+                    "chapters": entries,
+                }
+            )
+    return normalized
 
 
 def _build_ai_volume_plan_messages(
@@ -452,28 +703,45 @@ def _build_ai_volume_plan_messages(
     *,
     user_instruction: str = "",
     target_volume_count: int | None = None,
+    current_groups_prompt: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
-    """构造 AI 智能分册规划的 system + user prompt。"""
+    """构造 AI 智能分册（全新编排 / 多轮增量微调）+ 样式模板智能推荐的 system + user prompt。"""
     chapters_meta: list[dict[str, Any]] = context.get("chapters") or []
     tender_req: dict[str, Any] = context.get("tender_requirements") or {}
     tpl_hint: dict[str, Any] = context.get("template_hint") or {}
-    is_dark_bid = bool(tpl_hint.get("is_dark_bid"))
+    tpl_rec: dict[str, Any] = context.get("template_recommendation") or {}
+    available_templates: list[dict[str, str]] = context.get("available_templates") or list_available_style_templates()
+    is_dark_bid = bool(tpl_hint.get("is_dark_bid")) or bool(tpl_rec.get("is_dark_bid_required"))
+    is_refinement = bool(current_groups_prompt)
+
+    mode_rules = (
+        "【多轮增量微调模式（重要）】\n"
+        "- 当前用户已有上一轮分册方案，本次是在现有方案基础上按用户的新意见做局部调整！\n"
+        "- 请精准落实用户的调整指令（例如移动特定章节、合并或拆分指定分册、修改分册名称、增减册数），\n"
+        "- 对用户未要求改动的其他分册与章节归属请尽量保持原样稳定，严禁无故推倒重排！\n\n"
+        if is_refinement
+        else ""
+    )
 
     system_prompt = (
-        "你是资深招投标文件编排与装订专家。请根据用户指令、招标文件分册/装订要求、样式模板特征以及当前投标书顶层章节目录，"
-        "制定一份严谨、可直接用于分册独立导出的分册编排方案。\n\n"
+        "你是资深招投标文件编排、装订与版式合规专家。请根据用户指令、招标文件分册/装订/版式要求以及当前投标书顶层章节目录，"
+        "制定一份严谨、可直接用于分册独立导出的分册编排方案，并同步推荐最匹配的导出样式模板。\n\n"
+        f"{mode_rules}"
         "【硬性决策优先级与规则】\n"
-        "1. 用户的明确分册要求（包括指定的分册数量、分册名称、拆分/合并规则或排除某章的要求）优先级最高；\n"
+        "1. 用户的明确分册要求（包括指定的分册数量、分册名称、拆分/合并/微调规则或排除某章的要求）优先级最高；\n"
         "2. 其次严格遵循招标文件的分册与装订要求（如《投标文件组成》规定的分册名称、双信封/三部分装订要求、暗标单独成册等）；\n"
         "3. 若用户与招标文件均未给出明确分册规则，则结合各章节的 chapter_type、二级子节内容与招投标行业惯例给出最合理的分册方案；\n"
         "4. 每个章节由 1 开始的整数编号标识，chapter_indices 必须仅填写下方章节清单中存在的整数编号，严禁编造编号，且同一章节绝对不能出现在多个分册中；\n"
         "5. 除非用户明确说明排除或暂不导出某些章节，否则必须将全部章节不重不漏地分配到各分册中；\n"
         "6. 每个分册至少包含 1 个章节，严禁输出空分册；分册名称应简洁规范（可直接用作 Word 封面分册标题与导出文件名）；\n"
-        "7. 如当前导出模板为「技术标暗标」，分册标题绝对不得包含任何供应商/企业名称。\n\n"
+        "7. 若招标要求暗标或当前模板为「技术标暗标」，暗标技术分册标题绝对不得包含任何供应商/企业名称；\n"
+        "8. recommended_template 必须严格从下方【可选样式模板清单】中精确选择一个最符合本标书性质与招标要求的模板名称，并给出简明理由。\n\n"
         "【输出格式】\n"
         "必须严格输出单个合法 JSON 对象，不要输出任何额外说明或 Markdown 以外的文字：\n"
         "{\n"
-        '  "basis_summary": "一句话总结本次分册依据（40字以内）",\n'
+        '  "basis_summary": "一句话总结本次分册依据或本次微调改动（45字以内）",\n'
+        '  "recommended_template": "从可选样式模板清单中精确选择的模板名称",\n'
+        '  "recommended_template_reason": "简短说明为什么推荐该样式模板（50字以内）",\n'
         '  "volumes": [\n'
         "    {\n"
         '      "title": "分册名称",\n'
@@ -486,23 +754,36 @@ def _build_ai_volume_plan_messages(
 
     lines: list[str] = [
         f"项目名称：{context.get('project_name') or '未命名项目'}",
-        f"当前导出样式模板：{tpl_hint.get('template') or '通用标准标书'}"
-        + ("（暗标模板：分册标题禁止含投标人名称）" if is_dark_bid else ""),
+        f"当前已选样式模板：{tpl_hint.get('template') or '通用标准标书'}"
+        + ("（存在暗标要求：暗标分册标题禁止含投标人名称）" if is_dark_bid else ""),
     ]
-    if tpl_hint.get("hint"):
-        lines.append(f"模板提示：{tpl_hint['hint']}")
 
     lines.append("")
-    lines.append("【用户分册要求】")
+    lines.append("【可选样式模板清单】")
+    for tpl in available_templates:
+        lines.append(f"- {tpl['name']}：{tpl['description']}")
+
+    if is_refinement and current_groups_prompt:
+        lines.append("")
+        lines.append(f"【当前已有分册方案（共 {len(current_groups_prompt)} 册，请在此基础上微调）】")
+        for g_idx, g in enumerate(current_groups_prompt, start=1):
+            ch_desc = "、".join(f"[{c_idx}]{c_title}" for c_idx, c_title in g["chapters"])
+            lines.append(f"- 第{g_idx}册《{g['title']}》：{ch_desc}")
+
+    lines.append("")
+    lines.append("【用户分册/微调要求】")
     if target_volume_count is not None:
         lines.append(f"- 用户指定目标分册数：{target_volume_count} 册")
     if user_instruction:
-        lines.append(f"- 用户具体说明：{user_instruction}")
+        lines.append(f"- 用户具体要求：{user_instruction}")
     if target_volume_count is None and not user_instruction:
-        lines.append("- （用户未填写额外指令，请优先依据下方招标文件分册要求与大纲结构自动规划）")
+        if is_refinement:
+            lines.append("- （用户未输入新指令，请结合招标文件要求核对并优化当前分册方案）")
+        else:
+            lines.append("- （用户未填写额外指令，请优先依据下方招标文件分册要求与大纲结构自动规划）")
 
     lines.append("")
-    lines.append("【招标文件分册与装订要求】")
+    lines.append("【招标文件分册、装订与版式要求】")
     detected_vols = tender_req.get("detected_volumes") or []
     if detected_vols:
         lines.append("- 招标格式提取分册：" + " / ".join(detected_vols))
@@ -514,6 +795,8 @@ def _build_ai_volume_plan_messages(
     for note in sub_notes[:4]:
         clause = f"[{note['clause_no']}] " if note.get("clause_no") else ""
         lines.append(f"- {clause}{note.get('topic') or '条款'}：{note.get('requirement')}")
+    for fmt_note in (tpl_rec.get("explicit_format_notes") or [])[:3]:
+        lines.append(f"- 版式线索：{fmt_note}")
     if not detected_vols and not tender_req.get("copies_and_sealing") and not sub_notes:
         lines.append("- （招标解读中暂未提取到明确分册要求）")
 
@@ -569,8 +852,9 @@ async def parse_and_validate_ai_volume_plan(
     chapters_meta: list[dict[str, Any]],
     *,
     target_volume_count: int | None = None,
+    available_template_names: set[str] | None = None,
 ) -> dict[str, Any]:
-    """解析并严格校验 AI 返回的分册 JSON，防止幻觉 ID、重复分配与空分册。"""
+    """解析并严格校验 AI 返回的分册 JSON 与样式模板建议，防止幻觉 ID、重复分配与空分册。"""
     parsed = await JsonRepairEngine().repair_and_validate(raw_text)
     if isinstance(parsed, list):
         parsed = {"volumes": parsed}
@@ -658,16 +942,24 @@ async def parse_and_validate_ai_volume_plan(
 
     if target_volume_count is not None and len(resolved_groups) != target_volume_count:
         warnings.append(
-            f"您指定分为 {target_volume_count} 册，结合当前 {len(chapters_meta)} 个顶层章节后实际生成了 {len(resolved_groups)} 个非空分册，您可在下方继续微调。"
+            f"您指定分为 {target_volume_count} 册，结合当前 {len(chapters_meta)} 个顶层章节后实际生成了 {len(resolved_groups)} 个非空分册，您可继续让 AI 微调或手动调整。"
         )
 
     basis_summary = _stringify_field_value(parsed.get("basis_summary") or parsed.get("summary"), max_len=160)
+
+    # 校验 AI 推荐样式模板（必须在可选模板集合中才采纳）
+    raw_rec_tpl = str(parsed.get("recommended_template") or "").strip()
+    raw_rec_reason = _stringify_field_value(parsed.get("recommended_template_reason"), max_len=160)
+    valid_tpl_set = available_template_names or {t["name"] for t in _BUILTIN_STYLE_TEMPLATES}
+    ai_recommended_template = raw_rec_tpl if raw_rec_tpl in valid_tpl_set else ""
 
     return {
         "basis_summary": basis_summary,
         "volume_groups": resolved_groups,
         "unassigned_chapter_ids": unassigned_ids,
         "warnings": warnings,
+        "recommended_template": ai_recommended_template,
+        "recommended_template_reason": raw_rec_reason if ai_recommended_template else "",
     }
 
 
@@ -679,8 +971,9 @@ async def plan_volumes_with_ai(
     user_instruction: str = "",
     target_volume_count: int | None = None,
     template: str | None = None,
+    current_volume_groups: list[dict[str, Any]] | list[Any] | None = None,
 ) -> dict[str, Any]:
-    """调用大模型结合招标分册要求、用户自定义要求与大纲结构生成分册编排方案。"""
+    """调用大模型结合招标分册要求、用户自定义要求与已有方案生成或增量微调分册编排，并输出样式模板建议。"""
     context = await collect_volume_plan_context(project_id, db, template=template)
     chapters_meta: list[dict[str, Any]] = context.get("chapters") or []
     if not chapters_meta:
@@ -706,10 +999,14 @@ async def plan_volumes_with_ai(
     if llm is None:
         raise ValueError("当前未配置可用 AI 模型，无法执行 AI 智能分册")
 
+    current_groups_prompt = _normalize_current_groups_for_prompt(current_volume_groups, chapters_meta)
+    is_refinement = len(current_groups_prompt) > 0
+
     messages = _build_ai_volume_plan_messages(
         context,
         user_instruction=clean_instruction,
         target_volume_count=clean_target_count,
+        current_groups_prompt=current_groups_prompt,
     )
 
     raw_response = await llm.chat(
@@ -720,10 +1017,16 @@ async def plan_volumes_with_ai(
     if not isinstance(raw_response, str) or not raw_response.strip():
         raise ValueError("AI 未返回有效的分册规划结果，请稍后重试")
 
+    available_tpl_names = {
+        str(t.get("name") or "").strip()
+        for t in (context.get("available_templates") or [])
+        if str(t.get("name") or "").strip()
+    }
     plan = await parse_and_validate_ai_volume_plan(
         raw_response,
         chapters_meta,
         target_volume_count=clean_target_count,
+        available_template_names=available_tpl_names,
     )
 
     tender_req = context.get("tender_requirements") or {}
@@ -732,7 +1035,9 @@ async def plan_volumes_with_ai(
 
     basis_summary = plan["basis_summary"]
     if not basis_summary:
-        if applied_user and applied_tender:
+        if is_refinement:
+            basis_summary = "已按您的微调要求更新当前分册方案"
+        elif applied_user and applied_tender:
             basis_summary = "已综合您的自定义分册要求与招标文件分册条款完成编排"
         elif applied_user:
             basis_summary = "已按您指定的分册要求结合章节结构完成编排"
@@ -741,9 +1046,22 @@ async def plan_volumes_with_ai(
         else:
             basis_summary = "已结合各章节内容结构与招投标惯例完成智能编排"
 
+    base_tpl_rec = dict(context.get("template_recommendation") or {})
+    if plan["recommended_template"]:
+        template_recommendation = {
+            **base_tpl_rec,
+            "recommended_template": plan["recommended_template"],
+            "reason": plan["recommended_template_reason"] or base_tpl_rec.get("reason") or "",
+            "source": "ai",
+            "confidence": "high",
+        }
+    else:
+        template_recommendation = base_tpl_rec
+
     return {
         "project_id": context["project_id"],
         "source": "ai",
+        "is_refinement": is_refinement,
         "basis_summary": basis_summary,
         "applied_tender_requirements": applied_tender,
         "applied_user_instruction": applied_user,
@@ -752,4 +1070,5 @@ async def plan_volumes_with_ai(
         "warnings": plan["warnings"],
         "tender_requirements": tender_req,
         "template_hint": context.get("template_hint"),
+        "template_recommendation": template_recommendation,
     }

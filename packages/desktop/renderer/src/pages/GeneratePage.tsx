@@ -97,6 +97,8 @@ import api, {
 import {
   computeScoreCoverageViewMetrics,
   formatCoverageRowScore,
+  formatSavedCoverageTime,
+  isSavedScoreCoverageStale,
   resolveChapterTopGenerateAction,
 } from '../utils/tenderStructure';
 import { buildParagraphDiff } from '../utils/textDiff';
@@ -1553,6 +1555,7 @@ function ScoreCoveragePanel({
   const existingTitles = collectOutlineTitles(outlineNodes);
   const usedAiBadge = Boolean(cData.used_ai);
   const aiFallbackWarning = cData.used_ai === false;
+  const savedTimeLabel = formatSavedCoverageTime(cData.checked_at);
 
   const uncoveredRaw = asRecordList(cData.uncovered_detail);
   const coveredRaw = asRecordList(cData.covered_detail);
@@ -1658,7 +1661,7 @@ function ScoreCoveragePanel({
       {/* 紧凑覆盖摘要条（替代 4 张大型 KPI 卡片，默认折叠逐项对照表）：标题与操作按钮同行，覆盖统计另起一行 */}
       <div className="flex min-w-0 flex-col gap-2 rounded-lg border bg-muted/50 px-4 py-3">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
-          <div className="flex min-w-0 flex-[1_1_200px] items-center gap-1.5">
+          <div className="flex min-w-0 flex-[1_1_200px] flex-wrap items-center gap-1.5">
             <Target className="size-4 shrink-0 text-success" />
             <strong className="text-sm text-foreground">评分项漏项核对</strong>
             {usedAiBadge && (
@@ -1666,6 +1669,11 @@ function ScoreCoveragePanel({
                 <Sparkles className="size-3" />
                 <span>AI 语义核对</span>
               </Badge>
+            )}
+            {savedTimeLabel && (
+              <span className="text-2xs text-muted-foreground tabular-nums">
+                已保存 · {savedTimeLabel}
+              </span>
             )}
           </div>
 
@@ -1688,7 +1696,7 @@ function ScoreCoveragePanel({
                     }));
                     void onAddAllUncovered(items);
                   }}
-                  disabled={syncing || pendingToAdd.length === 0}
+                  disabled={syncing || rechecking || pendingToAdd.length === 0}
                 >
                   {syncing ? <Spinner aria-hidden="true" className="size-3.5" /> : <Plus />}
                   {syncing
@@ -1906,7 +1914,7 @@ function ScoreCoveragePanel({
                         variant="soft"
                         size="sm"
                         type="button"
-                        disabled={syncing || !targetTitle}
+                        disabled={syncing || rechecking || !targetTitle}
                         onClick={() =>
                           void onAddSectionToOutline({
                             title: targetTitle,
@@ -2056,7 +2064,16 @@ export default function GeneratePage() {
   const [coverageInfoMsg, setCoverageInfoMsg] = useState<string>('');
   const [coverageSyncing, setCoverageSyncing] = useState(false);
   const [coverageFeedbackMsg, setCoverageFeedbackMsg] = useState<string>('');
+  const [coverageTaskId, setCoverageTaskId] = useState<string | null>(null);
+  const coverageTaskIdRef = useRef<string | null>(null);
+  coverageTaskIdRef.current = coverageTaskId;
+  const [coverageProgress, setCoverageProgress] = useState<{
+    progress: number;
+    message: string;
+    elapsed: number;
+  } | null>(null);
   const coverageSeqRef = useRef(0);
+  const coveragePollTokenRef = useRef(0);
 
   // Tab 2: Master-Detail Chapter Writing & Revision Workbench
   const [chapters, setChapters] = useState<ChapterWithSubsections[]>([]);
@@ -2634,6 +2651,8 @@ export default function GeneratePage() {
       aiImageSessionGenRef.current += 1;
       aiImagePollTokensRef.current = {};
       coverageSeqRef.current += 1;
+      coveragePollTokenRef.current += 1;
+      coverageTaskIdRef.current = null;
       chaptersReqSeqRef.current += 1;
       chapterLoadSeqRef.current += 1;
       expandSeqRef.current += 1;
@@ -2854,6 +2873,211 @@ export default function GeneratePage() {
     [],
   );
 
+  const pollScoreCoverageTask = useCallback(
+    async (
+      projectId: string,
+      taskId: string,
+      expectedProjSeq: number,
+      initialTask?: Partial<BackgroundTaskResponse> | null,
+      options?: { silentNoMatrix?: boolean; throwOnError?: boolean },
+    ): Promise<Record<string, unknown> | null> => {
+      if (!projectId || !taskId) return null;
+      const pollToken = ++coveragePollTokenRef.current;
+      const isStale = () =>
+        coveragePollTokenRef.current !== pollToken ||
+        expectedProjSeq !== projectSeqRef.current ||
+        selectedProjectIdRef.current !== projectId;
+
+      const toPct = (raw: unknown): number => {
+        const n = Number(raw ?? 0);
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
+      };
+      const defaultMsg = 'AI 语义核对中，正在对照招标评分细则逐项核对目录漏项...';
+
+      coverageTaskIdRef.current = taskId;
+      setCoverageTaskId(taskId);
+      setCoverageStatus('loading');
+      setCoverageInfoMsg('');
+      setCoverageProgress({
+        progress: Math.max(8, toPct(initialTask?.progress)),
+        message: String(initialTask?.progress_message || defaultMsg),
+        elapsed: Math.max(0, Math.round(Number(initialTask?.elapsed_seconds || 0))),
+      });
+      useTaskStore.getState().notifyTaskStarted({
+        task_id: taskId,
+        task_type: 'score_coverage_check',
+        project_id: projectId,
+        status: initialTask?.status || 'running',
+        progress: initialTask?.progress ?? 0.08,
+        progress_message: initialTask?.progress_message || defaultMsg,
+        meta: initialTask?.meta,
+      });
+
+      for (let i = 0; i < 240; i++) {
+        if (isStale()) return null;
+        if (i > 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          if (isStale()) return null;
+        }
+        let task: BackgroundTaskResponse;
+        try {
+          const res = await tasksApi.get(taskId);
+          if (isStale()) return null;
+          task = res.data;
+        } catch (pollErr: unknown) {
+          if (isStale()) return null;
+          const status = (pollErr as { response?: { status?: number } })?.response?.status;
+          if (status === 404) {
+            useTaskStore.getState().markTaskConsumed(taskId);
+            coverageTaskIdRef.current = null;
+            setCoverageTaskId(null);
+            setCoverageProgress(null);
+            setCoverageStatus(scoreCoverageRef.current ? 'ready' : 'idle');
+            return null;
+          }
+          // 瞬时轮询网络异常继续重试
+          continue;
+        }
+
+        setCoverageProgress({
+          progress: Math.max(8, toPct(task.progress)),
+          message: String(task.progress_message || defaultMsg),
+          elapsed: Math.max(0, Math.round(Number(task.elapsed_seconds || 0))),
+        });
+
+        if (task.status === 'completed') {
+          useTaskStore.getState().markTaskConsumed(taskId);
+          coverageTaskIdRef.current = null;
+          setCoverageTaskId(null);
+          setCoverageProgress(null);
+
+          const rawResult = task.result;
+          if (
+            rawResult &&
+            typeof rawResult === 'object' &&
+            !Array.isArray(rawResult) &&
+            (rawResult as { success?: boolean }).success === false
+          ) {
+            const msg = String((rawResult as { error?: unknown }).error || '覆盖率诊断失败');
+            if (msg.includes('评分矩阵') || msg.includes('评分细则') || msg.includes('招标解读')) {
+              setScoreCoverage(null);
+              setCoverageStatus('no_matrix');
+              setCoverageInfoMsg(msg);
+            } else {
+              setCoverageStatus('error');
+              setCoverageInfoMsg(msg);
+            }
+            if (options?.throwOnError) {
+              throw new Error(msg);
+            }
+            return null;
+          }
+
+          const resultObj =
+            rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult)
+              ? (rawResult as Record<string, unknown>)
+              : null;
+          const payload =
+            resultObj &&
+            resultObj.data &&
+            typeof resultObj.data === 'object' &&
+            !Array.isArray(resultObj.data)
+              ? (resultObj.data as Record<string, unknown>)
+              : resultObj;
+          if (!payload) {
+            const emptyMsg = '评分项核对返回结果为空，请重试';
+            setCoverageStatus('error');
+            setCoverageInfoMsg(emptyMsg);
+            if (options?.throwOnError) {
+              throw new Error(emptyMsg);
+            }
+            return null;
+          }
+          setScoreCoverage(payload);
+          setCoverageStatus('ready');
+          setCoverageInfoMsg('');
+          setOutlineCoverageStale(false);
+          if (task.meta?.auto_save && !options?.throwOnError) {
+            void loadChapters(projectId);
+          }
+          return payload;
+        }
+
+        if (task.status === 'failed') {
+          useTaskStore.getState().markTaskConsumed(taskId);
+          coverageTaskIdRef.current = null;
+          setCoverageTaskId(null);
+          setCoverageProgress(null);
+          const msg = String(task.error || '评分项 AI 核对失败，请重试');
+          const isExplicitMissingMatrix =
+            msg.includes('评分矩阵') ||
+            msg.includes('评分细则') ||
+            msg.includes('招标解读');
+          if (isExplicitMissingMatrix || (msg.includes('400') && options?.silentNoMatrix)) {
+            setScoreCoverage(null);
+            setCoverageStatus('no_matrix');
+            setCoverageInfoMsg(
+              isExplicitMissingMatrix
+                ? msg
+                : '当前项目尚未在「Step 1 招标解读」中提取到评分细则，完成解读后可在此使用 AI 核对目录漏项。',
+            );
+          } else {
+            setCoverageStatus('error');
+            setCoverageInfoMsg(msg);
+          }
+          if (options?.throwOnError) {
+            throw new Error(msg);
+          }
+          return null;
+        }
+
+        if (task.status === 'cancelled') {
+          useTaskStore.getState().markTaskConsumed(taskId);
+          coverageTaskIdRef.current = null;
+          setCoverageTaskId(null);
+          setCoverageProgress(null);
+          setCoverageInfoMsg('');
+          setCoverageStatus(scoreCoverageRef.current ? 'ready' : 'idle');
+          return null;
+        }
+      }
+
+      if (!isStale()) {
+        coverageTaskIdRef.current = null;
+        setCoverageTaskId(null);
+        setCoverageProgress(null);
+        const timeoutMsg = '评分项 AI 核对等待超时，请稍后刷新查看或重试。';
+        setCoverageStatus('error');
+        setCoverageInfoMsg(timeoutMsg);
+        if (options?.throwOnError) {
+          throw new Error(timeoutMsg);
+        }
+      }
+      return null;
+    },
+    [loadChapters],
+  );
+
+  const handleCancelCoverageTask = useCallback(async () => {
+    const tid = coverageTaskIdRef.current || coverageTaskId;
+    coveragePollTokenRef.current += 1;
+    coverageSeqRef.current += 1;
+    coverageTaskIdRef.current = null;
+    setCoverageTaskId(null);
+    setCoverageProgress(null);
+    setCoverageInfoMsg('');
+    setCoverageStatus(scoreCoverageRef.current ? 'ready' : 'idle');
+    if (tid) {
+      try {
+        await tasksApi.cancel(tid);
+      } catch {
+        // 忽略已终态取消异常
+      }
+      useTaskStore.getState().markTaskConsumed(tid);
+    }
+  }, [coverageTaskId]);
+
   const evaluateCoverage = useCallback(
     async (
       projectId: string,
@@ -2868,12 +3092,18 @@ export default function GeneratePage() {
       const reqSeq = ++coverageSeqRef.current;
       setCoverageStatus('loading');
       setCoverageInfoMsg('');
+      setCoverageProgress({
+        progress: 8,
+        message: 'AI 语义核对中，正在对照招标评分细则逐项核对目录漏项...',
+        elapsed: 0,
+      });
       try {
         const res = await generateApi.evaluateScoreCoverage(
           projectId,
           nodes && nodes.length > 0 ? nodes : undefined,
           autoSave,
           useAi,
+          { asyncMode: true },
         );
         if (
           reqSeq !== coverageSeqRef.current ||
@@ -2882,6 +3112,48 @@ export default function GeneratePage() {
         ) {
           return null;
         }
+        const resObj =
+          res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+            ? (res.data as Record<string, unknown>)
+            : null;
+        const taskId =
+          typeof resObj?.task_id === 'string' && resObj.task_id.trim()
+            ? resObj.task_id.trim()
+            : '';
+        if (taskId) {
+          return await pollScoreCoverageTask(
+            projectId,
+            taskId,
+            projSeq,
+            {
+              task_id: taskId,
+              task_type:
+                typeof resObj?.task_type === 'string'
+                  ? resObj.task_type
+                  : 'score_coverage_check',
+              status:
+                resObj?.status === 'pending' || resObj?.status === 'running'
+                  ? resObj.status
+                  : 'running',
+              progress: typeof resObj?.progress === 'number' ? resObj.progress : undefined,
+              progress_message:
+                typeof resObj?.progress_message === 'string'
+                  ? resObj.progress_message
+                  : undefined,
+              elapsed_seconds:
+                typeof resObj?.elapsed_seconds === 'number'
+                  ? resObj.elapsed_seconds
+                  : undefined,
+            },
+            { silentNoMatrix, throwOnError },
+          );
+        }
+
+        // 兼容无 task_id 的直接同步返回兜底
+        coveragePollTokenRef.current += 1;
+        coverageTaskIdRef.current = null;
+        setCoverageTaskId(null);
+        setCoverageProgress(null);
         if (res.data && typeof res.data === 'object' && (res.data as { success?: boolean }).success === false) {
           const msg = String((res.data as { error?: unknown }).error || '覆盖率诊断失败');
           if (msg.includes('评分矩阵') || msg.includes('评分细则') || msg.includes('招标解读')) {
@@ -2913,6 +3185,9 @@ export default function GeneratePage() {
         ) {
           return null;
         }
+        coverageTaskIdRef.current = null;
+        setCoverageTaskId(null);
+        setCoverageProgress(null);
         const msg = getApiErrorMessage(e, '覆盖率诊断失败');
         const isExplicitMissingMatrix =
           msg.includes('评分矩阵') ||
@@ -2936,7 +3211,7 @@ export default function GeneratePage() {
         return null;
       }
     },
-    [],
+    [pollScoreCoverageTask],
   );
 
   const processOutlineResult = useCallback(
@@ -2944,7 +3219,11 @@ export default function GeneratePage() {
       projectId: string,
       data: Record<string, unknown> | null,
       expectedSeq?: number,
-      options?: { resetCoverage?: boolean },
+      options?: {
+        resetCoverage?: boolean;
+        savedCoverage?: Record<string, unknown> | null;
+        serverCoverageStale?: boolean;
+      },
     ) => {
       if (
         !projectId ||
@@ -3022,10 +3301,56 @@ export default function GeneratePage() {
       setOutlineDirty(false);
       if (options?.resetCoverage) {
         coverageSeqRef.current += 1;
+        coveragePollTokenRef.current += 1;
+        coverageTaskIdRef.current = null;
+        setCoverageTaskId(null);
+        setCoverageProgress(null);
         setScoreCoverage(null);
         setCoverageStatus('idle');
+        setCoverageInfoMsg('');
+        setOutlineCoverageStale(false);
+      } else if (!coverageTaskIdRef.current) {
+        const rawSavedCov =
+          options?.savedCoverage !== undefined
+            ? options.savedCoverage
+            : (payload?.score_coverage_result ??
+              (outline && typeof outline === 'object' && !Array.isArray(outline)
+                ? (outline as Record<string, unknown>).score_coverage_result
+                : null));
+        const savedCovObj =
+          rawSavedCov && typeof rawSavedCov === 'object' && !Array.isArray(rawSavedCov)
+            ? (rawSavedCov as Record<string, unknown>)
+            : null;
+        const innerSavedCov =
+          savedCovObj?.data &&
+          typeof savedCovObj.data === 'object' &&
+          !Array.isArray(savedCovObj.data)
+            ? (savedCovObj.data as Record<string, unknown>)
+            : savedCovObj;
+        const hasValidSavedCoverage = Boolean(
+          innerSavedCov &&
+            (innerSavedCov.coverage_rate !== undefined ||
+              innerSavedCov.covered_detail !== undefined ||
+              innerSavedCov.uncovered_detail !== undefined),
+        );
+        if (hasValidSavedCoverage && innerSavedCov) {
+          const serverStaleFlag =
+            options?.serverCoverageStale !== undefined
+              ? options.serverCoverageStale
+              : typeof payload?.score_coverage_stale === 'boolean'
+                ? payload.score_coverage_stale
+                : undefined;
+          const stale = isSavedScoreCoverageStale(parsedNodes, innerSavedCov, serverStaleFlag);
+          setScoreCoverage(innerSavedCov);
+          setCoverageStatus('ready');
+          setCoverageInfoMsg('');
+          setOutlineCoverageStale(stale);
+        } else {
+          setScoreCoverage(null);
+          setCoverageStatus('idle');
+          setOutlineCoverageStale(false);
+        }
       }
-      setOutlineCoverageStale(false);
       if (parsedNodes.length > 0) {
         setHasSavedOutline(true);
       }
@@ -3144,10 +3469,28 @@ export default function GeneratePage() {
         if (res.data?.has_outline && res.data.outline) {
           setHasSavedOutline(true);
           if (res.data.mode) setOutlineMode(res.data.mode);
+          const rawSavedCov =
+            res.data.score_coverage_result ??
+            (typeof res.data.outline === 'object' && !Array.isArray(res.data.outline)
+              ? (res.data.outline as Record<string, unknown>).score_coverage_result
+              : null);
+          const savedCov =
+            rawSavedCov && typeof rawSavedCov === 'object' && !Array.isArray(rawSavedCov)
+              ? (rawSavedCov as Record<string, unknown>)
+              : null;
           processOutlineResult(
             projectId,
-            { outline: res.data.outline, mode: res.data.mode || 'aligned' },
+            {
+              outline: res.data.outline,
+              mode: res.data.mode || 'aligned',
+              score_coverage_result: savedCov,
+              score_coverage_stale: res.data.score_coverage_stale,
+            },
             reqSeq,
+            {
+              savedCoverage: savedCov,
+              serverCoverageStale: res.data.score_coverage_stale,
+            },
           );
         } else {
           setHasSavedOutline(false);
@@ -3158,6 +3501,10 @@ export default function GeneratePage() {
             }, 4000);
           }
           coverageSeqRef.current += 1;
+          coveragePollTokenRef.current += 1;
+          coverageTaskIdRef.current = null;
+          setCoverageTaskId(null);
+          setCoverageProgress(null);
           setScoreCoverage(null);
           setCoverageStatus('idle');
           setOutlineCoverageStale(false);
@@ -3960,6 +4307,10 @@ export default function GeneratePage() {
 
               if (r.apply_mode === 'replace') {
                 coverageSeqRef.current += 1;
+                coveragePollTokenRef.current += 1;
+                coverageTaskIdRef.current = null;
+                setCoverageTaskId(null);
+                setCoverageProgress(null);
                 setScoreCoverage(null);
                 setCoverageStatus('idle');
                 setOutlineCoverageStale(false);
@@ -4807,6 +5158,7 @@ export default function GeneratePage() {
           task_types: [
             'outline_gen',
             'structure_gen',
+            'score_coverage_check',
             'multi_agent_pipeline',
             'batch_chapter_gen',
             'chapter_gen',
@@ -4821,6 +5173,7 @@ export default function GeneratePage() {
 
         const activeOutline = activeList.find((t) => t.task_type === 'outline_gen');
         const activeStructure = activeList.find((t) => t.task_type === 'structure_gen');
+        const activeCoverage = activeList.find((t) => t.task_type === 'score_coverage_check');
         const activePipeline = activeList.find((t) => t.task_type === 'multi_agent_pipeline');
         const activeBatch = activeList.find((t) => t.task_type === 'batch_chapter_gen');
         const activeChapters = activeList.filter((t) => t.task_type === 'chapter_gen');
@@ -5101,6 +5454,37 @@ export default function GeneratePage() {
           }
         }
 
+        // 8) 评分项漏项 AI 核对异步任务恢复 / 终态回显
+        if (activeCoverage) {
+          if (!requestedTab && !hasGenerateJumpParam && !activeBatch && activeChapters.length === 0) {
+            setActiveSection('outline');
+          }
+          if (coverageTaskIdRef.current !== activeCoverage.task_id) {
+            void pollScoreCoverageTask(projectId, activeCoverage.task_id, reqSeq, activeCoverage);
+          }
+        } else {
+          const latestCoverage = latestByType.score_coverage_check;
+          if (latestCoverage && !isTaskConsumed(latestCoverage.task_id)) {
+            if (!latestCoverage.success && latestCoverage.status !== 'cancelled') {
+              const covErr = latestCoverage.error || '后台评分项 AI 核对失败，请重试';
+              setCoverageInfoMsg(covErr);
+              if (
+                covErr.includes('评分矩阵') ||
+                covErr.includes('评分细则') ||
+                covErr.includes('招标解读')
+              ) {
+                setCoverageStatus('no_matrix');
+              } else {
+                setCoverageStatus('error');
+                setError(covErr);
+              }
+            } else if (latestCoverage.status === 'completed') {
+              void loadOutline(projectId);
+            }
+            markTaskConsumed(latestCoverage.task_id);
+          }
+        }
+
         if (shouldSyncWorkflow) {
           void refreshProjects().catch(() => undefined);
         }
@@ -5115,6 +5499,7 @@ export default function GeneratePage() {
       pollPipelineTask,
       pollBatchTask,
       pollStructureTask,
+      pollScoreCoverageTask,
       pollExpandTask,
       pollAiImageTask,
       loadOutline,
@@ -5136,6 +5521,8 @@ export default function GeneratePage() {
     aiImageSessionGenRef.current += 1;
     aiImagePollTokensRef.current = {};
     coverageSeqRef.current += 1;
+    coveragePollTokenRef.current += 1;
+    coverageTaskIdRef.current = null;
     chaptersReqSeqRef.current += 1;
     chapterLoadSeqRef.current += 1;
     expandSeqRef.current += 1;
@@ -5210,6 +5597,8 @@ export default function GeneratePage() {
     setCoverageInfoMsg('');
     setCoverageSyncing(false);
     setCoverageFeedbackMsg('');
+    setCoverageTaskId(null);
+    setCoverageProgress(null);
     setChapters([]);
     setChaptersLoading(Boolean(selectedProjectId));
     setChaptersLoadedProjectId('');
@@ -6290,6 +6679,10 @@ export default function GeneratePage() {
       void loadOutlineVersions(projectId);
       void loadPipelineGates(projectId);
       coverageSeqRef.current += 1;
+      coveragePollTokenRef.current += 1;
+      coverageTaskIdRef.current = null;
+      setCoverageTaskId(null);
+      setCoverageProgress(null);
       setScoreCoverage(null);
       setCoverageStatus('idle');
       setOutlineCoverageStale(false);
@@ -8002,6 +8395,10 @@ export default function GeneratePage() {
         );
       } else {
         coverageSeqRef.current += 1;
+        coveragePollTokenRef.current += 1;
+        coverageTaskIdRef.current = null;
+        setCoverageTaskId(null);
+        setCoverageProgress(null);
         setScoreCoverage(null);
         setCoverageStatus('idle');
         setOutlineCoverageStale(false);
@@ -10700,7 +11097,8 @@ export default function GeneratePage() {
               outlineCoverageStale &&
               !outlineDirty &&
               outlineNodes.length > 0 &&
-              coverageStatus !== 'loading' && (
+              coverageStatus !== 'loading' &&
+              !coverageProgress && (
                 <Alert variant="info" className="mb-3">
                   <Info />
                   <AlertDescription>
@@ -10709,14 +11107,70 @@ export default function GeneratePage() {
                 </Alert>
               )}
 
-            {/* 评分项漏项核对（防丢分检查）：置于目录树上方，默认未核对，点击按钮后执行 AI 语义核对 */}
+            {/* 评分项漏项核对（防丢分检查）：置于目录树上方，支持实时异步进度条与已落库结果秒级回显 */}
             {selectedProjectId &&
               (outlineNodes.length > 0 ||
                 Boolean(scoreCoverage) ||
+                Boolean(coverageProgress) ||
                 coverageStatus === 'loading' ||
                 coverageStatus === 'no_matrix' ||
                 coverageStatus === 'error') && (
-                <div className="mb-3">
+                <div className="mb-3 flex flex-col gap-3">
+                  {(coverageStatus === 'loading' || Boolean(coverageProgress)) && (
+                    <Alert variant="info">
+                      <Spinner aria-hidden="true" />
+                      <AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="font-semibold">评分项 AI 语义核对中</span>
+                        <span className="text-xs opacity-90">
+                          {coverageProgress?.message ||
+                            'AI 语义核对中，正在对照招标评分细则逐项核对目录漏项...'}
+                        </span>
+                      </AlertDescription>
+                      <AlertAction className="gap-2.5">
+                        <span className="text-xs font-semibold tabular-nums">
+                          {Math.min(100, Math.max(8, coverageProgress?.progress ?? 8))}%
+                          {(coverageProgress?.elapsed ?? 0) > 0
+                            ? ` · ${coverageProgress?.elapsed}s`
+                            : ''}
+                        </span>
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          type="button"
+                          onClick={() => void handleCancelCoverageTask()}
+                          className="h-6 px-2 py-0 text-2xs"
+                        >
+                          <Square /> 取消
+                        </Button>
+                      </AlertAction>
+                      <Progress
+                        aria-label="评分项漏项核对进度"
+                        value={Math.min(100, Math.max(8, coverageProgress?.progress ?? 8))}
+                        className="col-span-full mt-1 h-1.25"
+                      />
+                    </Alert>
+                  )}
+
+                  {scoreCoverage && coverageStatus === 'error' && coverageInfoMsg && (
+                    <Alert variant="warning">
+                      <AlertTriangle />
+                      <AlertDescription>{coverageInfoMsg}</AlertDescription>
+                      <AlertAction>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          type="button"
+                          onClick={() =>
+                            void evaluateCoverage(selectedProjectId, outlineNodes, false, false, false, true)
+                          }
+                          disabled={coverageSyncing}
+                        >
+                          <RefreshCw /> 重新 AI 核对
+                        </Button>
+                      </AlertAction>
+                    </Alert>
+                  )}
+
                   {scoreCoverage ? (
                     <ScoreCoveragePanel
                       scoreCoverage={scoreCoverage}
@@ -10728,16 +11182,9 @@ export default function GeneratePage() {
                       onRecheck={() =>
                         void evaluateCoverage(selectedProjectId, outlineNodes, false, false, false, true)
                       }
-                      rechecking={coverageStatus === 'loading'}
+                      rechecking={coverageStatus === 'loading' || Boolean(coverageProgress)}
                     />
-                  ) : coverageStatus === 'loading' ? (
-                    <Alert variant="info">
-                      <Spinner aria-hidden="true" />
-                      <AlertDescription>
-                        AI 语义核对中，正在对照招标评分细则逐项核对目录漏项...
-                      </AlertDescription>
-                    </Alert>
-                  ) : coverageStatus === 'no_matrix' ? (
+                  ) : coverageStatus === 'loading' || Boolean(coverageProgress) ? null : coverageStatus === 'no_matrix' ? (
                     <Alert variant="info">
                       <Info />
                       <AlertDescription>

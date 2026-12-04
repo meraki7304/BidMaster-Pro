@@ -4,8 +4,11 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
+  computeOutlineCoverageSignature,
   computeScoreCoverageViewMetrics,
   formatCoverageRowScore,
+  formatSavedCoverageTime,
+  isSavedScoreCoverageStale,
 } from '../renderer/src/utils/tenderStructure';
 
 const rendererSrcRoot = path.resolve(process.cwd(), 'renderer/src');
@@ -270,5 +273,160 @@ describe('评分项漏项核对展示指标与分值格式化纯函数', () => {
     );
     assert.equal(scoredMetrics.hasScores, true);
     assert.equal(!scoredMetrics.hasScores && scoredMetrics.totalItemsCount > 0, false);
+  });
+
+  it('computeOutlineCoverageSignature 按前序深度优先生成稳定目录签名并忽略空标题', () => {
+    const tree = [
+      {
+        title: ' 第一章 项目概述 ',
+        children: [
+          { title: '1.1 建设背景', children: [] },
+          { title: '   ', children: [{ title: '隐藏父标题下的子节点' }] },
+        ],
+      },
+      {
+        title: '第二章 Technical Plan',
+        children: [
+          {
+            title: '2.1 Architecture',
+            children: [{ title: '2.1.1 Security Module' }],
+          },
+        ],
+      },
+    ];
+
+    assert.equal(
+      computeOutlineCoverageSignature(tree),
+      '1:第一章 项目概述|2:1.1 建设背景|3:隐藏父标题下的子节点|1:第二章 technical plan|2:2.1 architecture|3:2.1.1 security module',
+    );
+    assert.equal(computeOutlineCoverageSignature([]), '');
+    assert.equal(computeOutlineCoverageSignature([{ title: '' }, { title: '   ' }]), '');
+
+    // 同标题处于不同层级或顺序时签名必须不同
+    const flatSameTitles = [
+      { title: '第一章 项目概述' },
+      { title: '1.1 建设背景' },
+    ];
+    const nestedSameTitles = [
+      { title: '第一章 项目概述', children: [{ title: '1.1 建设背景' }] },
+    ];
+    assert.notEqual(
+      computeOutlineCoverageSignature(flatSameTitles),
+      computeOutlineCoverageSignature(nestedSameTitles),
+    );
+    assert.equal(computeOutlineCoverageSignature([{ title: '子节' }], 2), '2:子节');
+  });
+
+  it('isSavedScoreCoverageStale 正确结合服务端标记与目录结构签名判断结果是否过期', () => {
+    const nodes = [
+      { title: '第一章 商务响应', children: [{ title: '1.1 资质证明' }] },
+      { title: '第二章 技术方案', children: [] },
+    ];
+    const sig = computeOutlineCoverageSignature(nodes);
+
+    // 1) 指纹匹配且服务端未标过期 -> 不过期
+    assert.equal(
+      isSavedScoreCoverageStale(nodes, { outline_fingerprint: sig, coverage_rate: 92 }, false),
+      false,
+    );
+    assert.equal(
+      isSavedScoreCoverageStale(nodes, { outline_fingerprint: sig, coverage_rate: 92 }),
+      false,
+    );
+
+    // 2) 服务端显式标记过期 -> 直接返回 true（即使指纹一致）
+    assert.equal(
+      isSavedScoreCoverageStale(nodes, { outline_fingerprint: sig, coverage_rate: 92 }, true),
+      true,
+    );
+    assert.equal(isSavedScoreCoverageStale(nodes, null, true), true);
+
+    // 3) 目录被修改后指纹不匹配 -> 返回 true
+    const editedNodes = [
+      ...nodes,
+      { title: '第三章 售后服务', children: [] },
+    ];
+    assert.equal(
+      isSavedScoreCoverageStale(editedNodes, { outline_fingerprint: sig }, false),
+      true,
+    );
+    assert.equal(
+      isSavedScoreCoverageStale(editedNodes, { data: { outline_fingerprint: sig } }, false),
+      true,
+    );
+
+    // 4) 缺失指纹或空对象且服务端未标过期 -> 返回 false
+    assert.equal(isSavedScoreCoverageStale(nodes, { coverage_rate: 88 }, false), false);
+    assert.equal(isSavedScoreCoverageStale(nodes, { outline_fingerprint: '' }), false);
+    assert.equal(isSavedScoreCoverageStale(nodes, null), false);
+    assert.equal(isSavedScoreCoverageStale(nodes, undefined), false);
+  });
+
+  it('formatSavedCoverageTime 正确格式化当天、跨天与非法时间值', () => {
+    const refNow = new Date(2026, 11, 4, 15, 30, 0); // 2026-12-04 15:30:00 本地时间
+
+    // 同一天仅显示 HH:mm
+    const sameDayIso = new Date(2026, 11, 4, 9, 5, 12).toISOString();
+    assert.equal(formatSavedCoverageTime(sameDayIso, refNow), '09:05');
+
+    // 跨天显示 MM-DD HH:mm
+    const prevDayIso = new Date(2026, 11, 3, 18, 42, 0).toISOString();
+    assert.equal(formatSavedCoverageTime(prevDayIso, refNow), '12-03 18:42');
+
+    // 跨年显示 MM-DD HH:mm
+    const prevYearIso = new Date(2025, 0, 9, 7, 8, 0).toISOString();
+    assert.equal(formatSavedCoverageTime(prevYearIso, refNow), '01-09 07:08');
+
+    // 非法值统一返回 null
+    assert.equal(formatSavedCoverageTime(null, refNow), null);
+    assert.equal(formatSavedCoverageTime(undefined, refNow), null);
+    assert.equal(formatSavedCoverageTime('', refNow), null);
+    assert.equal(formatSavedCoverageTime('   ', refNow), null);
+    assert.equal(formatSavedCoverageTime('not-a-timestamp', refNow), null);
+    assert.equal(formatSavedCoverageTime('123456', refNow), null);
+    assert.equal(formatSavedCoverageTime(1733280000000, refNow), null);
+    assert.equal(formatSavedCoverageTime({}, refNow), null);
+  });
+
+  it('api/Header/Sidebar/DashboardPage/GeneratePage 完整接入 score_coverage_check 异步进度、刷新续接与已落库回显', () => {
+    const apiSrc = readRenderer('services/api.ts');
+    const headerSrc = readRenderer('components/layout/Header.tsx');
+    const sidebarSrc = readRenderer('components/layout/Sidebar.tsx');
+    const dashboardSrc = readRenderer('pages/DashboardPage.tsx');
+    const genSrc = readRenderer('pages/GeneratePage.tsx');
+
+    // 1) api.ts 契约：getOutline 类型扩展与 evaluateScoreCoverage asyncMode 双传（params + body）
+    assert.ok(apiSrc.includes('score_coverage_result?: Record<string, unknown> | null'));
+    assert.ok(apiSrc.includes('score_coverage_stale?: boolean'));
+    assert.ok(apiSrc.includes('options?: { asyncMode?: boolean }'));
+    assert.ok(apiSrc.includes('body.async_mode = true'));
+    assert.ok(apiSrc.includes('config.params = { async_mode: true }'));
+
+    // 2) 全局任务路由感知：Header / Sidebar / DashboardPage 均注册 score_coverage_check
+    assert.match(headerSrc, /score_coverage_check:\s*'\/generate'/);
+    assert.match(headerSrc, /score_coverage_check:\s*'评分项AI核对中'/);
+    assert.match(sidebarSrc, /score_coverage_check:\s*'\/generate'/);
+    assert.match(
+      dashboardSrc,
+      /score_coverage_check:\s*\{\s*route:\s*'\/generate',\s*tone:\s*'primary',\s*fallbackLabel:\s*'评分项AI核对中'\s*\}/,
+    );
+
+    // 3) GeneratePage.tsx：异步轮询、取消、刷新续接与落库回显
+    assert.ok(genSrc.includes('isSavedScoreCoverageStale'));
+    assert.ok(genSrc.includes('formatSavedCoverageTime'));
+    assert.ok(genSrc.includes('const [coverageTaskId, setCoverageTaskId]'));
+    assert.ok(genSrc.includes('const [coverageProgress, setCoverageProgress]'));
+    assert.ok(genSrc.includes('const coveragePollTokenRef = useRef(0)'));
+    assert.ok(genSrc.includes('const pollScoreCoverageTask = useCallback'));
+    assert.ok(genSrc.includes('const handleCancelCoverageTask = useCallback'));
+    assert.ok(genSrc.includes("task_type: 'score_coverage_check'"));
+    assert.ok(genSrc.includes('{ asyncMode: true }'));
+    assert.ok(genSrc.includes("const activeCoverage = activeList.find((t) => t.task_type === 'score_coverage_check')"));
+    assert.ok(genSrc.includes('latestByType.score_coverage_check'));
+    assert.ok(genSrc.includes('res.data.score_coverage_result'));
+    assert.ok(genSrc.includes('res.data.score_coverage_stale'));
+    assert.ok(genSrc.includes('handleCancelCoverageTask()'));
+    assert.ok(genSrc.includes('aria-label="评分项漏项核对进度"'));
+    assert.ok(genSrc.includes('已保存 · {savedTimeLabel}'));
   });
 });

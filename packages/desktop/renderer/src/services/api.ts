@@ -1179,7 +1179,15 @@ export const generateApi = {
   saveOutline: (projectId: string, nodes: OutlineNode[]) =>
     api.put(`/generate/${projectId}/outline`, { nodes }),
   getOutline: (projectId: string) =>
-    api.get<{ success: boolean; has_outline: boolean; outline: Record<string, unknown> | null; mode: string | null; updated_at?: string }>(`/generate/${projectId}/outline`),
+    api.get<{
+      success: boolean;
+      has_outline: boolean;
+      outline: Record<string, unknown> | null;
+      mode: string | null;
+      updated_at?: string;
+      score_coverage_result?: Record<string, unknown> | null;
+      score_coverage_stale?: boolean;
+    }>(`/generate/${projectId}/outline`),
   getTaskStatus: (taskId: string) =>
     api.get(`/generate/task/${taskId}`),
   listChapters: (projectId: string) => api.get<{ success: boolean; chapters: ChapterInfo[] }>(`/generate/${projectId}/chapters`),
@@ -1634,16 +1642,30 @@ export const generateApi = {
     nodes?: OutlineNode[],
     autoSave?: boolean,
     useAi?: boolean,
-  ) =>
-    api.post(
+    options?: { asyncMode?: boolean },
+  ) => {
+    const asyncMode = Boolean(options?.asyncMode);
+    const body: Record<string, unknown> = {
+      nodes,
+      auto_save: Boolean(autoSave),
+      use_ai: Boolean(useAi),
+    };
+    if (asyncMode) {
+      body.async_mode = true;
+    }
+    const config: { timeout?: number; params?: { async_mode: boolean } } = {};
+    if (useAi) {
+      config.timeout = 180000;
+    }
+    if (asyncMode) {
+      config.params = { async_mode: true };
+    }
+    return api.post(
       `/generate/${projectId}/score-coverage`,
-      {
-        nodes,
-        auto_save: Boolean(autoSave),
-        use_ai: Boolean(useAi),
-      },
-      useAi ? { timeout: 180000 } : undefined,
-    ),
+      body,
+      Object.keys(config).length > 0 ? config : undefined,
+    );
+  },
   startExportTask: (
     projectId: string,
     exportType: 'docx' | 'pdf' | 'package',

@@ -60,6 +60,7 @@ const TASK_TYPE_ROUTE_MAP: Record<string, string> = {
 
   outline_gen: '/generate',
   structure_gen: '/generate',
+  score_coverage_check: '/generate',
   multi_agent_pipeline: '/generate',
   agent_pipeline: '/generate',
   agent_pipeline_resume: '/generate',
@@ -94,6 +95,7 @@ const TASK_TYPE_STAGE_FALLBACK: Record<string, string> = {
   mandatory_extract: '废标红线核查中',
   outline_gen: '标书目录生成中',
   structure_gen: '套用章节模板中',
+  score_coverage_check: '评分项AI核对中',
   multi_agent_pipeline: '全流程自动生成中',
   agent_pipeline: '全流程自动生成中',
   agent_pipeline_resume: '继续自动生成中',

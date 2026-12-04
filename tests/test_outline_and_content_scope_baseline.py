@@ -33,6 +33,7 @@ from sqlalchemy import select
 from core.doc_engine.tender_locator import format_multi_doc_tender_text
 from core.settings import reset_settings
 from core.skill_engine.base import SkillContext
+from core.task_manager import TaskManager
 from services.check.skills._passage_matcher import (
     _normalize_scoring_points,
     build_matrix_from_scoring_points,
@@ -602,6 +603,7 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
         await close_db()
         reset_settings()
         auth_router.reset_login_rate_limits()
+        TaskManager._instance = None
         generate_router._ACTIVE_CHAPTER_SYNC_GEN.clear()
         generate_router._ACTIVE_SUBSECTION_SYNC_GEN.clear()
         await init_db()
@@ -614,10 +616,16 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
         )
 
     async def asyncTearDown(self) -> None:
+        tm = TaskManager.instance()
+        for tid in list(tm._tasks.keys()):
+            tm.cancel_task(tid)
+        if tm._background_tasks:
+            await asyncio.gather(*list(tm._background_tasks), return_exceptions=True)
         await self.client.aclose()
         generate_router._ACTIVE_CHAPTER_SYNC_GEN.clear()
         generate_router._ACTIVE_SUBSECTION_SYNC_GEN.clear()
         await close_db()
+        TaskManager._instance = None
         os.environ.clear()
         os.environ.update(self._orig_env)
         reset_settings()
@@ -2258,6 +2266,402 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertIn(block_2_1_2, final_md)
         self.assertIn(block_2_2, final_md)
 
+    async def _poll_global_task(self, task_id: str, timeout_s: float = 10.0) -> dict:
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while asyncio.get_running_loop().time() < deadline:
+            resp = await self.client.get(f"/api/tasks/{task_id}")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            data = resp.json()
+            if data.get("status") in ("completed", "failed", "cancelled"):
+                return data
+            await asyncio.sleep(0.03)
+        self.fail(f"全局任务超时: {task_id}")
+
+    async def test_score_coverage_async_task_persistence_stale_and_tender_delete_guard(self) -> None:
+        pid = await self._create_project_with_multi_docs("评分核对异步持久化与过期隔离全链路测试")
+        scoring_points = [
+            {
+                "id": "SP-001",
+                "category": "技术",
+                "item": "核心架构与高可用设计",
+                "score": 30,
+                "full_score_criteria": "完整阐述微服务底座及高可用双活方案",
+            },
+            {
+                "id": "SP-002",
+                "category": "安全",
+                "item": "等保三级与国密合规",
+                "score": 20,
+                "full_score_criteria": "覆盖等保三级测评及国密 SM2/SM4 加密",
+            },
+        ]
+        scoring_matrix = {
+            "rows": [
+                {
+                    "seq": 1,
+                    "id": "SP-001",
+                    "item": "核心架构与高可用设计",
+                    "category": "技术",
+                    "score": 30,
+                    "max_score": 30,
+                    "criteria": "完整阐述微服务底座及高可用双活方案",
+                },
+                {
+                    "seq": 2,
+                    "id": "SP-002",
+                    "item": "等保三级与国密合规",
+                    "category": "安全",
+                    "score": 20,
+                    "max_score": 20,
+                    "criteria": "覆盖等保三级测评及国密 SM2/SM4 加密",
+                },
+            ],
+            "total_score": 50.0,
+        }
+        async with async_session()() as db:
+            db.add(
+                Analysis(
+                    project_id=pid,
+                    dimensions={"_key_points": {"scoring_points": scoring_points}},
+                    scoring_matrix=scoring_matrix,
+                    risk_flags={},
+                )
+            )
+            await db.commit()
+
+        initial_nodes = [
+            {
+                "id": "ch_1",
+                "title": "第一章 总体架构方案",
+                "level": 1,
+                "children": [
+                    {"id": "ch_1_1", "title": "1.1 微服务与双活高可用设计", "level": 2, "children": []},
+                ],
+            },
+            {
+                "id": "ch_2",
+                "title": "第二章 运维保障方案",
+                "level": 1,
+                "children": [],
+            },
+        ]
+        r_save = await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": initial_nodes})
+        self.assertEqual(r_save.status_code, 200, r_save.text)
+
+        # 未核对前 GET /outline 返回 score_coverage_result=None, score_coverage_stale=False
+        r_ol_init = await self.client.get(f"/api/generate/{pid}/outline")
+        self.assertEqual(r_ol_init.status_code, 200, r_ol_init.text)
+        ol_init = r_ol_init.json()
+        self.assertIsNone(ol_init["score_coverage_result"])
+        self.assertFalse(ol_init["score_coverage_stale"])
+
+        ai_started = asyncio.Event()
+        ai_release = asyncio.Event()
+
+        class _GatedAICoverageLLM:
+            default_model = "mock-async-cov-llm"
+
+            async def collect_json(self, messages: list[dict[str, Any]], **kwargs) -> Any:
+                ai_started.set()
+                await ai_release.wait()
+                return {
+                    "results": [
+                        {
+                            "idx": 1,
+                            "covered": True,
+                            "matched_node_id": "ch_1_1",
+                            "matched_section": "1.1 微服务与双活高可用设计",
+                            "suggested_section": "",
+                            "suggested_parent_id": "",
+                            "suggested_parent_title": "",
+                        },
+                        {
+                            "idx": 2,
+                            "covered": False,
+                            "matched_node_id": "",
+                            "matched_section": "",
+                            "suggested_section": "等保三级与国密合规专节",
+                            "suggested_parent_id": "ch_1",
+                            "suggested_parent_title": "第一章 总体架构方案",
+                        },
+                    ]
+                }
+
+        with patch.object(
+            generate_router,
+            "get_agent_llm",
+            new=AsyncMock(return_value=_GatedAICoverageLLM()),
+        ):
+            # 1) 提交异步核对任务
+            r_sub = await self.client.post(
+                f"/api/generate/{pid}/score-coverage?async_mode=true",
+                json={"use_ai": True},
+            )
+            self.assertEqual(r_sub.status_code, 200, r_sub.text)
+            sub_body = r_sub.json()
+            self.assertEqual(sub_body["task_type"], "score_coverage_check")
+            self.assertFalse(sub_body["already_running"])
+            task_id = sub_body["task_id"]
+            self.assertTrue(task_id)
+
+            # 等待进入阶段 3（AI 语义核对中）并轮询 /api/tasks/{task_id} 验证实时阶段进度
+            await asyncio.wait_for(ai_started.wait(), timeout=5.0)
+            r_running = await self.client.get(f"/api/tasks/{task_id}")
+            self.assertEqual(r_running.status_code, 200, r_running.text)
+            running_task = r_running.json()
+            self.assertEqual(running_task["status"], "running")
+            self.assertGreaterEqual(running_task["progress"], 0.45)
+            self.assertIn("1~4 级目录", running_task["progress_message"])
+
+            # 同项目重复发起非 auto_save 请求直接复用活跃任务
+            r_dup = await self.client.post(
+                f"/api/generate/{pid}/score-coverage",
+                json={"use_ai": True, "async_mode": True},
+            )
+            self.assertEqual(r_dup.status_code, 200, r_dup.text)
+            dup_body = r_dup.json()
+            self.assertTrue(dup_body["already_running"])
+            self.assertEqual(dup_body["task_id"], task_id)
+
+            # 放行并等待终态
+            ai_release.set()
+            done_task = await self._poll_global_task(task_id)
+
+        self.assertEqual(done_task["status"], "completed", done_task)
+        self.assertEqual(done_task["progress"], 1.0)
+        self.assertIn("评分项 AI 核对完成", done_task["progress_message"])
+        self.assertIn("60.0%", done_task["progress_message"])
+        self.assertTrue(done_task["result"]["success"])
+        task_data = done_task["result"]["data"]
+        self.assertTrue(task_data["used_ai"])
+        self.assertEqual(task_data["coverage_rate"], 60.0)
+        self.assertTrue(task_data["checked_at"])
+        expected_fp = generate_router._compute_outline_structure_signature(initial_nodes)
+        self.assertEqual(task_data["outline_fingerprint"], expected_fp)
+        self.assertTrue(task_data["tender_version"])
+
+        # 2) 刷新页面（GET /outline）秒级返回已持久化结果，且 score_coverage_stale == False
+        r_ol_saved = await self.client.get(f"/api/generate/{pid}/outline")
+        self.assertEqual(r_ol_saved.status_code, 200, r_ol_saved.text)
+        ol_saved = r_ol_saved.json()
+        saved_cov = ol_saved["score_coverage_result"]
+        self.assertIsInstance(saved_cov, dict)
+        self.assertEqual(saved_cov["coverage_rate"], 60.0)
+        self.assertEqual(saved_cov["checked_at"], task_data["checked_at"])
+        self.assertEqual(saved_cov["outline_fingerprint"], expected_fp)
+        self.assertEqual(saved_cov["tender_version"], task_data["tender_version"])
+        self.assertTrue(saved_cov["used_ai"])
+        self.assertFalse(ol_saved["score_coverage_stale"])
+
+        # 普通只读 GET /score-coverage（use_ai=False）绝不覆写已保存的 AI 核对结果
+        r_readonly = await self.client.get(f"/api/generate/{pid}/score-coverage")
+        self.assertEqual(r_readonly.status_code, 200, r_readonly.text)
+        self.assertFalse(r_readonly.json()["data"]["used_ai"])
+        r_ol_after_get = await self.client.get(f"/api/generate/{pid}/outline")
+        self.assertEqual(r_ol_after_get.status_code, 200, r_ol_after_get.text)
+        self.assertTrue(r_ol_after_get.json()["score_coverage_result"]["used_ai"])
+        self.assertEqual(
+            r_ol_after_get.json()["score_coverage_result"]["checked_at"],
+            task_data["checked_at"],
+        )
+
+        # 3) 用户手动修改目录标题并 PUT /outline 保存 -> 保留上次核对结果且自动标记 score_coverage_stale == True
+        edited_nodes = [
+            {
+                "id": "ch_1",
+                "title": "第一章 总体架构方案（修订版）",
+                "level": 1,
+                "children": [
+                    {"id": "ch_1_1", "title": "1.1 微服务与双活高可用设计", "level": 2, "children": []},
+                ],
+            },
+            {
+                "id": "ch_2",
+                "title": "第二章 运维保障方案",
+                "level": 1,
+                "children": [],
+            },
+        ]
+        r_edit = await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": edited_nodes})
+        self.assertEqual(r_edit.status_code, 200, r_edit.text)
+
+        r_ol_stale = await self.client.get(f"/api/generate/{pid}/outline")
+        self.assertEqual(r_ol_stale.status_code, 200, r_ol_stale.text)
+        ol_stale = r_ol_stale.json()
+        self.assertIsInstance(ol_stale["score_coverage_result"], dict)
+        self.assertEqual(ol_stale["score_coverage_result"]["coverage_rate"], 60.0)
+        self.assertEqual(ol_stale["score_coverage_result"]["checked_at"], task_data["checked_at"])
+        self.assertTrue(ol_stale["score_coverage_stale"])
+
+        # 4) 删除项目全部招标文件 -> GET /outline 不再泄露旧版本的 score_coverage_result
+        async with async_session()() as db:
+            doc_ids = [
+                str(d.id)
+                for d in (
+                    await db.execute(
+                        select(Document).where(
+                            Document.project_id == pid,
+                            Document.type == DocumentType.TENDER.value,
+                        )
+                    )
+                ).scalars().all()
+            ]
+        self.assertGreaterEqual(len(doc_ids), 1)
+        for did in doc_ids:
+            r_del = await self.client.delete(f"/api/interpret/document/{did}")
+            self.assertEqual(r_del.status_code, 200, r_del.text)
+
+        r_ol_after_del = await self.client.get(f"/api/generate/{pid}/outline")
+        self.assertEqual(r_ol_after_del.status_code, 200, r_ol_after_del.text)
+        ol_after_del = r_ol_after_del.json()
+        self.assertIsNone(ol_after_del["score_coverage_result"])
+        self.assertFalse(ol_after_del["score_coverage_stale"])
+        self.assertNotIn("score_coverage_result", ol_after_del["outline"] or {})
+
+    async def test_score_coverage_async_preflight_cancel_and_autosave_preempt(self) -> None:
+        # 1) 无评分数据项目调用 async_mode=true 秒级返回 400
+        pid_empty = await self._create_project_with_multi_docs("无评分矩阵异步预检测试")
+        r_no_matrix = await self.client.post(
+            f"/api/generate/{pid_empty}/score-coverage?async_mode=true",
+            json={"use_ai": True},
+        )
+        self.assertEqual(r_no_matrix.status_code, 400, r_no_matrix.text)
+        self.assertIn("暂无评分矩阵数据", r_no_matrix.text)
+
+        # 2) 准备有评分矩阵与已保存核对结果的项目，验证取消任务与 auto_save 抢占取消旧任务
+        pid = await self._create_project_with_multi_docs("评分核对取消与自动保存抢占测试")
+        async with async_session()() as db:
+            db.add(
+                Analysis(
+                    project_id=pid,
+                    dimensions={
+                        "_key_points": {
+                            "scoring_points": [
+                                {"id": "SP-101", "category": "技术", "item": "平台总体架构", "score": 50},
+                                {"id": "SP-102", "category": "售后", "item": "驻场应急保障", "score": 50},
+                            ]
+                        }
+                    },
+                    scoring_matrix={
+                        "rows": [
+                            {"seq": 1, "id": "SP-101", "item": "平台总体架构", "category": "技术", "score": 50},
+                            {"seq": 2, "id": "SP-102", "item": "驻场应急保障", "category": "售后", "score": 50},
+                        ],
+                        "total_score": 100.0,
+                    },
+                    risk_flags={},
+                )
+            )
+            await db.commit()
+
+        base_nodes = [
+            {"id": "c1", "title": "第一章 平台总体架构设计", "level": 1, "score_mapping": ["SP-101"], "children": []},
+        ]
+        await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": base_nodes})
+        # 先同步持久化一版 50% 基准结果
+        r_sync = await self.client.post(
+            f"/api/generate/{pid}/score-coverage",
+            json={"use_ai": False, "persist": True},
+        )
+        self.assertEqual(r_sync.status_code, 200, r_sync.text)
+        baseline_checked_at = r_sync.json()["data"]["checked_at"]
+
+        # 2a) 启动可挂起异步核对并通过 /api/tasks/{id}/cancel 取消 -> 任务取消且不污染已保存基准结果
+        started_cancel = asyncio.Event()
+        never_release = asyncio.Event()
+
+        class _SlowCancelLLM:
+            default_model = "mock-slow-cancel"
+
+            async def collect_json(self, messages: list[dict[str, Any]], **kwargs) -> Any:
+                started_cancel.set()
+                await never_release.wait()
+                return {"results": []}
+
+        with patch.object(
+            generate_router,
+            "get_agent_llm",
+            new=AsyncMock(return_value=_SlowCancelLLM()),
+        ):
+            r_t1 = await self.client.post(
+                f"/api/generate/{pid}/score-coverage?async_mode=true",
+                json={"use_ai": True},
+            )
+            self.assertEqual(r_t1.status_code, 200, r_t1.text)
+            tid_1 = r_t1.json()["task_id"]
+            await asyncio.wait_for(started_cancel.wait(), timeout=5.0)
+
+            r_cancel = await self.client.post(f"/api/tasks/{tid_1}/cancel")
+            self.assertEqual(r_cancel.status_code, 200, r_cancel.text)
+            self.assertTrue(r_cancel.json()["cancelled"])
+            self.assertEqual(r_cancel.json()["status"], "cancelled")
+
+            done_1 = await self._poll_global_task(tid_1)
+            self.assertEqual(done_1["status"], "cancelled")
+
+        ol_after_cancel = (await self.client.get(f"/api/generate/{pid}/outline")).json()
+        self.assertEqual(ol_after_cancel["score_coverage_result"]["coverage_rate"], 50.0)
+        self.assertEqual(ol_after_cancel["score_coverage_result"]["checked_at"], baseline_checked_at)
+        self.assertFalse(ol_after_cancel["score_coverage_stale"])
+
+        # 2b) 旧任务仍在跑时，发起 auto_save=True 补齐缺漏章节 -> 取消旧任务、新目录落库、结果更新为 100%
+        started_old = asyncio.Event()
+        call_counter = {"n": 0}
+
+        class _PreemptLLM:
+            default_model = "mock-preempt"
+
+            async def collect_json(self, messages: list[dict[str, Any]], **kwargs) -> Any:
+                call_counter["n"] += 1
+                if call_counter["n"] == 1:
+                    started_old.set()
+                    await never_release.wait()
+                return {
+                    "results": [
+                        {"idx": 1, "covered": True, "matched_node_id": "c1", "matched_section": "第一章 平台总体架构设计"},
+                        {"idx": 2, "covered": True, "matched_node_id": "c2", "matched_section": "第二章 驻场应急保障方案"},
+                    ]
+                }
+
+        with patch.object(
+            generate_router,
+            "get_agent_llm",
+            new=AsyncMock(return_value=_PreemptLLM()),
+        ):
+            r_old = await self.client.post(
+                f"/api/generate/{pid}/score-coverage?async_mode=true",
+                json={"use_ai": True},
+            )
+            self.assertEqual(r_old.status_code, 200, r_old.text)
+            old_tid = r_old.json()["task_id"]
+            await asyncio.wait_for(started_old.wait(), timeout=5.0)
+
+            expanded_nodes = [
+                *base_nodes,
+                {"id": "c2", "title": "第二章 驻场应急保障方案", "level": 1, "children": []},
+            ]
+            r_new = await self.client.post(
+                f"/api/generate/{pid}/score-coverage?async_mode=true",
+                json={"nodes": expanded_nodes, "auto_save": True, "use_ai": True},
+            )
+            self.assertEqual(r_new.status_code, 200, r_new.text)
+            new_body = r_new.json()
+            self.assertFalse(new_body["already_running"])
+            self.assertNotEqual(new_body["task_id"], old_tid)
+
+            old_final = await self._poll_global_task(old_tid)
+            self.assertEqual(old_final["status"], "cancelled")
+
+            new_final = await self._poll_global_task(new_body["task_id"])
+            self.assertEqual(new_final["status"], "completed", new_final)
+            self.assertTrue(new_final["result"]["saved"])
+            self.assertEqual(new_final["result"]["data"]["coverage_rate"], 100.0)
+
+        ol_final = (await self.client.get(f"/api/generate/{pid}/outline")).json()
+        self.assertEqual(ol_final["score_coverage_result"]["coverage_rate"], 100.0)
+        self.assertFalse(ol_final["score_coverage_stale"])
+        self.assertEqual(len(ol_final["outline"]["chapters"]), 2)
+
 
 class TestScoreCoverageAndFourLevelUnitSpecs(unittest.IsolatedAsyncioTestCase):
     """任务 1 & 任务 2 核心单测：评分覆盖双层引擎 + 1~4 级大纲与四级小节递归切分/替换/点名。"""
@@ -3051,6 +3455,30 @@ class TestScoreCoverageAndFourLevelUnitSpecs(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(de["has_scores"])
         self.assertEqual(de["score_mode"], "weighted")
         self.assertIn("（5分）", de["uncovered_detail"][0]["suggestion"])
+
+    def test_compute_outline_structure_signature_contract(self) -> None:
+        self.assertEqual(generate_router._compute_outline_structure_signature([]), "")
+        self.assertEqual(generate_router._compute_outline_structure_signature(None), "")
+
+        chapters = [
+            {
+                "id": "c1",
+                "title": "  第一章 API 接口方案  ",
+                "children": [
+                    {"id": "c1_1", "title": "1.1 RESTful 架构", "children": []},
+                    {"id": "c1_empty", "title": "   ", "children": [{"id": "c1_deep", "title": "1.1.1 鉴权"}]},
+                ],
+            },
+            {
+                "id": "c2",
+                "title": "第二章 运维保障",
+                "children": [],
+            },
+        ]
+        self.assertEqual(
+            generate_router._compute_outline_structure_signature(chapters),
+            "1:第一章 api 接口方案|2:1.1 restful 架构|3:1.1.1 鉴权|1:第二章 运维保障",
+        )
 
 
 if __name__ == "__main__":

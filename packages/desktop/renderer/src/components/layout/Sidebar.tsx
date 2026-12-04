@@ -41,6 +41,7 @@ const TASK_TYPE_TO_NAV_PATH: Record<string, string> = {
 
   outline_gen: '/generate',
   structure_gen: '/generate',
+  score_coverage_check: '/generate',
   multi_agent_pipeline: '/generate',
   agent_pipeline: '/generate',
   agent_pipeline_resume: '/generate',
@@ -73,6 +74,7 @@ const TASK_TYPE_TO_NAV_PATH: Record<string, string> = {
 };
 
 const TASK_TYPE_FALLBACK_LABEL: Record<string, string> = {
+  score_coverage_check: '评分项AI核对中',
   chapter_image_gen: '章节AI配图生成中',
   news_crawl: '商机资讯采集中',
   news_ai_pick: 'AI筛选商机中',

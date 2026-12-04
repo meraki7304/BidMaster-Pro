@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import io
 from dataclasses import dataclass, field
@@ -1074,7 +1075,12 @@ async def _do_generate_outline(
                 return {"success": False, "error": "任务已取消"}
 
             if skill_result.success:
-                outline_data = skill_result.data.get("outline", {})
+                raw_outline_data = skill_result.data.get("outline", {})
+                outline_data = (
+                    {k: v for k, v in raw_outline_data.items() if k != "score_coverage_result"}
+                    if isinstance(raw_outline_data, dict)
+                    else raw_outline_data
+                )
                 score_mapping = outline_data.get("score_mapping", {}) if isinstance(outline_data, dict) else {}
                 chapters = outline_data.get("chapters", []) if isinstance(outline_data, dict) else []
 
@@ -1152,17 +1158,90 @@ async def get_outline(
             "outline": None,
             "mode": None,
             "version_count": version_count,
+            "score_coverage_result": None,
+            "score_coverage_stale": False,
+        }
+
+    outline_tree_resp: Any = outline.tree
+    raw_saved_cov = (
+        outline.tree.get("score_coverage_result")
+        if isinstance(outline.tree, dict)
+        else None
+    )
+    saved_cov: dict[str, Any] | None = None
+    score_coverage_stale = False
+
+    if isinstance(raw_saved_cov, dict) and raw_saved_cov:
+        from services.interpret.persistence import (
+            get_analysis_tender_version,
+            has_any_analysis_content,
+            load_project_tender_docs,
+            resolve_current_tender_version,
+        )
+
+        tender_docs = await load_project_tender_docs(
+            db, str(project.id), populate_existing=True
+        )
+        parsed_docs = [d for d in tender_docs if (d.parsed_content or "").strip()]
+        current_tv = (
+            resolve_current_tender_version(project, tender_docs)
+            if tender_docs
+            else ""
+        )
+        ana_row = (
+            await db.execute(
+                select(Analysis)
+                .where(Analysis.project_id == project.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        ana_tv = get_analysis_tender_version(ana_row)
+        analysis_valid = (
+            ana_row is not None
+            and has_any_analysis_content(ana_row)
+            and (not ana_tv or ana_tv == current_tv)
+        )
+        saved_tv = str(raw_saved_cov.get("tender_version") or "").strip()
+        tv_mismatch = bool(saved_tv and saved_tv != current_tv)
+
+        if parsed_docs and analysis_valid and not tv_mismatch:
+            saved_cov = raw_saved_cov
+            chapters_for_sig = (
+                outline.tree.get("chapters")
+                if isinstance(outline.tree, dict)
+                else []
+            )
+            current_fp = _compute_outline_structure_signature(
+                chapters_for_sig if isinstance(chapters_for_sig, list) else []
+            )
+            if "outline_fingerprint" in saved_cov:
+                saved_fp = str(saved_cov.get("outline_fingerprint") or "")
+                score_coverage_stale = saved_fp != current_fp
+        else:
+            saved_cov = None
+            score_coverage_stale = False
+            if isinstance(outline.tree, dict) and "score_coverage_result" in outline.tree:
+                outline_tree_resp = {
+                    k: v
+                    for k, v in outline.tree.items()
+                    if k != "score_coverage_result"
+                }
+    elif isinstance(outline.tree, dict) and "score_coverage_result" in outline.tree:
+        outline_tree_resp = {
+            k: v for k, v in outline.tree.items() if k != "score_coverage_result"
         }
 
     return {
         "success": True,
         "has_outline": True,
-        "outline": outline.tree,
+        "outline": outline_tree_resp,
         "mode": outline.mode,
         "score_mapping": outline.score_mapping,
         "reviewed": outline.reviewed,
         "version_count": version_count,
         "updated_at": outline.updated_at.isoformat() if outline.updated_at else None,
+        "score_coverage_result": saved_cov,
+        "score_coverage_stale": score_coverage_stale,
     }
 
 
@@ -1313,6 +1392,16 @@ async def save_outline(
     except Exception:
         if existing_outline and isinstance(existing_outline.tree, dict) and "coverage" in existing_outline.tree:
             tree_data["coverage"] = existing_outline.tree["coverage"]
+
+    if (
+        existing_outline
+        and isinstance(existing_outline.tree, dict)
+        and isinstance(existing_outline.tree.get("score_coverage_result"), dict)
+        and existing_outline.tree.get("score_coverage_result")
+    ):
+        tree_data["score_coverage_result"] = copy.deepcopy(
+            existing_outline.tree["score_coverage_result"]
+        )
 
     outline = await upsert_outline(
         db,
@@ -1633,6 +1722,16 @@ async def _do_generate_structure(
 
             if added_count > 0 or effective_mode == "replace":
                 tree_data = _nodes_to_outline_tree(final_chapters)
+                if (
+                    effective_mode == "append"
+                    and existing_outline
+                    and isinstance(existing_outline.tree, dict)
+                    and isinstance(existing_outline.tree.get("score_coverage_result"), dict)
+                    and existing_outline.tree.get("score_coverage_result")
+                ):
+                    tree_data["score_coverage_result"] = copy.deepcopy(
+                        existing_outline.tree["score_coverage_result"]
+                    )
                 await upsert_outline(
                     bg_db,
                     project.id,
@@ -1997,6 +2096,74 @@ def _apply_recovered_scores_to_analysis(
     return any_dirty
 
 
+_SCORE_COVERAGE_TASK_TYPE = "score_coverage_check"
+
+
+def _compute_outline_structure_signature(chapters: list | None) -> str:
+    """按前序深度优先遍历目录节点，生成与前端同构的纯字符串结构签名。"""
+    if not isinstance(chapters, list) or not chapters:
+        return ""
+    parts: list[str] = []
+
+    def _walk(nodes: list, depth: int) -> None:
+        for node in nodes:
+            if isinstance(node, dict):
+                title = str(node.get("title") or "").strip().lower()
+                if title:
+                    parts.append(f"{depth}:{title}")
+                children = node.get("children")
+                if isinstance(children, list) and children:
+                    _walk(children, depth + 1)
+            elif isinstance(node, str):
+                title = node.strip().lower()
+                if title:
+                    parts.append(f"{depth}:{title}")
+
+    _walk(chapters, 1)
+    return "|".join(parts)
+
+
+def _score_matrix_rows_info(matrix: Any) -> tuple[int, int, float]:
+    """返回评分矩阵的 (总行数, 有效正分行数, 总分之和)。"""
+    from services.check.skills._passage_matcher import coerce_score
+
+    if not matrix:
+        return 0, 0, 0.0
+    rows: list[Any] = []
+    count = 0
+    scored_count = 0
+    total = 0.0
+    if isinstance(matrix, list):
+        rows = matrix
+    elif isinstance(matrix, dict):
+        for std_key in ("rows", "items", "scoring_points"):
+            val = matrix.get(std_key)
+            if isinstance(val, list):
+                rows = val
+                break
+        else:
+            for k, v in matrix.items():
+                if k in ("warnings", "errors", "notes", "category_scores"):
+                    continue
+                if isinstance(v, list):
+                    rows.extend(v)
+                elif isinstance(v, dict):
+                    sc, ssc, ss = _score_matrix_rows_info(v)
+                    count += sc
+                    scored_count += ssc
+                    total += ss
+    for r in rows:
+        if isinstance(r, dict):
+            count += 1
+            val = coerce_score(r.get("score"))
+            if val > 0:
+                scored_count += 1
+                total += val
+        elif isinstance(r, str) and r.strip():
+            count += 1
+    return count, scored_count, round(total, 2)
+
+
 async def _evaluate_score_coverage_impl(
     project_id: str,
     db: AsyncSession,
@@ -2004,10 +2171,37 @@ async def _evaluate_score_coverage_impl(
     nodes: list | None = None,
     auto_save: bool = False,
     use_ai: bool = False,
+    persist_result: bool = False,
+    task: Any = None,
 ) -> dict:
-    import copy
+    async def _check_cancelled() -> None:
+        if task is not None and task.cancel_event.is_set():
+            await db.rollback()
+            raise asyncio.CancelledError("任务已取消")
+
+    def _report_progress(progress: float, message: str) -> None:
+        if task is not None and not task.cancel_event.is_set():
+            task.progress = progress
+            task.progress_message = message
+
+    await _check_cancelled()
+    _report_progress(0.12, "正在读取招标解读评分细则与当前目录结构...")
 
     project = await load_project_with_access(db, project_id, current_user)
+
+    from services.interpret.persistence import (
+        load_project_tender_docs,
+        resolve_current_tender_version,
+    )
+
+    initial_tender_docs = await load_project_tender_docs(
+        db, str(project.id), populate_existing=True
+    )
+    initial_tender_version = (
+        resolve_current_tender_version(project, initial_tender_docs)
+        if initial_tender_docs
+        else ""
+    )
 
     analysis_result = await db.execute(
         select(Analysis).where(Analysis.project_id == project.id)
@@ -2024,59 +2218,21 @@ async def _evaluate_score_coverage_impl(
     scoring_points = analysis_ctx.get("scoring_points") or []
     key_points = analysis_ctx.get("key_points")
 
-    def _matrix_rows_info(matrix: Any) -> tuple[int, int, float]:
-        """返回 (总行数, 有效正分行数, 总分之和)。"""
-        if not matrix:
-            return 0, 0, 0.0
-        rows: list[Any] = []
-        count = 0
-        scored_count = 0
-        total = 0.0
-        if isinstance(matrix, list):
-            rows = matrix
-        elif isinstance(matrix, dict):
-            for std_key in ("rows", "items", "scoring_points"):
-                val = matrix.get(std_key)
-                if isinstance(val, list):
-                    rows = val
-                    break
-            else:
-                for k, v in matrix.items():
-                    if k in ("warnings", "errors", "notes", "category_scores"):
-                        continue
-                    if isinstance(v, list):
-                        rows.extend(v)
-                    elif isinstance(v, dict):
-                        sc, ssc, ss = _matrix_rows_info(v)
-                        count += sc
-                        scored_count += ssc
-                        total += ss
-        for r in rows:
-            if isinstance(r, dict):
-                count += 1
-                val = coerce_score(r.get("score"))
-                if val > 0:
-                    scored_count += 1
-                    total += val
-            elif isinstance(r, str) and r.strip():
-                count += 1
-        return count, scored_count, round(total, 2)
-
     def _matrix_has_unscored(matrix: Any) -> bool:
         if not matrix:
             return True
-        t_cnt, s_cnt, t_sum = _matrix_rows_info(matrix)
+        t_cnt, s_cnt, t_sum = _score_matrix_rows_info(matrix)
         return t_cnt == 0 or s_cnt < t_cnt or t_sum <= 0
 
     def _should_refresh_matrix(current: Any, candidate: Any) -> bool:
         if not candidate:
             return False
-        c_total, c_scored, c_sum = _matrix_rows_info(candidate)
+        c_total, c_scored, c_sum = _score_matrix_rows_info(candidate)
         if c_total == 0:
             return False
         if not current:
             return True
-        cur_total, cur_scored, cur_sum = _matrix_rows_info(current)
+        cur_total, cur_scored, cur_sum = _score_matrix_rows_info(current)
         if cur_total == 0:
             return True
         if cur_sum <= 0 and c_sum > 0:
@@ -2090,7 +2246,7 @@ async def _evaluate_score_coverage_impl(
         return False
 
     scoring_matrix = analysis.scoring_matrix if analysis and analysis.scoring_matrix else None
-    if scoring_matrix and _matrix_rows_info(scoring_matrix)[0] == 0:
+    if scoring_matrix and _score_matrix_rows_info(scoring_matrix)[0] == 0:
         scoring_matrix = None
 
     analysis_dirty = False
@@ -2124,6 +2280,8 @@ async def _evaluate_score_coverage_impl(
             detail="暂无评分矩阵数据：请先在「招标解读」页完成解读（需提取到评分细则），或确认招标文件包含评分办法",
         )
 
+    await _check_cancelled()
+
     # 当仍存在 score <= 0 的条目时，回溯项目多文档招标原文提取评分相关片段，供表格确定性恢复与 AI 顺带补分使用
     has_unscored_items = (
         (bool(scoring_matrix) and _matrix_has_unscored(scoring_matrix))
@@ -2134,6 +2292,7 @@ async def _evaluate_score_coverage_impl(
     )
     tender_scoring_context = ""
     if has_unscored_items:
+        _report_progress(0.28, "正在回溯招标原件评分表补全单项分值...")
         try:
             tender_corpus, _ = await _get_project_multi_doc_corpus(db, project)
             if (tender_corpus or "").strip():
@@ -2153,6 +2312,10 @@ async def _evaluate_score_coverage_impl(
         except Exception as corpus_err:
             logger.warning(f"[评分覆盖率] 提取招标评分原文片段失败，跳过原文补分: {corpus_err}")
             tender_scoring_context = ""
+    else:
+        _report_progress(0.28, "已加载评分细则，准备执行 AI 语义逐项对标...")
+
+    await _check_cancelled()
 
     outline_sections: list = []
     saved_outline = False
@@ -2171,6 +2334,16 @@ async def _evaluate_score_coverage_impl(
                 and "coverage" not in tree_data
             ):
                 tree_data["coverage"] = db_outline.tree["coverage"]
+            if (
+                db_outline
+                and isinstance(db_outline.tree, dict)
+                and isinstance(db_outline.tree.get("score_coverage_result"), dict)
+                and db_outline.tree.get("score_coverage_result")
+                and "score_coverage_result" not in tree_data
+            ):
+                tree_data["score_coverage_result"] = copy.deepcopy(
+                    db_outline.tree["score_coverage_result"]
+                )
             db_outline = await upsert_outline(
                 db,
                 project.id,
@@ -2200,6 +2373,8 @@ async def _evaluate_score_coverage_impl(
             else:
                 raw_nodes = []
             outline_sections = [n for n in raw_nodes if isinstance(n, (dict, str))]
+
+    await _check_cancelled()
 
     from services.generate.skills.structure_template_skill import ScoreCoverageSkill
 
@@ -2231,13 +2406,90 @@ async def _evaluate_score_coverage_impl(
             "tender_scoring_context": tender_scoring_context,
         },
     )
-    skill_result = await skill.safe_execute(ctx)
+
+    if task is not None:
+        await _check_cancelled()
+        stage3_msg = "正在通过 AI 语义逐项核对评分细则与 1~4 级目录..."
+        _report_progress(0.45, stage3_msg)
+        skill_exec_task = asyncio.create_task(skill.safe_execute(ctx))
+
+        async def _heartbeat() -> None:
+            cur_progress = 0.45
+            while not skill_exec_task.done():
+                if task.cancel_event.is_set():
+                    skill_exec_task.cancel()
+                    return
+                try:
+                    await asyncio.wait_for(task.cancel_event.wait(), timeout=1.2)
+                    skill_exec_task.cancel()
+                    return
+                except asyncio.TimeoutError:
+                    if not skill_exec_task.done() and not task.cancel_event.is_set():
+                        cur_progress = min(0.85, round(cur_progress + 0.05, 2))
+                        task.progress = cur_progress
+                        task.progress_message = stage3_msg
+
+        heartbeat_task = asyncio.create_task(_heartbeat())
+        try:
+            skill_result = await skill_exec_task
+        except asyncio.CancelledError:
+            if not skill_exec_task.done():
+                skill_exec_task.cancel()
+                try:
+                    await skill_exec_task
+                except BaseException:
+                    pass
+            await db.rollback()
+            raise asyncio.CancelledError("任务已取消")
+        finally:
+            if not heartbeat_task.done():
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except BaseException:
+                    pass
+
+        await _check_cancelled()
+    else:
+        skill_result = await skill.safe_execute(ctx)
+
+    _report_progress(0.92, "正在汇总缺漏项建议并持久化保存核对结果...")
+    await _check_cancelled()
 
     needs_commit = analysis_dirty
+    tender_version_drifted = False
+    live_tender_version = initial_tender_version
+
+    if skill_result.success and isinstance(skill_result.data, dict):
+        # 写回前复查当前招标附件版本，防止任务执行期间附件被删换导致旧版本结果污染库
+        fresh_project = (
+            await db.execute(
+                select(Project)
+                .where(Project.id == project.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        live_tender_docs = await load_project_tender_docs(
+            db, str(project.id), populate_existing=True
+        )
+        live_tender_version = (
+            resolve_current_tender_version(fresh_project or project, live_tender_docs)
+            if live_tender_docs
+            else ""
+        )
+        if initial_tender_version and live_tender_version != initial_tender_version:
+            tender_version_drifted = True
+
+        skill_result.data["checked_at"] = datetime.now().isoformat(timespec="seconds")
+        skill_result.data["outline_fingerprint"] = _compute_outline_structure_signature(
+            outline_sections
+        )
+        skill_result.data["tender_version"] = live_tender_version
 
     # 若本次从招标原文表格 / AI 核对 / 增强解析中恢复出了真实分值，持久化回写 Analysis.scoring_matrix 与 _key_points
     if (
-        skill_result.success
+        not tender_version_drifted
+        and skill_result.success
         and isinstance(skill_result.data, dict)
         and analysis is not None
     ):
@@ -2267,9 +2519,10 @@ async def _evaluate_score_coverage_impl(
             ):
                 needs_commit = True
 
-    # AI 语义核对成功后，将更新后的节点 score_mapping 缓存回写到 Outline.tree 并 commit（下次普通打开 0 延迟秒读）
+    # AI 语义核对成功后，将更新后的节点 score_mapping 缓存回写到 Outline.tree（下次普通打开 0 延迟秒读）
     if (
-        effective_use_ai
+        not tender_version_drifted
+        and effective_use_ai
         and skill_result.success
         and isinstance(skill_result.data, dict)
         and skill_result.data.get("used_ai")
@@ -2288,8 +2541,29 @@ async def _evaluate_score_coverage_impl(
                 db_outline.tree = updated_tree
                 needs_commit = True
 
+    # 持久化最新核对结果到 Outline.tree["score_coverage_result"]（刷新页面秒级回显不丢失）
+    if (
+        not tender_version_drifted
+        and (persist_result or effective_use_ai or auto_save)
+        and skill_result.success
+        and isinstance(skill_result.data, dict)
+        and db_outline is not None
+        and isinstance(db_outline.tree, dict)
+    ):
+        updated_tree = dict(db_outline.tree)
+        updated_tree["score_coverage_result"] = copy.deepcopy(skill_result.data)
+        db_outline.tree = updated_tree
+        needs_commit = True
+
     if needs_commit:
+        await _check_cancelled()
         await db.commit()
+
+    if skill_result.success and isinstance(skill_result.data, dict):
+        rate = skill_result.data.get("coverage_rate", 0)
+        _report_progress(1.0, f"评分项 AI 核对完成（覆盖率 {rate}%，结果已保存）")
+    else:
+        _report_progress(1.0, skill_result.error or "评分项核对失败")
 
     resp = {
         "success": skill_result.success,
@@ -2299,6 +2573,63 @@ async def _evaluate_score_coverage_impl(
     if saved_outline:
         resp["saved"] = True
     return resp
+
+
+async def _do_evaluate_score_coverage_task(
+    task,
+    project_id: str,
+    user_id: str,
+    nodes: list | None = None,
+    auto_save: bool = False,
+    use_ai: bool = False,
+) -> dict:
+    """后台异步执行评分项漏项核对，回报分阶段进度并持久化结果。"""
+    from services.database import async_session
+    from services.middleware.rbac_middleware import get_or_create_local_user
+
+    session_factory = async_session()
+    async with session_factory() as bg_db:
+        try:
+            if task is not None and task.cancel_event.is_set():
+                raise asyncio.CancelledError("任务已取消")
+
+            bg_user: User | None = None
+            if user_id:
+                bg_user = (
+                    await bg_db.execute(select(User).where(User.id == str(user_id)))
+                ).scalar_one_or_none()
+            if bg_user is None and not get_settings().is_auth_required():
+                bg_user = await get_or_create_local_user(bg_db)
+            if bg_user is None:
+                return {"success": False, "error": "用户不存在或会话已失效"}
+
+            return await _evaluate_score_coverage_impl(
+                project_id=project_id,
+                db=bg_db,
+                current_user=bg_user,
+                nodes=nodes,
+                auto_save=auto_save,
+                use_ai=use_ai,
+                persist_result=True,
+                task=task,
+            )
+        except asyncio.CancelledError:
+            await bg_db.rollback()
+            raise
+        except HTTPException as http_exc:
+            await bg_db.rollback()
+            detail = str(http_exc.detail or "评分项核对失败")
+            if task is not None:
+                task.progress_message = detail
+            return {
+                "success": False,
+                "error": detail,
+                "status_code": http_exc.status_code,
+            }
+        except Exception as e:
+            await bg_db.rollback()
+            logger.error(f"[评分覆盖率后台核对] 异常 project_id={project_id}: {e}")
+            return {"success": False, "error": str(e)}
 
 
 @router.get("/{project_id}/score-coverage")
@@ -2320,23 +2651,98 @@ async def get_score_coverage(
 async def evaluate_score_coverage(
     project_id: str,
     use_ai: bool = False,
+    async_mode: bool = Query(
+        False,
+        description="是否以异步后台任务方式执行核对并实时回报进度",
+    ),
     body: dict | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """实时评估大纲评分覆盖率：支持传入前端未落库节点树、按需 AI 语义核对并可选自动落库同步章节。"""
+    """实时评估大纲评分覆盖率：支持传入前端未落库节点树、按需 AI 语义核对、异步后台任务进度回报与结果持久化。"""
     payload = body if isinstance(body, dict) else {}
     nodes = payload.get("nodes")
     auto_save = bool(payload.get("auto_save", False))
     effective_use_ai = bool(payload.get("use_ai", use_ai))
-    return await _evaluate_score_coverage_impl(
-        project_id=project_id,
-        db=db,
-        current_user=current_user,
-        nodes=nodes if isinstance(nodes, list) else None,
-        auto_save=auto_save,
-        use_ai=effective_use_ai,
+    effective_async = bool(async_mode or payload.get("async_mode", False))
+    persist = bool(payload.get("persist", False))
+
+    if not effective_async:
+        return await _evaluate_score_coverage_impl(
+            project_id=project_id,
+            db=db,
+            current_user=current_user,
+            nodes=nodes if isinstance(nodes, list) else None,
+            auto_save=auto_save,
+            use_ai=effective_use_ai,
+            persist_result=persist,
+        )
+
+    project = await load_project_with_access(db, project_id, current_user)
+
+    # 快速预检项目是否存在可用评分数据，缺失时立即抛 400 让前端秒级感知
+    analysis = (
+        await db.execute(select(Analysis).where(Analysis.project_id == project.id))
+    ).scalar_one_or_none()
+    from services.check.skills._passage_matcher import extract_analysis_context
+
+    analysis_ctx = extract_analysis_context(analysis)
+    scoring_points = analysis_ctx.get("scoring_points") or []
+    scoring_matrix = analysis.scoring_matrix if analysis and analysis.scoring_matrix else None
+    if scoring_matrix and _score_matrix_rows_info(scoring_matrix)[0] == 0:
+        scoring_matrix = None
+    if not scoring_matrix and not scoring_points and analysis and analysis.dimensions:
+        from services.interpret.skills.scoring_matrix_skill import build_matrix_from_dimensions
+
+        candidate_from_dims = build_matrix_from_dimensions(
+            analysis_ctx.get("clean_dims") or analysis.dimensions
+        )
+        if _score_matrix_rows_info(candidate_from_dims)[0] > 0:
+            scoring_matrix = candidate_from_dims
+    if not scoring_matrix and not scoring_points:
+        raise HTTPException(
+            status_code=400,
+            detail="暂无评分矩阵数据：请先在「招标解读」页完成解读（需提取到评分细则），或确认招标文件包含评分办法",
+        )
+
+    tm = TaskManager.instance()
+    active_tasks = tm.list_tasks(
+        project_id=str(project.id),
+        task_types={_SCORE_COVERAGE_TASK_TYPE},
+        active_only=True,
     )
+    running = active_tasks[0] if active_tasks else None
+    if running is not None:
+        if not auto_save and not running.cancel_event.is_set():
+            return {
+                "task_id": running.task_id,
+                "task_type": _SCORE_COVERAGE_TASK_TYPE,
+                "status": running.status.value,
+                "already_running": True,
+            }
+        if auto_save:
+            for active_t in active_tasks:
+                tm.cancel_task(active_t.task_id)
+
+    task = await tm.submit(
+        _SCORE_COVERAGE_TASK_TYPE,
+        _do_evaluate_score_coverage_task,
+        str(project.id),
+        str(current_user.id),
+        nodes if isinstance(nodes, list) else None,
+        auto_save,
+        effective_use_ai,
+        pass_task=True,
+        owner_id=str(current_user.id),
+        project_id=str(project.id),
+        meta={"use_ai": effective_use_ai, "auto_save": auto_save},
+    )
+    return {
+        "task_id": task.task_id,
+        "task_type": _SCORE_COVERAGE_TASK_TYPE,
+        "status": task.status.value,
+        "already_running": False,
+    }
 
 
 @router.get("/{project_id}/chapters")

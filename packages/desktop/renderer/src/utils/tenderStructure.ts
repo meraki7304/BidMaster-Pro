@@ -486,3 +486,98 @@ export function formatCoverageRowScore(rawScore: unknown): string | null {
   const normalized = Math.round(num * 100) / 100;
   return `${normalized}分`;
 }
+
+/**
+ * 计算标书目录结构的稳定签名（前序深度优先，根层 depth = 1，子层 depth + 1），
+ * 忽略空标题，收集 `${depth}:${title.trim().toLowerCase()}` 并用 `'|'` 拼接返回。
+ * 与后端 `_compute_outline_structure_signature` 保持完全一致。
+ */
+export function computeOutlineCoverageSignature(
+  nodes: ReadonlyArray<{ title?: string; children?: unknown[] }>,
+  depth = 1,
+): string {
+  if (!Array.isArray(nodes) || nodes.length === 0) return '';
+  const parts: string[] = [];
+  for (const node of nodes) {
+    if (!node || typeof node !== 'object') continue;
+    const title = typeof node.title === 'string' ? node.title.trim().toLowerCase() : '';
+    if (title) {
+      parts.push(`${depth}:${title}`);
+    }
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      const childSig = computeOutlineCoverageSignature(
+        node.children as ReadonlyArray<{ title?: string; children?: unknown[] }>,
+        depth + 1,
+      );
+      if (childSig) {
+        parts.push(childSig);
+      }
+    }
+  }
+  return parts.join('|');
+}
+
+/**
+ * 判定已保存的评分项核对结果是否相对当前目录已过期：
+ * - 若后端明确标记 `serverStaleFlag === true`，直接返回 `true`；
+ * - 否则若 `savedCoverage.outline_fingerprint` 为非空字符串，对比其与当前目录结构签名是否不等。
+ */
+export function isSavedScoreCoverageStale(
+  nodes: ReadonlyArray<{ title?: string; children?: unknown[] }>,
+  savedCoverage: Record<string, unknown> | null | undefined,
+  serverStaleFlag?: boolean,
+): boolean {
+  if (serverStaleFlag === true) return true;
+  if (!savedCoverage || typeof savedCoverage !== 'object' || Array.isArray(savedCoverage)) {
+    return false;
+  }
+  const directFp =
+    typeof savedCoverage.outline_fingerprint === 'string'
+      ? savedCoverage.outline_fingerprint.trim()
+      : '';
+  const nestedObj =
+    savedCoverage.data && typeof savedCoverage.data === 'object' && !Array.isArray(savedCoverage.data)
+      ? (savedCoverage.data as Record<string, unknown>)
+      : null;
+  const nestedFp =
+    !directFp && nestedObj && typeof nestedObj.outline_fingerprint === 'string'
+      ? nestedObj.outline_fingerprint.trim()
+      : '';
+  const fingerprint = directFp || nestedFp;
+  if (!fingerprint) return false;
+  return fingerprint !== computeOutlineCoverageSignature(nodes);
+}
+
+/**
+ * 格式化后端返回的 `checked_at` ISO 时间：
+ * - 同一天显示 `HH:mm`；
+ * - 跨天显示 `MM-DD HH:mm`；
+ * - 非法值返回 `null`。
+ */
+export function formatSavedCoverageTime(
+  isoText: unknown,
+  referenceDate: Date = new Date(),
+): string | null {
+  if (typeof isoText !== 'string') return null;
+  const trimmed = isoText.trim();
+  if (!trimmed || /^\d+$/.test(trimmed)) return null;
+  const date = new Date(trimmed);
+  if (Number.isNaN(date.getTime())) return null;
+
+  const ref =
+    referenceDate instanceof Date && !Number.isNaN(referenceDate.getTime())
+      ? referenceDate
+      : new Date();
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mi = String(date.getMinutes()).padStart(2, '0');
+  const isSameDay =
+    date.getFullYear() === ref.getFullYear() &&
+    date.getMonth() === ref.getMonth() &&
+    date.getDate() === ref.getDate();
+  if (isSameDay) {
+    return `${hh}:${mi}`;
+  }
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}

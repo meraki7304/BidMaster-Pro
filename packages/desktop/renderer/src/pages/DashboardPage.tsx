@@ -101,6 +101,7 @@ const DASHBOARD_TASK_TYPE_META: Record<string, DashboardTaskVisualMeta> = {
 
   outline_gen: { route: '/generate', tone: 'success', fallbackLabel: '标书目录生成中' },
   structure_gen: { route: '/generate', tone: 'success', fallbackLabel: '套用章节模板中' },
+  score_coverage_check: { route: '/generate', tone: 'primary', fallbackLabel: '评分项AI核对中' },
   multi_agent_pipeline: { route: '/generate', tone: 'success', fallbackLabel: '全流程自动生成中' },
   agent_pipeline: { route: '/generate', tone: 'success', fallbackLabel: '全流程自动生成中' },
   agent_pipeline_resume: { route: '/generate', tone: 'success', fallbackLabel: '继续全流程自动生成中' },

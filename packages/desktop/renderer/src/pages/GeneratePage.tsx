@@ -36,8 +36,6 @@ import {
   Lock,
   ArrowUp,
   ArrowDown,
-  CornerDownRight,
-  CornerUpLeft,
   Move,
   SlidersHorizontal,
   Building2,
@@ -113,15 +111,11 @@ import { hasPermission } from '../utils/permissions';
 import {
   MAX_OUTLINE_LEVEL,
   buildChapterSubtreeSelectorItems,
-  canDemoteOutlineNode,
   canMoveOutlineNode,
-  canPromoteOutlineNode,
-  demoteOutlineNode,
   findNodeLocation,
   flattenOutlineTree,
   moveOutlineNode,
   parseChapterSubsections,
-  promoteOutlineNode,
   resolveDragDropIntent,
   type ChapterSubtreeSelectorItem,
   type FlatOutlineItem,
@@ -8951,37 +8945,6 @@ export default function GeneratePage() {
     }
   };
 
-  const handlePromoteOutlineNode = (nodeId: string) => {
-    const baseNodes = flushInlineOutlineEdit();
-    const next = promoteOutlineNode(baseNodes, nodeId, MAX_OUTLINE_LEVEL);
-    if (next) {
-      setOutlineNodes(next);
-      setOutlineDirty(true);
-      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
-    }
-  };
-
-  const handleDemoteOutlineNode = (nodeId: string) => {
-    const baseNodes = flushInlineOutlineEdit();
-    const next = demoteOutlineNode(baseNodes, nodeId, MAX_OUTLINE_LEVEL);
-    if (next) {
-      // 确保降级后的新父节点展开可见
-      const loc = allFlatOutlineItems.find((i) => i.id === nodeId);
-      if (loc && loc.siblingIndex > 0) {
-        const parentPeers = loc.parentId
-          ? allFlatOutlineItems.filter((i) => i.parentId === loc.parentId)
-          : allFlatOutlineItems.filter((i) => i.parentId === null);
-        const prevSib = parentPeers[loc.siblingIndex - 1];
-        if (prevSib) {
-          setCollapsedOutlineIds((prev) => ({ ...prev, [prevSib.id]: false }));
-        }
-      }
-      setOutlineNodes(next);
-      setOutlineDirty(true);
-      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
-    }
-  };
-
   const handleMoveOutlineNodeTo = (
     nodeId: string,
     targetId: string,
@@ -9108,8 +9071,6 @@ export default function GeneratePage() {
     const { node, depth, level, siblingIndex, siblingCount, hasChildren } = item;
     const isEditing = editingNode === node.id;
     const isCollapsed = Boolean(collapsedOutlineIds[node.id]);
-    const canPromote = canPromoteOutlineNode(outlineNodes, node.id);
-    const canDemote = canDemoteOutlineNode(outlineNodes, node.id, MAX_OUTLINE_LEVEL);
     const dropIndicator: OutlineMovePosition | null =
       outlineDropIntent && outlineDropIntent.targetId === node.id ? outlineDropIntent.position : null;
     const isMoveMenuOpen = moveMenuNodeId === node.id;
@@ -9255,27 +9216,20 @@ export default function GeneratePage() {
                 </div>
               ) : (
                 <>
-                  <Tooltip content="点击修改章节名称" display="block" wrapperClassName="w-auto min-w-0 flex-1">
-                    <span
-                      className={cn(
-                        'leading-normal cursor-text',
-                        depth === 0 ? 'font-semibold' : depth === 1 ? 'font-medium' : 'font-normal',
-                        depth === 0 ? 'text-foreground' : 'text-body',
-                      )}
-                      onClick={() => {
-                        flushInlineOutlineEdit();
-                        setEditingNode(node.id);
-                        setEditText(node.title);
-                      }}
-                    >
-                      {node.title}
-                      {hasChildren && (isCollapsed || draggingOutlineId === node.id) && (
-                        <span className="ml-1.5 text-2xs font-normal text-muted-foreground">
-                          （{draggingOutlineId === node.id ? `含 ${node.children!.length} 节` : `已折叠 ${node.children!.length} 节`}）
-                        </span>
-                      )}
-                    </span>
-                  </Tooltip>
+                  <span
+                    className={cn(
+                      'min-w-0 flex-1 leading-normal',
+                      depth === 0 ? 'font-semibold' : depth === 1 ? 'font-medium' : 'font-normal',
+                      depth === 0 ? 'text-foreground' : 'text-body',
+                    )}
+                  >
+                    {node.title}
+                    {hasChildren && (isCollapsed || draggingOutlineId === node.id) && (
+                      <span className="ml-1.5 text-2xs font-normal text-muted-foreground">
+                        （{draggingOutlineId === node.id ? `含 ${node.children!.length} 节` : `已折叠 ${node.children!.length} 节`}）
+                      </span>
+                    )}
+                  </span>
 
                   {dropIndicator === 'inside' && (
                     <Badge variant="primary" className="h-5 shrink-0 text-2xs">
@@ -9360,20 +9314,6 @@ export default function GeneratePage() {
                           下移
                         </DropdownMenuItem>
                         <DropdownMenuItem
-                          disabled={!canPromote}
-                          onSelect={() => handlePromoteOutlineNode(node.id)}
-                        >
-                          <CornerUpLeft />
-                          升级（提升一级）
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
-                          disabled={!canDemote}
-                          onSelect={() => handleDemoteOutlineNode(node.id)}
-                        >
-                          <CornerDownRight />
-                          降级（归入上一节）
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
                           onSelect={() => {
                             setMoveTargetId('');
                             setMovePosition('after');
@@ -9443,32 +9383,6 @@ export default function GeneratePage() {
                           className="size-6"
                         >
                           <ArrowDown />
-                        </Button>
-                      </Tooltip>
-                      <Tooltip content={canPromote ? '升级（提升一级）' : '已是一级章，无法继续升级'}>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          type="button"
-                          aria-label="升级"
-                          disabled={!canPromote}
-                          onClick={() => handlePromoteOutlineNode(node.id)}
-                          className="size-6"
-                        >
-                          <CornerUpLeft />
-                        </Button>
-                      </Tooltip>
-                      <Tooltip content={canDemote ? '降级（成为上一节的子节）' : `无法降级（无前置同级或将超出 ${MAX_OUTLINE_LEVEL} 级）`}>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          type="button"
-                          aria-label="降级"
-                          disabled={!canDemote}
-                          onClick={() => handleDemoteOutlineNode(node.id)}
-                          className="size-6"
-                        >
-                          <CornerDownRight />
                         </Button>
                       </Tooltip>
                       <Popover

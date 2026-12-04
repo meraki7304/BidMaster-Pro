@@ -218,11 +218,16 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
     assert.ok(src.includes('投标文件格式与组成清单'));
     assert.strictEqual(src.includes('以此范围去生成大纲'), false, '目录与格式 Tab 不再展示冗余的「以此范围去生成大纲」按钮');
     assert.strictEqual(src.includes('复制指令'), false, '目录与格式 Tab 不再展示冗余的「复制指令」按钮');
-    assert.ok(
-      src.includes('canUseInterpretQa(hasInterpretResult, parsedDocCount)'),
-      '向招标文件提问必须经过 canUseInterpretQa 严格门控',
+    assert.strictEqual(
+      src.includes('向招标文件提问'),
+      false,
+      '招标解读页顶栏已移除独立的「向招标文件提问」按钮，统一收归右下角全局 AI 小助手',
     );
-    assert.ok(src.includes('向招标文件提问'));
+    assert.strictEqual(
+      src.includes('openGlobalTenderQaAssistant'),
+      false,
+      'InterpretPage 不再保留冗余的 openGlobalTenderQaAssistant 辅助函数',
+    );
 
     // 2) 来源角标与预览联动（兼容 content 与 parsed_content）
     assert.ok(src.includes('renderSourceBadge('));
@@ -293,7 +298,7 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
       '首次 AI 生成目录必须透传非空 outlineFeedback 作为 feedback',
     );
 
-    // 2) 方案 A1：左侧纯大章边栏（无小节展开箭头/子树）+ 右侧统一大章四段式工作区 + 「按意见重写」多选小节胶囊与 target_sub_node_ids 透传
+    // 2) 多级小节作用范围树迁回左侧章节目录树（默认全收起，按需展开 2/3/4 级复选框树）+ 右侧保持 100% 统一整章工作台与轻量徽标回显
     assert.strictEqual(
       genSrc.includes('单小节独立改写 / 生成'),
       false,
@@ -302,27 +307,67 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
     assert.strictEqual(
       genSrc.includes('groupedSubNodes'),
       false,
-      '左侧边栏应彻底只展示一级大章节，不再渲染缩进小章节子树',
+      '左侧边栏应通过 buildChapterSubtreeSelectorItems 渲染真实 2/3/4 级树，不再使用旧版 groupedSubNodes 单小节跳转列表',
     );
-    assert.strictEqual(
+    assert.ok(
       genSrc.includes('展开 ${ch.title} 小节'),
-      false,
-      '左侧边栏不再展示小节展开/收起小箭头按钮',
+      '左侧大章应提供按需展开小节树的箭头按钮',
+    );
+    assert.ok(
+      genSrc.includes('收起 ${ch.title} 小节'),
+      '左侧大章应提供收起小节树的箭头按钮',
     );
     assert.ok(
       genSrc.includes('completedSubCount}/${chSubs.length} 节'),
       '左侧大章卡片应保留 M/N 节进度文案',
     );
+    assert.ok(genSrc.includes('小节作用范围树'), '左侧展开区应渲染多级小节作用范围树');
+    assert.ok(genSrc.includes('勾选待写'), '左侧展开子树顶部应提供「勾选待写」极简操作');
+    assert.ok(genSrc.includes('清空({chSelectedCount})'), '左侧展开子树顶部在已勾选时应提供「清空(N)」操作');
     assert.ok(genSrc.includes('selectedTargetSubNodeIds'));
+    assert.ok(genSrc.includes('pendingTargetSubNodeIdsRef'), '跨章勾选左侧子节时应缓存目标小节 ID 防止切章 effect 清空');
+    assert.ok(genSrc.includes('switchChapterWithTargetSubNodes'), '跨章勾选左侧子节时应自动切到目标大章并保持统一整章视图');
     assert.ok(genSrc.includes('target_sub_node_ids: options.targetSubNodeIds'));
+
+    // 右侧「按意见重写」面板彻底移除占垂直空间的作用范围大卡片，仅保留标题旁轻量「已选 N 个小节」徽标与清空 ×
+    const revisionDrawerStart = genSrc.indexOf("{activeToolDrawer === 'revision' && (() => {");
+    const illustrationDrawerStart = genSrc.indexOf("{activeToolDrawer === 'illustration' && (");
     assert.ok(
-      genSrc.includes('作用范围：未勾选时针对整章（也可直接在意见中写“重写 3.2 和 3.5”）；勾选后仅生成/重写选中小节，其余小节逐字保留'),
-      '按意见重写抽屉应展示多选小节作用范围说明',
+      revisionDrawerStart > 0 && illustrationDrawerStart > revisionDrawerStart,
+      '应定位到右侧「按意见重写」抽屉区块',
     );
-    assert.ok(genSrc.includes('勾选待写小节'));
-    assert.ok(genSrc.includes('清空选中'));
-    assert.ok(genSrc.includes('生成选中小节 (${validTargetSubNodeIds.length})'));
-    assert.ok(genSrc.includes('重写选中小节 (${validTargetSubNodeIds.length})'));
+    const revisionDrawerBlock = genSrc.slice(revisionDrawerStart, illustrationDrawerStart);
+    assert.strictEqual(
+      revisionDrawerBlock.includes('作用范围：未勾选时针对整章'),
+      false,
+      '右侧重写面板不应再包含冗余的作用范围选择卡片',
+    );
+    assert.strictEqual(
+      revisionDrawerBlock.includes('buildChapterSubtreeSelectorItems'),
+      false,
+      '多级小节树形选择器不应再渲染在右侧重写面板内',
+    );
+    assert.strictEqual(
+      genSrc.includes('勾选待写小节'),
+      false,
+      '旧版右侧面板内的「勾选待写小节」卡片按钮应已移除',
+    );
+    assert.strictEqual(
+      genSrc.includes('清空选中'),
+      false,
+      '旧版右侧面板内的「清空选中」卡片按钮应已移除',
+    );
+    assert.ok(
+      revisionDrawerBlock.includes('已选 {validTargetSubNodeIds.length} 个小节'),
+      '右侧重写面板标题栏应轻量回显「已选 N 个小节」徽标',
+    );
+    assert.ok(
+      revisionDrawerBlock.includes('aria-label="清空已选小节"'),
+      '右侧轻量徽标应提供一键清空小节选择按钮',
+    );
+    assert.ok(genSrc.includes('AI 生成已选 (${validTargetSubNodeIds.length})'));
+    assert.ok(genSrc.includes('按意见重写已选 (${validTargetSubNodeIds.length})'));
+    assert.ok(genSrc.includes('重新生成已选 (${validTargetSubNodeIds.length})'));
     assert.ok(genSrc.includes('按意见 / 指定小节撰写'));
     assert.ok(genSrc.includes('resolveChapterTopGenerateAction'));
     assert.ok(genSrc.includes('currentContent: existingOrDraft'));
@@ -335,11 +380,33 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
     assert.ok(genSrc.includes('按意见重写本章'));
     assert.ok(genSrc.includes('setSelectedTargetSubNodeIds([resolvedSubNodeId])'));
 
-    // 3) 左侧章节列表不自动展开小章节
+    // 左侧章节目录树本身不进入旧版 selectedSubsectionId 单小节独立视图
+    const sidebarListStart = genSrc.indexOf('/* 独立滚动章节目录列表');
+    const sidebarListEnd = genSrc.indexOf('/* 右侧栏 (1fr)：专注型章节创作与精修工作台');
+    assert.ok(sidebarListStart > 0 && sidebarListEnd > sidebarListStart, '应定位到左侧章节目录列表区块');
+    const sidebarListBlock = genSrc.slice(sidebarListStart, sidebarListEnd);
+    assert.ok(sidebarListBlock.includes('buildChapterSubtreeSelectorItems'), '左侧目录树应复用 buildChapterSubtreeSelectorItems 渲染 2/3/4 级节点');
+    assert.ok(sidebarListBlock.includes('toggleGroupLeafSelection(ch.id, item.leafIds)'), '左侧目录树节点勾选应联动父组全选/取消全部叶子节点');
+    assert.strictEqual(
+      sidebarListBlock.includes('requestSubsectionSelect'),
+      false,
+      '左侧目录树点击子节不得进入旧版单小节独立视图',
+    );
+    assert.strictEqual(
+      sidebarListBlock.includes('applySubsectionSelection'),
+      false,
+      '左侧目录树点击子节不得调用 applySubsectionSelection',
+    );
+
+    // 3) 左侧章节列表默认全收起，加载/切章时不自动展开小章节（仅用户点击箭头或 URL 携带 subNodeId 跳转时展开）
     assert.strictEqual(
       genSrc.includes("prev[chapterId] === undefined ? { ...prev, [chapterId]: true } : prev"),
       false,
       '切换或加载章节时不应自动展开左侧小章节列表',
+    );
+    assert.ok(
+      genSrc.includes('setExpandedSidebarChapterIds((prev) => ({ ...prev, [targetChapterId]: true }))'),
+      '跨页 URL 携带 ?subNodeId=... 跳转时应自动展开对应大章',
     );
 
     // 4) 单小节生成补传 supplement 与修改意见时的 current_subsection_content

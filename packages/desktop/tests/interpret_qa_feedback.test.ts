@@ -10,12 +10,14 @@ function readRenderer(relPath: string): string {
 }
 
 describe('C2 招标解读按建议定向补充与统一全局项目问答（InterpretPage + FloatingAssistant）', () => {
-  it('InterpretPage 本地抽屉精简为纯粹「按建议补充/重解」，并保留快捷建议、同版本回退与唤起全局小助手', () => {
+  it('InterpretPage 本地抽屉精简为纯粹「按建议补充/重解」，完全移除独立的「向招标文件提问」按钮并保留版本回退', () => {
     const src = readRenderer('pages/InterpretPage.tsx');
 
-    // 1) 本地抽屉聚焦按建议补充/重解，移除旧本地 qa 子页签
+    // 1) 本地抽屉聚焦按建议补充/重解，彻底移除旧本地 qa 与独立的「向招标文件提问」按钮
     assert.ok(src.includes('按建议补充/重解'));
-    assert.ok(src.includes('向招标文件提问'));
+    assert.strictEqual(src.includes('向招标文件提问'), false, 'InterpretPage 应彻底移除独立的「向招标文件提问」按钮');
+    assert.strictEqual(src.includes('openGlobalTenderQaAssistant'), false, 'InterpretPage 不应再残留唤起提问按钮辅助函数');
+    assert.strictEqual(src.includes('OPEN_GLOBAL_ASSISTANT_EVENT'), false, 'InterpretPage 不应再单独派发全局提问唤起事件');
     assert.ok(src.includes('REFINE_QUICK_PROMPTS'));
     assert.ok(src.includes('细化评分表加分项'));
     assert.ok(src.includes('重新核查资格与废标红线'));
@@ -29,8 +31,7 @@ describe('C2 招标解读按建议定向补充与统一全局项目问答（Inte
     assert.ok(src.includes('/interpret/refine/'));
     assert.ok(src.includes('/restore'));
 
-    // 3) 唤起全局 AI 小助手并实时同步页面上下文
-    assert.ok(src.includes('OPEN_GLOBAL_ASSISTANT_EVENT'));
+    // 3) 持续向全局常驻 AI 小助手同步页面上下文
     assert.ok(src.includes('useAssistantContextStore'));
 
     // 4) 同附件版本回退与跨版本 A7 只读门禁
@@ -44,10 +45,10 @@ describe('C2 招标解读按建议定向补充与统一全局项目问答（Inte
     assert.ok(src.includes('e.nativeEvent.isComposing'));
   });
 
-  it('AI 解读步骤 Tab 不显示「向招标文件提问」，且解读完成工作台按钮严格门控并派发全局小助手事件', () => {
+  it('InterpretPage 顶栏聚焦核心操作（无独立提问按钮），招标原文引用核验能力完整承载于全局 FloatingAssistant', () => {
     const src = readRenderer('pages/InterpretPage.tsx');
 
-    // 1) 提取 currentStep === 'interpret' 区块，严禁出现提问按钮
+    // 1) AI 解读步骤与解读完成工作台顶栏均不渲染「向招标文件提问」
     const interpretStepStart = src.indexOf("currentStep === 'interpret' && (");
     const doneStepStart = src.indexOf("currentStep === 'done' && renderDoneWorkbench()");
     assert.ok(interpretStepStart > 0 && doneStepStart > interpretStepStart, '应定位到 AI 解读步骤区块');
@@ -58,29 +59,24 @@ describe('C2 招标解读按建议定向补充与统一全局项目问答（Inte
       'AI 解读步骤 Tab 下绝不能渲染「向招标文件提问」按钮',
     );
 
-    // 2) openAssistantDrawer 与 openGlobalTenderQaAssistant 严格门控
+    const doneWorkbenchStart = src.indexOf('const renderDoneWorkbench = () => {');
+    assert.ok(doneWorkbenchStart > 0, '应定位到 renderDoneWorkbench');
+    const doneHeaderBlock = src.slice(doneWorkbenchStart, doneWorkbenchStart + 4500);
+    assert.ok(doneHeaderBlock.includes('增补/重传文件'));
+    assert.ok(doneHeaderBlock.includes('按建议补充/重解'));
+    assert.ok(doneHeaderBlock.includes('重新解读'));
+    assert.strictEqual(
+      doneHeaderBlock.includes('向招标文件提问'),
+      false,
+      '解读完成工作台顶栏不应再渲染独立的「向招标文件提问」按钮',
+    );
+
+    // 2) openAssistantDrawer 严格门控
     const openDrawerMatch = src.match(/const openAssistantDrawer = \(\) => \{[\s\S]*?\n  \};/);
     assert.ok(openDrawerMatch, '应存在 openAssistantDrawer 函数');
     assert.ok(openDrawerMatch[0].includes('if (!hasInterpretResult) return;'), 'openAssistantDrawer 必须在未完成解读时直接拦截');
 
-    const openGlobalMatch = src.match(/const openGlobalTenderQaAssistant = \(\) => \{[\s\S]*?\n  \};/);
-    assert.ok(openGlobalMatch, '应存在 openGlobalTenderQaAssistant 函数');
-    assert.ok(
-      openGlobalMatch[0].includes('canUseInterpretQa(hasInterpretResult, parsedDocCount)'),
-      '向招标文件提问入口必须经 canUseInterpretQa 门控',
-    );
-    assert.ok(
-      openGlobalMatch[0].includes('OPEN_GLOBAL_ASSISTANT_EVENT'),
-      '点击向招标文件提问应派发 OPEN_GLOBAL_ASSISTANT_EVENT 唤起全局小助手',
-    );
-
-    // 3) renderDoneWorkbench 顶栏提问按钮受 !canUseInterpretQa 门控
-    assert.ok(
-      src.includes('disabled={!canUseInterpretQa(hasInterpretResult, parsedDocCount) || anyBusy}\n                    onClick={openGlobalTenderQaAssistant}'),
-      '解读完成工作台顶栏提问按钮需加 canUseInterpretQa 门控并调用 openGlobalTenderQaAssistant',
-    );
-
-    // 4) 合并后的全局 FloatingAssistant 具备原文引用核验展示与 /interpret 未解读温和提示
+    // 3) 合并后的全局 FloatingAssistant 完整承载原文引用核验展示与 /interpret 未解读温和提示
     const floatingSrc = readRenderer('components/company/FloatingAssistant.tsx');
     assert.ok(floatingSrc.includes('招标原文引用片段'));
     assert.ok(floatingSrc.includes('原文已核验'));

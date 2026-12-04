@@ -34,7 +34,6 @@ import {
   StopCircle,
   ArrowRight,
   Settings,
-  MessageSquareText,
   SlidersHorizontal,
   RotateCcw,
   ListTree,
@@ -68,7 +67,6 @@ import api, {
   type RiskAlertItem,
 } from '../services/api';
 import {
-  canUseInterpretQa,
   findPageMarkerLineIndex,
   formatDocumentStatsSummary,
   formatPageCountLabel,
@@ -81,7 +79,6 @@ import {
 import { useAppStore } from '../stores/appStore';
 import { useAssistantContextStore } from '../stores/assistantContextStore';
 import { useTaskStore } from '../stores/taskStore';
-import { OPEN_GLOBAL_ASSISTANT_EVENT } from '../components/company/companyHelpers';
 import { hasPermission } from '../utils/permissions';
 import StepHeader from '../components/common/StepHeader';
 import Tooltip from '../components/common/Tooltip';
@@ -1474,7 +1471,7 @@ export default function InterpretPage() {
   const [confirmRestoreHistoryId, setConfirmRestoreHistoryId] = useState<string | null>(null);
   const [restoringHistoryId, setRestoringHistoryId] = useState<string | null>(null);
 
-  // 本地按建议定向补充/重解抽屉（向招标文件提问已合并进右下角统一全局 AI 小助手）
+  // 本地按建议定向补充/重解抽屉（招标文件原文问答由右下角全局常驻 AI 小助手统一承接）
   const [assistantDrawerOpen, setAssistantDrawerOpen] = useState(false);
   const [refineFeedback, setRefineFeedback] = useState('');
   const [refineFocusDims, setRefineFocusDims] = useState<string[]>([]);
@@ -3114,13 +3111,6 @@ export default function InterpretPage() {
     setRefineError('');
     if (selectedProjectId) {
       void loadAnalysisHistory(selectedProjectId);
-    }
-  };
-
-  const openGlobalTenderQaAssistant = () => {
-    if (!canUseInterpretQa(hasInterpretResult, parsedDocCount)) return;
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent(OPEN_GLOBAL_ASSISTANT_EVENT));
     }
   };
 
@@ -6381,37 +6371,22 @@ export default function InterpretPage() {
                 <span>增补/重传文件</span>
               </Button>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <Tooltip content="按你的修改意见定向补充或修正特定维度与评分细则，保留未提及的已有结果，并自动归档修改前版本。">
-                  <Button
-                    variant="soft"
-                    size="sm"
-                    type="button"
-                    onClick={openAssistantDrawer}
-                    disabled={!hasInterpretResult || anyBusy}
-                  >
-                    {refineLoading ? (
-                      <Spinner className="size-3.5" aria-hidden="true" />
-                    ) : (
-                      <SlidersHorizontal />
-                    )}
-                    <span>按建议补充/重解</span>
-                  </Button>
-                </Tooltip>
-
-                <Tooltip content="唤起右下角统一 AI 小助手，针对本项目招标文件原文提问核对细节（附带逐字原文引用与核验标识）。">
-                  <Button
-                    variant="soft"
-                    size="sm"
-                    type="button"
-                    disabled={!canUseInterpretQa(hasInterpretResult, parsedDocCount) || anyBusy}
-                    onClick={openGlobalTenderQaAssistant}
-                  >
-                    <MessageSquareText />
-                    <span>向招标文件提问</span>
-                  </Button>
-                </Tooltip>
-              </div>
+              <Tooltip content="按你的修改意见定向补充或修正特定维度与评分细则，保留未提及的已有结果，并自动归档修改前版本。">
+                <Button
+                  variant="soft"
+                  size="sm"
+                  type="button"
+                  onClick={openAssistantDrawer}
+                  disabled={!hasInterpretResult || anyBusy}
+                >
+                  {refineLoading ? (
+                    <Spinner className="size-3.5" aria-hidden="true" />
+                  ) : (
+                    <SlidersHorizontal />
+                  )}
+                  <span>按建议补充/重解</span>
+                </Button>
+              </Tooltip>
 
               <div className="flex flex-nowrap items-center gap-2">
               <Tooltip content="重新分析整本招标书，刷新全部基础信息、重点清单、评分细则与风险。">

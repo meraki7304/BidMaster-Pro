@@ -1,6 +1,7 @@
 """分册编排上下文聚合、标书样式模板智能推荐与 AI 多轮分册微调单元测试及 API 集成测试。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
@@ -526,6 +527,154 @@ class VolumePlannerApiTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r_unconf.status_code, 400)
             self.assertIn("尚未配置 AI 模型", r_unconf.json()["detail"])
+
+    async def test_volume_plan_persistence_auto_save_manual_save_and_clear(self) -> None:
+        project_id, chapter_ids = await self._seed_project()
+
+        # 初始无已保存方案
+        ctx0 = (await self.client.get(f"/api/format/volume-plan-context/{project_id}")).json()
+        self.assertIsNone(ctx0["saved_volume_plan"])
+
+        # AI 生成后自动落库保存
+        ai_reply = json.dumps(
+            {
+                "basis_summary": "按招标三部分要求自动分册",
+                "recommended_template": "技术标暗标",
+                "recommended_template_reason": "技术标需暗标盲评",
+                "volumes": [
+                    {"title": "第一册 资格与商务", "chapter_indices": [1, 2, 3], "reason": "主体资质与商务偏离"},
+                    {"title": "第二册 技术方案", "chapter_indices": [4, 5], "reason": "核心技术与售后"},
+                    {"title": "第三册 报价文件", "chapter_indices": [6], "reason": "开标一览与分项报价"},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        fake_llm = _FakeVolumePlannerLLM(ai_reply)
+        with patch("services.routers.format_doc._get_export_llm", return_value=fake_llm):
+            plan_res = await self.client.post(f"/api/format/plan-volumes/{project_id}", json={})
+        self.assertEqual(plan_res.status_code, 200, plan_res.text)
+        plan_data = plan_res.json()
+        self.assertTrue(plan_data["saved"])
+        self.assertTrue(bool(plan_data["updated_at"]))
+
+        # 重新查询上下文（模拟刷新页面/下次导出）-> 完整回显已保存方案
+        ctx1 = (await self.client.get(f"/api/format/volume-plan-context/{project_id}")).json()
+        saved1 = ctx1["saved_volume_plan"]
+        self.assertIsNotNone(saved1)
+        self.assertEqual(saved1["origin"], "ai")
+        self.assertEqual(len(saved1["volume_groups"]), 3)
+        self.assertEqual(saved1["volume_groups"][0]["title"], "第一册 资格与商务")
+        self.assertEqual(saved1["volume_groups"][0]["chapter_ids"], chapter_ids[:3])
+        self.assertEqual(saved1["template_recommendation"]["recommended_template"], "技术标暗标")
+
+        # 人工修改后 PUT 保存 -> 持久化更新
+        put_res = await self.client.put(
+            f"/api/format/volume-plan/{project_id}",
+            json={
+                "origin": "custom",
+                "volume_groups": [
+                    {"title": "商务资格册（人工重命名）", "chapter_ids": chapter_ids[:3]},
+                    {"title": "技术与报价合册", "chapter_ids": chapter_ids[3:]},
+                ],
+                "basis_summary": "已按招标三部分要求自动分册",
+            },
+        )
+        self.assertEqual(put_res.status_code, 200, put_res.text)
+        ctx2 = (await self.client.get(f"/api/format/volume-plan-context/{project_id}")).json()
+        saved2 = ctx2["saved_volume_plan"]
+        self.assertEqual(saved2["origin"], "custom")
+        self.assertEqual(len(saved2["volume_groups"]), 2)
+        self.assertEqual(saved2["volume_groups"][0]["title"], "商务资格册（人工重命名）")
+
+        # 清空方案 -> 数据库同步清空
+        clear_res = await self.client.put(
+            f"/api/format/volume-plan/{project_id}",
+            json={"origin": "custom", "volume_groups": []},
+        )
+        self.assertEqual(clear_res.status_code, 200, clear_res.text)
+        self.assertIsNone(clear_res.json()["saved_volume_plan"])
+        ctx3 = (await self.client.get(f"/api/format/volume-plan-context/{project_id}")).json()
+        self.assertIsNone(ctx3["saved_volume_plan"])
+
+    async def test_async_volume_plan_and_async_volume_export_progress_tasks(self) -> None:
+        project_id, chapter_ids = await self._seed_project()
+
+        # 1. 异步 AI 智能分册（async_mode=true）+ 轮询任务进度与自动落库
+        ai_reply = json.dumps(
+            {
+                "basis_summary": "异步 AI 分册完成",
+                "recommended_template": "政府采购标书",
+                "recommended_template_reason": "适配政务项目公文版式",
+                "volumes": [
+                    {"title": "资格与商务册", "chapter_indices": [1, 2, 3], "reason": "资格商务响应"},
+                    {"title": "技术与报价册", "chapter_indices": [4, 5, 6], "reason": "技术实施及报价"},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        fake_llm = _FakeVolumePlannerLLM(ai_reply)
+        with patch("services.routers.format_doc._get_export_llm", return_value=fake_llm):
+            submit_plan = await self.client.post(
+                f"/api/format/plan-volumes/{project_id}?async_mode=true",
+                json={"user_instruction": "分成两册"},
+            )
+            self.assertEqual(submit_plan.status_code, 200, submit_plan.text)
+            plan_task_meta = submit_plan.json()
+            self.assertEqual(plan_task_meta["task_type"], "volume_plan")
+            plan_task_id = plan_task_meta["task_id"]
+
+            plan_task_data = None
+            for _ in range(50):
+                t_res = await self.client.get(f"/api/tasks/{plan_task_id}")
+                self.assertEqual(t_res.status_code, 200)
+                plan_task_data = t_res.json()
+                if plan_task_data["status"] in ("completed", "failed", "cancelled"):
+                    break
+                await asyncio.sleep(0.05)
+
+        self.assertIsNotNone(plan_task_data)
+        self.assertEqual(plan_task_data["status"], "completed", plan_task_data)
+        self.assertEqual(plan_task_data["progress"], 1.0)
+        self.assertEqual(len(plan_task_data["result"]["volume_groups"]), 2)
+        self.assertTrue(plan_task_data["result"]["saved"])
+
+        # 确认后台任务完成后自动落库
+        ctx_after = (await self.client.get(f"/api/format/volume-plan-context/{project_id}")).json()
+        self.assertIsNotNone(ctx_after["saved_volume_plan"])
+        self.assertEqual(len(ctx_after["saved_volume_plan"]["volume_groups"]), 2)
+
+        # 2. 异步分册独立导出（async_mode=true）+ 逐册进度追踪与结果完整
+        submit_exp = await self.client.post(
+            f"/api/format/export-volumes/{project_id}?async_mode=true",
+            json={
+                "template": "通用标准标书",
+                "include_pdf": False,
+                "volume_groups": [
+                    {"title": "资格与商务册", "chapter_ids": chapter_ids[:3]},
+                    {"title": "技术与报价册", "chapter_ids": chapter_ids[3:]},
+                ],
+            },
+        )
+        self.assertEqual(submit_exp.status_code, 200, submit_exp.text)
+        exp_task_meta = submit_exp.json()
+        self.assertEqual(exp_task_meta["task_type"], "volume_export")
+        exp_task_id = exp_task_meta["task_id"]
+
+        exp_task_data = None
+        for _ in range(100):
+            t_res = await self.client.get(f"/api/tasks/{exp_task_id}")
+            self.assertEqual(t_res.status_code, 200)
+            exp_task_data = t_res.json()
+            if exp_task_data["status"] in ("completed", "failed", "cancelled"):
+                break
+            await asyncio.sleep(0.05)
+
+        self.assertIsNotNone(exp_task_data)
+        self.assertEqual(exp_task_data["status"], "completed", exp_task_data)
+        self.assertEqual(exp_task_data["progress"], 1.0)
+        exp_res = exp_task_data["result"]
+        self.assertEqual(len(exp_res["volumes"]), 2)
+        self.assertTrue(Path(exp_res["zip_path"]).is_file())
 
 
 if __name__ == "__main__":

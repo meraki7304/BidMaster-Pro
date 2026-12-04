@@ -58,6 +58,8 @@ import api, {
   type ExportVolumesResponse,
   type PendingManualItem,
   type PlanVolumesPayload,
+  type PlanVolumesResponse,
+  type SaveVolumePlanPayload,
   type VolumePlanContextResponse,
   type VolumePlanTemplateRecommendation,
 } from '@/services/api';
@@ -380,6 +382,14 @@ export function buildExportVolumeGroupsPayload(
   return nonEmpty.length > 0 ? nonEmpty : undefined;
 }
 
+function formatVolumeSavedTime(iso?: string): string {
+  const raw = String(iso || '').trim();
+  if (!raw) return '';
+  const m = raw.match(/(\d{2}-\d{2})[T\s](\d{2}:\d{2})/);
+  if (m) return `${m[1]} ${m[2]}`;
+  return raw.slice(0, 16);
+}
+
 interface ExportProjectSnapshot {
   formatChecking?: boolean;
   formatCheckProgress?: ExportTaskProgressState | null;
@@ -393,14 +403,18 @@ interface ExportProjectSnapshot {
   coverMsg?: { type: 'success' | 'error'; text: string } | null;
   markingCompleted?: boolean;
   volumeExporting?: boolean;
+  volumeExportProgress?: ExportTaskProgressState | null;
   volumeIncludePdf?: boolean;
   volumeExportResult?: ExtendedExportVolumesResponse | null;
   volumeExportError?: string;
   volumeGroups?: EditableVolumeGroup[];
   volumeGroupHistory?: EditableVolumeGroup[][];
   volumePlanOrigin?: VolumePlanOrigin;
+  volumePlanSavedAt?: string;
   aiVolumeInstruction?: string;
   aiVolumeTargetCount?: string;
+  aiVolumePlanning?: boolean;
+  aiVolumePlanProgress?: ExportTaskProgressState | null;
   aiVolumePlanSummary?: string;
   aiVolumePlanIsRefinement?: boolean;
   aiVolumePlanAppliedTender?: boolean;
@@ -530,6 +544,7 @@ export default function ExportPage() {
   const [readyExportDownload, setReadyExportDownload] = useState<ReadyExportDownloadState | null>(null);
   const [downloadingReadyFile, setDownloadingReadyFile] = useState(false);
   const [volumeExporting, setVolumeExporting] = useState(false);
+  const [volumeExportProgress, setVolumeExportProgress] = useState<ExportTaskProgressState | null>(null);
   const [volumeIncludePdf, setVolumeIncludePdf] = useState(false);
   const [volumeExportResult, setVolumeExportResult] = useState<ExtendedExportVolumesResponse | null>(null);
   const [volumeExportError, setVolumeExportError] = useState('');
@@ -537,12 +552,16 @@ export default function ExportPage() {
   const [volumeGroups, setVolumeGroups] = useState<EditableVolumeGroup[]>([]);
   const [volumeGroupHistory, setVolumeGroupHistory] = useState<EditableVolumeGroup[][]>([]);
   const [volumePlanOrigin, setVolumePlanOrigin] = useState<VolumePlanOrigin>('none');
+  const [volumePlanSaving, setVolumePlanSaving] = useState(false);
+  const [volumePlanSavedAt, setVolumePlanSavedAt] = useState('');
+  const [volumePlanSaveError, setVolumePlanSaveError] = useState('');
   const [volumePlanContext, setVolumePlanContext] = useState<VolumePlanContextResponse | null>(null);
   const [volumePlanContextLoading, setVolumePlanContextLoading] = useState(false);
   const [showTenderVolumeDetails, setShowTenderVolumeDetails] = useState(false);
   const [aiVolumeInstruction, setAiVolumeInstruction] = useState('');
   const [aiVolumeTargetCount, setAiVolumeTargetCount] = useState<string>(AI_VOLUME_COUNT_AUTO);
   const [aiVolumePlanning, setAiVolumePlanning] = useState(false);
+  const [aiVolumePlanProgress, setAiVolumePlanProgress] = useState<ExportTaskProgressState | null>(null);
   const [aiVolumePlanError, setAiVolumePlanError] = useState('');
   const [aiVolumePlanSummary, setAiVolumePlanSummary] = useState('');
   const [aiVolumePlanIsRefinement, setAiVolumePlanIsRefinement] = useState(false);
@@ -561,7 +580,14 @@ export default function ExportPage() {
   const aiPlanSeqRef = useRef(0);
   const formatPollTokenRef = useRef(0);
   const exportPollTokenRef = useRef(0);
+  const volumePlanPollTokenRef = useRef(0);
+  const volumeExportPollTokenRef = useRef(0);
+  const volumeSaveSeqRef = useRef(0);
+  const volumeSaveTimerRef = useRef<number | null>(null);
+  const volumePlanHydratedProjectRef = useRef('');
   const chaptersOwnerProjectIdRef = useRef('');
+  const chaptersRef = useRef<ChapterInfo[]>([]);
+  chaptersRef.current = chapters;
   const volumeInitRef = useRef<{ projectId: string; chapterSignature: string }>({
     projectId: '',
     chapterSignature: '',
@@ -570,13 +596,34 @@ export default function ExportPage() {
   const volumeConfigRef = useRef<{
     origin: VolumePlanOrigin;
     groups: EditableVolumeGroup[];
+    history: EditableVolumeGroup[][];
+    summary: string;
+    isRefinement: boolean;
+    appliedTender: boolean;
+    appliedUser: boolean;
+    warnings: string[];
+    templateRec: VolumePlanTemplateRecommendation | null;
   }>({
     origin: 'none',
     groups: [],
+    history: [],
+    summary: '',
+    isRefinement: false,
+    appliedTender: false,
+    appliedUser: false,
+    warnings: [],
+    templateRec: null,
   });
   volumeConfigRef.current = {
     origin: volumePlanOrigin,
     groups: volumeGroups,
+    history: volumeGroupHistory,
+    summary: aiVolumePlanSummary,
+    isRefinement: aiVolumePlanIsRefinement,
+    appliedTender: aiVolumePlanAppliedTender,
+    appliedUser: aiVolumePlanAppliedUser,
+    warnings: aiVolumePlanWarnings,
+    templateRec: aiTemplateRecommendation,
   };
   const selectedProjectIdRef = useRef(selectedProjectId);
   selectedProjectIdRef.current = selectedProjectId;
@@ -588,6 +635,12 @@ export default function ExportPage() {
       mountedRef.current = false;
       formatPollTokenRef.current += 1;
       exportPollTokenRef.current += 1;
+      volumePlanPollTokenRef.current += 1;
+      volumeExportPollTokenRef.current += 1;
+      if (volumeSaveTimerRef.current !== null) {
+        window.clearTimeout(volumeSaveTimerRef.current);
+        volumeSaveTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -1266,12 +1319,435 @@ export default function ExportPage() {
     [downloadExportTaskFile, isSameProjectContext, patchProjectSnapshot],
   );
 
+  const persistVolumePlanToServer = useCallback(
+    (
+      projectId: string,
+      nextGroups: EditableVolumeGroup[],
+      nextOrigin: VolumePlanOrigin,
+      options?: { debounceMs?: number; allowClear?: boolean },
+    ) => {
+      if (!projectId) return;
+      const validIds = new Set(chaptersRef.current.map((c) => c.id));
+      const nonEmptyPayload = nextGroups
+        .map((g) => ({
+          title: g.title.trim(),
+          chapter_ids: g.chapterIds.filter((id) => validIds.has(id)),
+          ...(g.reason?.trim() ? { reason: g.reason.trim() } : {}),
+        }))
+        .filter((g) => g.chapter_ids.length > 0)
+        .map((g, idx) => ({
+          title: g.title || `第${idx + 1}分册`,
+          chapter_ids: g.chapter_ids,
+          ...(g.reason ? { reason: g.reason } : {}),
+        }));
+
+      // 刚新建空分册壳尚未分配任何章节时，不误清空数据库中已存方案
+      if (nonEmptyPayload.length === 0 && nextGroups.length > 0 && !options?.allowClear) {
+        return;
+      }
+
+      if (volumeSaveTimerRef.current !== null) {
+        window.clearTimeout(volumeSaveTimerRef.current);
+        volumeSaveTimerRef.current = null;
+      }
+      const saveSeq = ++volumeSaveSeqRef.current;
+      const reqSeq = projectSeqRef.current;
+
+      const doSave = async () => {
+        if (!mountedRef.current || volumeSaveSeqRef.current !== saveSeq) return;
+        if (isSameProjectContext(projectId, reqSeq)) {
+          setVolumePlanSaving(true);
+          setVolumePlanSaveError('');
+        }
+        try {
+          const cur = volumeConfigRef.current;
+          const payload: SaveVolumePlanPayload = {
+            volume_groups: nonEmptyPayload,
+            origin: nextOrigin === 'ai' ? 'ai' : 'custom',
+            basis_summary: nonEmptyPayload.length > 0 ? cur.summary : '',
+            is_refinement: nonEmptyPayload.length > 0 ? cur.isRefinement : false,
+            applied_tender_requirements: nonEmptyPayload.length > 0 ? cur.appliedTender : false,
+            applied_user_instruction: nonEmptyPayload.length > 0 ? cur.appliedUser : false,
+            warnings: nonEmptyPayload.length > 0 ? cur.warnings : [],
+            template_recommendation: nonEmptyPayload.length > 0 ? cur.templateRec : null,
+          };
+          const res = await formatApi.saveVolumePlan(projectId, payload);
+          if (!isSameProjectContext(projectId, reqSeq) || volumeSaveSeqRef.current !== saveSeq) {
+            return;
+          }
+          const updatedAt = String(res.data?.saved_volume_plan?.updated_at || '');
+          setVolumePlanSavedAt(updatedAt);
+          setVolumePlanSaveError('');
+          patchProjectSnapshot(projectId, { volumePlanSavedAt: updatedAt });
+        } catch (e) {
+          if (!isSameProjectContext(projectId, reqSeq) || volumeSaveSeqRef.current !== saveSeq) {
+            return;
+          }
+          setVolumePlanSaveError(getApiErrorMessage(e, '分册方案自动保存失败，请稍后重试'));
+        } finally {
+          if (isSameProjectContext(projectId, reqSeq) && volumeSaveSeqRef.current === saveSeq) {
+            setVolumePlanSaving(false);
+          }
+        }
+      };
+
+      const delay = options?.debounceMs ?? 0;
+      if (delay > 0) {
+        volumeSaveTimerRef.current = window.setTimeout(() => {
+          volumeSaveTimerRef.current = null;
+          void doSave();
+        }, delay);
+      } else {
+        void doSave();
+      }
+    },
+    [isSameProjectContext, patchProjectSnapshot],
+  );
+
+  const applyAiVolumePlanResult = useCallback(
+    (
+      reqProjectId: string,
+      reqSeq: number,
+      data: Partial<PlanVolumesResponse>,
+      options?: { silentToast?: boolean },
+    ): boolean => {
+      const currentChapters = chaptersRef.current;
+      const validChapterIdSet = new Set(currentChapters.map((c) => c.id));
+      const seenIds = new Set<string>();
+      const rawGroups = Array.isArray(data.volume_groups) ? data.volume_groups : [];
+      const mappedGroups: EditableVolumeGroup[] = rawGroups
+        .map((g, idx) => {
+          const rawIds = Array.isArray(g.chapter_ids) ? g.chapter_ids : [];
+          const chapterIds = rawIds.filter((id) => {
+            if (validChapterIdSet.size > 0 && !validChapterIdSet.has(id)) return false;
+            if (seenIds.has(id)) return false;
+            seenIds.add(id);
+            return true;
+          });
+          volumeGroupSeqRef.current += 1;
+          return {
+            id: `vol-ai-${Date.now()}-${volumeGroupSeqRef.current}-${idx + 1}`,
+            title: (g.title || '').trim() || `第${idx + 1}分册`,
+            chapterIds,
+            ...(typeof g.reason === 'string' && g.reason.trim() ? { reason: g.reason.trim() } : {}),
+          };
+        })
+        .filter((g) => g.chapterIds.length > 0);
+
+      if (mappedGroups.length === 0) {
+        const errMsg = 'AI 未返回与当前目录匹配的有效分册分组，请调整要求后重试。';
+        patchProjectSnapshot(reqProjectId, {
+          aiVolumePlanning: false,
+          aiVolumePlanProgress: null,
+        });
+        if (isSameProjectContext(reqProjectId, reqSeq)) {
+          setAiVolumePlanning(false);
+          setAiVolumePlanProgress(null);
+          setAiVolumePlanError(errMsg);
+        }
+        return false;
+      }
+
+      const prevCfg = volumeConfigRef.current;
+      const nextHistory =
+        prevCfg.groups.length > 0
+          ? [...prevCfg.history.slice(-9), prevCfg.groups]
+          : prevCfg.history;
+      const nextIsRefinement = Boolean(data.is_refinement);
+      const nextSummary =
+        (data.basis_summary || '').trim() ||
+        (nextIsRefinement ? 'AI 已按您的要求微调当前分册方案' : 'AI 已完成分册编排');
+      const nextWarnings = Array.isArray(data.warnings) ? data.warnings : [];
+      const nextAppliedTender = Boolean(data.applied_tender_requirements);
+      const nextAppliedUser = Boolean(data.applied_user_instruction);
+      const nextTemplateRec = data.template_recommendation ?? null;
+      const nextSavedAt = String(data.updated_at || '');
+
+      patchProjectSnapshot(reqProjectId, {
+        volumeGroups: mappedGroups,
+        volumeGroupHistory: nextHistory,
+        volumePlanOrigin: 'ai',
+        volumePlanSavedAt: nextSavedAt,
+        aiVolumePlanning: false,
+        aiVolumePlanProgress: null,
+        aiVolumeInstruction: '',
+        aiVolumeTargetCount: AI_VOLUME_COUNT_AUTO,
+        aiVolumePlanSummary: nextSummary,
+        aiVolumePlanIsRefinement: nextIsRefinement,
+        aiVolumePlanAppliedTender: nextAppliedTender,
+        aiVolumePlanAppliedUser: nextAppliedUser,
+        aiVolumePlanWarnings: nextWarnings,
+        ...(nextTemplateRec ? { aiTemplateRecommendation: nextTemplateRec } : {}),
+        volumeExportError: '',
+      });
+
+      if (isSameProjectContext(reqProjectId, reqSeq)) {
+        volumePlanHydratedProjectRef.current = reqProjectId;
+        setVolumeGroupHistory(nextHistory);
+        setVolumeGroups(mappedGroups);
+        setVolumePlanOrigin('ai');
+        setVolumePlanSavedAt(nextSavedAt);
+        setVolumePlanSaveError('');
+        setAiVolumePlanning(false);
+        setAiVolumePlanProgress(null);
+        setAiVolumePlanError('');
+        setAiVolumePlanSummary(nextSummary);
+        setAiVolumePlanIsRefinement(nextIsRefinement);
+        setAiVolumePlanAppliedTender(nextAppliedTender);
+        setAiVolumePlanAppliedUser(nextAppliedUser);
+        setAiVolumePlanWarnings(nextWarnings);
+        if (nextTemplateRec) {
+          setAiTemplateRecommendation(nextTemplateRec);
+        }
+        setAiVolumeInstruction('');
+        setAiVolumeTargetCount(AI_VOLUME_COUNT_AUTO);
+        if (!options?.silentToast) {
+          toast.success(
+            nextIsRefinement
+              ? `AI 已微调并自动保存分册方案（当前 ${mappedGroups.length} 册）`
+              : `AI 已生成并自动保存 ${mappedGroups.length} 个分册方案`,
+          );
+        }
+      }
+      return true;
+    },
+    [isSameProjectContext, patchProjectSnapshot],
+  );
+
+  const pollVolumePlanTask = useCallback(
+    async (
+      reqProjectId: string,
+      reqSeq: number,
+      taskId: string,
+      initial?: ExportTaskProgressState,
+    ) => {
+      const token = ++volumePlanPollTokenRef.current;
+      if (initial) {
+        patchProjectSnapshot(reqProjectId, {
+          aiVolumePlanning: true,
+          aiVolumePlanProgress: initial,
+        });
+        if (isSameProjectContext(reqProjectId, reqSeq)) {
+          setAiVolumePlanning(true);
+          setAiVolumePlanProgress(initial);
+          setAiVolumePlanError('');
+        }
+      }
+      let firstLoop = Boolean(initial);
+      while (
+        mountedRef.current &&
+        volumePlanPollTokenRef.current === token &&
+        projectSeqRef.current === reqSeq
+      ) {
+        if (!firstLoop) {
+          await new Promise((r) => window.setTimeout(r, 800));
+        }
+        firstLoop = false;
+        if (
+          !mountedRef.current ||
+          volumePlanPollTokenRef.current !== token ||
+          projectSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+        try {
+          const res = await tasksApi.get(taskId);
+          if (
+            !mountedRef.current ||
+            volumePlanPollTokenRef.current !== token ||
+            projectSeqRef.current !== reqSeq
+          ) {
+            return;
+          }
+          const task = res.data;
+          if (task.status === 'pending' || task.status === 'running') {
+            const nextProg: ExportTaskProgressState = {
+              taskId,
+              progress: typeof task.progress === 'number' ? task.progress : 0.15,
+              message: task.progress_message || '正在调用 AI 智能编排分册方案...',
+              elapsedSeconds: typeof task.elapsed_seconds === 'number' ? task.elapsed_seconds : 0,
+            };
+            patchProjectSnapshot(reqProjectId, {
+              aiVolumePlanning: true,
+              aiVolumePlanProgress: nextProg,
+            });
+            setAiVolumePlanning(true);
+            setAiVolumePlanProgress(nextProg);
+            continue;
+          }
+          useTaskStore.getState().markTaskConsumed(taskId);
+          if (task.status === 'completed') {
+            const body = (task.result && typeof task.result === 'object'
+              ? task.result
+              : {}) as Partial<PlanVolumesResponse>;
+            applyAiVolumePlanResult(reqProjectId, reqSeq, body);
+            return;
+          }
+          if (task.status === 'cancelled') {
+            patchProjectSnapshot(reqProjectId, {
+              aiVolumePlanning: false,
+              aiVolumePlanProgress: null,
+            });
+            setAiVolumePlanning(false);
+            setAiVolumePlanProgress(null);
+            return;
+          }
+          const errText = task.error || 'AI 智能分册失败，请检查模型配置或稍后重试';
+          patchProjectSnapshot(reqProjectId, {
+            aiVolumePlanning: false,
+            aiVolumePlanProgress: null,
+          });
+          setAiVolumePlanning(false);
+          setAiVolumePlanProgress(null);
+          setAiVolumePlanError(errText);
+          return;
+        } catch (e) {
+          const status = (e as { response?: { status?: number } })?.response?.status;
+          if (status === 404) {
+            patchProjectSnapshot(reqProjectId, {
+              aiVolumePlanning: false,
+              aiVolumePlanProgress: null,
+            });
+            setAiVolumePlanning(false);
+            setAiVolumePlanProgress(null);
+            return;
+          }
+        }
+      }
+    },
+    [applyAiVolumePlanResult, isSameProjectContext, patchProjectSnapshot],
+  );
+
+  const pollVolumeExportTask = useCallback(
+    async (
+      reqProjectId: string,
+      reqSeq: number,
+      taskId: string,
+      reqTemplate: string,
+      initial?: ExportTaskProgressState,
+    ) => {
+      const token = ++volumeExportPollTokenRef.current;
+      if (initial) {
+        patchProjectSnapshot(reqProjectId, {
+          volumeExporting: true,
+          volumeExportProgress: initial,
+          volumeExportError: '',
+        });
+        if (isSameProjectContext(reqProjectId, reqSeq)) {
+          setVolumeExporting(true);
+          setVolumeExportProgress(initial);
+          setVolumeExportError('');
+        }
+      }
+      let firstLoop = Boolean(initial);
+      while (
+        mountedRef.current &&
+        volumeExportPollTokenRef.current === token &&
+        projectSeqRef.current === reqSeq
+      ) {
+        if (!firstLoop) {
+          await new Promise((r) => window.setTimeout(r, 800));
+        }
+        firstLoop = false;
+        if (
+          !mountedRef.current ||
+          volumeExportPollTokenRef.current !== token ||
+          projectSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+        try {
+          const res = await tasksApi.get(taskId);
+          if (
+            !mountedRef.current ||
+            volumeExportPollTokenRef.current !== token ||
+            projectSeqRef.current !== reqSeq
+          ) {
+            return;
+          }
+          const task = res.data;
+          if (task.status === 'pending' || task.status === 'running') {
+            const nextProg: ExportTaskProgressState = {
+              taskId,
+              progress: typeof task.progress === 'number' ? task.progress : 0.12,
+              message: task.progress_message || '正在逐册生成独立分册文档...',
+              elapsedSeconds: typeof task.elapsed_seconds === 'number' ? task.elapsed_seconds : 0,
+            };
+            patchProjectSnapshot(reqProjectId, {
+              volumeExporting: true,
+              volumeExportProgress: nextProg,
+            });
+            setVolumeExporting(true);
+            setVolumeExportProgress(nextProg);
+            continue;
+          }
+          useTaskStore.getState().markTaskConsumed(taskId);
+          if (task.status === 'completed') {
+            const data = (task.result && typeof task.result === 'object'
+              ? task.result
+              : null) as ExtendedExportVolumesResponse | null;
+            patchProjectSnapshot(reqProjectId, {
+              volumeExporting: false,
+              volumeExportProgress: null,
+              volumeExportResult: data,
+              volumeExportError: '',
+            });
+            setVolumeExporting(false);
+            setVolumeExportProgress(null);
+            setVolumeExportResult(data);
+            setVolumeExportError('');
+            void useAppStore.getState().refreshProjects().catch(() => undefined);
+            return;
+          }
+          if (task.status === 'cancelled') {
+            patchProjectSnapshot(reqProjectId, {
+              volumeExporting: false,
+              volumeExportProgress: null,
+            });
+            setVolumeExporting(false);
+            setVolumeExportProgress(null);
+            return;
+          }
+          const errText = task.error || '分册独立导出失败，请稍后重试';
+          patchProjectSnapshot(reqProjectId, {
+            volumeExporting: false,
+            volumeExportProgress: null,
+            volumeExportError: errText,
+          });
+          setVolumeExporting(false);
+          setVolumeExportProgress(null);
+          setVolumeExportError(errText);
+          if (errText.includes('拦截') || errText.includes('过期')) {
+            void loadExportReadiness(reqProjectId, reqTemplate, selectedProfileId);
+          }
+          return;
+        } catch (e) {
+          const status = (e as { response?: { status?: number } })?.response?.status;
+          if (status === 404) {
+            patchProjectSnapshot(reqProjectId, {
+              volumeExporting: false,
+              volumeExportProgress: null,
+            });
+            setVolumeExporting(false);
+            setVolumeExportProgress(null);
+            return;
+          }
+        }
+      }
+    },
+    [isSameProjectContext, loadExportReadiness, patchProjectSnapshot, selectedProfileId],
+  );
+
   const handleCancelExportPageTask = useCallback(
-    async (taskId: string, kind: 'format_check' | 'export') => {
+    async (taskId: string, kind: 'format_check' | 'export' | 'volume_plan' | 'volume_export') => {
       if (kind === 'format_check') {
         formatPollTokenRef.current += 1;
-      } else {
+      } else if (kind === 'export') {
         exportPollTokenRef.current += 1;
+      } else if (kind === 'volume_plan') {
+        volumePlanPollTokenRef.current += 1;
+      } else {
+        volumeExportPollTokenRef.current += 1;
       }
       try {
         await tasksApi.cancel(taskId);
@@ -1284,10 +1760,18 @@ export default function ExportPage() {
         setFormatChecking(false);
         setFormatCheckProgress(null);
         if (pid) patchProjectSnapshot(pid, { formatChecking: false, formatCheckProgress: null });
-      } else {
+      } else if (kind === 'export') {
         setExportingType(null);
         setExportTaskProgress(null);
         if (pid) patchProjectSnapshot(pid, { exportingType: null, exportTaskProgress: null });
+      } else if (kind === 'volume_plan') {
+        setAiVolumePlanning(false);
+        setAiVolumePlanProgress(null);
+        if (pid) patchProjectSnapshot(pid, { aiVolumePlanning: false, aiVolumePlanProgress: null });
+      } else {
+        setVolumeExporting(false);
+        setVolumeExportProgress(null);
+        if (pid) patchProjectSnapshot(pid, { volumeExporting: false, volumeExportProgress: null });
       }
     },
     [patchProjectSnapshot],
@@ -1299,7 +1783,7 @@ export default function ExportPage() {
       try {
         const res = await tasksApi.list({
           project_id: projectId,
-          task_types: ['project_format_check', 'project_export'],
+          task_types: ['project_format_check', 'project_export', 'volume_plan', 'volume_export'],
         });
         if (!isSameProjectContext(projectId, seq)) return;
         const activeTasks = Array.isArray(res.data?.active_tasks) ? res.data.active_tasks : [];
@@ -1460,11 +1944,128 @@ export default function ExportPage() {
             }
           }
         }
+
+        // 3. 恢复或消费 AI 智能分册后台任务
+        const activeVolumePlan = activeTasks.find((t) => t.task_type === 'volume_plan');
+        if (activeVolumePlan?.task_id) {
+          const initProg: ExportTaskProgressState = {
+            taskId: activeVolumePlan.task_id,
+            progress: typeof activeVolumePlan.progress === 'number' ? activeVolumePlan.progress : 0.15,
+            message: activeVolumePlan.progress_message || '正在后台执行 AI 智能分册...',
+            elapsedSeconds: typeof activeVolumePlan.elapsed_seconds === 'number' ? activeVolumePlan.elapsed_seconds : 0,
+          };
+          void pollVolumePlanTask(projectId, seq, activeVolumePlan.task_id, initProg);
+        } else {
+          const latestVolumePlan = latestByType.volume_plan;
+          if (latestVolumePlan?.task_id && !useTaskStore.getState().isTaskConsumed(latestVolumePlan.task_id)) {
+            useTaskStore.getState().markTaskConsumed(latestVolumePlan.task_id);
+            if (latestVolumePlan.status === 'completed') {
+              try {
+                const full = await tasksApi.get(latestVolumePlan.task_id);
+                if (!isSameProjectContext(projectId, seq)) return;
+                const body = (full.data?.result && typeof full.data.result === 'object'
+                  ? full.data.result
+                  : {}) as Partial<PlanVolumesResponse>;
+                applyAiVolumePlanResult(projectId, seq, body, { silentToast: true });
+              } catch {
+                // 忽略
+              }
+            } else if (latestVolumePlan.status === 'failed' && latestVolumePlan.error) {
+              patchProjectSnapshot(projectId, { aiVolumePlanning: false, aiVolumePlanProgress: null });
+              setAiVolumePlanning(false);
+              setAiVolumePlanProgress(null);
+              setAiVolumePlanError(latestVolumePlan.error);
+            } else {
+              patchProjectSnapshot(projectId, { aiVolumePlanning: false, aiVolumePlanProgress: null });
+              setAiVolumePlanning(false);
+              setAiVolumePlanProgress(null);
+            }
+          } else {
+            const snap = useTaskStore
+              .getState()
+              .getPageSnapshot<ExportProjectSnapshot>(getExportSnapshotKey(projectId));
+            if (snap?.aiVolumePlanning || snap?.aiVolumePlanProgress) {
+              patchProjectSnapshot(projectId, { aiVolumePlanning: false, aiVolumePlanProgress: null });
+              setAiVolumePlanning(false);
+              setAiVolumePlanProgress(null);
+            }
+          }
+        }
+
+        // 4. 恢复或消费分册独立导出后台任务
+        const activeVolumeExport = activeTasks.find((t) => t.task_type === 'volume_export');
+        if (activeVolumeExport?.task_id) {
+          const tpl = String(activeVolumeExport.meta?.template || DEFAULT_TEMPLATE_NAME);
+          const initProg: ExportTaskProgressState = {
+            taskId: activeVolumeExport.task_id,
+            progress: typeof activeVolumeExport.progress === 'number' ? activeVolumeExport.progress : 0.12,
+            message: activeVolumeExport.progress_message || '正在后台逐册导出独立分册...',
+            elapsedSeconds: typeof activeVolumeExport.elapsed_seconds === 'number' ? activeVolumeExport.elapsed_seconds : 0,
+          };
+          void pollVolumeExportTask(projectId, seq, activeVolumeExport.task_id, tpl, initProg);
+        } else {
+          const latestVolumeExport = latestByType.volume_export;
+          if (latestVolumeExport?.task_id && !useTaskStore.getState().isTaskConsumed(latestVolumeExport.task_id)) {
+            useTaskStore.getState().markTaskConsumed(latestVolumeExport.task_id);
+            if (latestVolumeExport.status === 'completed') {
+              try {
+                const full = await tasksApi.get(latestVolumeExport.task_id);
+                if (!isSameProjectContext(projectId, seq)) return;
+                const data = (full.data?.result && typeof full.data.result === 'object'
+                  ? full.data.result
+                  : null) as ExtendedExportVolumesResponse | null;
+                patchProjectSnapshot(projectId, {
+                  volumeExporting: false,
+                  volumeExportProgress: null,
+                  volumeExportResult: data,
+                  volumeExportError: '',
+                });
+                setVolumeExporting(false);
+                setVolumeExportProgress(null);
+                setVolumeExportResult(data);
+                setVolumeExportError('');
+                void useAppStore.getState().refreshProjects().catch(() => undefined);
+              } catch {
+                // 忽略
+              }
+            } else if (latestVolumeExport.status === 'failed' && latestVolumeExport.error) {
+              patchProjectSnapshot(projectId, {
+                volumeExporting: false,
+                volumeExportProgress: null,
+                volumeExportError: latestVolumeExport.error,
+              });
+              setVolumeExporting(false);
+              setVolumeExportProgress(null);
+              setVolumeExportError(latestVolumeExport.error);
+            } else {
+              patchProjectSnapshot(projectId, { volumeExporting: false, volumeExportProgress: null });
+              setVolumeExporting(false);
+              setVolumeExportProgress(null);
+            }
+          } else {
+            const snap = useTaskStore
+              .getState()
+              .getPageSnapshot<ExportProjectSnapshot>(getExportSnapshotKey(projectId));
+            if (snap?.volumeExporting || snap?.volumeExportProgress) {
+              patchProjectSnapshot(projectId, { volumeExporting: false, volumeExportProgress: null });
+              setVolumeExporting(false);
+              setVolumeExportProgress(null);
+            }
+          }
+        }
       } catch {
         // 忽略任务探测失败
       }
     },
-    [isSameProjectContext, patchProjectSnapshot, pollProjectExportTask, pollProjectFormatCheckTask],
+    [
+      applyAiVolumePlanResult,
+      isSameProjectContext,
+      patchProjectSnapshot,
+      pollProjectExportTask,
+      pollProjectFormatCheckTask,
+      pollVolumeExportTask,
+      pollVolumePlanTask,
+    ],
   );
 
   useEffect(() => {
@@ -1472,6 +2073,14 @@ export default function ExportPage() {
     readinessSeqRef.current += 1;
     formatPollTokenRef.current += 1;
     exportPollTokenRef.current += 1;
+    volumePlanPollTokenRef.current += 1;
+    volumeExportPollTokenRef.current += 1;
+    volumeSaveSeqRef.current += 1;
+    if (volumeSaveTimerRef.current !== null) {
+      window.clearTimeout(volumeSaveTimerRef.current);
+      volumeSaveTimerRef.current = null;
+    }
+    volumePlanHydratedProjectRef.current = '';
     const snap = selectedProjectId
       ? useTaskStore.getState().getPageSnapshot<ExportProjectSnapshot>(getExportSnapshotKey(selectedProjectId))
       : undefined;
@@ -1493,6 +2102,7 @@ export default function ExportPage() {
     setExportMsg(snap?.exportMsg ?? null);
     setMarkingCompleted(Boolean(snap?.markingCompleted));
     setVolumeExporting(Boolean(snap?.volumeExporting));
+    setVolumeExportProgress(snap?.volumeExportProgress ?? null);
     setVolumeIncludePdf(Boolean(snap?.volumeIncludePdf));
     setVolumeExportResult(snap?.volumeExportResult ?? null);
     setVolumeExportError(snap?.volumeExportError || '');
@@ -1501,12 +2111,16 @@ export default function ExportPage() {
     setVolumeGroups([]);
     setVolumeGroupHistory(Array.isArray(snap?.volumeGroupHistory) ? snap.volumeGroupHistory : []);
     setVolumePlanOrigin(snap?.volumePlanOrigin || 'none');
+    setVolumePlanSaving(false);
+    setVolumePlanSavedAt(snap?.volumePlanSavedAt || '');
+    setVolumePlanSaveError('');
     setVolumePlanContext(null);
     setVolumePlanContextLoading(false);
     setShowTenderVolumeDetails(false);
     setAiVolumeInstruction(snap?.aiVolumeInstruction || '');
     setAiVolumeTargetCount(snap?.aiVolumeTargetCount || AI_VOLUME_COUNT_AUTO);
-    setAiVolumePlanning(false);
+    setAiVolumePlanning(Boolean(snap?.aiVolumePlanning));
+    setAiVolumePlanProgress(snap?.aiVolumePlanProgress ?? null);
     setAiVolumePlanError('');
     setAiVolumePlanSummary(snap?.aiVolumePlanSummary || '');
     setAiVolumePlanIsRefinement(Boolean(snap?.aiVolumePlanIsRefinement));
@@ -1640,6 +2254,86 @@ export default function ExportPage() {
     }
   }, [selectedProjectId, chaptersLoaded, chaptersOwnerProjectId, chapters]);
 
+  // 服务端上下文返回后，若数据库存在已保存分册方案且当前尚未加载分组，自动恢复（刷新/重启不丢）
+  useEffect(() => {
+    if (
+      !selectedProjectId ||
+      !chaptersLoaded ||
+      chaptersOwnerProjectId !== selectedProjectId ||
+      !volumePlanContext ||
+      volumePlanContext.project_id !== selectedProjectId
+    ) {
+      return;
+    }
+    if (volumePlanHydratedProjectRef.current === selectedProjectId) {
+      return;
+    }
+    volumePlanHydratedProjectRef.current = selectedProjectId;
+
+    const saved = volumePlanContext.saved_volume_plan;
+    if (!saved || !Array.isArray(saved.volume_groups) || saved.volume_groups.length === 0) {
+      return;
+    }
+    if (volumeConfigRef.current.groups.length > 0) {
+      if (saved.updated_at) {
+        setVolumePlanSavedAt(saved.updated_at);
+        patchProjectSnapshot(selectedProjectId, { volumePlanSavedAt: saved.updated_at });
+      }
+      return;
+    }
+
+    const validIds = new Set(chapters.map((c) => c.id));
+    const seen = new Set<string>();
+    const restoredGroups: EditableVolumeGroup[] = saved.volume_groups
+      .map((g, idx) => {
+        const chapterIds = (Array.isArray(g.chapter_ids) ? g.chapter_ids : []).filter((id) => {
+          if (!validIds.has(id) || seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
+        volumeGroupSeqRef.current += 1;
+        return {
+          id: `vol-saved-${Date.now()}-${volumeGroupSeqRef.current}-${idx + 1}`,
+          title: (g.title || '').trim() || `第${idx + 1}分册`,
+          chapterIds,
+          ...(typeof g.reason === 'string' && g.reason.trim() ? { reason: g.reason.trim() } : {}),
+        };
+      })
+      .filter((g) => g.chapterIds.length > 0);
+
+    if (restoredGroups.length === 0) return;
+
+    const restoredOrigin: VolumePlanOrigin = saved.origin === 'ai' ? 'ai' : 'custom';
+    const restoredSummary = (saved.basis_summary || '').trim();
+    const restoredWarnings = Array.isArray(saved.warnings) ? saved.warnings : [];
+    const restoredTplRec = saved.template_recommendation ?? null;
+    const restoredSavedAt = String(saved.updated_at || '');
+
+    setVolumeGroups(restoredGroups);
+    setVolumePlanOrigin(restoredOrigin);
+    setVolumePlanSavedAt(restoredSavedAt);
+    setAiVolumePlanSummary(restoredSummary);
+    setAiVolumePlanIsRefinement(Boolean(saved.is_refinement));
+    setAiVolumePlanAppliedTender(Boolean(saved.applied_tender_requirements));
+    setAiVolumePlanAppliedUser(Boolean(saved.applied_user_instruction));
+    setAiVolumePlanWarnings(restoredWarnings);
+    if (restoredTplRec) {
+      setAiTemplateRecommendation(restoredTplRec);
+    }
+
+    patchProjectSnapshot(selectedProjectId, {
+      volumeGroups: restoredGroups,
+      volumePlanOrigin: restoredOrigin,
+      volumePlanSavedAt: restoredSavedAt,
+      aiVolumePlanSummary: restoredSummary,
+      aiVolumePlanIsRefinement: Boolean(saved.is_refinement),
+      aiVolumePlanAppliedTender: Boolean(saved.applied_tender_requirements),
+      aiVolumePlanAppliedUser: Boolean(saved.applied_user_instruction),
+      aiVolumePlanWarnings: restoredWarnings,
+      ...(restoredTplRec ? { aiTemplateRecommendation: restoredTplRec } : {}),
+    });
+  }, [selectedProjectId, chaptersLoaded, chaptersOwnerProjectId, chapters, volumePlanContext, patchProjectSnapshot]);
+
   // 当项目、章节、模板与企业档案绑定就绪后，自动运行统一导出前完整性、企业资料与暗标合规核验
   useEffect(() => {
     if (!selectedProjectId || !bindingLoaded || !coverTemplateLoaded || !chaptersLoaded) {
@@ -1713,6 +2407,9 @@ export default function ExportPage() {
     if ('volumeExporting' in exportSnapshot) {
       setVolumeExporting(Boolean(exportSnapshot.volumeExporting));
     }
+    if ('volumeExportProgress' in exportSnapshot) {
+      setVolumeExportProgress(exportSnapshot.volumeExportProgress ?? null);
+    }
     if ('volumeIncludePdf' in exportSnapshot) {
       setVolumeIncludePdf(Boolean(exportSnapshot.volumeIncludePdf));
     }
@@ -1721,6 +2418,15 @@ export default function ExportPage() {
     }
     if ('volumeExportError' in exportSnapshot) {
       setVolumeExportError(exportSnapshot.volumeExportError || '');
+    }
+    if ('aiVolumePlanning' in exportSnapshot) {
+      setAiVolumePlanning(Boolean(exportSnapshot.aiVolumePlanning));
+    }
+    if ('aiVolumePlanProgress' in exportSnapshot) {
+      setAiVolumePlanProgress(exportSnapshot.aiVolumePlanProgress ?? null);
+    }
+    if ('volumePlanSavedAt' in exportSnapshot && exportSnapshot.volumePlanSavedAt !== undefined) {
+      setVolumePlanSavedAt(exportSnapshot.volumePlanSavedAt || '');
     }
   }, [selectedProjectId, exportSnapshot]);
 
@@ -2352,11 +3058,14 @@ export default function ExportPage() {
     if (!bindingSavedOk || !isSameProjectContext(reqProjectId, reqSeq)) return;
 
     setVolumeExporting(true);
+    setVolumeExportProgress(null);
     patchProjectSnapshot(reqProjectId, {
       volumeExporting: true,
+      volumeExportProgress: null,
       volumeExportError: '',
       volumeIncludePdf,
     });
+    let handedOffToPoll = false;
     try {
       const payload: ExportVolumesPayload = {
         template: reqTemplate,
@@ -2371,10 +3080,33 @@ export default function ExportPage() {
         ...(exportVersion ? { export_version: exportVersion } : {}),
         ...(effectiveVolumeGroups ? { volume_groups: effectiveVolumeGroups } : {}),
       };
-      const res = await formatApi.exportVolumes(reqProjectId, payload);
-      const data = res.data as ExtendedExportVolumesResponse;
+      const res = await formatApi.exportVolumes(reqProjectId, payload, { asyncMode: true });
+      const rawData = res.data;
+      if (rawData && typeof rawData.task_id === 'string' && rawData.task_id) {
+        handedOffToPoll = true;
+        const initProg: ExportTaskProgressState = {
+          taskId: rawData.task_id,
+          progress: 0.08,
+          message: rawData.already_running
+            ? '正在续接后台分册导出任务...'
+            : `正在准备逐册导出 ${currentNonEmptyGroups.length} 个独立分册...`,
+          elapsedSeconds: 0,
+        };
+        useTaskStore.getState().notifyTaskStarted({
+          task_id: rawData.task_id,
+          task_type: 'volume_export',
+          project_id: reqProjectId,
+          status: 'running',
+          progress: initProg.progress,
+          progress_message: initProg.message,
+        });
+        void pollVolumeExportTask(reqProjectId, reqSeq, rawData.task_id, reqTemplate, initProg);
+        return;
+      }
+      const data = rawData as ExtendedExportVolumesResponse;
       patchProjectSnapshot(reqProjectId, {
         volumeExporting: false,
+        volumeExportProgress: null,
         volumeExportResult: data,
         volumeExportError: '',
       });
@@ -2387,6 +3119,7 @@ export default function ExportPage() {
       const errText = getApiErrorMessage(e, '分册独立导出失败，请稍后重试');
       patchProjectSnapshot(reqProjectId, {
         volumeExporting: false,
+        volumeExportProgress: null,
         volumeExportError: errText,
       });
       if (isSameProjectContext(reqProjectId, reqSeq)) {
@@ -2396,9 +3129,12 @@ export default function ExportPage() {
         }
       }
     } finally {
-      patchProjectSnapshot(reqProjectId, { volumeExporting: false });
-      if (isSameProjectContext(reqProjectId, reqSeq)) {
-        setVolumeExporting(false);
+      if (!handedOffToPoll) {
+        patchProjectSnapshot(reqProjectId, { volumeExporting: false, volumeExportProgress: null });
+        if (isSameProjectContext(reqProjectId, reqSeq)) {
+          setVolumeExporting(false);
+          setVolumeExportProgress(null);
+        }
       }
     }
   };
@@ -2629,6 +3365,7 @@ export default function ExportPage() {
     (
       nextGroups: EditableVolumeGroup[],
       nextOrigin: VolumePlanOrigin = nextGroups.length > 0 ? 'custom' : 'none',
+      saveOptions?: { debounceMs?: number; allowClear?: boolean },
     ) => {
       setVolumeGroups(nextGroups);
       setVolumePlanOrigin(nextOrigin);
@@ -2656,9 +3393,10 @@ export default function ExportPage() {
               }
             : {}),
         });
+        persistVolumePlanToServer(selectedProjectId, nextGroups, nextOrigin, saveOptions);
       }
     },
-    [selectedProjectId, patchProjectSnapshot],
+    [selectedProjectId, patchProjectSnapshot, persistVolumePlanToServer],
   );
 
   const handleUndoVolumePlan = useCallback(() => {
@@ -2678,9 +3416,12 @@ export default function ExportPage() {
         volumePlanOrigin: nextOrigin,
         volumeExportError: '',
       });
+      persistVolumePlanToServer(selectedProjectId, prevGroups, nextOrigin, {
+        allowClear: prevGroups.length === 0,
+      });
     }
     toast.success('已回退到上一步分册方案');
-  }, [volumeGroupHistory, selectedProjectId, patchProjectSnapshot]);
+  }, [volumeGroupHistory, selectedProjectId, patchProjectSnapshot, persistVolumePlanToServer]);
 
   const handleClearVolumePlan = useCallback(() => {
     const nextHistory =
@@ -2690,6 +3431,7 @@ export default function ExportPage() {
     setVolumeGroupHistory(nextHistory);
     setVolumeGroups([]);
     setVolumePlanOrigin('none');
+    setVolumePlanSavedAt('');
     setAiVolumePlanError('');
     setAiVolumePlanSummary('');
     setAiVolumePlanIsRefinement(false);
@@ -2702,6 +3444,7 @@ export default function ExportPage() {
         volumeGroups: [],
         volumeGroupHistory: nextHistory,
         volumePlanOrigin: 'none',
+        volumePlanSavedAt: '',
         aiVolumePlanSummary: '',
         aiVolumePlanIsRefinement: false,
         aiVolumePlanAppliedTender: false,
@@ -2709,8 +3452,9 @@ export default function ExportPage() {
         aiVolumePlanWarnings: [],
         volumeExportError: '',
       });
+      persistVolumePlanToServer(selectedProjectId, [], 'none', { allowClear: true });
     }
-  }, [volumeGroups, volumeGroupHistory, selectedProjectId, patchProjectSnapshot]);
+  }, [volumeGroups, volumeGroupHistory, selectedProjectId, patchProjectSnapshot, persistVolumePlanToServer]);
 
   const handleRunAiVolumePlan = useCallback(
     async (overrides?: {
@@ -2765,8 +3509,14 @@ export default function ExportPage() {
           : existingPayloadGroups;
 
       setAiVolumePlanning(true);
+      setAiVolumePlanProgress(null);
       setAiVolumePlanError('');
       setVolumeExportError('');
+      patchProjectSnapshot(reqProjectId, {
+        aiVolumePlanning: true,
+        aiVolumePlanProgress: null,
+      });
+      let handedOffToPoll = false;
       try {
         const reqTemplate = exportTemplate === 'none' ? DEFAULT_TEMPLATE_NAME : exportTemplate;
         const payload: PlanVolumesPayload = {
@@ -2775,81 +3525,35 @@ export default function ExportPage() {
           ...(validTargetCount !== undefined ? { target_volume_count: validTargetCount } : {}),
           ...(sendCurrentGroups ? { current_volume_groups: sendCurrentGroups } : {}),
         };
-        const res = await formatApi.planVolumes(reqProjectId, payload);
+        const res = await formatApi.planVolumes(reqProjectId, payload, { asyncMode: true });
         if (!isSameProjectContext(reqProjectId, reqSeq) || aiPlanSeqRef.current !== planSeq) {
           return;
         }
         const data = res.data;
-        const seenIds = new Set<string>();
-        const mappedGroups: EditableVolumeGroup[] = (data.volume_groups || [])
-          .map((g, idx) => {
-            const chapterIds = (Array.isArray(g.chapter_ids) ? g.chapter_ids : []).filter((id) => {
-              if (!validChapterIdSet.has(id) || seenIds.has(id)) return false;
-              seenIds.add(id);
-              return true;
-            });
-            volumeGroupSeqRef.current += 1;
-            return {
-              id: `vol-ai-${Date.now()}-${volumeGroupSeqRef.current}-${idx + 1}`,
-              title: (g.title || '').trim() || `第${idx + 1}分册`,
-              chapterIds,
-              ...(typeof g.reason === 'string' && g.reason.trim() ? { reason: g.reason.trim() } : {}),
-            };
-          })
-          .filter((g) => g.chapterIds.length > 0);
-
-        if (mappedGroups.length === 0) {
-          setAiVolumePlanError('AI 未返回与当前目录匹配的有效分册分组，请调整要求后重试。');
+        if (data && typeof data.task_id === 'string' && data.task_id) {
+          handedOffToPoll = true;
+          const initProg: ExportTaskProgressState = {
+            taskId: data.task_id,
+            progress: 0.12,
+            message: data.already_running
+              ? '正在续接后台 AI 智能分册任务...'
+              : sendCurrentGroups
+                ? '正在提交 AI 局部微调任务...'
+                : '正在提交 AI 智能分册任务...',
+            elapsedSeconds: 0,
+          };
+          useTaskStore.getState().notifyTaskStarted({
+            task_id: data.task_id,
+            task_type: 'volume_plan',
+            project_id: reqProjectId,
+            status: 'running',
+            progress: initProg.progress,
+            progress_message: initProg.message,
+          });
+          void pollVolumePlanTask(reqProjectId, reqSeq, data.task_id, initProg);
           return;
         }
-
-        const nextHistory =
-          volumeGroups.length > 0
-            ? [...volumeGroupHistory.slice(-9), volumeGroups]
-            : volumeGroupHistory;
-        const nextIsRefinement = Boolean(data.is_refinement);
-        const nextSummary =
-          (data.basis_summary || '').trim() ||
-          (nextIsRefinement ? 'AI 已按您的要求微调当前分册方案' : 'AI 已完成分册编排');
-        const nextWarnings = Array.isArray(data.warnings) ? data.warnings : [];
-        const nextAppliedTender = Boolean(data.applied_tender_requirements);
-        const nextAppliedUser = Boolean(data.applied_user_instruction);
-        const nextTemplateRec = data.template_recommendation ?? null;
-
-        setVolumeGroupHistory(nextHistory);
-        setVolumeGroups(mappedGroups);
-        setVolumePlanOrigin('ai');
-        setAiVolumePlanSummary(nextSummary);
-        setAiVolumePlanIsRefinement(nextIsRefinement);
-        setAiVolumePlanAppliedTender(nextAppliedTender);
-        setAiVolumePlanAppliedUser(nextAppliedUser);
-        setAiVolumePlanWarnings(nextWarnings);
-        if (nextTemplateRec) {
-          setAiTemplateRecommendation(nextTemplateRec);
-        }
-        // 多轮调整或生成后清空微调输入，方便用户直接接着输入下一句调整要求
-        setAiVolumeInstruction('');
-        setAiVolumeTargetCount(AI_VOLUME_COUNT_AUTO);
-
-        patchProjectSnapshot(reqProjectId, {
-          volumeGroups: mappedGroups,
-          volumeGroupHistory: nextHistory,
-          volumePlanOrigin: 'ai',
-          aiVolumeInstruction: '',
-          aiVolumeTargetCount: AI_VOLUME_COUNT_AUTO,
-          aiVolumePlanSummary: nextSummary,
-          aiVolumePlanIsRefinement: nextIsRefinement,
-          aiVolumePlanAppliedTender: nextAppliedTender,
-          aiVolumePlanAppliedUser: nextAppliedUser,
-          aiVolumePlanWarnings: nextWarnings,
-          ...(nextTemplateRec ? { aiTemplateRecommendation: nextTemplateRec } : {}),
-          volumeExportError: '',
-        });
-        toast.success(
-          nextIsRefinement
-            ? `AI 已微调当前分册方案（当前 ${mappedGroups.length} 册）`
-            : `AI 已生成 ${mappedGroups.length} 个分册方案，可继续微调或人工修改`,
-        );
+        applyAiVolumePlanResult(reqProjectId, reqSeq, data);
       } catch (e: unknown) {
         if (!isSameProjectContext(reqProjectId, reqSeq) || aiPlanSeqRef.current !== planSeq) {
           return;
@@ -2857,9 +3561,14 @@ export default function ExportPage() {
         setAiVolumePlanError(
           getApiErrorMessage(e, 'AI 智能分册失败，请检查模型配置或稍后重试'),
         );
+        patchProjectSnapshot(reqProjectId, {
+          aiVolumePlanning: false,
+          aiVolumePlanProgress: null,
+        });
       } finally {
-        if (isSameProjectContext(reqProjectId, reqSeq) && aiPlanSeqRef.current === planSeq) {
+        if (!handedOffToPoll && isSameProjectContext(reqProjectId, reqSeq) && aiPlanSeqRef.current === planSeq) {
           setAiVolumePlanning(false);
+          setAiVolumePlanProgress(null);
         }
       }
     },
@@ -2869,12 +3578,13 @@ export default function ExportPage() {
       volumeExporting,
       chapters,
       volumeGroups,
-      volumeGroupHistory,
       aiVolumeInstruction,
       aiVolumeTargetCount,
       exportTemplate,
       isSameProjectContext,
       patchProjectSnapshot,
+      pollVolumePlanTask,
+      applyAiVolumePlanResult,
     ],
   );
 
@@ -2883,7 +3593,7 @@ export default function ExportPage() {
       const nextGroups = volumeGroups.map((g) =>
         g.id === groupId ? { ...g, title: nextTitle } : g,
       );
-      commitVolumeConfig(nextGroups, 'custom');
+      commitVolumeConfig(nextGroups, 'custom', { debounceMs: 500 });
     },
     [volumeGroups, commitVolumeConfig],
   );
@@ -2918,7 +3628,11 @@ export default function ExportPage() {
   const handleDeleteVolumeGroup = useCallback(
     (groupId: string) => {
       const nextGroups = volumeGroups.filter((g) => g.id !== groupId);
-      commitVolumeConfig(nextGroups, nextGroups.length > 0 ? 'custom' : 'none');
+      commitVolumeConfig(
+        nextGroups,
+        nextGroups.length > 0 ? 'custom' : 'none',
+        { allowClear: nextGroups.length === 0 },
+      );
     },
     [volumeGroups, commitVolumeConfig],
   );
@@ -5298,6 +6012,56 @@ export default function ExportPage() {
                           ))}
                     </div>
 
+                    {aiVolumePlanning && (() => {
+                      const pct = Math.min(
+                        100,
+                        Math.max(8, Math.round((aiVolumePlanProgress?.progress ?? 0.12) * 100)),
+                      );
+                      return (
+                        <div
+                          role="status"
+                          className="flex flex-col gap-2 rounded-md border border-primary-border bg-primary-soft/50 px-3 py-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-[1_1_220px] items-center gap-2 text-xs font-medium text-primary-strong">
+                              <Spinner className="size-3.5 shrink-0" aria-hidden="true" />
+                              <span className="truncate">
+                                {aiVolumePlanProgress?.message || '正在调用 AI 智能编排分册方案...'}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <Badge variant="primary" size="sm" className="tabular-nums">
+                                {pct}%
+                              </Badge>
+                              {typeof aiVolumePlanProgress?.elapsedSeconds === 'number' &&
+                                aiVolumePlanProgress.elapsedSeconds > 0 && (
+                                  <span className="text-2xs text-muted-foreground tabular-nums">
+                                    已耗时 {Math.round(aiVolumePlanProgress.elapsedSeconds)}s
+                                  </span>
+                                )}
+                              {aiVolumePlanProgress?.taskId && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() =>
+                                    void handleCancelExportPageTask(
+                                      aiVolumePlanProgress.taskId,
+                                      'volume_plan',
+                                    )
+                                  }
+                                  className="h-6 px-2 text-2xs"
+                                >
+                                  取消
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                          <Progress value={pct} className="h-1.5" />
+                        </div>
+                      );
+                    })()}
+
                     {aiVolumePlanError && (
                       <Alert variant="danger" role="alert">
                         <AlertTriangle />
@@ -5382,6 +6146,19 @@ export default function ExportPage() {
                     <span className="text-xs text-muted-foreground tabular-nums">
                       顶层 {chapters.length} 章 · 已编排 {nonEmptyVolumeGroups.length} 册
                     </span>
+                    {volumePlanSaving ? (
+                      <Badge variant="neutral" size="sm">
+                        <Spinner aria-hidden="true" className="size-3" />
+                        <span>保存中...</span>
+                      </Badge>
+                    ) : volumePlanSaveError ? (
+                      <Badge variant="danger" size="sm">自动保存失败</Badge>
+                    ) : volumePlanSavedAt ? (
+                      <Badge variant="success" size="sm" className="tabular-nums">
+                        <Save className="size-3" />
+                        <span>已保存 · {formatVolumeSavedTime(volumePlanSavedAt)}</span>
+                      </Badge>
+                    ) : null}
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                     {volumeGroupHistory.length > 0 && (
@@ -5763,14 +6540,63 @@ export default function ExportPage() {
             </div>
           </div>
 
-          {volumeExporting && (
-            <Alert variant="info" role="status">
-              <Spinner aria-hidden="true" />
-              <AlertDescription className="text-xs">
-                正在按当前分册方案逐册生成独立封面、目录与页码，并打包分册 ZIP 压缩包，请稍候...
-              </AlertDescription>
+          {volumePlanSaveError && (
+            <Alert variant="warning" role="alert">
+              <AlertTriangle />
+              <AlertDescription className="text-xs">{volumePlanSaveError}</AlertDescription>
             </Alert>
           )}
+
+          {volumeExporting && (() => {
+            const pct = Math.min(
+              100,
+              Math.max(8, Math.round((volumeExportProgress?.progress ?? 0.1) * 100)),
+            );
+            return (
+              <div
+                role="status"
+                className="flex flex-col gap-2 rounded-md border border-teal-border bg-teal-soft/45 px-3.5 py-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-[1_1_240px] items-center gap-2 text-xs font-semibold text-foreground">
+                    <Spinner className="size-3.5 shrink-0 text-teal" aria-hidden="true" />
+                    <span className="truncate">
+                      {volumeExportProgress?.message ||
+                        '正在按当前分册方案逐册生成独立封面、目录与页码，并打包 ZIP 压缩包...'}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <Badge variant="teal" size="sm" className="tabular-nums">
+                      {pct}%
+                    </Badge>
+                    {typeof volumeExportProgress?.elapsedSeconds === 'number' &&
+                      volumeExportProgress.elapsedSeconds > 0 && (
+                        <span className="text-2xs text-muted-foreground tabular-nums">
+                          已耗时 {Math.round(volumeExportProgress.elapsedSeconds)}s
+                        </span>
+                      )}
+                    {volumeExportProgress?.taskId && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        type="button"
+                        onClick={() =>
+                          void handleCancelExportPageTask(
+                            volumeExportProgress.taskId,
+                            'volume_export',
+                          )
+                        }
+                        className="h-6 px-2 text-2xs"
+                      >
+                        取消
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <Progress value={pct} className="h-1.5" />
+              </div>
+            );
+          })()}
 
           {volumeExportError && (
             <Alert variant="danger" role="alert">

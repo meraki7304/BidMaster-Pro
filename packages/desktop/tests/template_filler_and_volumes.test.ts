@@ -110,7 +110,12 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
     assert.ok(apiSrc.includes('/template-filler/download?session_id='));
     assert.ok(apiSrc.includes('/format/export-volumes/'));
     assert.ok(apiSrc.includes('/format/volume-plan-context/'));
+    assert.ok(apiSrc.includes('/format/volume-plan/'));
     assert.ok(apiSrc.includes('/format/plan-volumes/'));
+    assert.ok(apiSrc.includes('saveVolumePlan:'));
+    assert.ok(apiSrc.includes('export interface SavedVolumePlan'));
+    assert.ok(apiSrc.includes('export interface SaveVolumePlanPayload'));
+    assert.ok(apiSrc.includes('saved_volume_plan?: SavedVolumePlan | null'));
     assert.ok(apiSrc.includes('export interface TemplateFillField'));
     assert.ok(apiSrc.includes('export interface TemplateFillResponse'));
     assert.ok(apiSrc.includes('export interface ExportVolumeGroup'));
@@ -214,10 +219,28 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
     assert.ok(exportSrc.includes('buildExportVolumeGroupsPayload'));
     assert.ok(exportSrc.includes('volume_groups: effectiveVolumeGroups'));
     assert.ok(exportSrc.includes('formatApi.getVolumePlanContext'));
+    assert.ok(exportSrc.includes('formatApi.saveVolumePlan'));
     assert.ok(exportSrc.includes('formatApi.planVolumes'));
     assert.ok(exportSrc.includes('formatApi.exportVolumes'));
     assert.ok(exportSrc.includes('formatApi.download('));
+    assert.ok(exportSrc.includes('aiVolumePlanProgress'));
+    assert.ok(exportSrc.includes('volumeExportProgress'));
+    assert.ok(exportSrc.includes('saved_volume_plan'));
+    assert.ok(exportSrc.includes("'volume_plan'"));
+    assert.ok(exportSrc.includes("'volume_export'"));
     assert.strictEqual(/<textarea\b/.test(exportSrc), false, 'ExportPage 禁止手写原生 <textarea>');
+
+    const headerSrc = read('components/layout/Header.tsx');
+    const sidebarSrc = read('components/layout/Sidebar.tsx');
+    const dashboardSrc = read('pages/DashboardPage.tsx');
+    for (const [name, src] of [
+      ['Header.tsx', headerSrc],
+      ['Sidebar.tsx', sidebarSrc],
+      ['DashboardPage.tsx', dashboardSrc],
+    ] as const) {
+      assert.ok(src.includes('volume_plan'), `${name} 应注册 volume_plan 任务感知`);
+      assert.ok(src.includes('volume_export'), `${name} 应注册 volume_export 任务感知`);
+    }
 
     // ExportPage 需人工补充项定位清单契约与规范
     assert.ok(exportSrc.includes('pending_manual_items'));

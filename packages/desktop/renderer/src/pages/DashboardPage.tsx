@@ -118,6 +118,8 @@ const DASHBOARD_TASK_TYPE_META: Record<string, DashboardTaskVisualMeta> = {
 
   project_format_check: { route: '/export', tone: 'teal', fallbackLabel: '版式合规预检中' },
   project_export: { route: '/export', tone: 'teal', fallbackLabel: '标书文件导出中' },
+  volume_plan: { route: '/export', tone: 'primary', fallbackLabel: 'AI 智能分册中' },
+  volume_export: { route: '/export', tone: 'teal', fallbackLabel: '分册独立导出中' },
 
   news_crawl: { route: '/news', tone: 'primary', fallbackLabel: '商机资讯采集中' },
   news_ai_pick: { route: '/news', tone: 'primary', fallbackLabel: 'AI 挑标中' },

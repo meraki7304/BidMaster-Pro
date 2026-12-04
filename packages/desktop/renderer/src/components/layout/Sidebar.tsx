@@ -58,6 +58,8 @@ const TASK_TYPE_TO_NAV_PATH: Record<string, string> = {
 
   project_format_check: '/export',
   project_export: '/export',
+  volume_plan: '/export',
+  volume_export: '/export',
 
   doc_format: '/format',
   doc_revision: '/format',
@@ -76,6 +78,8 @@ const TASK_TYPE_TO_NAV_PATH: Record<string, string> = {
 const TASK_TYPE_FALLBACK_LABEL: Record<string, string> = {
   score_coverage_check: '评分项AI核对中',
   chapter_image_gen: '章节AI配图生成中',
+  volume_plan: 'AI智能分册中',
+  volume_export: '分册独立导出中',
   news_crawl: '商机资讯采集中',
   news_ai_pick: 'AI筛选商机中',
   news_task_run: '监控任务采集中',

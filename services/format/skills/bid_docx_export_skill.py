@@ -6059,15 +6059,32 @@ async def export_project_volumes(
     user_id: str | None = None,
     llm: Any = None,
     volume_groups: list[dict[str, Any]] | list[Any] | None = None,
+    progress_cb: Any = None,
+    cancel_check: Any = None,
 ) -> dict[str, Any]:
     """按顶层目录或自定义章节分组将项目拆分为多个完全独立的 .docx（及可选 .pdf）分册文件，并打包为分册标书包 .zip。
 
     所有产物均落在隔离批次目录 `exports/{project_id}/{export_id}/` 下，
     天然兼容 `GET /api/format/exports/{project_id}/{export_id}/download` 与 `GET /api/format/download?path=...`。
     """
+    import asyncio
     import shutil
     import tempfile
     import zipfile
+
+    def _report_progress(prog: float, msg: str) -> None:
+        if callable(progress_cb):
+            try:
+                progress_cb(prog, msg)
+            except Exception:
+                pass
+
+    def _ensure_not_cancelled() -> None:
+        if callable(cancel_check) and cancel_check():
+            raise asyncio.CancelledError("分册独立导出任务已取消")
+
+    _ensure_not_cancelled()
+    _report_progress(0.08, "正在核验分册章节完整性与企业档案...")
 
     from sqlalchemy import select
 
@@ -6356,10 +6373,20 @@ async def export_project_volumes(
     missing_items: list[dict[str, Any]] = []
 
     try:
+        total_vols = max(1, len(volume_specs))
+        _ensure_not_cancelled()
+        _report_progress(0.20, f"前置校验通过，准备生成 {total_vols} 个独立分册...")
         with tempfile.TemporaryDirectory(prefix="bid_vol_build_") as tmp_dir:
             tmp_root = Path(tmp_dir)
 
             for vol_idx, (vol_title, grp_chapters) in enumerate(volume_specs, start=1):
+                _ensure_not_cancelled()
+                vol_start_prog = 0.22 + (vol_idx - 1) / total_vols * 0.66
+                _report_progress(
+                    round(vol_start_prog, 3),
+                    f"正在生成第 {vol_idx}/{total_vols} 册《{vol_title}》Word 文档...",
+                )
+                await asyncio.sleep(0)
                 safe_vol_title = re.sub(r'[\\/:*?"<>|]', "_", vol_title).strip()[:40] or f"分册{vol_idx}"
                 vol_filename = f"{vol_idx:02d}_{safe_vol_title}{draft_suffix}.docx"
                 vol_final_path = (export_dir / vol_filename).resolve()
@@ -6505,6 +6532,13 @@ async def export_project_volumes(
                 pdf_error: str | None = None
 
                 if include_pdf:
+                    _ensure_not_cancelled()
+                    pdf_prog = 0.22 + (vol_idx - 0.35) / total_vols * 0.66
+                    _report_progress(
+                        round(pdf_prog, 3),
+                        f"正在转换第 {vol_idx}/{total_vols} 册《{vol_title}》PDF...",
+                    )
+                    await asyncio.sleep(0)
                     try:
                         from services.format.skills.pdf_export_skill import PdfExportSkill
 
@@ -6621,6 +6655,9 @@ async def export_project_volumes(
                     "word_count": word_count,
                 })
 
+        _ensure_not_cancelled()
+        _report_progress(0.90, f"正在打包 {len(volumes_out)} 个分册为 ZIP 压缩包...")
+        await asyncio.sleep(0)
         zip_filename = f"{draft_prefix}{safe_project_name}_分册标书包{draft_suffix}.zip"
         zip_path = (export_dir / zip_filename).resolve()
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -6641,6 +6678,9 @@ async def export_project_volumes(
                         "dark_bid_leaks": zip_leaks,
                     },
                 )
+    except asyncio.CancelledError:
+        shutil.rmtree(export_dir, ignore_errors=True)
+        raise
     except ExportBlockedError:
         shutil.rmtree(export_dir, ignore_errors=True)
         raise

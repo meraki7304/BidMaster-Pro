@@ -1,16 +1,21 @@
 """标书分册独立导出规划模块：聚合招标分册/版式要求、智能推荐样式模板，并提供多轮 AI 分册编排与微调。"""
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime
 import logging
 import re
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from core.llm_gateway.json_repair import JsonRepairEngine
 
 logger = logging.getLogger(__name__)
+
+VOLUME_PLAN_CONFIG_KEY = "volume_plan"
 
 _MAX_USER_INSTRUCTION_CHARS = 1500
 _MAX_TARGET_VOLUMES = 20
@@ -595,6 +600,162 @@ def build_template_volume_hint(template_name: str | None) -> dict[str, Any]:
     }
 
 
+def load_saved_volume_plan(
+    project: Any,
+    valid_chapter_ids: set[str],
+) -> dict[str, Any] | None:
+    """从 Project.config['volume_plan'] 读取已保存的分册方案，并按当前有效章节过滤去重。"""
+    cfg = project.config if isinstance(getattr(project, "config", None), dict) else {}
+    raw = cfg.get(VOLUME_PLAN_CONFIG_KEY)
+    if not isinstance(raw, dict):
+        return None
+
+    raw_groups = raw.get("volume_groups")
+    if not isinstance(raw_groups, list) or len(raw_groups) == 0:
+        return None
+
+    seen_ids: set[str] = set()
+    cleaned_groups: list[dict[str, Any]] = []
+    for raw_g in raw_groups:
+        if not isinstance(raw_g, dict):
+            continue
+        raw_title = str(raw_g.get("title") or "").strip()
+        raw_reason = _stringify_field_value(raw_g.get("reason"), max_len=160)
+        raw_ids = raw_g.get("chapter_ids")
+        if not isinstance(raw_ids, list):
+            raw_ids = []
+        filtered_ids: list[str] = []
+        for raw_cid in raw_ids:
+            cid = str(raw_cid or "").strip()
+            if not cid or cid not in valid_chapter_ids or cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            filtered_ids.append(cid)
+        if not filtered_ids:
+            continue
+        vol_idx = len(cleaned_groups) + 1
+        entry: dict[str, Any] = {
+            "title": raw_title or f"第{vol_idx}分册",
+            "chapter_ids": filtered_ids,
+        }
+        if raw_reason:
+            entry["reason"] = raw_reason
+        cleaned_groups.append(entry)
+
+    if not cleaned_groups:
+        return None
+
+    origin = str(raw.get("origin") or "custom").strip().lower()
+    if origin not in ("ai", "custom"):
+        origin = "custom"
+
+    tpl_rec = raw.get("template_recommendation")
+    cleaned_tpl_rec = dict(tpl_rec) if isinstance(tpl_rec, dict) and tpl_rec.get("recommended_template") else None
+
+    return {
+        "origin": origin,
+        "volume_groups": cleaned_groups,
+        "basis_summary": _stringify_field_value(raw.get("basis_summary"), max_len=200),
+        "is_refinement": bool(raw.get("is_refinement", False)),
+        "applied_tender_requirements": bool(raw.get("applied_tender_requirements", False)),
+        "applied_user_instruction": bool(raw.get("applied_user_instruction", False)),
+        "warnings": [str(w) for w in (raw.get("warnings") or []) if str(w).strip()][:10],
+        "template_recommendation": cleaned_tpl_rec,
+        "updated_at": str(raw.get("updated_at") or ""),
+    }
+
+
+async def save_volume_plan_to_project(
+    db: AsyncSession,
+    project_id: str,
+    *,
+    volume_groups: list[dict[str, Any]] | list[Any],
+    origin: str = "custom",
+    basis_summary: str = "",
+    is_refinement: bool = False,
+    applied_tender_requirements: bool = False,
+    applied_user_instruction: bool = False,
+    warnings: list[str] | None = None,
+    template_recommendation: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """将项目的分册编排方案持久化保存到 Project.config['volume_plan']（空列表表示清空方案）。"""
+    from services.models import Chapter, Project
+
+    pid = str(project_id or "").strip()
+    if not pid:
+        raise ValueError("缺少 project_id")
+
+    proj_res = await db.execute(select(Project).where(Project.id == pid))
+    project = proj_res.scalar_one_or_none()
+    if not project:
+        raise LookupError("项目不存在")
+
+    ch_res = await db.execute(select(Chapter.id).where(Chapter.project_id == pid))
+    valid_ids = {str(cid) for cid in ch_res.scalars().all()}
+
+    cfg = dict(project.config or {}) if isinstance(project.config, dict) else {}
+
+    seen_ids: set[str] = set()
+    cleaned_groups: list[dict[str, Any]] = []
+    for raw_g in (volume_groups or []):
+        if isinstance(raw_g, dict):
+            raw_title = str(raw_g.get("title") or "").strip()
+            raw_reason = _stringify_field_value(raw_g.get("reason"), max_len=160)
+            raw_ids = raw_g.get("chapter_ids") or []
+        else:
+            raw_title = str(getattr(raw_g, "title", "") or "").strip()
+            raw_reason = _stringify_field_value(getattr(raw_g, "reason", ""), max_len=160)
+            raw_ids = getattr(raw_g, "chapter_ids", None) or []
+
+        filtered_ids: list[str] = []
+        for raw_cid in raw_ids:
+            cid = str(raw_cid or "").strip()
+            if not cid or cid not in valid_ids or cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            filtered_ids.append(cid)
+        if not filtered_ids:
+            continue
+        vol_idx = len(cleaned_groups) + 1
+        entry: dict[str, Any] = {
+            "title": raw_title or f"第{vol_idx}分册",
+            "chapter_ids": filtered_ids,
+        }
+        if raw_reason:
+            entry["reason"] = raw_reason
+        cleaned_groups.append(entry)
+
+    if not cleaned_groups:
+        cfg.pop(VOLUME_PLAN_CONFIG_KEY, None)
+        project.config = cfg
+        flag_modified(project, "config")
+        await db.commit()
+        return None
+
+    clean_origin = origin if origin in ("ai", "custom") else "custom"
+    cleaned_tpl_rec = (
+        dict(template_recommendation)
+        if isinstance(template_recommendation, dict) and template_recommendation.get("recommended_template")
+        else None
+    )
+    saved_obj: dict[str, Any] = {
+        "origin": clean_origin,
+        "volume_groups": cleaned_groups,
+        "basis_summary": _stringify_field_value(basis_summary, max_len=200),
+        "is_refinement": bool(is_refinement),
+        "applied_tender_requirements": bool(applied_tender_requirements),
+        "applied_user_instruction": bool(applied_user_instruction),
+        "warnings": [str(w) for w in (warnings or []) if str(w).strip()][:10],
+        "template_recommendation": cleaned_tpl_rec,
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    cfg[VOLUME_PLAN_CONFIG_KEY] = saved_obj
+    project.config = cfg
+    flag_modified(project, "config")
+    await db.commit()
+    return saved_obj
+
+
 async def collect_volume_plan_context(
     project_id: str,
     db: AsyncSession,
@@ -649,6 +810,8 @@ async def collect_volume_plan_context(
         tender_requirements=tender_requirements,
     )
     available_templates = list_available_style_templates()
+    valid_chapter_ids = {str(ch.id) for ch in chapters}
+    saved_volume_plan = load_saved_volume_plan(project, valid_chapter_ids)
 
     return {
         "project_id": str(project.id),
@@ -659,6 +822,7 @@ async def collect_volume_plan_context(
         "template_hint": template_hint,
         "template_recommendation": template_recommendation,
         "available_templates": available_templates,
+        "saved_volume_plan": saved_volume_plan,
         "chapters": chapter_meta,
     }
 
@@ -972,8 +1136,24 @@ async def plan_volumes_with_ai(
     target_volume_count: int | None = None,
     template: str | None = None,
     current_volume_groups: list[dict[str, Any]] | list[Any] | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    auto_save: bool = True,
 ) -> dict[str, Any]:
-    """调用大模型结合招标分册要求、用户自定义要求与已有方案生成或增量微调分册编排，并输出样式模板建议。"""
+    """调用大模型结合招标分册要求、用户自定义要求与已有方案生成或增量微调分册编排，自动保存并输出样式模板建议。"""
+    def _report(progress: float, msg: str) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(progress, msg)
+            except Exception:
+                pass
+
+    def _ensure_not_cancelled() -> None:
+        if cancel_check is not None and cancel_check():
+            raise asyncio.CancelledError("AI 智能分册任务已取消")
+
+    _ensure_not_cancelled()
+    _report(0.12, "正在读取招标分册与版式要求、大纲章节结构...")
     context = await collect_volume_plan_context(project_id, db, template=template)
     chapters_meta: list[dict[str, Any]] = context.get("chapters") or []
     if not chapters_meta:
@@ -1009,14 +1189,54 @@ async def plan_volumes_with_ai(
         current_groups_prompt=current_groups_prompt,
     )
 
-    raw_response = await llm.chat(
-        messages=messages,
-        temperature=0.1,
-        max_tokens=2048,
+    _ensure_not_cancelled()
+    _report(
+        0.30,
+        "正在调用 AI 按您的要求局部微调分册方案..."
+        if is_refinement
+        else "正在调用 AI 结合招标要求编排分册并复核样式模板...",
     )
+
+    # 等待 LLM 返回期间平滑推进阶段进度，避免长时间停留在固定百分比
+    hb_stop = asyncio.Event()
+
+    async def _heartbeat() -> None:
+        stages = [
+            (0.42, "AI 正在解析各章及子节归属与分册边界..."),
+            (0.55, "AI 正在对照招标装订要求校验分册名称与顺序..."),
+            (0.68, "AI 正在核验样式模板匹配度并整理分册理由..."),
+            (0.76, "AI 正在输出最终分册编排结构..."),
+        ]
+        for prog, msg in stages:
+            try:
+                await asyncio.wait_for(hb_stop.wait(), timeout=2.0)
+                return
+            except asyncio.TimeoutError:
+                if cancel_check is not None and cancel_check():
+                    return
+                _report(prog, msg)
+
+    hb_task = asyncio.create_task(_heartbeat()) if progress_cb is not None else None
+    try:
+        raw_response = await llm.chat(
+            messages=messages,
+            temperature=0.1,
+            max_tokens=2048,
+        )
+    finally:
+        hb_stop.set()
+        if hb_task is not None:
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
+
+    _ensure_not_cancelled()
     if not isinstance(raw_response, str) or not raw_response.strip():
         raise ValueError("AI 未返回有效的分册规划结果，请稍后重试")
 
+    _report(0.84, "正在校验章节归属、去重并保存分册方案...")
     available_tpl_names = {
         str(t.get("name") or "").strip()
         for t in (context.get("available_templates") or [])
@@ -1058,6 +1278,24 @@ async def plan_volumes_with_ai(
     else:
         template_recommendation = base_tpl_rec
 
+    updated_at = ""
+    if auto_save:
+        saved = await save_volume_plan_to_project(
+            db,
+            context["project_id"],
+            volume_groups=plan["volume_groups"],
+            origin="ai",
+            basis_summary=basis_summary,
+            is_refinement=is_refinement,
+            applied_tender_requirements=applied_tender,
+            applied_user_instruction=applied_user,
+            warnings=plan["warnings"],
+            template_recommendation=template_recommendation,
+        )
+        updated_at = str((saved or {}).get("updated_at") or "")
+
+    _report(1.0, "分册方案已生成并自动保存")
+
     return {
         "project_id": context["project_id"],
         "source": "ai",
@@ -1071,4 +1309,6 @@ async def plan_volumes_with_ai(
         "tender_requirements": tender_req,
         "template_hint": context.get("template_hint"),
         "template_recommendation": template_recommendation,
+        "saved": bool(auto_save),
+        "updated_at": updated_at,
     }

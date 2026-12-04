@@ -290,6 +290,7 @@ class ProjectFormatCheckPayload(BaseModel):
 class VolumeGroupItem(BaseModel):
     title: str = ""
     chapter_ids: list[str]
+    reason: str | None = None
 
 
 class PlanVolumesPayload(BaseModel):
@@ -297,6 +298,17 @@ class PlanVolumesPayload(BaseModel):
     target_volume_count: int | None = None
     template: str | None = None
     current_volume_groups: list[VolumeGroupItem] | None = None
+
+
+class SaveVolumePlanPayload(BaseModel):
+    volume_groups: list[VolumeGroupItem]
+    origin: str = "custom"
+    basis_summary: str | None = None
+    is_refinement: bool = False
+    applied_tender_requirements: bool = False
+    applied_user_instruction: bool = False
+    warnings: list[str] | None = None
+    template_recommendation: dict[str, Any] | None = None
 
 
 class ExportVolumesPayload(BaseModel):
@@ -2301,128 +2313,7 @@ async def compare_docx_revisions(
     return {"success": False, "error": res.error or "修订对比文档生成失败"}
 
 
-@router.get("/volume-plan-context/{project_id}")
-async def get_volume_plan_context_route(
-    project_id: str,
-    template: str | None = Query(None, description="当前选用的导出样式模板（可选）"),
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """读取项目分册编排上下文：招标文件分册/装订要求、大纲章节元数据与模板参考提示。"""
-    from services.format.volume_planner import collect_volume_plan_context
-
-    project = await load_project_with_access(db, project_id, current_user)
-    try:
-        return await collect_volume_plan_context(
-            str(project.id),
-            db,
-            template=template,
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-
-@router.post("/plan-volumes/{project_id}")
-async def plan_project_volumes_route(
-    project_id: str,
-    payload: PlanVolumesPayload | None = None,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """调用 AI 依据招标文件分册要求、用户自定义要求（分成几册/怎么分）与大纲结构生成分册编排方案。"""
-    from core.exceptions import JsonRepairError, LLMGatewayError
-    from services.format.volume_planner import plan_volumes_with_ai
-    from services.llm_factory import AgentDisabledError
-
-    project = await load_project_with_access(db, project_id, current_user)
-    req = payload or PlanVolumesPayload()
-    llm = await _get_export_llm(db)
-
-    try:
-        return await plan_volumes_with_ai(
-            str(project.id),
-            db,
-            llm=llm,
-            user_instruction=req.user_instruction or "",
-            target_volume_count=req.target_volume_count,
-            template=req.template,
-            current_volume_groups=(
-                [g.model_dump() for g in req.current_volume_groups]
-                if req.current_volume_groups is not None
-                else None
-            ),
-        )
-    except (AgentDisabledError, LLMGatewayError, JsonRepairError):
-        raise
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"AI 智能分册失败：{exc}")
-
-
-@router.post("/export-volumes/{project_id}")
-async def export_project_volumes_route(
-    project_id: str,
-    payload: ExportVolumesPayload | None = None,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """按项目顶层章节（如资格文件/商务技术文件/价格文件）拆分为多个独立 .docx 分册并打包为 .zip。
-
-    所有生成的单册文件与总包 .zip 均保存在独立批次目录 `exports/{project_id}/{export_id}/`，
-    返回带 `export_id` 的独立下载链接、每册实际格式与缺件明细（兼容旧 path 下载）。
-    """
-    from services.company_vault import ExportBlockedError
-    from services.format.skills.bid_docx_export_skill import (
-        export_project_volumes,
-        normalize_export_template,
-    )
-
-    project = await load_project_with_access(db, project_id, current_user)
-    req = payload or ExportVolumesPayload()
-
-    raw_template = (req.template or "").strip()
-    if not raw_template and isinstance(project.config, dict) and project.config.get("export_template"):
-        raw_template = str(project.config.get("export_template"))
-    effective_template = normalize_export_template(raw_template or "通用标准标书")
-
-    try:
-        res = await export_project_volumes(
-            project_id=str(project.id),
-            db=db,
-            template=effective_template,
-            include_pdf=bool(req.include_pdf),
-            copy_type=req.copy_type,
-            company_profile_id=req.company_profile_id,
-            enable_watermark=req.enable_watermark,
-            watermark_text=req.watermark_text,
-            allow_expired_certs=bool(req.allow_expired_certs),
-            is_draft=bool(req.is_draft),
-            expected_export_version=req.export_version,
-            user_id=str(current_user.id),
-            llm=get_llm_gateway(),
-            volume_groups=[g.model_dump() for g in req.volume_groups] if req.volume_groups is not None else None,
-        )
-    except ExportBlockedError as exc:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={
-                "detail": exc.message,
-                "code": exc.code,
-                **exc.payload,
-            },
-        )
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"分册导出失败：{exc}")
-
+def _format_volume_export_response(res: dict[str, Any]) -> dict[str, Any]:
     return {
         "project_id": res["project_id"],
         "export_id": res["export_id"],
@@ -2446,6 +2337,337 @@ async def export_project_volumes_route(
         "files": res.get("files") or [],
         "total_size": res.get("total_size", 0),
     }
+
+
+async def _do_volume_plan_task(
+    task: AsyncTask,
+    *,
+    target_project_id: str,
+    llm: Any,
+    user_instruction: str,
+    target_volume_count: int | None,
+    template: str | None,
+    current_volume_groups: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    from services.format.volume_planner import plan_volumes_with_ai
+
+    def _on_progress(prog: float, msg: str) -> None:
+        if not task.cancel_event.is_set():
+            task.progress = prog
+            task.progress_message = msg
+
+    async with async_session()() as bg_db:
+        return await plan_volumes_with_ai(
+            target_project_id,
+            bg_db,
+            llm=llm,
+            user_instruction=user_instruction,
+            target_volume_count=target_volume_count,
+            template=template,
+            current_volume_groups=current_volume_groups,
+            progress_cb=_on_progress,
+            cancel_check=task.cancel_event.is_set,
+            auto_save=True,
+        )
+
+
+async def _do_volume_export_task(
+    task: AsyncTask,
+    *,
+    target_project_id: str,
+    effective_template: str,
+    include_pdf: bool,
+    copy_type: str | None,
+    company_profile_id: str | None,
+    enable_watermark: bool | None,
+    watermark_text: str | None,
+    allow_expired_certs: bool,
+    is_draft: bool,
+    expected_export_version: str | None,
+    user_id: str,
+    volume_groups: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    from services.company_vault import ExportBlockedError
+    from services.format.skills.bid_docx_export_skill import export_project_volumes
+
+    def _on_progress(prog: float, msg: str) -> None:
+        if not task.cancel_event.is_set():
+            task.progress = prog
+            task.progress_message = msg
+
+    async with async_session()() as bg_db:
+        try:
+            res = await export_project_volumes(
+                project_id=target_project_id,
+                db=bg_db,
+                template=effective_template,
+                include_pdf=include_pdf,
+                copy_type=copy_type,
+                company_profile_id=company_profile_id,
+                enable_watermark=enable_watermark,
+                watermark_text=watermark_text,
+                allow_expired_certs=allow_expired_certs,
+                is_draft=is_draft,
+                expected_export_version=expected_export_version,
+                user_id=user_id,
+                llm=get_llm_gateway(),
+                volume_groups=volume_groups,
+                progress_cb=_on_progress,
+                cancel_check=task.cancel_event.is_set,
+            )
+            _on_progress(1.0, "全部分册独立导出完成")
+            return _format_volume_export_response(res)
+        except ExportBlockedError as exc:
+            raise RuntimeError(exc.message) from exc
+
+
+@router.get("/volume-plan-context/{project_id}")
+async def get_volume_plan_context_route(
+    project_id: str,
+    template: str | None = Query(None, description="当前选用的导出样式模板（可选）"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """读取项目分册编排上下文：招标文件分册/装订要求、建议样式模板、已保存分册方案与大纲章节元数据。"""
+    from services.format.volume_planner import collect_volume_plan_context
+
+    project = await load_project_with_access(db, project_id, current_user)
+    try:
+        return await collect_volume_plan_context(
+            str(project.id),
+            db,
+            template=template,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.put("/volume-plan/{project_id}")
+async def save_project_volume_plan_route(
+    project_id: str,
+    payload: SaveVolumePlanPayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """持久化保存（或清空）项目的分册编排方案，下次打开导出页自动恢复。"""
+    from services.format.volume_planner import save_volume_plan_to_project
+
+    project = await load_project_with_access(db, project_id, current_user)
+    try:
+        saved = await save_volume_plan_to_project(
+            db,
+            str(project.id),
+            volume_groups=[g.model_dump() for g in payload.volume_groups],
+            origin=payload.origin,
+            basis_summary=payload.basis_summary or "",
+            is_refinement=bool(payload.is_refinement),
+            applied_tender_requirements=bool(payload.applied_tender_requirements),
+            applied_user_instruction=bool(payload.applied_user_instruction),
+            warnings=payload.warnings,
+            template_recommendation=payload.template_recommendation,
+        )
+        return {
+            "success": True,
+            "project_id": str(project.id),
+            "saved_volume_plan": saved,
+        }
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/plan-volumes/{project_id}")
+async def plan_project_volumes_route(
+    project_id: str,
+    payload: PlanVolumesPayload | None = None,
+    async_mode: bool = Query(False, description="是否以异步后台任务方式执行并返回实时进度 task_id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """调用 AI 依据招标文件分册要求、用户自定义要求（分成几册/怎么分）与已有方案生成或微调分册并自动落库保存。"""
+    from core.exceptions import JsonRepairError, LLMGatewayError
+    from services.format.volume_planner import plan_volumes_with_ai
+    from services.llm_factory import AgentDisabledError
+
+    project = await load_project_with_access(db, project_id, current_user)
+    req = payload or PlanVolumesPayload()
+    llm = await _get_export_llm(db)
+    serialized_current = (
+        [g.model_dump() for g in req.current_volume_groups]
+        if req.current_volume_groups is not None
+        else None
+    )
+
+    if async_mode:
+        pid = str(project.id)
+        uid = str(current_user.id)
+        tm = TaskManager.instance()
+        active = tm.get_active_task(project_id=pid, task_types={"volume_plan"})
+        if active is not None:
+            return {
+                "task_id": active.task_id,
+                "task_type": active.task_type,
+                "status": active.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "volume_plan",
+            _do_volume_plan_task,
+            pass_task=True,
+            timeout=180,
+            owner_id=uid,
+            project_id=pid,
+            meta={
+                "project_name": str(getattr(project, "name", "") or ""),
+                "is_refinement": bool(serialized_current),
+                "template": req.template or "",
+            },
+            target_project_id=pid,
+            llm=llm,
+            user_instruction=req.user_instruction or "",
+            target_volume_count=req.target_volume_count,
+            template=req.template,
+            current_volume_groups=serialized_current,
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
+    try:
+        return await plan_volumes_with_ai(
+            str(project.id),
+            db,
+            llm=llm,
+            user_instruction=req.user_instruction or "",
+            target_volume_count=req.target_volume_count,
+            template=req.template,
+            current_volume_groups=serialized_current,
+            auto_save=True,
+        )
+    except (AgentDisabledError, LLMGatewayError, JsonRepairError):
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"AI 智能分册失败：{exc}")
+
+
+@router.post("/export-volumes/{project_id}")
+async def export_project_volumes_route(
+    project_id: str,
+    payload: ExportVolumesPayload | None = None,
+    async_mode: bool = Query(False, description="是否以异步后台任务方式执行并返回逐册导出进度 task_id"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """按项目顶层章节或自定义分册拆分为多个独立 .docx 分册并打包为 .zip（支持 async_mode 逐册实时进度）。"""
+    from services.company_vault import ExportBlockedError
+    from services.format.skills.bid_docx_export_skill import (
+        export_project_volumes,
+        normalize_export_template,
+    )
+
+    project = await load_project_with_access(db, project_id, current_user)
+    req = payload or ExportVolumesPayload()
+
+    raw_template = (req.template or "").strip()
+    if not raw_template and isinstance(project.config, dict) and project.config.get("export_template"):
+        raw_template = str(project.config.get("export_template"))
+    effective_template = normalize_export_template(raw_template or "通用标准标书")
+    serialized_groups = (
+        [g.model_dump() for g in req.volume_groups]
+        if req.volume_groups is not None
+        else None
+    )
+
+    if async_mode:
+        pid = str(project.id)
+        uid = str(current_user.id)
+        tm = TaskManager.instance()
+        active = tm.get_active_task(project_id=pid, task_types={"volume_export"})
+        if active is not None:
+            return {
+                "task_id": active.task_id,
+                "task_type": active.task_type,
+                "status": active.status.value,
+                "already_running": True,
+            }
+        bg_task = await tm.submit(
+            "volume_export",
+            _do_volume_export_task,
+            pass_task=True,
+            timeout=600,
+            owner_id=uid,
+            project_id=pid,
+            meta={
+                "project_name": str(getattr(project, "name", "") or ""),
+                "template": effective_template,
+                "include_pdf": bool(req.include_pdf),
+                "is_draft": bool(req.is_draft),
+                "volume_count": len(serialized_groups) if serialized_groups else 0,
+            },
+            target_project_id=pid,
+            effective_template=effective_template,
+            include_pdf=bool(req.include_pdf),
+            copy_type=req.copy_type,
+            company_profile_id=req.company_profile_id,
+            enable_watermark=req.enable_watermark,
+            watermark_text=req.watermark_text,
+            allow_expired_certs=bool(req.allow_expired_certs),
+            is_draft=bool(req.is_draft),
+            expected_export_version=req.export_version,
+            user_id=uid,
+            volume_groups=serialized_groups,
+        )
+        return {
+            "task_id": bg_task.task_id,
+            "task_type": bg_task.task_type,
+            "status": bg_task.status.value,
+            "already_running": False,
+        }
+
+    try:
+        res = await export_project_volumes(
+            project_id=str(project.id),
+            db=db,
+            template=effective_template,
+            include_pdf=bool(req.include_pdf),
+            copy_type=req.copy_type,
+            company_profile_id=req.company_profile_id,
+            enable_watermark=req.enable_watermark,
+            watermark_text=req.watermark_text,
+            allow_expired_certs=bool(req.allow_expired_certs),
+            is_draft=bool(req.is_draft),
+            expected_export_version=req.export_version,
+            user_id=str(current_user.id),
+            llm=get_llm_gateway(),
+            volume_groups=serialized_groups,
+        )
+    except ExportBlockedError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": exc.message,
+                "code": exc.code,
+                **exc.payload,
+            },
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"分册导出失败：{exc}")
+
+    return _format_volume_export_response(res)
 
 
 @router.post("/package/{project_id}")

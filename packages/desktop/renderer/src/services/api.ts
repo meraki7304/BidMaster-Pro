@@ -1943,6 +1943,36 @@ export const checkApi = {
 export interface ExportVolumeGroup {
   title: string;
   chapter_ids: string[];
+  reason?: string;
+}
+
+export interface SavedVolumePlan {
+  origin: 'ai' | 'custom' | string;
+  volume_groups: AiVolumeGroupResult[];
+  basis_summary: string;
+  is_refinement?: boolean;
+  applied_tender_requirements?: boolean;
+  applied_user_instruction?: boolean;
+  warnings?: string[];
+  template_recommendation?: VolumePlanTemplateRecommendation | null;
+  updated_at?: string;
+}
+
+export interface SaveVolumePlanPayload {
+  volume_groups: ExportVolumeGroup[];
+  origin?: 'ai' | 'custom';
+  basis_summary?: string;
+  is_refinement?: boolean;
+  applied_tender_requirements?: boolean;
+  applied_user_instruction?: boolean;
+  warnings?: string[];
+  template_recommendation?: VolumePlanTemplateRecommendation | null;
+}
+
+export interface SaveVolumePlanResponse {
+  success: boolean;
+  project_id: string;
+  saved_volume_plan: SavedVolumePlan | null;
 }
 
 export interface VolumePlanSubmissionNote {
@@ -1999,6 +2029,7 @@ export interface VolumePlanContextResponse {
   template_hint: VolumePlanTemplateHint;
   template_recommendation?: VolumePlanTemplateRecommendation;
   available_templates?: Array<{ name: string; description: string }>;
+  saved_volume_plan?: SavedVolumePlan | null;
   chapters: VolumePlanChapterMeta[];
 }
 
@@ -2028,6 +2059,8 @@ export interface PlanVolumesResponse {
   tender_requirements?: VolumePlanTenderRequirements;
   template_hint?: VolumePlanTemplateHint;
   template_recommendation?: VolumePlanTemplateRecommendation;
+  saved?: boolean;
+  updated_at?: string;
 }
 
 export interface ExportVolumeItem {
@@ -2222,20 +2255,49 @@ export const formatApi = {
         params: template && template !== 'none' ? { template } : undefined,
       },
     ),
-  planVolumes: (projectId: string, payload?: PlanVolumesPayload) =>
-    api.post<PlanVolumesResponse>(
+  saveVolumePlan: (projectId: string, payload: SaveVolumePlanPayload) =>
+    api.put<SaveVolumePlanResponse>(
+      `/format/volume-plan/${encodeURIComponent(projectId)}`,
+      payload,
+    ),
+  planVolumes: (
+    projectId: string,
+    payload?: PlanVolumesPayload,
+    options?: { asyncMode?: boolean },
+  ) =>
+    api.post<
+      PlanVolumesResponse & {
+        task_id?: string;
+        task_type?: string;
+        status?: string;
+        already_running?: boolean;
+      }
+    >(
       `/format/plan-volumes/${encodeURIComponent(projectId)}`,
       payload || {},
-      { timeout: 120000 },
+      {
+        timeout: 120000,
+        params: options?.asyncMode ? { async_mode: true } : undefined,
+      },
     ),
   exportVolumes: (
     projectId: string,
     payload: ExportVolumesPayload,
+    options?: { asyncMode?: boolean },
   ) =>
-    api.post<ExportVolumesResponse>(
+    api.post<
+      ExportVolumesResponse & {
+        task_id?: string;
+        task_type?: string;
+        already_running?: boolean;
+      }
+    >(
       `/format/export-volumes/${encodeURIComponent(projectId)}`,
       payload,
-      { timeout: 300000 },
+      {
+        timeout: 300000,
+        params: options?.asyncMode ? { async_mode: true } : undefined,
+      },
     ),
   packageProject: (
     projectId: string,

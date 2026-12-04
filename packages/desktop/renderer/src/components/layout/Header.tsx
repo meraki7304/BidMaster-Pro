@@ -77,6 +77,8 @@ const TASK_TYPE_ROUTE_MAP: Record<string, string> = {
 
   project_format_check: '/export',
   project_export: '/export',
+  volume_plan: '/export',
+  volume_export: '/export',
 
   news_crawl: '/news',
   news_ai_pick: '/news',
@@ -110,6 +112,8 @@ const TASK_TYPE_STAGE_FALLBACK: Record<string, string> = {
   selfcheck_rerun: '废标自查补跑中',
   project_format_check: '版式合规预检中',
   project_export: '标书导出中',
+  volume_plan: 'AI智能分册中',
+  volume_export: '分册独立导出中',
   news_crawl: '商机资讯采集中',
   news_ai_pick: 'AI筛选商机中',
   news_task_run: '监控任务采集中',

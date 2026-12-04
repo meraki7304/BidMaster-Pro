@@ -109,9 +109,14 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
     assert.ok(apiSrc.includes("'/template-filler/apply-edits'"));
     assert.ok(apiSrc.includes('/template-filler/download?session_id='));
     assert.ok(apiSrc.includes('/format/export-volumes/'));
+    assert.ok(apiSrc.includes('/format/volume-plan-context/'));
+    assert.ok(apiSrc.includes('/format/plan-volumes/'));
     assert.ok(apiSrc.includes('export interface TemplateFillField'));
     assert.ok(apiSrc.includes('export interface TemplateFillResponse'));
     assert.ok(apiSrc.includes('export interface ExportVolumeGroup'));
+    assert.ok(apiSrc.includes('export interface VolumePlanContextResponse'));
+    assert.ok(apiSrc.includes('export interface PlanVolumesPayload'));
+    assert.ok(apiSrc.includes('export interface PlanVolumesResponse'));
     assert.ok(apiSrc.includes('export interface ExportVolumeItem'));
     assert.ok(apiSrc.includes('export interface ExportVolumesResponse'));
     assert.ok(apiSrc.includes('volume_groups?: ExportVolumeGroup[]'));
@@ -187,14 +192,21 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
 
     assert.ok(exportSrc.includes('部队采购标书'));
     assert.ok(exportSrc.includes('分册独立导出（拆分为多个 Word 文件）'));
+    assert.ok(exportSrc.includes('招标文件分册依据'));
+    assert.ok(exportSrc.includes('AI 智能分册'));
     assert.ok(exportSrc.includes('按顶层每章成册'));
-    assert.ok(exportSrc.includes('智能拆分为三册'));
-    assert.ok(exportSrc.includes('智能拆分为两册'));
+    assert.ok(exportSrc.includes('三册预设'));
+    assert.ok(exportSrc.includes('两册预设'));
+    assert.strictEqual(exportSrc.includes('智能拆分为三册'), false, '规则预设不应再误称为智能拆分为三册');
+    assert.strictEqual(exportSrc.includes('智能拆分为两册'), false, '规则预设不应再误称为智能拆分为两册');
     assert.ok(exportSrc.includes('buildPresetVolumeGroups'));
     assert.ok(exportSrc.includes('buildExportVolumeGroupsPayload'));
     assert.ok(exportSrc.includes('volume_groups: effectiveVolumeGroups'));
+    assert.ok(exportSrc.includes('formatApi.getVolumePlanContext'));
+    assert.ok(exportSrc.includes('formatApi.planVolumes'));
     assert.ok(exportSrc.includes('formatApi.exportVolumes'));
     assert.ok(exportSrc.includes('formatApi.download('));
+    assert.strictEqual(/<textarea\b/.test(exportSrc), false, 'ExportPage 禁止手写原生 <textarea>');
 
     // ExportPage 需人工补充项定位清单契约与规范
     assert.ok(exportSrc.includes('pending_manual_items'));

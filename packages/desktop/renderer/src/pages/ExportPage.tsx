@@ -56,6 +56,9 @@ import api, {
   type ExportVolumesPayload,
   type ExportVolumesResponse,
   type PendingManualItem,
+  type PlanVolumesPayload,
+  type VolumePlanChapterMeta,
+  type VolumePlanContextResponse,
 } from '@/services/api';
 import { useAppStore } from '@/stores/appStore';
 import { useTaskStore } from '@/stores/taskStore';
@@ -89,6 +92,7 @@ import {
 import { Spinner } from '@/components/ui/spinner';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { TabsCount } from '@/components/ui/tabs';
+import { Textarea } from '@/components/ui/textarea';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import type { Tone } from '@/lib/tone';
 import { cn } from '@/lib/utils';
@@ -292,14 +296,46 @@ function resolveExportDownloadPathForApi(downloadUrl: string): string {
 }
 
 export type VolumePresetMode = 'per_chapter' | 'three_volumes' | 'two_volumes';
+export type VolumePlanOrigin = 'preset' | 'custom' | 'ai';
 
 export interface EditableVolumeGroup {
   id: string;
   title: string;
   chapterIds: string[];
+  reason?: string;
 }
 
 const VOLUME_UNASSIGNED_SELECT_VALUE = '__unassigned__';
+const AI_VOLUME_COUNT_AUTO = 'auto';
+
+const AI_VOLUME_QUICK_PROMPTS: Array<{
+  label: string;
+  instruction: string;
+  targetCount: string;
+  runImmediately?: boolean;
+}> = [
+  {
+    label: '按招标要求自动分册',
+    instruction: '',
+    targetCount: AI_VOLUME_COUNT_AUTO,
+    runImmediately: true,
+  },
+  {
+    label: '拆成4册（资格/商务/技术/报价）',
+    instruction: '分成4册：第一册资格文件、第二册商务文件、第三册技术方案、第四册报价文件',
+    targetCount: '4',
+  },
+  {
+    label: '技术暗标单独立册',
+    instruction: '把技术方案、实施方案与售后运维等技术相关章节单独拆成1册（技术标暗标，分册标题不含企业名称），其余资格、商务和报价章节另成一册',
+    targetCount: '2',
+  },
+  {
+    label: '报价单独成册',
+    instruction: '把报价、价格、费用及开标一览表相关章节单独拆分为价格文件一册，其余章节按合理逻辑合并或分册',
+    targetCount: AI_VOLUME_COUNT_AUTO,
+  },
+];
 
 const ALREADY_VOLUME_TITLE_RE =
   /资格文件|商务技术文件|价格文件|商务资格文件|技术方案文件|第[一二三四五六七八九十\d]+(?:册|部分|分册)|(?:^|[\s（(【\-_])[上中下]册(?:$|[\s）)】\-_])/;
@@ -318,6 +354,7 @@ export function looksLikeVolumeOutline(chapters: Pick<ChapterInfo, 'title'>[]): 
 export function buildPresetVolumeGroups(
   mode: VolumePresetMode,
   chapters: Pick<ChapterInfo, 'id' | 'title'>[],
+  chapterMetaById?: ReadonlyMap<string, Pick<VolumePlanChapterMeta, 'chapter_type'>>,
 ): EditableVolumeGroup[] {
   if (chapters.length === 0) return [];
   if (mode === 'per_chapter') {
@@ -333,9 +370,12 @@ export function buildPresetVolumeGroups(
     const priceIds: string[] = [];
     for (const ch of chapters) {
       const title = ch.title || '';
-      if (THREE_VOL_PRICE_RE.test(title)) {
+      const ctype = (chapterMetaById?.get(ch.id)?.chapter_type || '').toLowerCase();
+      if (ctype === 'pricing' || THREE_VOL_PRICE_RE.test(title)) {
         priceIds.push(ch.id);
-      } else if (THREE_VOL_QUAL_RE.test(title)) {
+      } else if (ctype === 'tech' || ctype === 'service' || ctype === 'deviation') {
+        bizTechIds.push(ch.id);
+      } else if (ctype === 'form' || THREE_VOL_QUAL_RE.test(title)) {
         qualIds.push(ch.id);
       } else {
         bizTechIds.push(ch.id);
@@ -351,7 +391,15 @@ export function buildPresetVolumeGroups(
   const techIds: string[] = [];
   for (const ch of chapters) {
     const title = ch.title || '';
-    if (TWO_VOL_COMMERCIAL_QUAL_RE.test(title)) {
+    const ctype = (chapterMetaById?.get(ch.id)?.chapter_type || '').toLowerCase();
+    if (ctype === 'tech' || ctype === 'service') {
+      techIds.push(ch.id);
+    } else if (
+      ctype === 'pricing' ||
+      ctype === 'business' ||
+      ctype === 'form' ||
+      TWO_VOL_COMMERCIAL_QUAL_RE.test(title)
+    ) {
       commQualIds.push(ch.id);
     } else {
       techIds.push(ch.id);
@@ -365,15 +413,27 @@ export function buildPresetVolumeGroups(
 
 export function inferDefaultVolumePreset(
   chapters: Pick<ChapterInfo, 'id' | 'title'>[],
+  context?: Pick<VolumePlanContextResponse, 'outline_has_explicit_volumes' | 'template_hint'> | null,
+  chapterMetaById?: ReadonlyMap<string, Pick<VolumePlanChapterMeta, 'chapter_type'>>,
 ): VolumePresetMode {
+  if (context?.outline_has_explicit_volumes) {
+    return 'per_chapter';
+  }
   if (chapters.length <= 4 || looksLikeVolumeOutline(chapters)) {
     return 'per_chapter';
   }
-  const threeGroups = buildPresetVolumeGroups('three_volumes', chapters);
+  const tplMode = context?.template_hint?.recommended_mode;
+  if (tplMode === 'two_volumes' || tplMode === 'three_volumes') {
+    const tplGroups = buildPresetVolumeGroups(tplMode, chapters, chapterMetaById);
+    if (tplGroups.filter((g) => g.chapterIds.length > 0).length >= 2) {
+      return tplMode;
+    }
+  }
+  const threeGroups = buildPresetVolumeGroups('three_volumes', chapters, chapterMetaById);
   if (threeGroups.filter((g) => g.chapterIds.length > 0).length >= 2) {
     return 'three_volumes';
   }
-  const twoGroups = buildPresetVolumeGroups('two_volumes', chapters);
+  const twoGroups = buildPresetVolumeGroups('two_volumes', chapters, chapterMetaById);
   if (twoGroups.filter((g) => g.chapterIds.length > 0).length >= 2) {
     return 'two_volumes';
   }
@@ -420,6 +480,13 @@ interface ExportProjectSnapshot {
   volumePresetMode?: VolumePresetMode;
   volumeGroups?: EditableVolumeGroup[];
   volumeGroupsCustomized?: boolean;
+  volumePlanOrigin?: VolumePlanOrigin;
+  aiVolumeInstruction?: string;
+  aiVolumeTargetCount?: string;
+  aiVolumePlanSummary?: string;
+  aiVolumePlanAppliedTender?: boolean;
+  aiVolumePlanAppliedUser?: boolean;
+  aiVolumePlanWarnings?: string[];
 }
 
 function mapExportTypeToKind(raw: unknown): 'docx' | 'pdf' | 'zip' {
@@ -550,12 +617,26 @@ export default function ExportPage() {
   const [volumePresetMode, setVolumePresetMode] = useState<VolumePresetMode>('per_chapter');
   const [volumeGroups, setVolumeGroups] = useState<EditableVolumeGroup[]>([]);
   const [volumeGroupsCustomized, setVolumeGroupsCustomized] = useState(false);
+  const [volumePlanOrigin, setVolumePlanOrigin] = useState<VolumePlanOrigin>('preset');
+  const [volumePlanContext, setVolumePlanContext] = useState<VolumePlanContextResponse | null>(null);
+  const [volumePlanContextLoading, setVolumePlanContextLoading] = useState(false);
+  const [showTenderVolumeDetails, setShowTenderVolumeDetails] = useState(false);
+  const [aiVolumeInstruction, setAiVolumeInstruction] = useState('');
+  const [aiVolumeTargetCount, setAiVolumeTargetCount] = useState<string>(AI_VOLUME_COUNT_AUTO);
+  const [aiVolumePlanning, setAiVolumePlanning] = useState(false);
+  const [aiVolumePlanError, setAiVolumePlanError] = useState('');
+  const [aiVolumePlanSummary, setAiVolumePlanSummary] = useState('');
+  const [aiVolumePlanAppliedTender, setAiVolumePlanAppliedTender] = useState(false);
+  const [aiVolumePlanAppliedUser, setAiVolumePlanAppliedUser] = useState(false);
+  const [aiVolumePlanWarnings, setAiVolumePlanWarnings] = useState<string[]>([]);
   const [showCoverForm, setShowCoverForm] = useState(false);
   const [showTemplateGrid, setShowTemplateGrid] = useState(false);
 
   // 项目切换竞态令牌（防止快速切换项目或卸载重挂时旧异步响应覆盖新项目状态）
   const projectSeqRef = useRef(0);
   const readinessSeqRef = useRef(0);
+  const volumeContextSeqRef = useRef(0);
+  const aiPlanSeqRef = useRef(0);
   const formatPollTokenRef = useRef(0);
   const exportPollTokenRef = useRef(0);
   const chaptersOwnerProjectIdRef = useRef('');
@@ -567,15 +648,18 @@ export default function ExportPage() {
   const volumeConfigRef = useRef<{
     presetMode: VolumePresetMode;
     customized: boolean;
+    origin: VolumePlanOrigin;
     groups: EditableVolumeGroup[];
   }>({
     presetMode: 'per_chapter',
     customized: false,
+    origin: 'preset',
     groups: [],
   });
   volumeConfigRef.current = {
     presetMode: volumePresetMode,
     customized: volumeGroupsCustomized,
+    origin: volumePlanOrigin,
     groups: volumeGroups,
   };
   const selectedProjectIdRef = useRef(selectedProjectId);
@@ -846,6 +930,32 @@ export default function ExportPage() {
       } finally {
         if (isSameProjectContext(projectId, reqSeq) && readinessSeqRef.current === checkSeq) {
           setReadinessLoading(false);
+        }
+      }
+    },
+    [isSameProjectContext],
+  );
+
+  const loadVolumePlanContext = useCallback(
+    async (projectId: string, templateName: string) => {
+      if (!projectId) {
+        setVolumePlanContext(null);
+        setVolumePlanContextLoading(false);
+        return;
+      }
+      const reqSeq = projectSeqRef.current;
+      const ctxSeq = ++volumeContextSeqRef.current;
+      setVolumePlanContextLoading(true);
+      try {
+        const res = await formatApi.getVolumePlanContext(projectId, templateName);
+        if (!isSameProjectContext(projectId, reqSeq) || volumeContextSeqRef.current !== ctxSeq) return;
+        setVolumePlanContext(res.data || null);
+      } catch {
+        if (!isSameProjectContext(projectId, reqSeq) || volumeContextSeqRef.current !== ctxSeq) return;
+        setVolumePlanContext(null);
+      } finally {
+        if (isSameProjectContext(projectId, reqSeq) && volumeContextSeqRef.current === ctxSeq) {
+          setVolumePlanContextLoading(false);
         }
       }
     },
@@ -1475,6 +1585,18 @@ export default function ExportPage() {
     setVolumePresetMode('per_chapter');
     setVolumeGroups([]);
     setVolumeGroupsCustomized(false);
+    setVolumePlanOrigin(snap?.volumePlanOrigin || (snap?.volumeGroupsCustomized ? 'custom' : 'preset'));
+    setVolumePlanContext(null);
+    setVolumePlanContextLoading(false);
+    setShowTenderVolumeDetails(false);
+    setAiVolumeInstruction(snap?.aiVolumeInstruction || '');
+    setAiVolumeTargetCount(snap?.aiVolumeTargetCount || AI_VOLUME_COUNT_AUTO);
+    setAiVolumePlanning(false);
+    setAiVolumePlanError('');
+    setAiVolumePlanSummary(snap?.aiVolumePlanSummary || '');
+    setAiVolumePlanAppliedTender(Boolean(snap?.aiVolumePlanAppliedTender));
+    setAiVolumePlanAppliedUser(Boolean(snap?.aiVolumePlanAppliedUser));
+    setAiVolumePlanWarnings(Array.isArray(snap?.aiVolumePlanWarnings) ? snap.aiVolumePlanWarnings : []);
     setTemplateSaveError('');
     setFormatChecking(Boolean(snap?.formatChecking));
     setFormatCheckProgress(snap?.formatCheckProgress ?? null);
@@ -1510,6 +1632,24 @@ export default function ExportPage() {
   const readyChapterCount = chapters.filter(isChapterGenerated).length;
   const draftContentChapterCount = chapters.filter(hasChapterDraftContent).length;
 
+  const chapterMetaById = useMemo(() => {
+    const map = new Map<string, VolumePlanChapterMeta>();
+    for (const item of volumePlanContext?.chapters || []) {
+      if (item.id) {
+        map.set(item.id, item);
+      }
+    }
+    return map;
+  }, [volumePlanContext]);
+
+  // 项目与导出样式模板就绪后，拉取招标分册要求、大纲章节元数据与模板参考提示
+  useEffect(() => {
+    if (!selectedProjectId || !coverTemplateLoaded) {
+      return;
+    }
+    void loadVolumePlanContext(selectedProjectId, exportTemplate);
+  }, [selectedProjectId, coverTemplateLoaded, exportTemplate, loadVolumePlanContext]);
+
   // 章节列表就绪或变化时，自动初始化/同步分册分组配置
   useEffect(() => {
     if (
@@ -1529,6 +1669,7 @@ export default function ExportPage() {
         setVolumePresetMode('per_chapter');
         setVolumeGroups([]);
         setVolumeGroupsCustomized(false);
+        setVolumePlanOrigin('preset');
         return;
       }
       const snap = useTaskStore
@@ -1550,27 +1691,31 @@ export default function ExportPage() {
             id: g.id || `vol-restored-${idx + 1}`,
             title: typeof g.title === 'string' ? g.title : `第${idx + 1}分册`,
             chapterIds: filtered,
+            ...(typeof g.reason === 'string' && g.reason.trim() ? { reason: g.reason.trim() } : {}),
           };
         });
         if (snapTotalChapterIds === 0 || seen.size > 0) {
           setVolumePresetMode(snap.volumePresetMode || 'per_chapter');
           setVolumeGroups(reconciled);
           setVolumeGroupsCustomized(true);
+          setVolumePlanOrigin(snap.volumePlanOrigin || 'custom');
           return;
         }
       }
       if (snap?.volumePresetMode && !snap.volumeGroupsCustomized) {
-        const presetGroups = buildPresetVolumeGroups(snap.volumePresetMode, chapters);
+        const presetGroups = buildPresetVolumeGroups(snap.volumePresetMode, chapters, chapterMetaById);
         setVolumePresetMode(snap.volumePresetMode);
         setVolumeGroups(presetGroups);
         setVolumeGroupsCustomized(false);
+        setVolumePlanOrigin('preset');
         return;
       }
-      const defaultMode = inferDefaultVolumePreset(chapters);
-      const defaultGroups = buildPresetVolumeGroups(defaultMode, chapters);
+      const defaultMode = inferDefaultVolumePreset(chapters, volumePlanContext, chapterMetaById);
+      const defaultGroups = buildPresetVolumeGroups(defaultMode, chapters, chapterMetaById);
       setVolumePresetMode(defaultMode);
       setVolumeGroups(defaultGroups);
       setVolumeGroupsCustomized(false);
+      setVolumePlanOrigin('preset');
       return;
     }
 
@@ -1580,11 +1725,12 @@ export default function ExportPage() {
         setVolumePresetMode('per_chapter');
         setVolumeGroups([]);
         setVolumeGroupsCustomized(false);
+        setVolumePlanOrigin('preset');
         return;
       }
       const current = volumeConfigRef.current;
       if (!current.customized) {
-        setVolumeGroups(buildPresetVolumeGroups(current.presetMode, chapters));
+        setVolumeGroups(buildPresetVolumeGroups(current.presetMode, chapters, chapterMetaById));
       } else {
         const prevTotalIds = current.groups.reduce((sum, g) => sum + g.chapterIds.length, 0);
         const seen = new Set<string>();
@@ -1597,16 +1743,44 @@ export default function ExportPage() {
           }),
         }));
         if (prevTotalIds > 0 && seen.size === 0) {
-          const defaultMode = inferDefaultVolumePreset(chapters);
+          const defaultMode = inferDefaultVolumePreset(chapters, volumePlanContext, chapterMetaById);
           setVolumePresetMode(defaultMode);
-          setVolumeGroups(buildPresetVolumeGroups(defaultMode, chapters));
+          setVolumeGroups(buildPresetVolumeGroups(defaultMode, chapters, chapterMetaById));
           setVolumeGroupsCustomized(false);
+          setVolumePlanOrigin('preset');
         } else {
           setVolumeGroups(reconciled);
         }
       }
     }
-  }, [selectedProjectId, chaptersLoaded, chaptersOwnerProjectId, chapters]);
+  }, [selectedProjectId, chaptersLoaded, chaptersOwnerProjectId, chapters, volumePlanContext, chapterMetaById]);
+
+  // 分册上下文就绪后，若当前仍处于未自定义的预设态，自动用大纲 chapter_type 与显式分册信息精炼预设分组
+  useEffect(() => {
+    if (
+      !selectedProjectId ||
+      !volumePlanContext ||
+      volumePlanContext.project_id !== selectedProjectId ||
+      !chaptersLoaded ||
+      chapters.length === 0
+    ) {
+      return;
+    }
+    const current = volumeConfigRef.current;
+    if (current.customized || current.origin !== 'preset') {
+      return;
+    }
+    const snap = useTaskStore
+      .getState()
+      .getPageSnapshot<ExportProjectSnapshot>(getExportSnapshotKey(selectedProjectId));
+    const hasExplicitSnapPreset = Boolean(snap?.volumePresetMode && !snap?.volumeGroupsCustomized);
+    const nextMode = hasExplicitSnapPreset
+      ? current.presetMode
+      : inferDefaultVolumePreset(chapters, volumePlanContext, chapterMetaById);
+    const nextGroups = buildPresetVolumeGroups(nextMode, chapters, chapterMetaById);
+    setVolumePresetMode(nextMode);
+    setVolumeGroups(nextGroups);
+  }, [selectedProjectId, volumePlanContext, chaptersLoaded, chapters, chapterMetaById]);
 
   // 当项目、章节、模板与企业档案绑定就绪后，自动运行统一导出前完整性、企业资料与暗标合规核验
   useEffect(() => {
@@ -2599,17 +2773,37 @@ export default function ExportPage() {
       nextGroups: EditableVolumeGroup[],
       nextMode: VolumePresetMode,
       nextCustomized: boolean,
+      nextOrigin?: VolumePlanOrigin,
     ) => {
+      const resolvedOrigin: VolumePlanOrigin =
+        nextOrigin ?? (nextCustomized ? 'custom' : 'preset');
       setVolumePresetMode(nextMode);
       setVolumeGroups(nextGroups);
       setVolumeGroupsCustomized(nextCustomized);
+      setVolumePlanOrigin(resolvedOrigin);
       setVolumeExportError('');
+      setAiVolumePlanError('');
+      if (resolvedOrigin === 'preset') {
+        setAiVolumePlanSummary('');
+        setAiVolumePlanAppliedTender(false);
+        setAiVolumePlanAppliedUser(false);
+        setAiVolumePlanWarnings([]);
+      }
       if (selectedProjectId) {
         patchProjectSnapshot(selectedProjectId, {
           volumePresetMode: nextMode,
           volumeGroups: nextGroups,
           volumeGroupsCustomized: nextCustomized,
+          volumePlanOrigin: resolvedOrigin,
           volumeExportError: '',
+          ...(resolvedOrigin === 'preset'
+            ? {
+                aiVolumePlanSummary: '',
+                aiVolumePlanAppliedTender: false,
+                aiVolumePlanAppliedUser: false,
+                aiVolumePlanWarnings: [],
+              }
+            : {}),
         });
       }
     },
@@ -2625,10 +2819,138 @@ export default function ExportPage() {
       ) {
         return;
       }
-      const nextGroups = buildPresetVolumeGroups(nextValue, chapters);
-      commitVolumeConfig(nextGroups, nextValue, false);
+      const nextGroups = buildPresetVolumeGroups(nextValue, chapters, chapterMetaById);
+      commitVolumeConfig(nextGroups, nextValue, false, 'preset');
     },
-    [chapters, commitVolumeConfig],
+    [chapters, chapterMetaById, commitVolumeConfig],
+  );
+
+  const handleRunAiVolumePlan = useCallback(
+    async (overrides?: { instruction?: string; targetCount?: string }) => {
+      if (!selectedProjectId || aiVolumePlanning || volumeExporting || chapters.length === 0) {
+        return;
+      }
+      const reqProjectId = selectedProjectId;
+      const reqSeq = projectSeqRef.current;
+      const planSeq = ++aiPlanSeqRef.current;
+
+      const rawInstruction =
+        overrides && 'instruction' in overrides
+          ? (overrides.instruction ?? '')
+          : aiVolumeInstruction;
+      const rawTargetCount =
+        overrides && 'targetCount' in overrides
+          ? (overrides.targetCount ?? AI_VOLUME_COUNT_AUTO)
+          : aiVolumeTargetCount;
+
+      const cleanInstruction = rawInstruction.trim();
+      const parsedCount =
+        rawTargetCount && rawTargetCount !== AI_VOLUME_COUNT_AUTO
+          ? Number.parseInt(rawTargetCount, 10)
+          : undefined;
+      const validTargetCount =
+        typeof parsedCount === 'number' && Number.isFinite(parsedCount) && parsedCount >= 1
+          ? parsedCount
+          : undefined;
+
+      if (validTargetCount !== undefined && validTargetCount > chapters.length) {
+        setAiVolumePlanError(
+          `当前仅有 ${chapters.length} 个顶层章节，无法拆分为 ${validTargetCount} 个非空分册，请调小目标册数或选择「AI 自动判断」。`,
+        );
+        return;
+      }
+
+      setAiVolumePlanning(true);
+      setAiVolumePlanError('');
+      setVolumeExportError('');
+      try {
+        const reqTemplate = exportTemplate === 'none' ? DEFAULT_TEMPLATE_NAME : exportTemplate;
+        const payload: PlanVolumesPayload = {
+          template: reqTemplate,
+          ...(cleanInstruction ? { user_instruction: cleanInstruction } : {}),
+          ...(validTargetCount !== undefined ? { target_volume_count: validTargetCount } : {}),
+        };
+        const res = await formatApi.planVolumes(reqProjectId, payload);
+        if (!isSameProjectContext(reqProjectId, reqSeq) || aiPlanSeqRef.current !== planSeq) {
+          return;
+        }
+        const data = res.data;
+        const validChapterIds = new Set(chapters.map((c) => c.id));
+        const seenIds = new Set<string>();
+        const mappedGroups: EditableVolumeGroup[] = (data.volume_groups || [])
+          .map((g, idx) => {
+            const chapterIds = (Array.isArray(g.chapter_ids) ? g.chapter_ids : []).filter((id) => {
+              if (!validChapterIds.has(id) || seenIds.has(id)) return false;
+              seenIds.add(id);
+              return true;
+            });
+            volumeGroupSeqRef.current += 1;
+            return {
+              id: `vol-ai-${Date.now()}-${volumeGroupSeqRef.current}-${idx + 1}`,
+              title: (g.title || '').trim() || `第${idx + 1}分册`,
+              chapterIds,
+              ...(typeof g.reason === 'string' && g.reason.trim() ? { reason: g.reason.trim() } : {}),
+            };
+          })
+          .filter((g) => g.chapterIds.length > 0);
+
+        if (mappedGroups.length === 0) {
+          setAiVolumePlanError('AI 未返回与当前目录匹配的有效分册分组，请调整要求后重试。');
+          return;
+        }
+
+        const nextSummary = (data.basis_summary || '').trim() || 'AI 已完成分册编排';
+        const nextWarnings = Array.isArray(data.warnings) ? data.warnings : [];
+        const nextAppliedTender = Boolean(data.applied_tender_requirements);
+        const nextAppliedUser = Boolean(data.applied_user_instruction);
+
+        setVolumeGroups(mappedGroups);
+        setVolumeGroupsCustomized(true);
+        setVolumePlanOrigin('ai');
+        setAiVolumePlanSummary(nextSummary);
+        setAiVolumePlanAppliedTender(nextAppliedTender);
+        setAiVolumePlanAppliedUser(nextAppliedUser);
+        setAiVolumePlanWarnings(nextWarnings);
+
+        patchProjectSnapshot(reqProjectId, {
+          volumePresetMode,
+          volumeGroups: mappedGroups,
+          volumeGroupsCustomized: true,
+          volumePlanOrigin: 'ai',
+          aiVolumeInstruction: rawInstruction,
+          aiVolumeTargetCount: rawTargetCount,
+          aiVolumePlanSummary: nextSummary,
+          aiVolumePlanAppliedTender: nextAppliedTender,
+          aiVolumePlanAppliedUser: nextAppliedUser,
+          aiVolumePlanWarnings: nextWarnings,
+          volumeExportError: '',
+        });
+        toast.success(`AI 已编排为 ${mappedGroups.length} 个分册，可核对或微调后导出`);
+      } catch (e: unknown) {
+        if (!isSameProjectContext(reqProjectId, reqSeq) || aiPlanSeqRef.current !== planSeq) {
+          return;
+        }
+        setAiVolumePlanError(
+          getApiErrorMessage(e, 'AI 智能分册失败，请检查模型配置或稍后重试'),
+        );
+      } finally {
+        if (isSameProjectContext(reqProjectId, reqSeq) && aiPlanSeqRef.current === planSeq) {
+          setAiVolumePlanning(false);
+        }
+      }
+    },
+    [
+      selectedProjectId,
+      aiVolumePlanning,
+      volumeExporting,
+      chapters,
+      aiVolumeInstruction,
+      aiVolumeTargetCount,
+      exportTemplate,
+      volumePresetMode,
+      isSameProjectContext,
+      patchProjectSnapshot,
+    ],
   );
 
   const handleRenameVolumeGroup = useCallback(
@@ -4670,7 +4992,7 @@ export default function ExportPage() {
           </Alert>
         )}
 
-        {/* 分册独立导出（支持预设分组与自定义分册拆分为多个独立 Word 文件） */}
+        {/* 分册独立导出（支持招标分册要求联动、AI 自定义分册、快捷预设与手动分组） */}
         <div
           className="flex flex-col gap-3 rounded-lg border border-teal-border/80 bg-teal-soft/30 px-4 py-3.5"
           aria-label="分册独立导出"
@@ -4684,37 +5006,301 @@ export default function ExportPage() {
               <Badge variant="teal" size="sm">独立封面 · 独立目录 · 独立页码</Badge>
             </div>
             <p className="m-0 text-xs leading-relaxed text-muted-foreground">
-              支持将普通多章大纲按预设（每章成册 / 智能三册 / 智能两册）或自定义分组拆分为多个完全独立的 .docx 文件，各自生成专属分册封面、仅含本册内容的自动目录与从第 1 页独立起算的页码，严禁串册。
+              支持结合招标文件分册与装订要求、通过 AI 对话指定拆几册与拆分规则，或使用快捷预设与手动分组，将标书拆分为多个完全独立的 .docx 文件，各自生成专属封面、仅含本册内容的自动目录与从第 1 页独立起算的页码，严禁串册。
             </p>
           </div>
 
           {chapters.length > 0 && (
             <div className="flex flex-col gap-2.5">
-              {/* 预设方案切换与新增分册工具栏 */}
+              {/* 招标分册要求与样式模板提示 */}
+              {(() => {
+                const tenderReq = volumePlanContext?.tender_requirements;
+                const tplHint = volumePlanContext?.template_hint;
+                const detectedVolumes = tenderReq?.detected_volumes || [];
+                const subNotes = tenderReq?.submission_notes || [];
+                const hasDetails = Boolean(
+                  tenderReq?.copies_and_sealing ||
+                    tenderReq?.sealing_requirements ||
+                    subNotes.length > 0,
+                );
+                const showBanner = Boolean(
+                  tenderReq?.has_explicit_requirements ||
+                    volumePlanContext?.outline_has_explicit_volumes ||
+                    tplHint?.hint,
+                );
+                if (!showBanner && !volumePlanContextLoading) return null;
+                return (
+                  <div className="flex flex-col gap-2 rounded-md border border-border/80 bg-card/90 px-3 py-2.5">
+                    {volumePlanContextLoading && !volumePlanContext ? (
+                      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <Spinner aria-hidden="true" className="size-3.5" />
+                        <span>正在读取招标文件分册与装订要求...</span>
+                      </div>
+                    ) : (
+                      <>
+                        {(tenderReq?.has_explicit_requirements ||
+                          volumePlanContext?.outline_has_explicit_volumes) && (
+                          <div className="flex flex-col gap-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <BookOpen className="size-3.5 text-teal" />
+                                <span className="text-xs font-semibold text-foreground">
+                                  招标文件分册依据
+                                </span>
+                                {volumePlanContext?.outline_has_explicit_volumes && (
+                                  <Badge variant="success" size="sm">目录已按分册锁定</Badge>
+                                )}
+                                {detectedVolumes.map((volName, vIdx) => (
+                                  <Badge key={`${volName}-${vIdx}`} variant="teal" size="sm">
+                                    {volName}
+                                  </Badge>
+                                ))}
+                              </div>
+                              {hasDetails && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  type="button"
+                                  onClick={() => setShowTenderVolumeDetails((prev) => !prev)}
+                                  className="h-6 px-2 text-2xs"
+                                >
+                                  {showTenderVolumeDetails ? <ChevronDown /> : <ChevronRight />}
+                                  <span>{showTenderVolumeDetails ? '收起装订条款' : '查看装订条款'}</span>
+                                </Button>
+                              )}
+                            </div>
+                            {tenderReq?.summary && (
+                              <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+                                {tenderReq.summary}
+                              </p>
+                            )}
+                            {hasDetails && (
+                              <Collapsible
+                                open={showTenderVolumeDetails}
+                                onOpenChange={setShowTenderVolumeDetails}
+                              >
+                                <CollapsibleContent>
+                                  <div className="mt-1 flex flex-col gap-1 rounded-sm border border-border/70 bg-muted/25 px-2.5 py-2 text-2xs leading-relaxed text-body">
+                                    {tenderReq?.copies_and_sealing && (
+                                      <div>
+                                        <span className="font-semibold text-foreground">份数与分册装订：</span>
+                                        <span>{tenderReq.copies_and_sealing}</span>
+                                      </div>
+                                    )}
+                                    {tenderReq?.sealing_requirements && (
+                                      <div>
+                                        <span className="font-semibold text-foreground">密封封装要求：</span>
+                                        <span>{tenderReq.sealing_requirements}</span>
+                                      </div>
+                                    )}
+                                    {subNotes.map((note, nIdx) => (
+                                      <div key={`${note.topic}-${nIdx}`}>
+                                        <span className="font-semibold text-foreground">
+                                          {note.clause_no ? `[${note.clause_no}] ` : ''}
+                                          {note.topic}：
+                                        </span>
+                                        <span>{note.requirement}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </CollapsibleContent>
+                              </Collapsible>
+                            )}
+                          </div>
+                        )}
+                        {tplHint?.hint && (
+                          <div className="flex items-start gap-1.5 text-2xs leading-relaxed text-muted-foreground">
+                            <FileText className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                            <span>{tplHint.hint}</span>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* AI 智能分册编排面板（支持结合招标要求 + 自定义几册与拆法） */}
+              <div className="flex flex-col gap-2 rounded-md border border-primary-border/70 bg-card px-3 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Sparkles className="size-3.5 text-primary" />
+                    <span className="text-xs font-semibold text-foreground">AI 智能分册</span>
+                    <Badge variant="primary" size="sm">读取招标要求 · 支持自定义拆法</Badge>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-2xs text-muted-foreground">目标册数：</span>
+                    <Select
+                      value={aiVolumeTargetCount}
+                      onValueChange={(nextVal) => {
+                        setAiVolumeTargetCount(nextVal);
+                        setAiVolumePlanError('');
+                        if (selectedProjectId) {
+                          patchProjectSnapshot(selectedProjectId, { aiVolumeTargetCount: nextVal });
+                        }
+                      }}
+                      disabled={aiVolumePlanning || volumeExporting}
+                    >
+                      <SelectTrigger
+                        size="sm"
+                        className="w-32"
+                        aria-label="AI 目标分册数量"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={AI_VOLUME_COUNT_AUTO}>AI 自动判断</SelectItem>
+                        {[2, 3, 4, 5, 6].map((cnt) => (
+                          <SelectItem
+                            key={cnt}
+                            value={String(cnt)}
+                            disabled={chapters.length < cnt}
+                          >
+                            {`分为 ${cnt} 册`}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                  <div className="min-w-0 flex-1">
+                    <Textarea
+                      rows={2}
+                      value={aiVolumeInstruction}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAiVolumeInstruction(val);
+                        setAiVolumePlanError('');
+                        if (selectedProjectId) {
+                          patchProjectSnapshot(selectedProjectId, { aiVolumeInstruction: val });
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (
+                          (e.metaKey || e.ctrlKey) &&
+                          e.key === 'Enter' &&
+                          !e.nativeEvent.isComposing
+                        ) {
+                          e.preventDefault();
+                          void handleRunAiVolumePlan();
+                        }
+                      }}
+                      disabled={aiVolumePlanning || volumeExporting}
+                      aria-label="AI 分册自定义要求"
+                      placeholder="可选：直接告诉 AI 要分成几册、每册放哪些章节（例如：分成4册：资格册、商务册、技术册、报价册；或留空直接按招标要求与目录结构自动编排，Ctrl/Cmd+Enter 快速执行）"
+                      className="min-h-14 text-xs"
+                    />
+                  </div>
+                  <Button
+                    variant="soft"
+                    size="sm"
+                    type="button"
+                    disabled={aiVolumePlanning || volumeExporting || chapters.length === 0}
+                    onClick={() => void handleRunAiVolumePlan()}
+                    className="shrink-0 self-end sm:h-9 sm:px-3.5"
+                  >
+                    {aiVolumePlanning ? <Spinner aria-hidden="true" /> : <Sparkles />}
+                    <span>{aiVolumePlanning ? 'AI 编排中...' : 'AI 智能分册'}</span>
+                  </Button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-2xs text-muted-foreground">快捷要求：</span>
+                  {AI_VOLUME_QUICK_PROMPTS.map((item) => (
+                    <Button
+                      key={item.label}
+                      variant="chip"
+                      size="sm"
+                      type="button"
+                      disabled={aiVolumePlanning || volumeExporting}
+                      className="h-6 px-2 text-2xs"
+                      onClick={() => {
+                        const nextCount =
+                          item.targetCount !== AI_VOLUME_COUNT_AUTO &&
+                          Number.parseInt(item.targetCount, 10) <= chapters.length
+                            ? item.targetCount
+                            : AI_VOLUME_COUNT_AUTO;
+                        setAiVolumeInstruction(item.instruction);
+                        setAiVolumeTargetCount(nextCount);
+                        setAiVolumePlanError('');
+                        if (selectedProjectId) {
+                          patchProjectSnapshot(selectedProjectId, {
+                            aiVolumeInstruction: item.instruction,
+                            aiVolumeTargetCount: nextCount,
+                          });
+                        }
+                        if (item.runImmediately) {
+                          void handleRunAiVolumePlan({
+                            instruction: item.instruction,
+                            targetCount: nextCount,
+                          });
+                        }
+                      }}
+                    >
+                      <span>{item.label}</span>
+                    </Button>
+                  ))}
+                </div>
+
+                {aiVolumePlanError && (
+                  <Alert variant="danger" role="alert">
+                    <AlertTriangle />
+                    <AlertDescription className="text-xs">{aiVolumePlanError}</AlertDescription>
+                  </Alert>
+                )}
+
+                {volumePlanOrigin === 'ai' && aiVolumePlanSummary && !aiVolumePlanning && (
+                  <Alert variant="info" role="status" layout="stacked" className="gap-1.5 px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <Sparkles className="size-3.5 shrink-0 text-primary" />
+                      <span className="font-medium text-foreground">{aiVolumePlanSummary}</span>
+                      {aiVolumePlanAppliedTender && (
+                        <Badge variant="teal" size="sm">已结合招标要求</Badge>
+                      )}
+                      {aiVolumePlanAppliedUser && (
+                        <Badge variant="primary" size="sm">已应用您的要求</Badge>
+                      )}
+                    </div>
+                    {aiVolumePlanWarnings.length > 0 && (
+                      <div className="flex flex-col gap-0.5 text-2xs text-muted-foreground">
+                        {aiVolumePlanWarnings.map((w, wIdx) => (
+                          <span key={`ai-warn-${wIdx}`}>· {w}</span>
+                        ))}
+                      </div>
+                    )}
+                  </Alert>
+                )}
+              </div>
+
+              {/* 快捷预设方案切换与新增分册工具栏 */}
               <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-border/80 bg-card/85 px-3 py-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="text-xs font-medium text-muted-foreground">分册方案：</span>
+                  <span className="text-xs font-medium text-muted-foreground">快捷预设：</span>
                   <ToggleGroup
                     type="single"
                     variant="segmented"
                     size="sm"
-                    aria-label="分册预设方案"
+                    aria-label="分册快捷预设方案"
                     value={volumeGroupsCustomized ? '' : volumePresetMode}
                     onValueChange={handleSelectVolumePreset}
                   >
-                    <ToggleGroupItem value="per_chapter" disabled={volumeExporting}>
+                    <ToggleGroupItem value="per_chapter" disabled={volumeExporting || aiVolumePlanning}>
                       按顶层每章成册
                     </ToggleGroupItem>
-                    <ToggleGroupItem value="three_volumes" disabled={volumeExporting}>
-                      智能拆分为三册
+                    <ToggleGroupItem value="three_volumes" disabled={volumeExporting || aiVolumePlanning}>
+                      三册预设
                     </ToggleGroupItem>
-                    <ToggleGroupItem value="two_volumes" disabled={volumeExporting}>
-                      智能拆分为两册
+                    <ToggleGroupItem value="two_volumes" disabled={volumeExporting || aiVolumePlanning}>
+                      两册预设
                     </ToggleGroupItem>
                   </ToggleGroup>
-                  {volumeGroupsCustomized && (
+                  {volumePlanOrigin === 'ai' ? (
+                    <Badge variant="teal" size="sm">AI 智能编排</Badge>
+                  ) : volumeGroupsCustomized ? (
                     <Badge variant="violet" size="sm">自定义分组</Badge>
-                  )}
+                  ) : null}
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
                   <span className="text-xs text-muted-foreground tabular-nums">
@@ -4724,7 +5310,7 @@ export default function ExportPage() {
                     variant="secondary"
                     size="sm"
                     type="button"
-                    disabled={volumeExporting}
+                    disabled={volumeExporting || aiVolumePlanning}
                     onClick={handleAddVolumeGroup}
                   >
                     <Plus />
@@ -4802,6 +5388,12 @@ export default function ExportPage() {
                             </Button>
                           </Tooltip>
                         </div>
+
+                        {group.reason && !isEmptyGroup && (
+                          <p className="m-0 text-2xs leading-relaxed text-muted-foreground">
+                            AI 编排依据：{group.reason}
+                          </p>
+                        )}
 
                         {isEmptyGroup ? (
                           <div className="rounded-sm border border-dashed border-border/80 bg-muted/20 px-2.5 py-1.5 text-xs text-muted-foreground">
@@ -5016,7 +5608,11 @@ export default function ExportPage() {
                 <span className="tabular-nums">
                   本次将导出 <strong className="text-foreground">{nonEmptyVolumeGroups.length}</strong> 个独立分册（包含{' '}
                   <strong className="text-foreground">{assignedChapters.length}</strong>/{chapters.length} 个顶层章节
-                  {volumePresetMode === 'per_chapter' && !volumeGroupsCustomized ? ' · 默认按章成册' : ''}
+                  {volumePlanOrigin === 'ai'
+                    ? ' · AI 智能编排'
+                    : volumePresetMode === 'per_chapter' && !volumeGroupsCustomized
+                      ? ' · 按顶层每章成册'
+                      : ''}
                   {emptyVolumeGroupCount > 0 ? ` · 自动跳过 ${emptyVolumeGroupCount} 个空分册` : ''}）
                 </span>
               )}

@@ -258,6 +258,16 @@ async def _get_format_llm(db: AsyncSession):
         return get_llm_gateway()
 
 
+async def _get_export_llm(db: AsyncSession):
+    """获取导出环节智能体模型（用于 AI 分册编排等导出侧辅助决策）。"""
+    try:
+        from services.llm_factory import get_agent_llm
+
+        return await get_agent_llm("export", db, fallback_gateway=get_llm_gateway())
+    except ImportError:
+        return get_llm_gateway()
+
+
 class BidCoverPayload(BaseModel):
     bidder_name: str | None = None
     legal_rep: str | None = None
@@ -280,6 +290,12 @@ class ProjectFormatCheckPayload(BaseModel):
 class VolumeGroupItem(BaseModel):
     title: str = ""
     chapter_ids: list[str]
+
+
+class PlanVolumesPayload(BaseModel):
+    user_instruction: str | None = None
+    target_volume_count: int | None = None
+    template: str | None = None
 
 
 class ExportVolumesPayload(BaseModel):
@@ -2282,6 +2298,64 @@ async def compare_docx_revisions(
         return {"success": True, "data": data}
 
     return {"success": False, "error": res.error or "修订对比文档生成失败"}
+
+
+@router.get("/volume-plan-context/{project_id}")
+async def get_volume_plan_context_route(
+    project_id: str,
+    template: str | None = Query(None, description="当前选用的导出样式模板（可选）"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """读取项目分册编排上下文：招标文件分册/装订要求、大纲章节元数据与模板参考提示。"""
+    from services.format.volume_planner import collect_volume_plan_context
+
+    project = await load_project_with_access(db, project_id, current_user)
+    try:
+        return await collect_volume_plan_context(
+            str(project.id),
+            db,
+            template=template,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/plan-volumes/{project_id}")
+async def plan_project_volumes_route(
+    project_id: str,
+    payload: PlanVolumesPayload | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """调用 AI 依据招标文件分册要求、用户自定义要求（分成几册/怎么分）与大纲结构生成分册编排方案。"""
+    from core.exceptions import JsonRepairError, LLMGatewayError
+    from services.format.volume_planner import plan_volumes_with_ai
+    from services.llm_factory import AgentDisabledError
+
+    project = await load_project_with_access(db, project_id, current_user)
+    req = payload or PlanVolumesPayload()
+    llm = await _get_export_llm(db)
+
+    try:
+        return await plan_volumes_with_ai(
+            str(project.id),
+            db,
+            llm=llm,
+            user_instruction=req.user_instruction or "",
+            target_volume_count=req.target_volume_count,
+            template=req.template,
+        )
+    except (AgentDisabledError, LLMGatewayError, JsonRepairError):
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"AI 智能分册失败：{exc}")
 
 
 @router.post("/export-volumes/{project_id}")

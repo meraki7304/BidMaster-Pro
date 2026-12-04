@@ -1945,6 +1945,82 @@ export interface ExportVolumeGroup {
   chapter_ids: string[];
 }
 
+export interface VolumePlanSubmissionNote {
+  clause_no: string;
+  topic: string;
+  requirement: string;
+}
+
+export interface VolumePlanTenderRequirements {
+  has_explicit_requirements: boolean;
+  has_strict_format: boolean;
+  detected_volumes: string[];
+  required_chapters: string[];
+  copies_and_sealing: string;
+  sealing_requirements: string;
+  submission_notes: VolumePlanSubmissionNote[];
+  summary: string;
+}
+
+export interface VolumePlanTemplateHint {
+  template: string;
+  is_dark_bid: boolean;
+  recommended_mode: 'per_chapter' | 'three_volumes' | 'two_volumes' | null;
+  hint: string;
+}
+
+export interface VolumePlanChapterMeta {
+  id: string;
+  title: string;
+  word_count: number;
+  status: string;
+  chapter_type: string;
+  is_volume: boolean;
+  format_locked: boolean;
+  children_titles: string[];
+  description: string;
+}
+
+export interface VolumePlanContextResponse {
+  project_id: string;
+  project_name: string;
+  has_analysis: boolean;
+  outline_has_explicit_volumes: boolean;
+  tender_requirements: VolumePlanTenderRequirements;
+  template_hint: VolumePlanTemplateHint;
+  recommended_plan: {
+    source: string;
+    recommended_mode: 'per_chapter' | 'three_volumes' | 'two_volumes' | null;
+    reason: string;
+  };
+  chapters: VolumePlanChapterMeta[];
+}
+
+export interface AiVolumeGroupResult {
+  title: string;
+  chapter_ids: string[];
+  reason?: string;
+}
+
+export interface PlanVolumesPayload {
+  user_instruction?: string;
+  target_volume_count?: number;
+  template?: string;
+}
+
+export interface PlanVolumesResponse {
+  project_id: string;
+  source: string;
+  basis_summary: string;
+  applied_tender_requirements: boolean;
+  applied_user_instruction: boolean;
+  volume_groups: AiVolumeGroupResult[];
+  unassigned_chapter_ids: string[];
+  warnings: string[];
+  tender_requirements?: VolumePlanTenderRequirements;
+  template_hint?: VolumePlanTemplateHint;
+}
+
 export interface ExportVolumeItem {
   volume_index: number;
   chapter_id: string;
@@ -2130,6 +2206,19 @@ export const formatApi = {
       responseType: 'blob',
       timeout: 180000,
     }),
+  getVolumePlanContext: (projectId: string, template?: string) =>
+    api.get<VolumePlanContextResponse>(
+      `/format/volume-plan-context/${encodeURIComponent(projectId)}`,
+      {
+        params: template && template !== 'none' ? { template } : undefined,
+      },
+    ),
+  planVolumes: (projectId: string, payload?: PlanVolumesPayload) =>
+    api.post<PlanVolumesResponse>(
+      `/format/plan-volumes/${encodeURIComponent(projectId)}`,
+      payload || {},
+      { timeout: 120000 },
+    ),
   exportVolumes: (
     projectId: string,
     payload: ExportVolumesPayload,

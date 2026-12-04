@@ -15,6 +15,7 @@ import {
   formatBytes,
   formatCitationLocation,
   formatExpiryMeta,
+  formatProjectLiveContextStatus,
   getAssistantPageContext,
   getProjectStageBadge,
   getProjectStageStarterQuestions,
@@ -36,6 +37,10 @@ import {
   parseAssistantUrlTrigger,
   parseKnowledgeSearchParams,
   readFloatingAdvisorDocked,
+  resolveAssistantTabOnContextChange,
+  resolveAssistantUrlTriggerMode,
+  resolveDefaultAssistantTab,
+  serializeOutlineNodesForAssistant,
   validateCustomSlotKey,
   validatePdfPageRangeInput,
   writeFloatingAdvisorDocked,
@@ -659,33 +664,132 @@ describe('证照库预览 URL、有效期计算、槽位校验与权限边界', 
   });
 });
 
-describe('跨阶段项目 AI 小助手（assistantContextStore / companyApi / FloatingAssistant）', () => {
-  it('正确识别项目主流程路由、阶段对标徽标、动态快捷追问与原文引用位置格式化', () => {
+describe('跨阶段项目 AI 小助手双 Tab 架构（assistantContextStore / companyApi / GeneratePage / FloatingAssistant）', () => {
+  it('双 Tab 智能默认选中、跨大类路由跟随、同大类手动锁定及 URL 唤起模式解析严格符合规则', () => {
     for (const r of ['/interpret', '/generate', '/check', '/format', '/export']) {
       assert.strictEqual(isProjectAssistantRoute(r), true, `${r} 应识别为项目助手路由`);
+      assert.strictEqual(resolveDefaultAssistantTab(r, true), 'project', `${r} 有项目时默认定位当前项目顾问`);
+      assert.strictEqual(resolveDefaultAssistantTab(r, false), 'system', `${r} 无项目时默认回退软件使用指南`);
     }
-    for (const r of ['/dashboard', '/knowledge', '/settings', '/admin', '/news']) {
-      assert.strictEqual(isProjectAssistantRoute(r), false, `${r} 应保持通用系统助手模式`);
+    for (const r of ['/dashboard', '/knowledge', '/settings', '/admin', '/template-filler', '/news']) {
+      assert.strictEqual(isProjectAssistantRoute(r), false, `${r} 应识别为非项目系统页`);
+      assert.strictEqual(resolveDefaultAssistantTab(r, true), 'system', `${r} 默认定位软件使用指南`);
+      assert.strictEqual(resolveDefaultAssistantTab(r, false), 'system');
     }
 
+    // 同大类项目流程内切换：用户主动切到软件指南后保持其选择不被打断
+    assert.deepStrictEqual(
+      resolveAssistantTabOnContextChange({
+        currentTab: 'system',
+        prevPathname: '/generate',
+        nextPathname: '/export',
+        prevHasProject: true,
+        nextHasProject: true,
+        userManuallySelected: true,
+      }),
+      { tab: 'system', userManuallySelected: true },
+    );
+
+    // 同大类非项目页内切换：有项目时用户主动切到项目顾问后保持其选择
+    assert.deepStrictEqual(
+      resolveAssistantTabOnContextChange({
+        currentTab: 'project',
+        prevPathname: '/knowledge',
+        nextPathname: '/settings',
+        prevHasProject: true,
+        nextHasProject: true,
+        userManuallySelected: true,
+      }),
+      { tab: 'project', userManuallySelected: true },
+    );
+
+    // 跨大类路由切换（项目流程 -> 非项目系统页）：智能跟随到软件使用指南并释放手动标记
+    assert.deepStrictEqual(
+      resolveAssistantTabOnContextChange({
+        currentTab: 'project',
+        prevPathname: '/generate',
+        nextPathname: '/knowledge',
+        prevHasProject: true,
+        nextHasProject: true,
+        userManuallySelected: true,
+      }),
+      { tab: 'system', userManuallySelected: false },
+    );
+
+    // 跨大类路由切换（非项目系统页 -> 项目流程且有项目）：智能跟随到当前项目顾问
+    assert.deepStrictEqual(
+      resolveAssistantTabOnContextChange({
+        currentTab: 'system',
+        prevPathname: '/dashboard',
+        nextPathname: '/interpret',
+        prevHasProject: true,
+        nextHasProject: true,
+        userManuallySelected: true,
+      }),
+      { tab: 'project', userManuallySelected: false },
+    );
+
+    // 项目页初始化后项目列表异步加载完成（未手动干预）：自动切入当前项目顾问
+    assert.deepStrictEqual(
+      resolveAssistantTabOnContextChange({
+        currentTab: 'system',
+        prevPathname: '/generate',
+        nextPathname: '/generate',
+        prevHasProject: false,
+        nextHasProject: true,
+        userManuallySelected: false,
+      }),
+      { tab: 'project', userManuallySelected: false },
+    );
+
+    // URL 参数 ?advisor=1 与旧链接 /knowledge?tab=advisor 强制切到软件使用指南；?assistant=1 沿用当前默认 Tab
+    assert.strictEqual(resolveAssistantUrlTriggerMode('/knowledge', '?advisor=1'), 'system');
+    assert.strictEqual(resolveAssistantUrlTriggerMode('/generate', '?advisor=true'), 'system');
+    assert.strictEqual(resolveAssistantUrlTriggerMode('/knowledge', '?tab=advisor'), 'system');
+    assert.strictEqual(resolveAssistantUrlTriggerMode('/generate', '?assistant=1'), null);
+    assert.strictEqual(resolveAssistantUrlTriggerMode('/export', '?tab=advisor'), null);
+  });
+
+  it('阶段现场状态条、多元开放引导问题与原文引用位置格式化覆盖全流程', () => {
     assert.deepStrictEqual(getProjectStageBadge('/interpret', { stage: 'interpret' }), {
       stage: 'interpret',
-      label: '招标文件问答',
+      label: '招标文件解读',
     });
     assert.deepStrictEqual(getProjectStageBadge('/generate', { stage: 'outline' }), {
       stage: 'outline',
-      label: '大纲对标诊断',
+      label: '标书目录编排',
     });
     assert.deepStrictEqual(
       getProjectStageBadge('/generate', { stage: 'content', activeChapterTitle: '第三章 技术方案' }),
       {
         stage: 'content',
-        label: '正文对标：《第三章 技术方案》',
+        label: '正文《第三章 技术方案》',
       },
+    );
+    const contentSelectedBadge = getProjectStageBadge('/generate', {
+      stage: 'content',
+      activeChapterTitle: '第三章 技术方案',
+      selectedSubNodeCount: 2,
+    });
+    assert.deepStrictEqual(contentSelectedBadge, {
+      stage: 'content',
+      label: '正文《第三章 技术方案》（左侧已选 2 节）',
+    });
+    assert.strictEqual(
+      formatProjectLiveContextStatus('智慧园区', '标书目录编排'),
+      '《智慧园区》 · 标书目录编排',
+    );
+    assert.strictEqual(
+      formatProjectLiveContextStatus('智慧园区', contentSelectedBadge.label),
+      '《智慧园区》 · 正文《第三章 技术方案》（左侧已选 2 节）',
     );
     assert.deepStrictEqual(getProjectStageBadge('/check', {}), {
       stage: 'check',
-      label: '合规复核问答',
+      label: '合规审查复核',
+    });
+    assert.deepStrictEqual(getProjectStageBadge('/dashboard', {}), {
+      stage: 'other',
+      label: '全项目综合顾问',
     });
 
     const interpretQs = getProjectStageStarterQuestions('/interpret', { stage: 'interpret' });
@@ -694,12 +798,31 @@ describe('跨阶段项目 AI 小助手（assistantContextStore / companyApi / Fl
       stage: 'content',
       activeChapterTitle: '第三章 技术方案',
     });
+    const contentSelectedQs = getProjectStageStarterQuestions('/generate', {
+      stage: 'content',
+      activeChapterTitle: '第三章 技术方案',
+      selectedSubNodeCount: 2,
+    });
     const checkQs = getProjectStageStarterQuestions('/check', {});
+    const overviewQs = getProjectStageStarterQuestions('/dashboard', {});
 
-    assert.ok(interpretQs.some((q) => q.includes('废标') || q.includes('资格')));
-    assert.ok(outlineQs.some((q) => q.includes('大纲') && q.includes('评分项')));
-    assert.ok(contentQs.some((q) => q.includes('当前章节正文') && q.includes('★')));
-    assert.ok(checkQs.some((q) => q.includes('高风险偏离')));
+    // 验证涵盖“查规定 + 问原因 Why + 审对标 + 谋写法”多元开放场景
+    assert.ok(interpretQs.some((q) => q.includes('废标红线') && q.includes('高分胜负手')));
+    assert.ok(interpretQs.some((q) => q.includes('为什么') && q.includes('风险点')));
+    assert.ok(interpretQs.some((q) => q.includes('保证金') && q.includes('质保')));
+
+    assert.ok(outlineQs.some((q) => q.includes('为什么大纲要这样划分章节') && q.includes('得分点')));
+    assert.ok(outlineQs.some((q) => q.includes('小节名称为什么叫这个')));
+    assert.ok(outlineQs.some((q) => q.includes('遗漏') || q.includes('可加分')));
+
+    assert.ok(contentQs.some((q) => q.includes('评分要求') && q.includes('空洞')));
+    assert.ok(contentQs.some((q) => q.includes('【待补】')));
+    assert.ok(contentQs.some((q) => q.includes('亮点写法') || q.includes('量化对比表')));
+    assert.ok(contentSelectedQs.some((q) => q.includes('左侧勾选的小节')));
+
+    assert.ok(checkQs.some((q) => q.includes('偏离') && q.includes('哪一页')));
+    assert.ok(checkQs.some((q) => q.includes('分册装订') && q.includes('暗标格式')));
+    assert.ok(overviewQs.length >= 3);
 
     assert.strictEqual(
       formatCitationLocation({ file_name: '招标文件.pdf', page: 18, line_start: 42, quote: '原文' }),
@@ -711,7 +834,55 @@ describe('跨阶段项目 AI 小助手（assistantContextStore / companyApi / Fl
     );
   });
 
-  it('assistantContextStore 仅内存态读写（不写 localStorage）且支持完整重置', () => {
+  it('serializeOutlineNodesForAssistant 完整保留大纲 12 项溯源依据属性不丢失', () => {
+    const serialized = serializeOutlineNodesForAssistant([
+      {
+        id: 'ch_3',
+        title: '第三章 技术方案',
+        level: 1,
+        chapter_type: 'tech',
+        description: '响应核心技术评分点与总体架构需求',
+        target_words: 3500,
+        format_locked: true,
+        is_volume: false,
+        attachment_code: '附件3',
+        score_mapping: [{ sp_id: 'SP-2', score: 8 }, '系统架构设计'],
+        req_mapping: [{ req_id: 'REQ-1', marker: '★', clause_no: '3.2.1' }],
+        children: [
+          {
+            id: 'node_3_1',
+            title: '3.1 总体架构设计',
+            level: 2,
+            chapter_type: 'tech',
+            description: '展示高可用双活架构',
+            target_words: 1200,
+            score_mapping: ['SP-2'],
+            children: [],
+          },
+        ],
+      },
+    ]);
+
+    assert.strictEqual(serialized.length, 1);
+    const root = serialized[0];
+    assert.strictEqual(root.id, 'ch_3');
+    assert.strictEqual(root.title, '第三章 技术方案');
+    assert.strictEqual(root.level, 1);
+    assert.strictEqual(root.chapter_type, 'tech');
+    assert.strictEqual(root.description, '响应核心技术评分点与总体架构需求');
+    assert.strictEqual(root.target_words, 3500);
+    assert.strictEqual(root.format_locked, true);
+    assert.strictEqual(root.is_volume, false);
+    assert.strictEqual(root.attachment_code, '附件3');
+    assert.deepStrictEqual(root.score_mapping, [{ sp_id: 'SP-2', score: 8 }, '系统架构设计']);
+    assert.deepStrictEqual(root.req_mapping, [{ req_id: 'REQ-1', marker: '★', clause_no: '3.2.1' }]);
+    const children = root.children as Array<Record<string, unknown>>;
+    assert.strictEqual(children.length, 1);
+    assert.strictEqual(children[0].id, 'node_3_1');
+    assert.deepStrictEqual(children[0].score_mapping, ['SP-2']);
+  });
+
+  it('assistantContextStore 仅内存态读写（不写 localStorage），支持 selectedSubNodeIds / chapterSupplement 与完整重置', () => {
     const storeSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'renderer/src/stores/assistantContextStore.ts'),
       'utf-8',
@@ -730,6 +901,8 @@ describe('跨阶段项目 AI 小助手（assistantContextStore / companyApi / Fl
       activeChapterTitle: '第三章 技术方案',
       liveOutlineNodes: [{ id: 'ch_3', title: '第三章 技术方案', level: 1, children: [] }],
       liveChapterContent: '## 3.1 总体架构\n双活部署方案。',
+      selectedSubNodeIds: ['node_3_1', 'node_3_2'],
+      chapterSupplement: '本项目配备 5 名持证驻场工程师，7×24 响应。',
     });
 
     const snap = useAssistantContextStore.getState();
@@ -741,37 +914,82 @@ describe('跨阶段项目 AI 小助手（assistantContextStore / companyApi / Fl
     assert.strictEqual(snap.activeChapterTitle, '第三章 技术方案');
     assert.strictEqual(snap.liveOutlineNodes.length, 1);
     assert.ok(snap.liveChapterContent.includes('双活部署方案'));
+    assert.deepStrictEqual(snap.selectedSubNodeIds, ['node_3_1', 'node_3_2']);
+    assert.ok(snap.chapterSupplement.includes('5 名持证驻场工程师'));
 
     useAssistantContextStore.getState().resetAssistantContext();
-    assert.strictEqual(useAssistantContextStore.getState().stage, 'other');
-    assert.strictEqual(useAssistantContextStore.getState().activeChapterId, '');
-    assert.strictEqual(useAssistantContextStore.getState().liveOutlineNodes.length, 0);
+    const cleared = useAssistantContextStore.getState();
+    assert.strictEqual(cleared.stage, 'other');
+    assert.strictEqual(cleared.activeChapterId, '');
+    assert.strictEqual(cleared.liveOutlineNodes.length, 0);
+    assert.deepStrictEqual(cleared.selectedSubNodeIds, []);
+    assert.strictEqual(cleared.chapterSupplement, '');
   });
 
-  it('companyApi 与 FloatingAssistant 完整对接项目级问答、历史读写清空与原文引用核验展示', () => {
+  it('companyApi、GeneratePage 与 FloatingAssistant 完整对接双 Tab 隔离、契约字段透传与原文核验展示', () => {
     const companyApiSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'renderer/src/services/companyApi.ts'),
       'utf-8',
     );
     assert.ok(companyApiSrc.includes('projectAssistantChat:'));
     assert.ok(companyApiSrc.includes('/assistant/project-chat/${encodeURIComponent(projectId)}'));
+    assert.ok(companyApiSrc.includes('selected_sub_node_ids: payload.selected_sub_node_ids ?? []'));
+    assert.ok(companyApiSrc.includes('current_chapter_supplement: payload.current_chapter_supplement ?? \'\''));
     assert.ok(companyApiSrc.includes('getProjectAssistantHistory:'));
     assert.ok(companyApiSrc.includes('/assistant/project-history/${encodeURIComponent(projectId)}'));
     assert.ok(companyApiSrc.includes('clearProjectAssistantHistory:'));
+
+    const generateSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'renderer/src/pages/GeneratePage.tsx'),
+      'utf-8',
+    );
+    assert.ok(generateSrc.includes('serializeOutlineNodesForAssistant(outlineNodes)'));
+    assert.ok(generateSrc.includes('selectedSubNodeIds: activeSection === \'generate\' ? validTargetSubNodeIds : []'));
+    assert.ok(generateSrc.includes('chapterSupplement: activeSection === \'generate\' ? chapterSupplement : \'\''));
 
     const assistantSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'renderer/src/components/company/FloatingAssistant.tsx'),
       'utf-8',
     );
+    // 1) 双 Tab 切换组件与两个明确页签
+    assert.ok(assistantSrc.includes('<Tabs'));
+    assert.ok(assistantSrc.includes('当前项目顾问'));
+    assert.ok(assistantSrc.includes('软件使用指南'));
+    assert.ok(assistantSrc.includes('resolveDefaultAssistantTab'));
+    assert.ok(assistantSrc.includes('resolveAssistantTabOnContextChange'));
+    assert.ok(assistantSrc.includes('resolveAssistantUrlTriggerMode'));
+    assert.ok(assistantSrc.includes('formatProjectLiveContextStatus'));
+
+    // 2) 无项目时的友好空态与工作台跳转
+    assert.ok(assistantSrc.includes('尚未选中投标项目'));
+    assert.ok(assistantSrc.includes('前往工作台选择项目'));
+    assert.ok(assistantSrc.includes("handleActionNavigate('/dashboard')"));
+
+    // 3) 双 Tab 独立消息流、独立滚动容器、独立加载/错误/请求序与独立清空
+    assert.ok(assistantSrc.includes('projectMessages'));
+    assert.ok(assistantSrc.includes('generalMessages'));
+    assert.ok(assistantSrc.includes('projectMessagesEndRef'));
+    assert.ok(assistantSrc.includes('generalMessagesEndRef'));
+    assert.ok(assistantSrc.includes('loadingByTab'));
+    assert.ok(assistantSrc.includes('errorByTab'));
+    assert.ok(assistantSrc.includes('pendingRetryByTab'));
+    assert.ok(assistantSrc.includes('requestSeqByTabRef'));
+    assert.ok(assistantSrc.includes('aria-label="当前项目顾问对话"'));
+    assert.ok(assistantSrc.includes('aria-label="软件使用指南对话"'));
+
+    // 4) 项目顾问新字段透传与原文引用核验展示
     assert.ok(assistantSrc.includes('useAppStore'));
     assert.ok(assistantSrc.includes('useAssistantContextStore'));
     assert.ok(assistantSrc.includes('companyApi.projectAssistantChat'));
+    assert.ok(assistantSrc.includes('selected_sub_node_ids: payload.selectedSubNodeIds'));
+    assert.ok(assistantSrc.includes('current_chapter_supplement: payload.chapterSupplement'));
     assert.ok(assistantSrc.includes('companyApi.getProjectAssistantHistory'));
     assert.ok(assistantSrc.includes('companyApi.clearProjectAssistantHistory'));
     assert.ok(assistantSrc.includes('companyApi.assistantChat'));
     assert.ok(assistantSrc.includes('招标原文引用片段'));
     assert.ok(assistantSrc.includes('原文已核验'));
     assert.ok(assistantSrc.includes('未完全匹配原文'));
-    assert.ok(assistantSrc.includes('当前项目：'));
+    assert.ok(assistantSrc.includes('自由提问：标书要求、为什么这样生成大纲/小节命名依据、当前正文对标诊断...'));
+    assert.ok(assistantSrc.includes('询问软件功能用法、操作步骤或企业资料放哪个库...'));
   });
 });

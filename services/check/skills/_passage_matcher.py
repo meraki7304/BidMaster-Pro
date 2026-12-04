@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -114,7 +115,8 @@ def coerce_score(value: Any) -> float:
     if isinstance(value, bool) or value is None:
         return 0.0
     if isinstance(value, (int, float)):
-        return float(value)
+        val = float(value)
+        return val if math.isfinite(val) else 0.0
     if isinstance(value, str):
         m = re.search(r"\d+(?:\.\d+)?", value)
         if m:
@@ -122,6 +124,233 @@ def coerce_score(value: Any) -> float:
                 return float(m.group())
             except ValueError:
                 return 0.0
+    return 0.0
+
+
+_EXPLICIT_SCORE_FIELDS: tuple[str, ...] = (
+    "score",
+    "max_score",
+    "full_score",
+    "points",
+    "分值",
+    "满分",
+    "分数",
+    "weight",
+    "权重",
+)
+_WEIGHT_SCORE_FIELDS: frozenset[str] = frozenset({"weight", "权重"})
+
+_PURE_SCORE_VAL_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(?:分|pts?|points?)?\s*$",
+    re.IGNORECASE,
+)
+_SIMPLE_SCORE_RANGE_RE = re.compile(
+    r"^\s*(?:得|计)?\s*(\d+(?:\.\d+)?)\s*[-~～至—]+\s*(\d+(?:\.\d+)?)\s*(?:分|pts?|points?)?\s*$",
+    re.IGNORECASE,
+)
+_TITLE_TRAILING_PAREN_SCORE_RE = re.compile(
+    r"[（(\[【]\s*(?:(?:满分|分值|最高)\s*[：:为]?\s*)?(\d+(?:\.\d+)?)\s*分\s*[）)\]】]\s*$"
+)
+_EXPLICIT_MAX_SCORE_ANCHOR_RE = re.compile(
+    r"(?:本项(?:满分|最高(?:(?:可)?得)?)?|满分(?:为)?|最高(?:分(?:为)?|(?:可)?得|不超过|为)?|最多(?:(?:可)?得)?|上限(?:为)?|分值(?:为)?|总计(?:最高)?)\s*[：:为]?\s*(\d+(?:\.\d+)?)\s*分"
+)
+_ZERO_RANGE_SCORE_RE = re.compile(
+    r"(?:^|[：:，,；;\s（(\[【]|得|计)\s*0(?:\.0+)?\s*[-~～至—]+\s*(\d+(?:\.\d+)?)\s*分"
+)
+_LEADING_SCORE_DECL_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*分\s*[，,。；;：:]"
+)
+_MULTI_TIER_SCORE_RE = re.compile(
+    r"(?:优|良|中|差|一般|好|较差|第一档|第二档|第三档|第四档|一档|二档|三档|四档)[^0-9\n]{0,12}?(?:得|计|[（(\[【])?\s*(?:\d+(?:\.\d+)?\s*[-~～至—]+\s*)?(\d+(?:\.\d+)?)\s*分"
+)
+_LOW_TIER_PREFIX_RE = re.compile(
+    r"(?:差|较差|一般|第三档|第四档|三档|四档|末档|最低档)[^0-9\n]{0,8}$"
+)
+_INCREMENTAL_DEDUCT_CHARS: tuple[str, ...] = ("每", "扣", "加")
+
+
+def _extract_score_from_texts(
+    title_texts: list[str],
+    criteria_texts: list[str],
+) -> float:
+    """从标题与评判细则文本中按严格优先级提取本项满分，杜绝误提年限/人数/单次加扣分。"""
+    # 1) 标题末尾括号分值（如 "总体架构设计（10分）" -> 10.0）
+    for text in title_texts:
+        m = _TITLE_TRAILING_PAREN_SCORE_RE.search(text)
+        if m:
+            val = float(m.group(1))
+            if val > 0:
+                return round(val, 2)
+
+    # 2) 明确满分/上限锚点（优先于普通“得X分”，如 "每提供一个得2分，最高得6分" -> 6.0）
+    for group in (title_texts, criteria_texts):
+        best_anchor = 0.0
+        for text in group:
+            for m in _EXPLICIT_MAX_SCORE_ANCHOR_RE.finditer(text):
+                val = float(m.group(1))
+                if val > best_anchor:
+                    best_anchor = val
+        if best_anchor > 0:
+            return round(best_anchor, 2)
+
+    all_texts = title_texts + [t for t in criteria_texts if t not in title_texts]
+
+    # 3) 零起点分值区间上限（如 "（0-8分）" / "得0～5分" -> 8.0 / 5.0）
+    best_zero_range = 0.0
+    for text in all_texts:
+        tier_matches = list(_MULTI_TIER_SCORE_RE.finditer(text))
+        for m in _ZERO_RANGE_SCORE_RE.finditer(text):
+            val = float(m.group(1))
+            if val <= 0:
+                continue
+            prefix = text[max(0, m.start() - 10) : m.start()]
+            if len(tier_matches) >= 2 and _LOW_TIER_PREFIX_RE.search(prefix):
+                continue
+            if val > best_zero_range:
+                best_zero_range = val
+    if best_zero_range > 0:
+        return round(best_zero_range, 2)
+
+    # 4) 描述句首分值声明（如 "5分，方案科学合理..." -> 5.0）
+    for text in criteria_texts + [t for t in title_texts if t not in criteria_texts]:
+        m = _LEADING_SCORE_DECL_RE.match(text)
+        if m:
+            val = float(m.group(1))
+            if val > 0:
+                return round(val, 2)
+
+    # 5) 多档位并列取最高档（当未命中上述规则且不含“每/扣/加”等累加扣减词时）
+    for text in all_texts:
+        if any(w in text for w in _INCREMENTAL_DEDUCT_CHARS):
+            continue
+        tier_vals = [
+            float(m.group(1))
+            for m in _MULTI_TIER_SCORE_RE.finditer(text)
+            if float(m.group(1)) > 0
+        ]
+        if len(tier_vals) >= 2:
+            return round(max(tier_vals), 2)
+
+    return 0.0
+
+
+def _parse_explicit_score_value(value: Any, *, is_weight_field: bool = False) -> float:
+    """解析单个显式分值字段，仅返回正分值；weight/权重 为纯百分比且不含“分”时跳过。"""
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return round(val, 2) if (math.isfinite(val) and val > 0) else 0.0
+    if not isinstance(value, str):
+        return 0.0
+    s = value.strip()
+    if not s:
+        return 0.0
+
+    has_pct = ("%" in s) or ("％" in s)
+    has_fen = "分" in s
+    if is_weight_field and has_pct and not has_fen:
+        return 0.0
+
+    m_pure = _PURE_SCORE_VAL_RE.match(s)
+    if m_pure:
+        val = float(m_pure.group(1))
+        return round(val, 2) if val > 0 else 0.0
+
+    m_range = _SIMPLE_SCORE_RANGE_RE.match(s)
+    if m_range:
+        hi = max(float(m_range.group(1)), float(m_range.group(2)))
+        return round(hi, 2) if hi > 0 else 0.0
+
+    anchored = _extract_score_from_texts([s], [s])
+    if anchored > 0:
+        return anchored
+
+    if has_fen:
+        if not any(w in s for w in _INCREMENTAL_DEDUCT_CHARS):
+            m_fen = re.search(r"(\d+(?:\.\d+)?)\s*分", s)
+            if m_fen:
+                val = float(m_fen.group(1))
+                if val > 0:
+                    return round(val, 2)
+        return 0.0
+
+    if not has_pct:
+        val = coerce_score(s)
+        if math.isfinite(val) and val > 0:
+            return round(val, 2)
+    return 0.0
+
+
+def extract_scoring_item_score(raw: dict[str, Any] | str | None) -> float:
+    """多源智能分值提取：按 显式分值字段 -> score_tiers 分档 -> 标题/细则文本锚点 顺序提取正满分。
+
+    若 score 字段为 0 / 0.0 / None / ""，绝不提前短路返回 0.0，继续回退检查后续字段与文本。
+    """
+    if isinstance(raw, str):
+        s = raw.strip()
+        return _extract_score_from_texts([s], [s]) if s else 0.0
+    if not isinstance(raw, dict):
+        return 0.0
+
+    # (a) 显式分值字段依次检查
+    for field in _EXPLICIT_SCORE_FIELDS:
+        if field not in raw:
+            continue
+        val = _parse_explicit_score_value(
+            raw.get(field),
+            is_weight_field=(field in _WEIGHT_SCORE_FIELDS),
+        )
+        if val > 0:
+            return round(val, 2)
+
+    # (b) score_tiers 分档数组取最高正分值
+    tiers = raw.get("score_tiers")
+    if isinstance(tiers, list) and tiers:
+        best_tier = 0.0
+        for tier in tiers:
+            if not isinstance(tier, dict):
+                continue
+            rng = tier.get("range")
+            if isinstance(rng, (list, tuple)):
+                for elem in rng:
+                    v = _parse_explicit_score_value(elem)
+                    if v > best_tier:
+                        best_tier = v
+            elif rng is not None:
+                v = _parse_explicit_score_value(rng)
+                if v > best_tier:
+                    best_tier = v
+            for tier_key in ("max_score", "score"):
+                if tier_key in tier:
+                    v = _parse_explicit_score_value(tier.get(tier_key))
+                    if v > best_tier:
+                        best_tier = v
+        if best_tier > 0:
+            return round(best_tier, 2)
+
+    # (c) 从标题与评判标准文本中精准提取本项满分
+    title_texts: list[str] = []
+    for key in ("item", "name"):
+        v = raw.get(key)
+        if isinstance(v, str):
+            s = v.strip()
+            if s and s not in title_texts:
+                title_texts.append(s)
+
+    criteria_texts: list[str] = []
+    for key in ("criteria", "full_score_criteria", "description"):
+        v = raw.get(key)
+        if isinstance(v, str):
+            s = v.strip()
+            if s and s not in criteria_texts:
+                criteria_texts.append(s)
+
+    if title_texts or criteria_texts:
+        val = _extract_score_from_texts(title_texts, criteria_texts)
+        if val > 0:
+            return round(val, 2)
+
     return 0.0
 
 
@@ -684,8 +913,9 @@ def build_matrix_from_scoring_points(scoring_points: list[dict[str, Any]]) -> di
         item_name = str(sp.get("item") or sp.get("name") or "").strip()
         if not item_name:
             continue
-        score = coerce_score(sp.get("score", sp.get("weight", 0)))
-        max_score = coerce_score(sp.get("max_score", score)) or score
+        score = extract_scoring_item_score(sp)
+        explicit_max = _parse_explicit_score_value(sp.get("max_score"))
+        max_score = explicit_max if explicit_max > 0 else score
         row_obj: dict[str, Any] = {
             "seq": idx,
             "id": str(sp.get("id") or f"SP-{idx:03d}"),
@@ -949,8 +1179,9 @@ def _normalize_scoring_points(
             item = str(sp.get("item") or sp.get("name") or "").strip()
             if not item:
                 continue
-            score_v = coerce_score(sp.get("score", sp.get("weight", 0)))
-            max_score_v = coerce_score(sp.get("max_score", score_v)) or score_v
+            score_v = extract_scoring_item_score(sp)
+            explicit_max = _parse_explicit_score_value(sp.get("max_score"))
+            max_score_v = explicit_max if explicit_max > 0 else score_v
             sp_entry: dict[str, Any] = {
                 "id": str(sp.get("id") or f"SP-{idx:03d}"),
                 "clause_no": str(sp.get("clause_no") or ""),
@@ -984,8 +1215,9 @@ def _normalize_scoring_points(
                 item = str(r.get("item") or r.get("name") or "").strip()
                 if not item:
                     continue
-                score_v = coerce_score(r.get("score", r.get("weight", 0)))
-                max_score_v = coerce_score(r.get("max_score", score_v)) or score_v
+                score_v = extract_scoring_item_score(r)
+                explicit_max = _parse_explicit_score_value(r.get("max_score"))
+                max_score_v = explicit_max if explicit_max > 0 else score_v
                 row_entry: dict[str, Any] = {
                     "id": str(r.get("id") or f"SP-{idx:03d}"),
                     "clause_no": str(r.get("clause_no") or ""),
@@ -1019,23 +1251,30 @@ def _normalize_scoring_points(
                     item = str(_first_non_empty(r, "name", "item", "description") or "").strip()
                     if not item:
                         continue
+                    score_v = extract_scoring_item_score(r)
+                    explicit_max = _parse_explicit_score_value(r.get("max_score"))
+                    max_score_v = explicit_max if explicit_max > 0 else score_v
                     out.append({
                         "id": f"SP-{idx:03d}",
                         "clause_no": str(r.get("clause_no") or ""),
                         "category": str(r.get("category") or "未分类"),
                         "item": item,
-                        "score": coerce_score(r.get("score", r.get("max_score", 0))),
+                        "score": score_v,
+                        "max_score": max_score_v,
                         "full_score_criteria": str(r.get("description") or r.get("criteria") or ""),
                         "evidence_or_focus": str(r.get("evidence_or_focus") or ""),
                         "suggested_section": str(r.get("suggested_section") or r.get("response_section") or ""),
                     })
                 elif isinstance(r, str) and r.strip():
+                    raw_text = r.strip()
+                    score_v = extract_scoring_item_score({"name": raw_text, "description": raw_text})
                     out.append({
                         "id": f"SP-{idx:03d}",
                         "clause_no": "",
                         "category": "未分类",
-                        "item": r.strip(),
-                        "score": 0.0,
+                        "item": raw_text,
+                        "score": score_v,
+                        "max_score": score_v,
                         "full_score_criteria": "",
                         "evidence_or_focus": "",
                         "suggested_section": "",

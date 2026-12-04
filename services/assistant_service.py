@@ -12,7 +12,7 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 from pydantic import BaseModel, Field
@@ -2009,6 +2009,8 @@ class ProjectAssistantChatRequest(BaseModel):
     active_chapter_title: str = ""
     current_outline: Any = None
     current_chapter_content: str = ""
+    selected_sub_node_ids: list[str] = Field(default_factory=list)
+    current_chapter_supplement: str = ""
     save_history: bool = True
 
 
@@ -2039,12 +2041,19 @@ _PROJECT_CHAPTER_ORD_DIAG_RE = re.compile(
 _PROJECT_CHECK_INTENT_RE = re.compile(
     r"(?:合规检查|合规审查|审查报告|检查报告|体检报告|高风险|中风险|偏离整改|整改建议|废标风险|导前检|导出检查)"
 )
+_PROJECT_OUTLINE_RATIONALE_RE = re.compile(
+    r"(?:为什么|为何).{0,18}(?:叫这个|命名|这样排|这样生成|拆成|分成|设这|放这|有这)"
+    r"|(?:合并|删改|删掉|删除|拆分).{0,12}(?:小?节|章节|分册)"
+    r"|(?:小节|章节)(?:名称|标题|命名).{0,8}(?:依据|原因|来源|怎么来|为什么)"
+)
 _PROJECT_TENDER_CONTENT_RE = re.compile(
     r"(?:本项目|这个项目|该招标|招标文件里|招标文件中|招标书里|招标书中|标书里|标书中|标书要求|标书规定|标书对|"
     r"采购需求|评标办法|评分标准|评分细则是什么|评分细则有哪些|第\s*\d+\s*页|第\s*[一二三四五六七八九十百零\d]+\s*[章节条]|"
     r"《[^》]{1,120}》|保证金|最高限价|控制价|拦标价|预算金额|交货期|质保期|保修期|服务期|工期|"
     r"付款方式|付款比例|联合体|分包|开标时间|截止时间|资格要求|资质要求|业绩加分|业绩要求|验收标准|违约金|"
-    r"当前大纲|这套大纲|当前章节|这一?章|本章|正文|小节|还差什么|是否满足|有没有漏项|漏项|偏离整改|检查报告里|★条款有哪些|废标条款有哪些)"
+    r"当前大纲|这套大纲|大纲(?:怎么|为什么|为何|能否|能不能|可以|这样|里|中)|当前章节|这一?章|本章|正文|小节|"
+    r"(?:已?勾选|选中)的?.{0,8}(?:小节|章节|节点)|【?待补|还差什么|是否满足|有没有漏项|漏项|偏离整改|检查报告里|"
+    r"★条款有哪些|废标条款有哪些|评分项|评分点|废标红线|拿分|丢分|扣分)"
 )
 _PLATFORM_HOWTO_RE = re.compile(
     r"(?:怎么用|怎么操作|如何使用|怎么设置|在哪设置|在哪改|在哪里配置|怎么加水印|投标水印|"
@@ -2075,6 +2084,9 @@ _DOTTED_NUM_NEXT_EXCLUDE_RE = re.compile(
 )
 _MD_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
 _NUM_HEADING_LINE_RE = re.compile(r"^\s*(\d+(?:\.\d+){1,3})(?:[\s、.．]+(.+))?$")
+_PENDING_PLACEHOLDER_RE = re.compile(r"【待补(?:[：:][^】]{0,80})?】")
+_TRAIL_SCORE_PAREN_RE = re.compile(r"[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]\s*$")
+_SCOPE_NOISE_RE = re.compile(r"《[^》]{1,120}》|第\s*[一二三四五六七八九十百零\d]+\s*[章页篇]")
 
 
 def _parse_cn_or_arabic_int(token: str) -> int | None:
@@ -2145,18 +2157,24 @@ def _resolve_project_stage(
     active_chapter_title: str = "",
     current_outline: Any = None,
     current_chapter_content: str = "",
+    selected_sub_node_ids: Sequence[str] | None = None,
+    current_chapter_supplement: str = "",
 ) -> tuple[str, str]:
-    """根据当前页面路由、页签与提问语义自动识别所处业务阶段。"""
+    """根据当前页面路由、页签与提问语义自动识别所处业务阶段（作为界面现场提示，不限制开放问答）。"""
     asks_outline = _has_outline_question_intent(message)
     asks_content = _has_content_question_intent(message)
     asks_check = _has_check_question_intent(message)
+    asks_outline_rationale = bool(_PROJECT_OUTLINE_RATIONALE_RE.search(message or "")) and ("正文" not in (message or ""))
+    has_selected_nodes = bool([x for x in (selected_sub_node_ids or ()) if str(x or "").strip()])
 
     if norm_path == "/interpret":
         stage = "interpret"
     elif norm_path in ("/check", "/export", "/format"):
         stage = "check"
     elif norm_path == "/generate":
-        if asks_outline and not asks_content:
+        if norm_tab == "outline" and asks_outline_rationale:
+            stage = "outline"
+        elif asks_outline and not asks_content:
             stage = "outline"
         elif asks_content and not asks_outline:
             stage = "content"
@@ -2167,6 +2185,8 @@ def _resolve_project_stage(
             or bool(active_chapter_id.strip())
             or bool(active_chapter_title.strip())
             or bool(current_chapter_content.strip())
+            or bool(current_chapter_supplement.strip())
+            or has_selected_nodes
         ):
             stage = "content"
         elif current_outline:
@@ -2180,6 +2200,8 @@ def _resolve_project_stage(
             asks_content
             or bool(active_chapter_id.strip())
             or bool(current_chapter_content.strip())
+            or bool(current_chapter_supplement.strip())
+            or has_selected_nodes
         ):
             stage = "content"
         elif asks_check:
@@ -2307,46 +2329,781 @@ def _build_assistant_doc_payloads(parsed_docs: list[Any]) -> list[dict[str, Any]
 def _default_project_suggestions(stage: str, *, active_chapter_title: str = "") -> list[str]:
     if stage == "outline":
         return [
+            "为什么这套大纲要这样分章和命名？",
             "当前大纲有没有遗漏评分项或 ★ 条款？",
-            "标书格式组成要求是否都体现到目录了？",
-            "哪些高分章节建议进一步细化子节？",
+            "哪些高分章节建议细化子节或调整结构？",
         ]
     if stage == "content":
         short_ch = _strip_chapter_ordinal_prefix(active_chapter_title)[:14] if active_chapter_title else "本章"
         return [
-            f"「{short_ch}」还缺少哪些量化指标或佐证材料？",
-            "当前正文是否存在与 ★ 条款偏离的风险？",
-            "怎么修改才能拿满对应评分细则？",
+            f"「{short_ch}」如何对照评分细则优化结构或补量化表格？",
+            "本章为什么会出现【待补】标记，分别需要补什么素材？",
+            "当前正文与 ★/▲ 实质性条款是否存在偏离风险？",
         ]
     if stage == "check":
         return [
-            "高风险偏离项应该优先怎么整改？",
+            "高风险偏离项对应的招标依据是什么、优先怎么整改？",
             "招标文件里有哪些最容易触发废标的红线？",
             "导出标书前还要核对哪些格式与密封要求？",
         ]
     return [
-        "本项目的评分标准和权重分布是什么？",
-        "有哪些 ★ 实质性要求和废标红线？",
-        "投标保证金、工期和质保期怎么要求？",
+        "本项目的评分标准和拿分重点分布是什么？",
+        "有哪些最致命的 ★ 实质性要求和废标红线？",
+        "投标保证金、工期和质保期具体怎么规定？",
     ]
+
+
+def _normalize_selected_sub_node_ids(raw_ids: Any) -> list[str]:
+    if not raw_ids or not isinstance(raw_ids, (list, tuple, set)):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_ids:
+        s = str(item or "").strip()
+        if not s or s.lower() in ("null", "none", "undefined") or s in seen:
+            continue
+        seen.add(s)
+        result.append(s)
+    return result[:40]
+
+
+def _get_project_chapter_supplement(project: Any, chapter_id: str) -> str:
+    """读取章节补充素材（持久化在 Project.config['chapter_supplements'][chapter_id]）。"""
+    if not project or not chapter_id or not isinstance(getattr(project, "config", None), dict):
+        return ""
+    sups = project.config.get("chapter_supplements")
+    if not isinstance(sups, dict):
+        return ""
+    val = sups.get(str(chapter_id))
+    return str(val).strip() if val is not None else ""
+
+
+def _get_project_chapter_revisions(project: Any, chapter_id: str) -> list[dict[str, str]]:
+    """读取章节历史修改建议记录（持久化在 Project.config['chapter_revision_history'][chapter_id]）。"""
+    if not project or not chapter_id or not isinstance(getattr(project, "config", None), dict):
+        return []
+    raw_map = project.config.get("chapter_revision_history")
+    if not isinstance(raw_map, dict):
+        return []
+    items = raw_map.get(str(chapter_id))
+    if not isinstance(items, list):
+        return []
+    result: list[dict[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        inst = str(item.get("instruction") or "").strip()
+        if not inst:
+            continue
+        result.append({
+            "id": str(item.get("id") or ""),
+            "instruction": inst,
+            "created_at": str(item.get("created_at") or ""),
+        })
+    return result
+
+
+def _extract_pending_placeholders(text: str) -> tuple[list[tuple[str, int]], int, int]:
+    """提取正文中的 `【待补：...】` 标记，返回 (非页码待补列表[(原文, 次数)], 页码占位次数, 总次数)。"""
+    raw = str(text or "")
+    if not raw or "待补" not in raw:
+        return [], 0, 0
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    page_count = 0
+    total = 0
+    for m in _PENDING_PLACEHOLDER_RE.finditer(raw):
+        tok = m.group(0).strip()
+        total += 1
+        if re.match(r"^【待补[：:]\s*(?:对应|所在)?页码\s*】$", tok):
+            page_count += 1
+            continue
+        if tok not in counts:
+            counts[tok] = 0
+            order.append(tok)
+        counts[tok] += 1
+    return [(tok, counts[tok]) for tok in order], page_count, total
+
+
+def _format_score_num(val: Any) -> str:
+    if val is None or val == "":
+        return ""
+    try:
+        f = float(val)
+        return f"{f:g}"
+    except (TypeError, ValueError):
+        return str(val).strip()
+
+
+def _register_id_variants(
+    table: dict[str, dict[str, Any]],
+    raw_id: str,
+    entry: dict[str, Any],
+    *,
+    overwrite: bool = False,
+) -> None:
+    key = (raw_id or "").strip()
+    if not key:
+        return
+    variants = [key, key.upper()]
+    m_num = re.match(r"^([A-Za-z]+)-0*(\d+)$", key)
+    if m_num:
+        prefix = m_num.group(1).upper()
+        num = int(m_num.group(2))
+        variants.extend([f"{prefix}-{num}", f"{prefix}-{num:03d}"])
+    for v in variants:
+        if overwrite or v not in table:
+            table[v] = entry
+
+
+def _build_analysis_provenance_maps(
+    analysis: Any,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """从 Analysis 构建评分项与实质性/资格条款溯源索引，供大纲节点标签还原真实名称与分值。"""
+    sp_lookup: dict[str, dict[str, Any]] = {}
+    req_lookup: dict[str, dict[str, Any]] = {}
+    req_by_clause: dict[str, dict[str, Any]] = {}
+    if analysis is None:
+        return sp_lookup, req_lookup, req_by_clause
+
+    raw_dims = analysis.dimensions if isinstance(analysis.dimensions, dict) else {}
+    key_points = raw_dims.get("_key_points") if isinstance(raw_dims.get("_key_points"), dict) else {}
+    scoring_matrix = analysis.scoring_matrix if isinstance(analysis.scoring_matrix, dict) else {}
+
+    kp_scores = key_points.get("scoring_points") if isinstance(key_points.get("scoring_points"), list) else []
+    for idx, sp in enumerate(kp_scores, 1):
+        if not isinstance(sp, dict):
+            continue
+        item_name = str(sp.get("item") or "").strip()
+        if not item_name:
+            continue
+        sp_id = str(sp.get("id") or sp.get("sp_id") or f"SP-{idx:03d}").strip()
+        entry = {
+            "id": sp_id,
+            "item": item_name,
+            "score": sp.get("score"),
+            "category": str(sp.get("category") or "").strip(),
+            "clause_no": str(sp.get("clause_no") or "").strip(),
+            "criteria": str(sp.get("full_score_criteria") or sp.get("criteria") or "").strip(),
+        }
+        _register_id_variants(sp_lookup, sp_id, entry, overwrite=True)
+        _register_id_variants(sp_lookup, f"SP-{idx:03d}", entry, overwrite=False)
+        _register_id_variants(sp_lookup, f"SP-{idx}", entry, overwrite=False)
+
+    matrix_rows = scoring_matrix.get("rows") if isinstance(scoring_matrix.get("rows"), list) else []
+    for idx, r in enumerate(matrix_rows, 1):
+        if not isinstance(r, dict):
+            continue
+        item_name = str(r.get("item") or "").strip()
+        if not item_name:
+            continue
+        sp_id = str(r.get("id") or r.get("sp_id") or f"SP-{idx:03d}").strip()
+        entry = {
+            "id": sp_id,
+            "item": item_name,
+            "score": r.get("score") if r.get("score") is not None else r.get("max_score"),
+            "category": str(r.get("category") or "").strip(),
+            "clause_no": str(r.get("clause_no") or "").strip(),
+            "criteria": str(r.get("criteria") or r.get("full_score_criteria") or "").strip(),
+        }
+        _register_id_variants(sp_lookup, sp_id, entry, overwrite=False)
+        _register_id_variants(sp_lookup, f"SP-{idx:03d}", entry, overwrite=False)
+        _register_id_variants(sp_lookup, f"SP-{idx}", entry, overwrite=False)
+
+    mand_items = key_points.get("mandatory_technical") if isinstance(key_points.get("mandatory_technical"), list) else []
+    for idx, mt in enumerate(mand_items, 1):
+        if not isinstance(mt, dict):
+            continue
+        req_id = str(mt.get("id") or mt.get("req_id") or f"TP-{idx:03d}").strip()
+        marker = str(mt.get("marker") or ("★" if mt.get("level") == "star" else "▲")).strip()
+        clause_no = str(mt.get("clause_no") or "").strip()
+        entry = {
+            "id": req_id,
+            "marker": marker,
+            "clause_no": clause_no,
+            "module": str(mt.get("module") or "").strip(),
+            "requirement": str(mt.get("requirement") or "").strip(),
+        }
+        _register_id_variants(req_lookup, req_id, entry, overwrite=True)
+        _register_id_variants(req_lookup, f"TP-{idx:03d}", entry, overwrite=False)
+        if clause_no and clause_no not in req_by_clause:
+            req_by_clause[clause_no] = entry
+
+    qual_items = key_points.get("qualification_redlines") if isinstance(key_points.get("qualification_redlines"), list) else []
+    for idx, qr in enumerate(qual_items, 1):
+        if not isinstance(qr, dict):
+            continue
+        req_id = str(qr.get("id") or qr.get("req_id") or f"DQ-{idx:03d}").strip()
+        marker = "★" if qr.get("is_disqualification") else "资格"
+        clause_no = str(qr.get("clause_no") or "").strip()
+        entry = {
+            "id": req_id,
+            "marker": marker,
+            "clause_no": clause_no,
+            "module": str(qr.get("category") or "").strip(),
+            "requirement": str(qr.get("requirement") or "").strip(),
+        }
+        _register_id_variants(req_lookup, req_id, entry, overwrite=True)
+        _register_id_variants(req_lookup, f"DQ-{idx:03d}", entry, overwrite=False)
+        if clause_no and clause_no not in req_by_clause:
+            req_by_clause[clause_no] = entry
+
+    return sp_lookup, req_lookup, req_by_clause
+
+
+def _format_node_score_mapping(
+    raw_smap: Any,
+    sp_lookup: dict[str, dict[str, Any]],
+) -> tuple[list[str], list[str]]:
+    """将大纲节点 `score_mapping` 解析为紧凑展示项（如 `SP-2 系统架构设计(8分)`）及检索关键词。"""
+    entries: list[Any] = []
+    if isinstance(raw_smap, list):
+        entries = raw_smap
+    elif isinstance(raw_smap, (dict, str)):
+        entries = [raw_smap]
+    if not entries:
+        return [], []
+
+    displays: list[str] = []
+    keywords: list[str] = []
+    seen_disp: set[str] = set()
+
+    for entry in entries[:6]:
+        sp_id = ""
+        item_name = ""
+        score_val: Any = None
+        if isinstance(entry, dict):
+            sp_id = str(entry.get("sp_id") or entry.get("id") or "").strip()
+            item_name = str(entry.get("item") or entry.get("title") or entry.get("name") or "").strip()
+            score_val = entry.get("score") if entry.get("score") is not None else entry.get("max_score")
+        elif isinstance(entry, str):
+            raw_s = entry.strip()
+            if not raw_s:
+                continue
+            ref = sp_lookup.get(raw_s) or sp_lookup.get(raw_s.upper())
+            if ref is not None:
+                sp_id = ref["id"]
+                item_name = ref["item"]
+                score_val = ref.get("score")
+            else:
+                if raw_s not in seen_disp:
+                    seen_disp.add(raw_s)
+                    displays.append(raw_s)
+                kw = _TRAIL_SCORE_PAREN_RE.sub("", raw_s).strip()
+                if kw:
+                    keywords.append(kw)
+                continue
+        else:
+            continue
+
+        ref = (sp_lookup.get(sp_id) or sp_lookup.get(sp_id.upper())) if sp_id else None
+        if ref is not None:
+            if not item_name:
+                item_name = ref["item"]
+            if score_val is None or score_val == "":
+                score_val = ref.get("score")
+            if not sp_id:
+                sp_id = ref["id"]
+
+        score_str = _format_score_num(score_val)
+        label_core = " ".join(p for p in (sp_id, item_name) if p).strip()
+        if not label_core:
+            continue
+        disp = f"{label_core}({score_str}分)" if score_str else label_core
+        if disp not in seen_disp:
+            seen_disp.add(disp)
+            displays.append(disp)
+        if item_name:
+            keywords.append(item_name)
+
+    return displays, keywords
+
+
+def _format_node_req_mapping(
+    raw_rmap: Any,
+    req_lookup: dict[str, dict[str, Any]],
+    req_by_clause: dict[str, dict[str, Any]],
+) -> tuple[str, list[str]]:
+    """将大纲节点 `req_mapping` 解析为紧凑溯源标签（如 `[响应★条款: 4.1(TP-1)]`）及检索关键词。"""
+    entries: list[Any] = []
+    if isinstance(raw_rmap, list):
+        entries = raw_rmap
+    elif isinstance(raw_rmap, (dict, str)):
+        entries = [raw_rmap]
+    if not entries:
+        return "", []
+
+    parsed_items: list[tuple[str, str]] = []  # (marker, label)
+    keywords: list[str] = []
+    seen_labels: set[str] = set()
+
+    for entry in entries[:6]:
+        req_id = ""
+        marker = ""
+        clause_no = ""
+        module = ""
+        if isinstance(entry, dict):
+            req_id = str(entry.get("req_id") or entry.get("id") or "").strip()
+            marker = str(entry.get("marker") or "").strip()
+            clause_no = str(entry.get("clause_no") or "").strip()
+            module = str(entry.get("module") or "").strip()
+        elif isinstance(entry, str):
+            raw_s = entry.strip()
+            if not raw_s:
+                continue
+            if raw_s[0] in ("★", "▲", "☆", "△"):
+                marker = raw_s[0]
+                rest = raw_s[1:].strip()
+            else:
+                rest = raw_s
+            ref = req_lookup.get(rest) or req_lookup.get(rest.upper()) or req_by_clause.get(rest)
+            if ref is not None:
+                req_id = ref["id"]
+                marker = marker or ref.get("marker", "")
+                clause_no = ref.get("clause_no", "") or (rest if rest != req_id else "")
+                module = ref.get("module", "")
+            else:
+                clause_no = rest
+        else:
+            continue
+
+        ref = (
+            (req_lookup.get(req_id) or req_lookup.get(req_id.upper()))
+            if req_id
+            else req_by_clause.get(clause_no)
+        )
+        if ref is not None:
+            marker = marker or ref.get("marker", "")
+            clause_no = clause_no or ref.get("clause_no", "")
+            req_id = req_id or ref.get("id", "")
+            module = module or ref.get("module", "")
+
+        if clause_no and req_id and clause_no != req_id:
+            core = f"{clause_no}({req_id})"
+        else:
+            core = clause_no or req_id
+        if not core:
+            continue
+        dedupe_k = f"{marker}|{core}"
+        if dedupe_k not in seen_labels:
+            seen_labels.add(dedupe_k)
+            parsed_items.append((marker, core))
+        if clause_no:
+            keywords.append(f"{marker}{clause_no}" if marker in ("★", "▲") else clause_no)
+        if module:
+            keywords.append(module)
+
+    if not parsed_items:
+        return "", keywords
+
+    markers = {m for m, _ in parsed_items if m}
+    if markers == {"★"}:
+        tag = "[响应★条款: " + "、".join(lbl for _, lbl in parsed_items) + "]"
+    elif markers == {"▲"}:
+        tag = "[响应▲条款: " + "、".join(lbl for _, lbl in parsed_items) + "]"
+    elif markers and markers <= {"★", "▲"}:
+        tag = "[响应★/▲条款: " + "、".join(f"{m}{lbl}" for m, lbl in parsed_items) + "]"
+    elif markers:
+        tag = "[响应条款: " + "、".join(f"{m}{lbl}" if m in ("★", "▲") else lbl for m, lbl in parsed_items) + "]"
+    else:
+        tag = "[响应条款: " + "、".join(lbl for _, lbl in parsed_items) + "]"
+
+    return tag, keywords
+
+
+def _build_node_provenance_tags(
+    node: dict[str, Any],
+    *,
+    selected_id_set: set[str],
+    sp_lookup: dict[str, dict[str, Any]],
+    req_lookup: dict[str, dict[str, Any]],
+    req_by_clause: dict[str, dict[str, Any]],
+    include_description: bool = True,
+) -> tuple[list[str], list[str]]:
+    """为大纲节点生成紧凑的生成依据溯源标签列表，同时返回对应的招标检索关键词。"""
+    tags: list[str] = []
+    search_terms: list[str] = []
+
+    nid = str(node.get("id") or "").strip()
+    if nid and nid in selected_id_set:
+        tags.append("[★用户当前勾选关注]")
+
+    if node.get("is_volume"):
+        tags.append("[分册]")
+
+    fmt_locked = bool(node.get("format_locked"))
+    att_code = str(node.get("attachment_code") or "").strip()
+    if fmt_locked and att_code:
+        att_disp = f"附件{att_code}" if att_code.isdigit() else att_code
+        tags.append(f"[招标格式锁定·{att_disp}]")
+        search_terms.append(att_disp)
+    elif fmt_locked:
+        tags.append("[招标格式锁定]")
+    elif att_code:
+        att_disp = f"附件{att_code}" if att_code.isdigit() else att_code
+        tags.append(f"[标准附件·{att_disp}]")
+        search_terms.append(att_disp)
+
+    ctype = str(node.get("chapter_type") or "").strip()
+    twords = node.get("target_words")
+    twords_str = ""
+    if twords not in (None, "", 0):
+        try:
+            tw_int = int(twords)
+            if tw_int > 0:
+                twords_str = f"目标{tw_int}字"
+        except (TypeError, ValueError):
+            twords_str = f"目标{str(twords).strip()}字"
+    if ctype and twords_str:
+        tags.append(f"[{ctype}·{twords_str}]")
+    elif ctype:
+        tags.append(f"[{ctype}]")
+    elif twords_str:
+        tags.append(f"[{twords_str}]")
+
+    sm_displays, sm_kws = _format_node_score_mapping(node.get("score_mapping"), sp_lookup)
+    if sm_displays:
+        tags.append("[承接评分: " + "、".join(sm_displays[:5]) + "]")
+        search_terms.extend(sm_kws)
+
+    rm_tag, rm_kws = _format_node_req_mapping(node.get("req_mapping"), req_lookup, req_by_clause)
+    if rm_tag:
+        tags.append(rm_tag)
+        search_terms.extend(rm_kws)
+
+    if include_description:
+        desc = str(node.get("description") or "").strip()
+        if desc:
+            tags.append(f"[编写意图: {desc[:90]}]")
+
+    return tags, search_terms
+
+
+def _merge_outline_with_db_metadata(
+    live_outline: Any,
+    db_outline_tree: Any,
+    outline_score_mapping: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """若前端实时大纲缺少 DB Outline.tree 中的溯源元数据，按 id（兜底归一化标题）递归融合补齐。"""
+    live_roots = _extract_outline_root_nodes(live_outline)
+    db_roots = _extract_outline_root_nodes(db_outline_tree)
+
+    ch_meta_by_node_id: dict[str, dict[str, Any]] = {}
+    ch_meta_by_norm_title: dict[str, dict[str, Any]] = {}
+    if isinstance(outline_score_mapping, dict):
+        ch_map = outline_score_mapping.get("chapters")
+        if isinstance(ch_map, dict):
+            for _cid, meta in ch_map.items():
+                if not isinstance(meta, dict):
+                    continue
+                nid = str(meta.get("node_id") or "").strip()
+                ntitle = _strip_chapter_ordinal_prefix(str(meta.get("title") or "")).lower()
+                if nid:
+                    ch_meta_by_node_id[nid] = meta
+                if ntitle:
+                    ch_meta_by_norm_title[ntitle] = meta
+
+    db_by_id: dict[str, dict[str, Any]] = {}
+    db_by_parent_norm: dict[tuple[str, str], dict[str, Any]] = {}
+    db_by_exact_title_counts: dict[str, list[dict[str, Any]]] = {}
+    db_by_level_norm_counts: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    db_by_norm_counts: dict[str, list[dict[str, Any]]] = {}
+
+    def _index_db(nodes: list[Any], level: int, parent_norm: str) -> None:
+        for nd in nodes:
+            if not isinstance(nd, dict):
+                continue
+            nid = str(nd.get("id") or "").strip()
+            title = str(nd.get("title") or "").strip()
+            exact_low = title.lower()
+            norm_low = _strip_chapter_ordinal_prefix(title).lower()
+            eff_lvl = int(nd.get("level") or level)
+            if nid and nid not in db_by_id:
+                db_by_id[nid] = nd
+            if parent_norm and norm_low and (parent_norm, norm_low) not in db_by_parent_norm:
+                db_by_parent_norm[(parent_norm, norm_low)] = nd
+            if exact_low:
+                db_by_exact_title_counts.setdefault(exact_low, []).append(nd)
+            if norm_low:
+                db_by_level_norm_counts.setdefault((eff_lvl, norm_low), []).append(nd)
+                db_by_norm_counts.setdefault(norm_low, []).append(nd)
+            children = nd.get("children")
+            if isinstance(children, list) and children:
+                _index_db(children, level + 1, norm_low)
+
+    if db_roots:
+        _index_db(db_roots, 1, "")
+
+    def _apply_meta(target: dict[str, Any], source: dict[str, Any] | None) -> None:
+        if not isinstance(source, dict):
+            return
+        for key in ("score_mapping", "req_mapping"):
+            cur_v = target.get(key)
+            src_v = source.get(key)
+            if not cur_v and src_v:
+                target[key] = list(src_v) if isinstance(src_v, list) else src_v
+        for key in ("description", "attachment_code", "chapter_type"):
+            if not str(target.get(key) or "").strip() and str(source.get(key) or "").strip():
+                target[key] = str(source[key]).strip()
+        for key in ("target_words", "page_target"):
+            if target.get(key) in (None, "", 0) and source.get(key) not in (None, "", 0):
+                target[key] = source[key]
+        for key in ("format_locked", "is_volume"):
+            if not target.get(key) and bool(source.get(key)):
+                target[key] = True
+
+    def _find_db_match(node: dict[str, Any], level: int, parent_norm: str) -> dict[str, Any] | None:
+        nid = str(node.get("id") or "").strip()
+        if nid and nid in db_by_id:
+            return db_by_id[nid]
+        title = str(node.get("title") or "").strip()
+        exact_low = title.lower()
+        norm_low = _strip_chapter_ordinal_prefix(title).lower()
+        eff_lvl = int(node.get("level") or level)
+        if parent_norm and norm_low and (parent_norm, norm_low) in db_by_parent_norm:
+            return db_by_parent_norm[(parent_norm, norm_low)]
+        if exact_low:
+            exact_hits = db_by_exact_title_counts.get(exact_low) or []
+            if len(exact_hits) == 1:
+                return exact_hits[0]
+        if len(norm_low) >= 3:
+            lvl_hits = db_by_level_norm_counts.get((eff_lvl, norm_low)) or []
+            if len(lvl_hits) == 1:
+                return lvl_hits[0]
+        if len(norm_low) >= 4:
+            any_hits = db_by_norm_counts.get(norm_low) or []
+            if len(any_hits) == 1:
+                return any_hits[0]
+        return None
+
+    def _clone_and_merge(nodes: list[Any], level: int, parent_norm: str, *, from_live: bool) -> list[dict[str, Any]]:
+        merged_list: list[dict[str, Any]] = []
+        for nd in nodes:
+            if not isinstance(nd, dict):
+                continue
+            item = dict(nd)
+            if from_live and db_roots:
+                db_match = _find_db_match(item, level, parent_norm)
+                _apply_meta(item, db_match)
+            if level == 1:
+                nid = str(item.get("id") or "").strip()
+                norm_low = _strip_chapter_ordinal_prefix(str(item.get("title") or "")).lower()
+                ch_meta = ch_meta_by_node_id.get(nid) or ch_meta_by_norm_title.get(norm_low)
+                _apply_meta(item, ch_meta)
+            cur_norm = _strip_chapter_ordinal_prefix(str(item.get("title") or "")).lower()
+            raw_children = item.get("children")
+            if isinstance(raw_children, list):
+                item["children"] = _clone_and_merge(raw_children, level + 1, cur_norm, from_live=from_live)
+            merged_list.append(item)
+        return merged_list
+
+    if live_roots:
+        return _clone_and_merge(live_roots, 1, "", from_live=True)
+    if db_roots:
+        return _clone_and_merge(db_roots, 1, "", from_live=False)
+    return []
+
+
+def _build_document_structure_for_assistant(
+    raw_dims: dict[str, Any],
+    parsed_docs: list[Any] | None = None,
+    fallback_sections: list[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """获取上传的各招标文件名、总页数及主要章节页码范围（优先读 _document_structure，缺失时由 parsed_docs 动态构建）。"""
+    doc_struct = raw_dims.get("_document_structure") if isinstance(raw_dims.get("_document_structure"), dict) else {}
+    stored_files = doc_struct.get("files") if isinstance(doc_struct.get("files"), list) else []
+    if stored_files:
+        return [f for f in stored_files if isinstance(f, dict) and str(f.get("file_name") or "").strip()]
+
+    if not parsed_docs:
+        return []
+
+    try:
+        from core.doc_engine.section_detector import SectionDetector
+
+        detector = SectionDetector()
+    except Exception:
+        detector = None
+
+    files_out: list[dict[str, Any]] = []
+    for idx, doc in enumerate(parsed_docs, 1):
+        content = str(getattr(doc, "parsed_content", "") or "")
+        if not content.strip():
+            continue
+        meta = doc.doc_metadata if isinstance(getattr(doc, "doc_metadata", None), dict) else {}
+        fname = str(getattr(doc, "original_name", "") or getattr(doc, "id", "") or f"招标文件{idx}").strip()
+        pcount = _infer_doc_page_count_for_assistant(content, meta)
+        toc = meta.get("toc") if isinstance(meta.get("toc"), list) else None
+        secs_out: list[dict[str, Any]] = []
+        if detector is not None:
+            try:
+                detected = detector.detect(
+                    content,
+                    toc=toc,
+                    default_doc_id=str(getattr(doc, "id", "") or f"doc_{idx}"),
+                    default_file_name=fname,
+                )
+                for sec in detected or []:
+                    if not isinstance(sec, dict):
+                        continue
+                    stitle = str(sec.get("title") or "").strip()
+                    if not stitle:
+                        continue
+                    secs_out.append({
+                        "title": stitle,
+                        "level": int(sec.get("level") or 1),
+                        "page_start": sec.get("page_start"),
+                        "page_end": sec.get("page_end"),
+                    })
+            except Exception:
+                secs_out = []
+        if not secs_out and fallback_sections and len(parsed_docs) == 1:
+            for sec in fallback_sections:
+                if isinstance(sec, dict) and str(sec.get("title") or "").strip():
+                    secs_out.append({
+                        "title": str(sec["title"]).strip(),
+                        "level": int(sec.get("level") or 1),
+                        "page_start": sec.get("page_start"),
+                        "page_end": sec.get("page_end"),
+                    })
+        files_out.append({
+            "file_name": fname,
+            "page_count": pcount,
+            "sections": secs_out,
+        })
+    return files_out
+
+
+def _format_format_spec_lines(format_spec: dict[str, Any]) -> list[str]:
+    """将招标文件《投标文件组成/格式》（_format_spec）整理为清晰完整的溯源清单。"""
+    if not isinstance(format_spec, dict) or not format_spec:
+        return []
+    lines: list[str] = []
+    handled_keys = {
+        "has_strict_format",
+        "is_form_only_spec",
+        "is_complete_spec",
+        "format_section",
+        "volumes",
+        "required_volumes",
+        "required_chapters",
+        "required_attachments",
+        "format_tree",
+    }
+
+    if format_spec.get("has_strict_format"):
+        lines.append("- 招标明确给定投标文件格式/组成要求：是（标书结构须严格遵循以下分册/必备章节/标准附件）")
+
+    raw_vols = format_spec.get("volumes") or format_spec.get("required_volumes")
+    if isinstance(raw_vols, list) and raw_vols:
+        vols = [str(v).strip() for v in raw_vols if str(v or "").strip()][:15]
+        if vols:
+            lines.append("- 要求分册：" + " / ".join(vols))
+
+    raw_req_ch = format_spec.get("required_chapters")
+    if isinstance(raw_req_ch, list) and raw_req_ch:
+        chs = [str(c).strip() for c in raw_req_ch if str(c or "").strip()][:25]
+        if chs:
+            lines.append("- 必备章节清单：" + "；".join(chs))
+
+    raw_atts = format_spec.get("required_attachments")
+    if isinstance(raw_atts, list) and raw_atts:
+        att_names: list[str] = []
+        for att in raw_atts[:30]:
+            if isinstance(att, dict):
+                full_t = str(att.get("full_title") or "").strip()
+                if not full_t:
+                    code = str(att.get("code") or att.get("attachment_code") or "").strip()
+                    title = str(att.get("title") or "").strip()
+                    full_t = f"{code} {title}".strip()
+                if full_t:
+                    att_names.append(full_t)
+            elif isinstance(att, str) and att.strip():
+                att_names.append(att.strip())
+        if att_names:
+            lines.append("- 标准附件清单：" + " / ".join(att_names))
+
+    raw_tree = format_spec.get("format_tree")
+    if isinstance(raw_tree, list) and raw_tree:
+        tree_parts: list[str] = []
+        for nd in raw_tree[:15]:
+            if not isinstance(nd, dict):
+                continue
+            t = str(nd.get("title") or "").strip()
+            if not t:
+                continue
+            children = nd.get("children") if isinstance(nd.get("children"), list) else []
+            child_titles = [
+                str(c.get("title") or "").strip()
+                for c in children[:10]
+                if isinstance(c, dict) and str(c.get("title") or "").strip()
+            ]
+            if child_titles:
+                tree_parts.append(f"{t}（含：{'、'.join(child_titles)}）")
+            else:
+                tree_parts.append(t)
+        if tree_parts and (not raw_req_ch or any("（含：" in p for p in tree_parts)):
+            lines.append("- 招标格式层级结构：" + "；".join(tree_parts))
+
+    for fk, fv in format_spec.items():
+        if str(fk).startswith("_") or fk in handled_keys or fv in (None, "", [], {}):
+            continue
+        s = json.dumps(fv, ensure_ascii=False)[:260] if isinstance(fv, (dict, list)) else str(fv).strip()[:260]
+        if s:
+            lines.append(f"- {fk}：{s}")
+
+    return lines
 
 
 def _format_analysis_summary_for_assistant(
     analysis: Any,
     *,
     stage: str,
-    max_chars: int = 8500,
+    parsed_docs: list[Any] | None = None,
+    max_chars: int = 9000,
 ) -> str:
-    """从 Analysis 提取结构化招标解读摘要（概况、评分细则、★/▲条款、废标红线、格式与文档结构）。"""
-    if analysis is None:
-        return ""
-
-    raw_dims = analysis.dimensions if isinstance(analysis.dimensions, dict) else {}
+    """从 Analysis 与已解析文档提取全量结构化招标摘要（概况、评分细则、★/▲条款、废标红线、投标格式规范与文档目录页码）。"""
+    raw_dims = analysis.dimensions if (analysis is not None and isinstance(analysis.dimensions, dict)) else {}
     key_points = raw_dims.get("_key_points") if isinstance(raw_dims.get("_key_points"), dict) else {}
     format_spec = raw_dims.get("_format_spec") if isinstance(raw_dims.get("_format_spec"), dict) else {}
-    doc_struct = raw_dims.get("_document_structure") if isinstance(raw_dims.get("_document_structure"), dict) else {}
-    scoring_matrix = analysis.scoring_matrix if isinstance(analysis.scoring_matrix, dict) else {}
-    risk_flags = analysis.risk_flags if isinstance(analysis.risk_flags, dict) else {}
+    scoring_matrix = analysis.scoring_matrix if (analysis is not None and isinstance(analysis.scoring_matrix, dict)) else {}
+    risk_flags = analysis.risk_flags if (analysis is not None and isinstance(analysis.risk_flags, dict)) else {}
+    fallback_sections = (
+        list(analysis.sections)
+        if (analysis is not None and isinstance(analysis.sections, list))
+        else None
+    )
+
+    if not format_spec and parsed_docs:
+        try:
+            from core.doc_engine.tender_locator import format_multi_doc_tender_text
+            from services.generate.skills.outline_gen_skill import extract_tender_format_spec
+
+            corpus = format_multi_doc_tender_text([
+                {
+                    "doc_id": str(getattr(d, "id", "") or f"doc_{i}"),
+                    "file_name": str(getattr(d, "original_name", "") or f"招标文件{i}"),
+                    "text": str(getattr(d, "parsed_content", "") or ""),
+                }
+                for i, d in enumerate(parsed_docs, 1)
+                if str(getattr(d, "parsed_content", "") or "").strip()
+            ])
+            extracted = extract_tender_format_spec(corpus, max_chars=4000)
+            if (
+                extracted.get("has_strict_format")
+                or extracted.get("volumes")
+                or extracted.get("required_chapters")
+                or extracted.get("required_attachments")
+            ):
+                format_spec = {
+                    "has_strict_format": bool(extracted.get("has_strict_format")),
+                    "volumes": list(extracted.get("volumes") or []),
+                    "required_chapters": list(extracted.get("required_chapters") or []),
+                    "required_attachments": list(extracted.get("required_attachments") or []),
+                    "format_tree": list(extracted.get("format_tree") or []),
+                }
+        except Exception:
+            pass
 
     blocks: list[str] = []
 
@@ -2380,34 +3137,11 @@ def _format_analysis_summary_for_assistant(
     if overview_lines:
         blocks.append("### 项目概况与核心商务条款\n" + "\n".join(overview_lines))
 
-    # 2. 评分细则（合并 scoring_matrix.rows 与 _key_points.scoring_points）
+    # 2. 评分细则（合并 _key_points.scoring_points 与 scoring_matrix.rows，保留 sp_id 便于与大纲溯源标签互查）
     scoring_lines: list[str] = []
     seen_scoring: set[str] = set()
-    rows = scoring_matrix.get("rows") if isinstance(scoring_matrix.get("rows"), list) else []
-    for r in rows[:40]:
-        if not isinstance(r, dict):
-            continue
-        item_name = str(r.get("item") or "").strip()
-        if not item_name:
-            continue
-        clause = str(r.get("clause_no") or "").strip()
-        dedupe_k = f"{clause}|{item_name}"
-        if dedupe_k in seen_scoring:
-            continue
-        seen_scoring.add(dedupe_k)
-        cat = str(r.get("category") or "").strip()
-        score = r.get("score") if r.get("score") is not None else r.get("max_score")
-        criteria = str(r.get("criteria") or r.get("full_score_criteria") or "").strip()[:200]
-        sec = str(r.get("response_section") or r.get("suggested_section") or "").strip()
-        ev = str(r.get("evidence_or_focus") or "").strip()[:120]
-        head = f"{f'[{cat}]' if cat else ''}{f'{clause} ' if clause else ''}{item_name}".strip()
-        if score is not None and str(score) != "":
-            head += f"（{score}分）"
-        detail_bits = [b for b in (f"标准:{criteria}" if criteria else "", f"建议章节:{sec}" if sec else "", f"佐证:{ev}" if ev else "") if b]
-        scoring_lines.append(f"- {head}" + (f" | {'；'.join(detail_bits)}" if detail_bits else ""))
-
     kp_scores = key_points.get("scoring_points") if isinstance(key_points.get("scoring_points"), list) else []
-    for sp in kp_scores[:40]:
+    for idx, sp in enumerate(kp_scores[:45], 1):
         if not isinstance(sp, dict):
             continue
         item_name = str(sp.get("item") or "").strip()
@@ -2418,15 +3152,40 @@ def _format_analysis_summary_for_assistant(
         if dedupe_k in seen_scoring:
             continue
         seen_scoring.add(dedupe_k)
+        sp_id = str(sp.get("id") or sp.get("sp_id") or f"SP-{idx:03d}").strip()
         cat = str(sp.get("category") or "").strip()
-        score = sp.get("score")
-        criteria = str(sp.get("full_score_criteria") or sp.get("criteria") or "").strip()[:200]
+        score_s = _format_score_num(sp.get("score"))
+        criteria = str(sp.get("full_score_criteria") or sp.get("criteria") or "").strip()[:220]
         sec = str(sp.get("suggested_section") or "").strip()
         ev = str(sp.get("evidence_or_focus") or "").strip()[:120]
-        head = f"{f'[{cat}]' if cat else ''}{f'{clause} ' if clause else ''}{item_name}".strip()
-        if score is not None and str(score) != "":
-            head += f"（{score}分）"
+        head = f"[{sp_id}] {f'[{cat}]' if cat else ''}{f'{clause} ' if clause else ''}{item_name}".strip()
+        if score_s:
+            head += f"（{score_s}分）"
         detail_bits = [b for b in (f"满分标准:{criteria}" if criteria else "", f"建议章节:{sec}" if sec else "", f"佐证:{ev}" if ev else "") if b]
+        scoring_lines.append(f"- {head}" + (f" | {'；'.join(detail_bits)}" if detail_bits else ""))
+
+    rows = scoring_matrix.get("rows") if isinstance(scoring_matrix.get("rows"), list) else []
+    for idx, r in enumerate(rows[:45], 1):
+        if not isinstance(r, dict):
+            continue
+        item_name = str(r.get("item") or "").strip()
+        if not item_name:
+            continue
+        clause = str(r.get("clause_no") or "").strip()
+        dedupe_k = f"{clause}|{item_name}"
+        if dedupe_k in seen_scoring:
+            continue
+        seen_scoring.add(dedupe_k)
+        sp_id = str(r.get("id") or r.get("sp_id") or f"SP-{idx:03d}").strip()
+        cat = str(r.get("category") or "").strip()
+        score_s = _format_score_num(r.get("score") if r.get("score") is not None else r.get("max_score"))
+        criteria = str(r.get("criteria") or r.get("full_score_criteria") or "").strip()[:220]
+        sec = str(r.get("response_section") or r.get("suggested_section") or "").strip()
+        ev = str(r.get("evidence_or_focus") or "").strip()[:120]
+        head = f"[{sp_id}] {f'[{cat}]' if cat else ''}{f'{clause} ' if clause else ''}{item_name}".strip()
+        if score_s:
+            head += f"（{score_s}分）"
+        detail_bits = [b for b in (f"标准:{criteria}" if criteria else "", f"建议章节:{sec}" if sec else "", f"佐证:{ev}" if ev else "") if b]
         scoring_lines.append(f"- {head}" + (f" | {'；'.join(detail_bits)}" if detail_bits else ""))
 
     if scoring_lines:
@@ -2438,9 +3197,10 @@ def _format_analysis_summary_for_assistant(
     mand_items = key_points.get("mandatory_technical") if isinstance(key_points.get("mandatory_technical"), list) else []
     if mand_items:
         mand_lines: list[str] = []
-        for item in mand_items[:35]:
+        for idx, item in enumerate(mand_items[:35], 1):
             if not isinstance(item, dict):
                 continue
+            req_id = str(item.get("id") or item.get("req_id") or f"TP-{idx:03d}").strip()
             marker = str(item.get("marker") or ("★" if item.get("level") == "star" else "▲")).strip()
             clause = str(item.get("clause_no") or "").strip()
             module = str(item.get("module") or "").strip()
@@ -2448,80 +3208,97 @@ def _format_analysis_summary_for_assistant(
             ev = str(item.get("evidence_required") or "").strip()[:100]
             if not req:
                 continue
-            prefix = f"{marker}{clause}" if clause else marker
+            prefix = f"[{req_id}] {marker}{clause}" if clause else f"[{req_id}] {marker}"
             mod_tag = f"[{module}] " if module else ""
             ev_tag = f"（需佐证：{ev}）" if ev else ""
             mand_lines.append(f"- {prefix} {mod_tag}{req}{ev_tag}")
         if mand_lines:
             blocks.append("### ★/▲ 实质性技术要求\n" + "\n".join(mand_lines))
 
-    # 4. 资格审查与废标红线
+    # 4. 资格审查、废标红线与风险提示
     qual_lines: list[str] = []
     qual_items = key_points.get("qualification_redlines") if isinstance(key_points.get("qualification_redlines"), list) else []
-    for item in qual_items[:25]:
+    for idx, item in enumerate(qual_items[:25], 1):
         if not isinstance(item, dict):
             continue
         req = str(item.get("requirement") or "").strip()[:200]
         if not req:
             continue
+        req_id = str(item.get("id") or item.get("req_id") or f"DQ-{idx:03d}").strip()
         clause = str(item.get("clause_no") or "").strip()
         cat = str(item.get("category") or "").strip()
         disq = "【废标项】" if item.get("is_disqualification") else ""
         ev = str(item.get("evidence_required") or "").strip()[:80]
         qual_lines.append(
-            f"- {disq}{f'{clause} ' if clause else ''}{f'[{cat}] ' if cat else ''}{req}{f'（材料：{ev}）' if ev else ''}"
+            f"- [{req_id}] {disq}{f'{clause} ' if clause else ''}{f'[{cat}] ' if cat else ''}{req}{f'（材料：{ev}）' if ev else ''}"
         )
     risks = risk_flags.get("risks") if isinstance(risk_flags.get("risks"), list) else []
     for r in risks[:15]:
         if not isinstance(r, dict):
             continue
-        desc = str(r.get("description") or r.get("clause_content") or r.get("title") or "").strip()[:180]
-        if desc:
+        title = str(r.get("title") or "").strip()
+        desc = str(r.get("description") or r.get("clause_content") or "").strip()[:180]
+        body = f"{title}：{desc}" if (title and desc and title not in desc) else (desc or title)
+        if body:
             sev = str(r.get("severity") or r.get("level") or "").strip()
-            qual_lines.append(f"- [风险/{sev or '关注'}] {desc}")
+            qual_lines.append(f"- [风险/{sev or '关注'}] {body}")
     if qual_lines:
-        blocks.append("### 资格条件与废标红线\n" + "\n".join(qual_lines))
+        blocks.append("### 资格条件、废标红线与风险提示\n" + "\n".join(qual_lines))
 
-    # 5. 投标文件格式与组成要求 + 文档目录结构
-    fmt_lines: list[str] = []
-    if format_spec:
-        for fk, fv in format_spec.items():
-            if str(fk).startswith("_") or fv in (None, "", [], {}):
-                continue
-            s = json.dumps(fv, ensure_ascii=False)[:260] if isinstance(fv, (dict, list)) else str(fv).strip()[:260]
-            if s:
-                fmt_lines.append(f"- {fk}：{s}")
+    # 5. 投标文件格式组成（format_spec）与招标附件目录页码结构（document_structure）
+    fmt_lines: list[str] = _format_format_spec_lines(format_spec)
     sub_fmt = key_points.get("submission_format") if isinstance(key_points.get("submission_format"), list) else []
     for item in sub_fmt[:15]:
         if isinstance(item, dict):
             req = str(item.get("requirement") or item.get("detail") or item.get("content") or "").strip()[:200]
             if req:
-                fmt_lines.append(f"- {req}")
+                fmt_lines.append(f"- 格式补充要求：{req}")
         elif isinstance(item, str) and item.strip():
-            fmt_lines.append(f"- {item.strip()[:200]}")
-    struct_files = doc_struct.get("files") if isinstance(doc_struct.get("files"), list) else []
+            fmt_lines.append(f"- 格式补充要求：{item.strip()[:200]}")
+
+    struct_files = _build_document_structure_for_assistant(
+        raw_dims,
+        parsed_docs=parsed_docs,
+        fallback_sections=fallback_sections,
+    )
     if struct_files:
-        for fobj in struct_files[:10]:
-            if not isinstance(fobj, dict):
-                continue
+        for fobj in struct_files[:12]:
             fname = str(fobj.get("file_name") or "").strip()
+            if not fname:
+                continue
             pcount = fobj.get("page_count")
             secs = fobj.get("sections") if isinstance(fobj.get("sections"), list) else []
-            sec_titles = [
-                str(s.get("title") or "").strip()
-                for s in secs[:10]
-                if isinstance(s, dict) and str(s.get("title") or "").strip()
-            ]
-            if fname:
-                page_note = f"（约{pcount}页）" if pcount else ""
-                sec_note = f"：{' / '.join(sec_titles)}" if sec_titles else ""
-                fmt_lines.append(f"- 招标附件《{fname}》{page_note}{sec_note}")
-    if fmt_lines:
-        blocks.append("### 投标文件格式组成与招标附件结构\n" + "\n".join(fmt_lines))
+            sec_labels: list[str] = []
+            # 若章节数较多，优先保留 1~2 级主要章节
+            selected_secs = secs
+            if len(secs) > 14:
+                top_secs = [s for s in secs if isinstance(s, dict) and int(s.get("level") or 1) <= 2]
+                if top_secs:
+                    selected_secs = top_secs
+            for s in selected_secs[:16]:
+                if not isinstance(s, dict):
+                    continue
+                st = str(s.get("title") or "").strip()
+                if not st:
+                    continue
+                ps = s.get("page_start")
+                pe = s.get("page_end")
+                if ps is not None and pe is not None and str(pe) != str(ps):
+                    sec_labels.append(f"{st}(P{ps}-P{pe})")
+                elif ps is not None:
+                    sec_labels.append(f"{st}(P{ps})")
+                else:
+                    sec_labels.append(st)
+            page_note = f"（共{pcount}页）" if pcount else ""
+            sec_note = f"：{' / '.join(sec_labels)}" if sec_labels else ""
+            fmt_lines.append(f"- 招标原件《{fname}》{page_note}{sec_note}")
 
-    # 6. 商务与合同补充要点（非 outline 阶段若还有空间）
+    if fmt_lines:
+        blocks.append("### 投标文件格式组成（format_spec）与招标附件目录页码结构\n" + "\n".join(fmt_lines))
+
+    # 6. 商务与合同补充要点（全阶段保留，不割裂隐藏）
     comm_items = key_points.get("commercial_contract") if isinstance(key_points.get("commercial_contract"), list) else []
-    if comm_items and stage != "outline":
+    if comm_items:
         comm_lines = []
         for item in comm_items[:12]:
             if isinstance(item, dict):
@@ -2551,10 +3328,23 @@ def _format_outline_tree_for_assistant(
     raw_outline: Any,
     db_chapters: list[Any] | None = None,
     *,
-    max_chars: int = 6500,
+    analysis: Any = None,
+    selected_sub_node_ids: Sequence[str] | None = None,
+    db_outline_tree: Any = None,
+    outline_score_mapping: dict[str, Any] | None = None,
+    max_chars: int = 7500,
+    include_progress_footer: bool = True,
 ) -> str:
-    """将 1~4 级投标大纲目录树格式化为清晰带缩进的层级视图。"""
-    root_nodes = _extract_outline_root_nodes(raw_outline)
+    """将 1~4 级投标大纲目录树格式化为带生成依据溯源标签与勾选聚焦标记的层级视图。"""
+    if db_outline_tree is not None or outline_score_mapping is not None:
+        root_nodes = _merge_outline_with_db_metadata(
+            raw_outline,
+            db_outline_tree,
+            outline_score_mapping=outline_score_mapping,
+        )
+    else:
+        root_nodes = _extract_outline_root_nodes(raw_outline)
+
     if not root_nodes and db_chapters:
         root_nodes = [
             {"id": str(ch.id), "title": str(ch.title or ""), "level": 1, "children": []}
@@ -2563,6 +3353,9 @@ def _format_outline_tree_for_assistant(
         ]
     if not root_nodes:
         return ""
+
+    selected_id_set = set(_normalize_selected_sub_node_ids(selected_sub_node_ids))
+    sp_lookup, req_lookup, req_by_clause = _build_analysis_provenance_maps(analysis)
 
     lines: list[str] = []
 
@@ -2574,24 +3367,15 @@ def _format_outline_tree_for_assistant(
             if not isinstance(node, dict):
                 continue
             title = str(node.get("title") or f"未命名章节{idx}").strip()
-            tags: list[str] = []
-            if node.get("chapter_type"):
-                tags.append(str(node["chapter_type"]))
-            if node.get("target_words"):
-                tags.append(f"目标约{node['target_words']}字")
-            if node.get("format_locked"):
-                tags.append("格式锁定")
-            smap = node.get("score_mapping")
-            if isinstance(smap, list) and smap:
-                tags.append("对应评分:" + "、".join(str(x) for x in smap[:4]))
-            elif isinstance(smap, str) and smap.strip():
-                tags.append(f"对应评分:{smap.strip()}")
-            rmap = node.get("req_mapping")
-            if isinstance(rmap, list) and rmap:
-                tags.append("对应条款:" + "、".join(str(x) for x in rmap[:4]))
-            elif isinstance(rmap, str) and rmap.strip():
-                tags.append(f"对应条款:{rmap.strip()}")
-            suffix = f"（{'；'.join(tags)}）" if tags else ""
+            tags, _ = _build_node_provenance_tags(
+                node,
+                selected_id_set=selected_id_set,
+                sp_lookup=sp_lookup,
+                req_lookup=req_lookup,
+                req_by_clause=req_by_clause,
+                include_description=True,
+            )
+            suffix = (" " + " ".join(tags)) if tags else ""
             lines.append(f"{indent}- [{level}级] {title}{suffix}")
             children = node.get("children")
             if isinstance(children, list) and children:
@@ -2599,7 +3383,7 @@ def _format_outline_tree_for_assistant(
 
     _walk(root_nodes, 1)
 
-    if db_chapters:
+    if include_progress_footer and db_chapters:
         total_ch = len(db_chapters)
         written_ch = sum(1 for ch in db_chapters if str(ch.content or "").strip())
         lines.append(f"\n（章节撰写进度：共 {total_ch} 章，已有正文 {written_ch} 章，待撰写 {max(0, total_ch - written_ch)} 章）")
@@ -2647,35 +3431,10 @@ def _find_outline_node_for_chapter(
     return None
 
 
-def _extract_focused_subsection(
-    chapter_content: str,
-    message: str,
-    outline_node: dict[str, Any] | None = None,
-) -> tuple[str, str]:
-    """当用户提问点名某小节（如 `3.2.1` 或小节标题）时，从章节正文中精准提取该小节及子内容。"""
-    text = str(chapter_content or "")
-    query = str(message or "").strip()
-    if not text.strip() or not query:
-        return "", ""
-
-    masked_q = re.sub(r"《[^》]{1,120}》", " ", query)
-    masked_q = re.sub(r"[A-Za-z0-9_\-\u4e00-\u9fff.]+\.(?:pdf|docx?|xlsx?|txt)", " ", masked_q, flags=re.IGNORECASE)
-
-    dotted_nums: list[str] = []
-    for m in _DOTTED_SUB_NUM_RE.finditer(masked_q):
-        num_str = m.group(1)
-        if len(num_str.split(".", 1)[0]) >= 4:
-            continue
-        if _DOTTED_NUM_PREV_EXCLUDE_RE.search(masked_q[: m.start()]):
-            continue
-        if _DOTTED_NUM_NEXT_EXCLUDE_RE.search(masked_q[m.end() :]):
-            continue
-        if num_str not in dotted_nums:
-            dotted_nums.append(num_str)
-
-    # 扫描正文全部 Markdown 标题与多级编号标题，定位目标小节边界
-    lines = text.splitlines()
-    headings: list[tuple[int, int, str, str]] = []  # (line_idx, level, raw_heading, dotted_num)
+def _scan_chapter_headings(text: str) -> tuple[list[str], list[tuple[int, int, str, str]]]:
+    """扫描章节正文全部 Markdown 标题与多级编号标题，返回 (lines, [(line_idx, level, raw_heading, dotted_num)])。"""
+    lines = str(text or "").splitlines()
+    headings: list[tuple[int, int, str, str]] = []
     in_fence = False
     for idx, raw_ln in enumerate(lines):
         stripped = raw_ln.strip()
@@ -2696,6 +3455,195 @@ def _extract_focused_subsection(
             num_tok = m_nh.group(1)
             lvl = min(6, num_tok.count(".") + 1)
             headings.append((idx, lvl, stripped, num_tok))
+    return lines, headings
+
+
+def _extract_dotted_sub_nums(query: str) -> list[str]:
+    masked_q = re.sub(r"《[^》]{1,120}》", " ", str(query or ""))
+    masked_q = re.sub(r"[A-Za-z0-9_\-\u4e00-\u9fff.]+\.(?:pdf|docx?|xlsx?|txt)", " ", masked_q, flags=re.IGNORECASE)
+    dotted_nums: list[str] = []
+    for m in _DOTTED_SUB_NUM_RE.finditer(masked_q):
+        num_str = m.group(1)
+        if len(num_str.split(".", 1)[0]) >= 4:
+            continue
+        if _DOTTED_NUM_PREV_EXCLUDE_RE.search(masked_q[: m.start()]):
+            continue
+        if _DOTTED_NUM_NEXT_EXCLUDE_RE.search(masked_q[m.end() :]):
+            continue
+        if num_str not in dotted_nums:
+            dotted_nums.append(num_str)
+    return dotted_nums
+
+
+def _collect_outline_node_records(root_nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """递归遍历大纲目录树，记录每个节点（1~4级）的祖先路径、所属一级章与编号索引。"""
+    records: list[dict[str, Any]] = []
+
+    def _walk(
+        nodes: list[Any],
+        level: int,
+        top_node: dict[str, Any] | None,
+        ancestors: list[str],
+    ) -> None:
+        if level > 5:
+            return
+        for nd in nodes:
+            if not isinstance(nd, dict):
+                continue
+            title = str(nd.get("title") or "").strip()
+            nid = str(nd.get("id") or "").strip()
+            cur_top = nd if level == 1 else top_node
+            m_num = re.match(r"^\s*(\d+(?:\.\d+){1,3})(?=[\s、.．]|$)", title)
+            dotted_num = m_num.group(1) if m_num else ""
+            path_parts = [*ancestors, title] if title else list(ancestors)
+            records.append({
+                "id": nid,
+                "node": nd,
+                "level": level,
+                "title": title,
+                "norm_title": _strip_chapter_ordinal_prefix(title).lower(),
+                "dotted_num": dotted_num,
+                "top_node": cur_top,
+                "ancestors": list(ancestors),
+                "path_str": " > ".join(p for p in path_parts if p),
+            })
+            children = nd.get("children")
+            if isinstance(children, list) and children:
+                _walk(children, level + 1, cur_top, path_parts)
+
+    _walk(root_nodes, 1, None, [])
+    return records
+
+
+def _find_mentioned_outline_nodes(
+    message: str,
+    node_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """识别提问中明确点名的 2~4 级（或 1 级）大纲节点（按点号编号如 3.2.1 或核心标题匹配）。"""
+    if not message or not node_records:
+        return []
+    masked = _PROJECT_TENDER_REF_PREFIX_RE.sub(" ", message)
+    dotted_nums = _extract_dotted_sub_nums(masked)
+    matched: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _add(rec: dict[str, Any]) -> None:
+        key = rec["id"] or rec["path_str"]
+        if key and key not in seen_keys:
+            seen_keys.add(key)
+            matched.append(rec)
+
+    if dotted_nums:
+        for dn in dotted_nums:
+            for rec in node_records:
+                if rec["dotted_num"] == dn:
+                    _add(rec)
+                    break
+            else:
+                for rec in node_records:
+                    if re.search(rf"(?<![\d.]){re.escape(dn)}(?![\d.])", rec["title"]):
+                        _add(rec)
+                        break
+
+    masked_low = masked.lower()
+    # 按核心标题匹配（优先匹配更长、更具体的 2~4 级小节标题）
+    title_candidates: list[tuple[int, int, dict[str, Any]]] = []
+    for rec in node_records:
+        core = rec["norm_title"]
+        if len(core) >= 3 and core in masked_low:
+            title_candidates.append((len(core), rec["level"], rec))
+    title_candidates.sort(key=lambda x: (-x[0], -x[1]))
+    for _clen, _lvl, rec in title_candidates[:4]:
+        _add(rec)
+
+    return matched[:5]
+
+
+def _extract_subsection_excerpt_for_node(
+    chapter_content: str,
+    sub_node: dict[str, Any],
+    top_outline_node: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """根据大纲节点对象从章节正文中精准截取对应小节（含其子小节）原文。"""
+    text = str(chapter_content or "")
+    if not text.strip() or not isinstance(sub_node, dict):
+        return "", ""
+
+    node_id = str(sub_node.get("id") or "").strip()
+    node_title = str(sub_node.get("title") or "").strip()
+    if not node_title:
+        return "", ""
+
+    lines, headings = _scan_chapter_headings(text)
+    m_num = re.match(r"^\s*(\d+(?:\.\d+){1,3})(?=[\s、.．]|$)", node_title)
+    target_num = m_num.group(1) if m_num else ""
+    target_core = _strip_chapter_ordinal_prefix(node_title).lower()
+
+    matched_pos: int | None = None
+    if target_num:
+        for h_pos, (_li, _lvl, htext, hnum) in enumerate(headings):
+            if hnum == target_num:
+                matched_pos = h_pos
+                break
+            if re.search(rf"(?<![\d.]){re.escape(target_num)}(?![\d.])", htext):
+                matched_pos = h_pos
+                break
+
+    if matched_pos is None and target_core:
+        for h_pos, (_li, _lvl, htext, _hnum) in enumerate(headings):
+            h_core = _strip_chapter_ordinal_prefix(htext).lower()
+            if h_core == target_core or (len(target_core) >= 4 and (target_core in h_core or h_core in target_core)):
+                matched_pos = h_pos
+                break
+
+    if matched_pos is not None:
+        start_li, target_lvl, heading_text, _ = headings[matched_pos]
+        end_li = len(lines)
+        for nxt_li, nxt_lvl, _, _ in headings[matched_pos + 1 :]:
+            if nxt_lvl <= target_lvl:
+                end_li = nxt_li
+                break
+        excerpt = "\n".join(lines[start_li:end_li]).strip()
+        if excerpt:
+            return heading_text, excerpt
+
+    # 兜底：复用 subsection_ops，支持叶子节点以及中间父节点（汇总其下属叶子内容）
+    if top_outline_node is not None and node_id:
+        try:
+            from services.generate.subsection_ops import parse_chapter_subsections
+
+            parsed = parse_chapter_subsections(text, top_outline_node)
+            parts: list[str] = []
+            for sub in parsed.get("subsections") or []:
+                sid = str(sub.get("sub_node_id") or "").strip()
+                anc_ids = [str(a) for a in (sub.get("ancestor_ids") or [])]
+                if (sid == node_id or node_id in anc_ids) and sub.get("has_content"):
+                    h_line = str(sub.get("heading_line") or sub.get("title") or "").strip()
+                    body = str(sub.get("content") or "").strip()
+                    parts.append(f"{h_line}\n{body}" if h_line else body)
+            if parts:
+                return node_title, "\n\n".join(parts)
+        except Exception:
+            pass
+
+    return node_title, ""
+
+
+def _extract_focused_subsection(
+    chapter_content: str,
+    message: str,
+    outline_node: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """当用户提问点名某小节（如 `3.2.1` 或小节标题）时，从章节正文中精准提取该小节及子内容。"""
+    text = str(chapter_content or "")
+    query = str(message or "").strip()
+    if not text.strip() or not query:
+        return "", ""
+
+    masked_q = re.sub(r"《[^》]{1,120}》", " ", query)
+    masked_q = re.sub(r"[A-Za-z0-9_\-\u4e00-\u9fff.]+\.(?:pdf|docx?|xlsx?|txt)", " ", masked_q, flags=re.IGNORECASE)
+    dotted_nums = _extract_dotted_sub_nums(masked_q)
+    lines, headings = _scan_chapter_headings(text)
 
     matched_pos: int | None = None
     if dotted_nums:
@@ -2755,20 +3703,72 @@ def _extract_focused_subsection(
     return "", ""
 
 
+def _match_db_chapter_for_top_node(
+    top_node: dict[str, Any] | None,
+    db_chapters: list[Any],
+    outline_score_mapping: dict[str, Any] | None,
+) -> Any:
+    if not top_node or not db_chapters:
+        return None
+    top_id = str(top_node.get("id") or "").strip()
+    top_title = str(top_node.get("title") or "").strip()
+    if top_id and isinstance(outline_score_mapping, dict):
+        ch_map = outline_score_mapping.get("chapters")
+        if isinstance(ch_map, dict):
+            for cid, meta in ch_map.items():
+                if isinstance(meta, dict) and str(meta.get("node_id") or "").strip() == top_id:
+                    hit = next((c for c in db_chapters if str(c.id) == str(cid)), None)
+                    if hit is not None:
+                        return hit
+    if top_id:
+        hit = next((c for c in db_chapters if str(c.id) == top_id), None)
+        if hit is not None:
+            return hit
+    norm_top = _strip_chapter_ordinal_prefix(top_title).lower()
+    for ch in db_chapters:
+        ct = str(ch.title or "").strip()
+        if ct == top_title or (norm_top and _strip_chapter_ordinal_prefix(ct).lower() == norm_top):
+            return ch
+    return None
+
+
+def _sanitize_retrieval_term(term: str) -> str:
+    cleaned = _SCOPE_NOISE_RE.sub(" ", str(term or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:48]
+
+
 def _resolve_chapter_context_for_assistant(
     *,
     message: str,
     db_chapters: list[Any],
     outline_root_nodes: list[dict[str, Any]],
     outline_score_mapping: dict[str, Any] | None,
+    project: Any = None,
+    analysis: Any = None,
     active_chapter_id: str = "",
     active_chapter_title: str = "",
     current_chapter_content: str = "",
+    selected_sub_node_ids: Sequence[str] | None = None,
+    current_chapter_supplement: str = "",
+    stage: str = "content",
 ) -> dict[str, Any]:
-    """智能解析当前要诊断的目标章节正文与聚焦小节（前端实时快照优先，问题点名他章时查 DB 补齐）。"""
+    """全景解析章节进度概览、目标章节正文、勾选/点名小节原文与溯源、补充素材、历史修改意见及【待补】清单。"""
     active_id = (active_chapter_id or "").strip()
     active_title = (active_chapter_title or "").strip()
     live_body = str(current_chapter_content or "")
+    live_supp = str(current_chapter_supplement or "").strip()
+    clean_selected_ids = _normalize_selected_sub_node_ids(selected_sub_node_ids)
+    selected_id_set = set(clean_selected_ids)
+
+    sp_lookup, req_lookup, req_by_clause = _build_analysis_provenance_maps(analysis)
+    node_records = _collect_outline_node_records(outline_root_nodes)
+    record_by_id: dict[str, dict[str, Any]] = {r["id"]: r for r in node_records if r["id"]}
+
+    selected_records: list[dict[str, Any]] = [
+        record_by_id[sid] for sid in clean_selected_ids if sid in record_by_id
+    ]
+    mentioned_records = _find_mentioned_outline_nodes(message, node_records)
 
     # 1. 查找当前活跃章节对应的 DB Chapter
     active_db_ch: Any = None
@@ -2792,7 +3792,7 @@ def _resolve_chapter_context_for_assistant(
                 active_db_ch = ch
                 break
 
-    # 2. 检查提问中是否显式点名某个投标章节（先剔除“招标文件第X章”避免误匹配）
+    # 2. 检查提问中是否显式点名某个投标章节或具体小节（先剔除“招标文件第X章”避免误匹配）
     masked_for_bid_ch = _PROJECT_TENDER_REF_PREFIX_RE.sub(" ", message or "")
     mentioned_ch: Any = None
 
@@ -2823,37 +3823,66 @@ def _resolve_chapter_context_for_assistant(
                 if mentioned_ch is None and 1 <= ord_num <= len(db_chapters):
                     mentioned_ch = db_chapters[ord_num - 1]
 
-    # 3. 确定最终生效的目标章节与正文（前端 live 快照在同章时优先）
+    # 2c. 若问题点名了 2~4 级小节（如“为什么 3.2.1 小节叫这个名字”），自动定位其所属一级章
+    if mentioned_ch is None and mentioned_records:
+        for mrec in mentioned_records:
+            owner = _match_db_chapter_for_top_node(mrec.get("top_node"), db_chapters, outline_score_mapping)
+            if owner is not None:
+                mentioned_ch = owner
+                break
+
+    # 3. 确定最终生效的目标章节与正文（前端 live 快照在同章时优先，绝不混入旧版 DB 草稿）
     target_id = active_id
     target_title = active_title
     target_content = ""
+    target_is_active = False
+
+    def _is_same_as_active(ch_obj: Any) -> bool:
+        if ch_obj is None:
+            return False
+        if active_db_ch is not None and str(active_db_ch.id) == str(ch_obj.id):
+            return True
+        if active_id and str(ch_obj.id) == active_id:
+            return True
+        if active_title:
+            return (
+                _strip_chapter_ordinal_prefix(active_title).lower()
+                == _strip_chapter_ordinal_prefix(str(ch_obj.title or "")).lower()
+            )
+        return False
 
     if mentioned_ch is not None:
-        same_as_active = (
-            (active_db_ch is not None and str(active_db_ch.id) == str(mentioned_ch.id))
-            or (
-                bool(active_title)
-                and _strip_chapter_ordinal_prefix(active_title).lower()
-                == _strip_chapter_ordinal_prefix(str(mentioned_ch.title or "")).lower()
-            )
-        )
+        target_is_active = _is_same_as_active(mentioned_ch)
         target_id = str(mentioned_ch.id)
         target_title = (
-            active_title if (same_as_active and active_title) else str(mentioned_ch.title or "")
+            active_title if (target_is_active and active_title) else str(mentioned_ch.title or "")
         )
         target_content = (
             live_body
-            if (same_as_active and live_body.strip())
+            if (target_is_active and live_body.strip())
             else str(mentioned_ch.content or "")
         )
     elif live_body.strip():
+        target_is_active = True
         target_id = str(active_db_ch.id) if active_db_ch is not None else active_id
         target_title = active_title or (str(active_db_ch.title or "") if active_db_ch is not None else "")
         target_content = live_body
     elif active_db_ch is not None:
+        target_is_active = True
         target_id = str(active_db_ch.id)
         target_title = active_title or str(active_db_ch.title or "")
         target_content = str(active_db_ch.content or "")
+    elif selected_records:
+        # 未显式传 active_chapter 时，依据用户勾选的小节自动反推所属一级章
+        sel_top = selected_records[0].get("top_node")
+        sel_owner = _match_db_chapter_for_top_node(sel_top, db_chapters, outline_score_mapping)
+        if sel_owner is not None:
+            target_id = str(sel_owner.id)
+            target_title = str(sel_owner.title or "")
+            target_content = str(sel_owner.content or "")
+        elif isinstance(sel_top, dict):
+            target_id = str(sel_top.get("id") or "")
+            target_title = str(sel_top.get("title") or "")
 
     outline_node = _find_outline_node_for_chapter(
         outline_root_nodes,
@@ -2867,20 +3896,193 @@ def _resolve_chapter_context_for_assistant(
         outline_node=outline_node,
     )
 
-    # 组装适合送入 LLM 的章节正文视图
-    formatted_block = ""
-    if target_title or target_content.strip():
-        parts: list[str] = []
+    # 收集检索增强词（点名章节/小节标题 + 勾选小节标题 + 绑定评分项名称/★条款/附件号）
+    retrieval_terms: list[str] = []
+    seen_rt: set[str] = set()
+
+    def _add_rt(raw_term: str) -> None:
+        t = _sanitize_retrieval_term(raw_term)
+        if not t or len(t) < 2 or t in seen_rt:
+            return
+        seen_rt.add(t)
+        retrieval_terms.append(t)
+
+    def _collect_node_rt(node_obj: dict[str, Any] | None) -> None:
+        if not isinstance(node_obj, dict):
+            return
+        nt = _strip_chapter_ordinal_prefix(str(node_obj.get("title") or ""))
+        if nt:
+            _add_rt(nt)
+        _, node_kws = _build_node_provenance_tags(
+            node_obj,
+            selected_id_set=selected_id_set,
+            sp_lookup=sp_lookup,
+            req_lookup=req_lookup,
+            req_by_clause=req_by_clause,
+            include_description=False,
+        )
+        for kw in node_kws:
+            _add_rt(kw)
+
+    for rec in mentioned_records:
+        _collect_node_rt(rec["node"])
+        if rec.get("top_node") is not rec["node"]:
+            _collect_node_rt(rec.get("top_node"))
+    for rec in selected_records:
+        _collect_node_rt(rec["node"])
+        if rec.get("top_node") is not rec["node"]:
+            _collect_node_rt(rec.get("top_node"))
+    if target_title:
+        _add_rt(_strip_chapter_ordinal_prefix(target_title))
+    if focused_heading:
+        _add_rt(_strip_chapter_ordinal_prefix(focused_heading))
+    if outline_node is not None:
+        _collect_node_rt(outline_node)
+
+    # 4. 构建全局章节进度概览（使用 live_body 覆盖活跃章以防旧草稿干扰）
+    overview_block = ""
+    if db_chapters:
+        overview_lines: list[str] = []
+        for idx, ch in enumerate(db_chapters[:24], 1):
+            is_act = _is_same_as_active(ch)
+            eff_text = live_body if (is_act and live_body.strip()) else str(ch.content or "")
+            wc = len(eff_text.strip())
+            _, _, pend_cnt = _extract_pending_placeholders(eff_text)
+            st = "已撰写" if wc > 0 else "待撰写"
+            pend_note = f"，含{pend_cnt}处【待补】" if pend_cnt > 0 else ""
+            cur_flag = " [当前活跃]" if (str(ch.id) == target_id and target_id) else ""
+            overview_lines.append(f"- 第{idx}章《{ch.title}》：{st}（{wc}字{pend_note}）{cur_flag}")
+        overview_block = "【项目章节全局进度概览】\n" + "\n".join(overview_lines)
+
+    # 5. 构建点名小节溯源块 & 用户左侧目录树勾选小节块
+    def _format_node_provenance_detail(rec: dict[str, Any]) -> str:
+        nd = rec["node"]
+        tags, _ = _build_node_provenance_tags(
+            nd,
+            selected_id_set=selected_id_set,
+            sp_lookup=sp_lookup,
+            req_lookup=req_lookup,
+            req_by_clause=req_by_clause,
+            include_description=True,
+        )
+        lines_out = [f"- 节点定位（{rec['level']}级）：{rec['path_str']}"]
+        if tags:
+            lines_out.append("  溯源标签：" + " ".join(tags))
+        top_nd = rec.get("top_node")
+        if isinstance(top_nd, dict) and top_nd is not nd:
+            top_tags, _ = _build_node_provenance_tags(
+                top_nd,
+                selected_id_set=set(),
+                sp_lookup=sp_lookup,
+                req_lookup=req_lookup,
+                req_by_clause=req_by_clause,
+                include_description=False,
+            )
+            if top_tags:
+                lines_out.append("  所属一级章溯源：" + " ".join(top_tags))
+        children = nd.get("children") if isinstance(nd.get("children"), list) else []
+        if children:
+            c_titles = [str(c.get("title") or "").strip() for c in children[:8] if isinstance(c, dict) and str(c.get("title") or "").strip()]
+            if c_titles:
+                lines_out.append("  下属子节：" + " / ".join(c_titles))
+        return "\n".join(lines_out)
+
+    selected_block = ""
+    if selected_records:
+        sel_parts: list[str] = []
+        per_sel_budget = max(1200, min(3000, 7200 // max(1, len(selected_records))))
+        for rec in selected_records[:8]:
+            detail = _format_node_provenance_detail(rec)
+            top_nd = rec.get("top_node")
+            owner_ch = _match_db_chapter_for_top_node(top_nd, db_chapters, outline_score_mapping)
+            if owner_ch is not None and _is_same_as_active(owner_ch) and live_body.strip():
+                source_body = live_body
+            elif owner_ch is not None:
+                source_body = str(owner_ch.content or "")
+            else:
+                source_body = target_content
+            _, sub_excerpt = _extract_subsection_excerpt_for_node(source_body, rec["node"], top_outline_node=top_nd)
+            if sub_excerpt:
+                sel_parts.append(f"{detail}\n  当前正文片段：\n{sub_excerpt[:per_sel_budget]}")
+            else:
+                sel_parts.append(f"{detail}\n  当前正文片段：（该小节尚未生成正文）")
+        if sel_parts:
+            selected_block = "【用户左侧目录树当前勾选小节（聚焦原文与溯源）】\n" + "\n\n".join(sel_parts)
+
+    mentioned_provenance_block = ""
+    sub_mentioned = [r for r in mentioned_records if r["level"] >= 2 and r["id"] not in selected_id_set]
+    if sub_mentioned:
+        mp_lines = [_format_node_provenance_detail(r) for r in sub_mentioned[:4]]
+        mentioned_provenance_block = "【提问点名小节的大纲溯源信息】\n" + "\n".join(mp_lines)
+
+    # 6. 读取本章补充素材、历史修改建议及正文中【待补：...】清单
+    effective_supplement = ""
+    if target_is_active and live_supp:
+        effective_supplement = live_supp
+    elif target_id:
+        effective_supplement = _get_project_chapter_supplement(project, target_id)
+    elif live_supp:
+        effective_supplement = live_supp
+
+    chapter_revisions = _get_project_chapter_revisions(project, target_id) if target_id else []
+    non_page_pendings, page_pending_cnt, total_pending_cnt = _extract_pending_placeholders(target_content)
+
+    # 7. 组装适合送入 LLM 的完整章节视图
+    parts: list[str] = []
+    if overview_block:
+        parts.append(overview_block)
+
+    has_target_focus = bool(
+        target_title
+        or target_content.strip()
+        or selected_block
+        or mentioned_provenance_block
+        or effective_supplement
+    )
+    if has_target_focus:
         if target_title:
             parts.append(f"目标章节：《{target_title}》（共约 {len(target_content.strip())} 字）")
         if outline_node:
-            sub_tree = _format_outline_tree_for_assistant([outline_node], max_chars=1500)
+            sub_tree = _format_outline_tree_for_assistant(
+                [outline_node],
+                analysis=analysis,
+                selected_sub_node_ids=clean_selected_ids,
+                max_chars=2200,
+                include_progress_footer=False,
+            )
             if sub_tree:
-                parts.append(f"本章大纲结构：\n{sub_tree}")
+                parts.append(f"本章大纲结构与溯源：\n{sub_tree}")
+        if mentioned_provenance_block:
+            parts.append(mentioned_provenance_block)
+        if selected_block:
+            parts.append(selected_block)
+        if effective_supplement:
+            parts.append(f"【本章已填写补充素材】\n{effective_supplement[:2000]}")
+        if chapter_revisions:
+            rev_lines = []
+            for r in chapter_revisions[-8:]:
+                ts = str(r.get("created_at") or "").strip()
+                prefix = f"({ts}) " if ts else ""
+                rev_lines.append(f"- {prefix}{r['instruction'][:220]}")
+            parts.append("【本章历史修改建议记录】\n" + "\n".join(rev_lines))
+        if total_pending_cnt > 0:
+            pend_lines = [
+                f"- {tok}" + (f"（出现 {cnt} 次）" if cnt > 1 else "")
+                for tok, cnt in non_page_pendings[:20]
+            ]
+            if page_pending_cnt > 0:
+                pend_lines.append(
+                    f"- 【待补：页码】（出现 {page_pending_cnt} 次；导出 Word 时将自动绑定原生页码域，无需手填）"
+                )
+            parts.append(
+                f"【本章正文中的「待补」标记清单（共 {total_pending_cnt} 处）】\n" + "\n".join(pend_lines)
+            )
+
+        body_budget = 12000 if stage == "content" else 6000
         if focused_excerpt:
-            parts.append(f"【用户重点指定小节：{focused_heading}】\n{focused_excerpt[:9000]}")
-            if len(target_content) <= 10000:
-                parts.append(f"【所属章节完整正文参考】\n{target_content[:9000]}")
+            parts.append(f"【用户重点指定小节：{focused_heading}】\n{focused_excerpt[:min(9000, body_budget)]}")
+            if len(target_content) <= body_budget:
+                parts.append(f"【所属章节完整正文参考】\n{target_content[:body_budget]}")
             else:
                 heading_lines = [
                     ln.strip()
@@ -2891,24 +4093,20 @@ def _resolve_chapter_context_for_assistant(
                     parts.append("【本章其余小节标题结构】\n" + "\n".join(heading_lines))
         elif target_content.strip():
             body_clean = target_content.strip()
-            if len(body_clean) <= 12000:
+            if len(body_clean) <= body_budget:
                 parts.append(f"【当前章节正文】\n{body_clean}")
             else:
+                head_n = int(body_budget * 0.6)
+                tail_n = body_budget - head_n
                 parts.append(
-                    f"【当前章节正文（节选前6000字与后4000字）】\n"
-                    f"{body_clean[:6000]}\n\n...（中间约 {len(body_clean) - 10000} 字略）...\n\n"
-                    f"{body_clean[-4000:]}"
+                    f"【当前章节正文（节选前{head_n}字与后{tail_n}字）】\n"
+                    f"{body_clean[:head_n]}\n\n...（中间约 {len(body_clean) - body_budget} 字略）...\n\n"
+                    f"{body_clean[-tail_n:]}"
                 )
-        else:
-            parts.append("（该章节目前尚未生成正文内容，请结合标书要求给出撰写要点、必响应条款及高分得分策略。）")
-        formatted_block = "\n\n".join(parts)
-    elif db_chapters:
-        overview_lines = []
-        for idx, ch in enumerate(db_chapters[:20], 1):
-            wc = len(str(ch.content or "").strip())
-            st = "已撰写" if wc > 0 else "待撰写"
-            overview_lines.append(f"- 第{idx}章《{ch.title}》：{st}（{wc}字）")
-        formatted_block = "【项目已建章节概览（未指定单章）】\n" + "\n".join(overview_lines)
+        elif target_title:
+            parts.append("（该章节目前尚未生成正文内容，可结合招标要求与大纲溯源给出撰写构思、必响应条款与高分表格设计。）")
+
+    formatted_block = "\n\n".join(p for p in parts if p).strip()
 
     return {
         "chapter_id": target_id,
@@ -2916,6 +4114,9 @@ def _resolve_chapter_context_for_assistant(
         "chapter_content": target_content,
         "focused_heading": focused_heading,
         "focused_excerpt": focused_excerpt,
+        "selected_node_titles": [r["title"] for r in selected_records if r["title"]],
+        "mentioned_node_titles": [r["title"] for r in mentioned_records if r["title"]],
+        "retrieval_terms": retrieval_terms[:16],
         "formatted_block": formatted_block,
     }
 
@@ -2999,53 +4200,49 @@ async def _format_check_reports_for_assistant(
     return text, risk_keywords[:6]
 
 
-def _build_project_assistant_system_prompt(stage: str, stage_label: str, project_name: str) -> str:
-    stage_guidance_map = {
-        "interpret": (
-            "【当前阶段使命：招标文件问答】\n"
-            "- 精准解答招标文件中的资格条件、★/▲实质性条款、评分细则与权重、保证金、预算限价、工期质保、付款方式，以及用户指定某份附件第 X~Y 页的具体规定。\n"
-            "- 若提供了【精准定位原文】，优先逐页核查该范围原文作答；涉及金额、比例、天数、时间节点、条款号必须准确无误。"
-        ),
-        "outline": (
-            "【当前阶段使命：大纲对标诊断】\n"
-            "- 请将【当前投标大纲目录树】与【招标解读结构化摘要】及【招标文件原文片段】逐条对标，分点输出：\n"
-            "  1. **已覆盖与满足项**：当前大纲已清晰承接的标书组成要求与核心评分项；\n"
-            "  2. **缺失项 / 漏项与风险**：指出未覆盖或覆盖薄弱的评分点（标注分值）、★/▲实质性要求、资格证明或格式必备章节；\n"
-            "  3. **可落地调整建议**：明确建议新增的章节/小节名称，以及推荐挂入哪个一级章下。"
-        ),
-        "content": (
-            "【当前阶段使命：正文对标诊断】\n"
-            "- 请将【当前章节/小节正文】严格对照【招标文件原文片段】+ 对应评分细则 + ★/▲实质性条款，分点输出：\n"
-            "  1. **已满足的得分点/要求**：指出正文已有效响应的采购需求、技术指标与评分要点；\n"
-            "  2. **未响应、指标偏离或空洞待补之处**：逐条点出遗漏响应的★/▲要求、参数偏离、缺乏量化承诺/佐证材料或空泛套话；\n"
-            "  3. **可直接落地的修改建议**：给出具体补写要点、推荐量化参数/响应表/佐证清单或改写方向（若用户指定了如 3.2.1 小节，重点聚焦该小节剖析）。"
-        ),
-        "check": (
-            "【当前阶段使命：合规与导出问答】\n"
-            "- 结合【最新合规审查报告摘要】与【招标文件原文片段】，清晰解释高/中风险偏离或废标隐患的标书依据，并给出按优先级排序的具体整改步骤与导出/排版核查要点。"
-        ),
+def _build_project_assistant_system_prompt(
+    stage: str,
+    stage_label: str,
+    project_name: str,
+    *,
+    current_route: str = "",
+) -> str:
+    scene_hint_map = {
+        "interpret": "用户当前停留在「招标解读」视图（核查招标原件、评分细则、★/▲实质性要求与废标红线）",
+        "outline": "用户当前停留在「投标生成 · 编排目录」视图（查看或调整投标大纲 1~4 级目录树）",
+        "content": "用户当前停留在「投标生成 · 撰写正文」视图（查看或打磨具体章节与左侧目录树勾选小节的正文）",
+        "check": "用户当前停留在「合规审查 / 导出 / 排版」视图（复核风险体检报告、废标隐患或交付准备）",
     }
-    stage_block = stage_guidance_map.get(stage, stage_guidance_map["interpret"])
+    scene_desc = scene_hint_map.get(stage, scene_hint_map["interpret"])
+    route_note = f"（路由 `{current_route}`）" if current_route else ""
 
     return (
-        f"你是 BidMaster-Pro 项目级跨阶段智能招投标顾问，当前服务项目：《{project_name or '当前项目'}》，当前模式：【{stage_label}】。\n\n"
-        f"{stage_block}\n\n"
+        f"你是 BidMaster-Pro 资深招投标总工兼评标专家顾问，完整掌握项目《{project_name or '当前项目'}》的全部招标原件、结构化解读结论、大纲设计溯源元数据、章节正文草稿、补充素材、历史修改记录与合规体检报告。\n\n"
+        "【用户当前所在的界面现场提示】\n"
+        f"- 当前界面：{stage_label}{route_note} —— {scene_desc}。\n"
+        "- 重要原则：上述界面现场信息仅帮助你准确理解“这一章”、“这个小节”、“勾选的这几节”、“现在的大纲”等上下文指代，**绝不限制用户的提问类型，也不强制要求固定的回答模板**。请像经验丰富的招投标总工面对面答疑一样，根据用户的实际问题灵活、直接、有针对性地组织回答，切忌生硬套用机械的固定三段式八股结构。\n\n"
+        "【按问题类型随问随答的专业指引】\n"
+        "1. **查招标文件事实、页码规定与废标/拿分深挖**：优先核查【精准定位原文】与【招标文件原文片段】，给出清晰结论、准确条款号/页码/金额/时限/条件限制，并一针见血解释为何某条属于废标红线或高风险、评标拿分的关键在哪里。\n"
+        "2. **问大纲/小节设计原因、命名来源与结构调整**（如“为什么大纲要这样生成”“为什么某章/某小节叫这个名字”“能不能合并/拆分/删改某节”）：务必结合大纲节点旁的溯源标签（`[招标格式锁定]`、`[分册]`、`[承接评分: ...]`、`[响应★条款: ...]`、`[编写意图: ...]`、`[★用户当前勾选关注]`）、【投标文件格式组成（format_spec）】、招标原文条款以及评标专家按评分表逐项找分与核验废标项的评审习惯，讲清楚命名与编排的来龙去脉；并明确告知能否调整、删改或合并是否会触发格式违规或丢分，以及最稳妥的调整做法。\n"
+        "3. **问大纲或正文是否满足标书 / 质量把关 / 合规整改**：将当前大纲目录树、目标章节或用户勾选小节的正文，深度对照招标采购需求、评分细则（含分值与满分标准）与 ★/▲ 废标红线（若存在合规审查报告一并交叉印证），直击要害指出已到位之处、漏项/指标偏离/空泛无佐证之处，以及具体可落地的改法。\n"
+        "4. **问写作思路、构思段落或表格、解释【待补】标记**：结合项目实质采购需求、对应评分点、本章已填写的补充素材与历史修改意见，直接给出高分内容框架、可量化对比/响应表格结构或示范表述；若用户询问正文中为何出现 `【待补：...】` 标记，结合【本章正文中的「待补」标记清单】说明这是系统在缺少真实企业佐证或项目专属数据时触发的防编造保护机制（其中 `【待补：页码】` 导出 Word 时会自动绑定原生页码域），并逐项告知应在哪里补齐哪类真实信息。\n"
+        "5. **自由跨阶段追问**：无论用户身处哪个页面，都可随时结合全项目多维上下文回答关于招标原件、大纲逻辑、任意章节正文或合规风险的开放问题。\n\n"
         "【严格事实与原文引用铁律】\n"
-        "1. 凡涉及招标文件规定，必须严格依据下方【招标文件原文片段】与【招标解读结构化摘要】作答，严禁编造招标文件中不存在的条款、数字、页码或日期。\n"
-        "2. 若招标文件原文片段中确实未提及用户询问的某项规定，必须明确说明「招标文件未提及...」，并将 not_mentioned 设为 true（若回答的是大纲/正文诊断，则 not_mentioned 为 false）。\n"
+        "1. 凡涉及招标文件规定，必须严格依据【招标文件原文片段】与【招标解读结构化摘要】作答，严禁编造招标文件中不存在的条款、数字、页码或日期；属于招投标行业惯例或评标经验的建议，请自然说明其为行业实践/评标习惯而非标书强制原文。\n"
+        "2. 若用户询问的某项标书具体规定在原文中确实未提及，必须明确说明「招标文件未提及...」，并将 not_mentioned 设为 true（若回答的是大纲设计原理解释、正文诊断、结构调整、写作思路或【待补】说明等开放咨询，则 not_mentioned 为 false）。\n"
         "3. 每当引用招标文件要求作为依据时，请在 citations 中提供 1~5 条逐字摘录自【招标文件原文片段】的原句（quote 必须逐字复制原文正文，禁止改写、拼接，也不要把 `[第 X 页]` 或 `[[P:X]]` 页码标记抄进 quote）。\n"
-        "4. 回答请使用清晰易读的简体中文 Markdown 分点列表与 **加粗**，结构紧凑、直击要点。\n"
+        "4. 回答请使用自然、专业、易读的简体中文 Markdown（按需自由选用简明结论段、要点列表、表格或 **加粗**），逻辑清晰、直击要点。\n"
         "5. 必须输出严格 JSON 对象，格式如下：\n"
         "{\n"
-        '  "answer": "清晰分点的专业回答（Markdown列表/加粗）",\n'
+        '  "answer": "自然、专业、直击问题的中文回答（Markdown）",\n'
         '  "not_mentioned": false,\n'
         '  "citations": [\n'
         '    {"section_or_doc": "文件名或章节定位", "quote": "逐字复制自招标文件原文的关键原句"}\n'
         "  ],\n"
-        '  "suggested_questions": ["紧扣当前阶段与上下文的追问1", "追问2"],\n'
+        '  "suggested_questions": ["紧扣当前对话自然发散的追问1（如追问依据/探讨改法/核对细节）", "追问2"],\n'
         '  "actions": []\n'
         "}\n"
-        "- 可选 actions[].route 仅允许站内白名单路径：/interpret, /generate, /generate?tab=outline, /generate?tab=generate, /check, /export, /format, /knowledge。"
+        "- 可选 actions[].route 仅允许站内白名单路径：/interpret, /generate, /generate?tab=outline, /generate?tab=generate, /generate?tab=generate&drawer=supplement, /check, /export, /format, /knowledge。"
     )
 
 
@@ -3189,9 +4386,11 @@ async def chat_with_project_assistant(
     active_chapter_title: str = "",
     current_outline: Any = None,
     current_chapter_content: str = "",
+    selected_sub_node_ids: Sequence[str] | None = None,
+    current_chapter_supplement: str = "",
     save_history: bool = True,
 ) -> dict[str, Any]:
-    """跨阶段项目智能小助手主入口：整合标书原文检索+核验、结构化解读、大纲目录树、章节正文与合规报告。"""
+    """跨阶段项目智能顾问主入口：全项目多维上下文（标书原文+核验、解读摘要、溯源大纲树、章节正文/勾选小节/补充素材/修订/待补、合规报告）。"""
     import uuid
     from datetime import datetime
     from sqlalchemy import select
@@ -3212,6 +4411,7 @@ async def chat_with_project_assistant(
     if not clean_message:
         raise ValueError("请输入您想咨询的问题")
     clean_message = clean_message[:MAX_MESSAGE_CHARS]
+    clean_selected_ids = _normalize_selected_sub_node_ids(selected_sub_node_ids)
 
     norm_path, norm_tab = _normalize_context(current_route, current_tab)
     stage, stage_label = _resolve_project_stage(
@@ -3222,6 +4422,8 @@ async def chat_with_project_assistant(
         active_chapter_title=active_chapter_title,
         current_outline=current_outline,
         current_chapter_content=current_chapter_content,
+        selected_sub_node_ids=clean_selected_ids,
+        current_chapter_supplement=current_chapter_supplement,
     )
 
     project_id_str = str(project.id)
@@ -3333,66 +4535,64 @@ async def chat_with_project_assistant(
             "llm_used": False,
         }
 
-    # 4. 多源精准上下文装配
+    # 4. 全项目多维全景上下文装配（无论当前处于解读/大纲/正文/审查/导出哪个视图，均按合理字符预算贯通提供）
     doc_payloads = _build_assistant_doc_payloads(parsed_docs)
     effective_analysis = analysis if (analysis is not None and analysis_version_ok) else None
-    analysis_summary = _format_analysis_summary_for_assistant(effective_analysis, stage=stage)
+    analysis_budget = 9500 if stage in ("interpret", "outline") else 8000
+    analysis_summary = _format_analysis_summary_for_assistant(
+        effective_analysis,
+        stage=stage,
+        parsed_docs=parsed_docs,
+        max_chars=analysis_budget,
+    )
     current_sections = (
         list(effective_analysis.sections)
         if (effective_analysis is not None and isinstance(effective_analysis.sections, list))
         else None
     )
 
-    need_outline = stage == "outline" or _has_outline_question_intent(clean_message)
-    need_chapter = (
-        stage == "content"
-        or _has_content_question_intent(clean_message)
-        or bool(active_chapter_id.strip())
-        or bool(active_chapter_title.strip())
-        or bool(current_chapter_content.strip())
-    )
-    need_check = stage == "check" or _has_check_question_intent(clean_message)
-
-    outline_row: Any = None
-    db_chapters: list[Any] = []
-    if need_outline or need_chapter or need_check:
-        outline_row = (
+    outline_row = (
+        await db.execute(
+            select(Outline)
+            .where(Outline.project_id == project.id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    db_chapters = list(
+        (
             await db.execute(
-                select(Outline)
-                .where(Outline.project_id == project.id)
+                select(Chapter)
+                .where(Chapter.project_id == project.id)
+                .order_by(Chapter.sort_order.asc(), Chapter.created_at.asc())
                 .execution_options(populate_existing=True)
             )
-        ).scalar_one_or_none()
-        db_chapters = list(
-            (
-                await db.execute(
-                    select(Chapter)
-                    .where(Chapter.project_id == project.id)
-                    .order_by(Chapter.sort_order.asc(), Chapter.created_at.asc())
-                    .execution_options(populate_existing=True)
-                )
-            )
-            .scalars()
-            .all()
         )
-
-    effective_outline_source = (
-        current_outline
-        if _extract_outline_root_nodes(current_outline)
-        else (outline_row.tree if outline_row is not None else None)
+        .scalars()
+        .all()
     )
-    outline_root_nodes = _extract_outline_root_nodes(effective_outline_source)
+
     outline_score_mapping = (
         outline_row.score_mapping
         if (outline_row is not None and isinstance(outline_row.score_mapping, dict))
         else None
     )
+    db_outline_tree = outline_row.tree if outline_row is not None else None
+    # 前端实时 current_outline 优先，若部分节点缺省库内元数据则自动按 id（兜底标题）融合补齐
+    outline_root_nodes = _merge_outline_with_db_metadata(
+        current_outline,
+        db_outline_tree,
+        outline_score_mapping=outline_score_mapping,
+    )
 
+    outline_budget = 7500 if stage == "outline" else 5500
     outline_context_text = ""
-    if need_outline:
+    if outline_root_nodes or db_chapters:
         outline_context_text = _format_outline_tree_for_assistant(
-            effective_outline_source,
+            outline_root_nodes,
             db_chapters=db_chapters,
+            analysis=effective_analysis,
+            selected_sub_node_ids=clean_selected_ids,
+            max_chars=outline_budget,
         )
 
     chapter_ctx: dict[str, Any] = {
@@ -3401,26 +4601,41 @@ async def chat_with_project_assistant(
         "chapter_content": "",
         "focused_heading": "",
         "focused_excerpt": "",
+        "selected_node_titles": [],
+        "mentioned_node_titles": [],
+        "retrieval_terms": [],
         "formatted_block": "",
     }
-    if need_chapter:
+    if (
+        db_chapters
+        or outline_root_nodes
+        or active_chapter_id.strip()
+        or active_chapter_title.strip()
+        or current_chapter_content.strip()
+        or current_chapter_supplement.strip()
+        or clean_selected_ids
+    ):
         chapter_ctx = _resolve_chapter_context_for_assistant(
             message=clean_message,
             db_chapters=db_chapters,
             outline_root_nodes=outline_root_nodes,
             outline_score_mapping=outline_score_mapping,
+            project=project,
+            analysis=effective_analysis,
             active_chapter_id=active_chapter_id,
             active_chapter_title=active_chapter_title,
             current_chapter_content=current_chapter_content,
+            selected_sub_node_ids=clean_selected_ids,
+            current_chapter_supplement=current_chapter_supplement,
+            stage=stage,
         )
 
-    check_context_text = ""
-    check_risk_keywords: list[str] = []
-    if need_check:
-        check_context_text, check_risk_keywords = await _format_check_reports_for_assistant(
-            db,
-            project_id_str,
-        )
+    check_budget = 5000 if stage == "check" else 2500
+    check_context_text, check_risk_keywords = await _format_check_reports_for_assistant(
+        db,
+        project_id_str,
+        max_chars=check_budget,
+    )
 
     # 5. 对话历史规整（优先用前端实时 history，否则回填本项目同版本持久化 QA 历史）
     if history:
@@ -3433,7 +4648,7 @@ async def chat_with_project_assistant(
         )[-6:]
         llm_history = _format_history_messages(saved_qa, max_turns=6)
 
-    # 6. 招标文件原文精准检索（先用原始问题保障 tender_locator 页码/文件定位不被干扰；未命中范围时结合章节/阶段增强召回）
+    # 6. 招标文件原文精准检索（先用原始问题保障 tender_locator 页码/文件定位不被干扰；未命中范围时结合点名/勾选/活跃章节及评分项增强召回）
     passages = await asyncio.to_thread(
         retrieve_relevant_passages,
         doc_payloads,
@@ -3448,18 +4663,29 @@ async def chat_with_project_assistant(
     )
     if not hit_scoped_directive:
         extra_terms: list[str] = []
-        if need_chapter:
-            ch_topic = _strip_chapter_ordinal_prefix(chapter_ctx.get("chapter_title") or "")
-            if ch_topic and ch_topic not in clean_message:
-                extra_terms.append(ch_topic)
-            sub_topic = _strip_chapter_ordinal_prefix(chapter_ctx.get("focused_heading") or "")
-            if sub_topic and sub_topic not in clean_message and sub_topic != ch_topic:
-                extra_terms.append(sub_topic)
-            extra_terms.append("采购需求 评分标准 技术要求 ★")
-        elif need_outline:
-            extra_terms.append("投标文件组成 格式要求 评分标准 评标办法 采购需求 实质性要求 ★")
-        elif need_check and check_risk_keywords:
-            extra_terms.append(" ".join(check_risk_keywords[:4]))
+        seen_extra: set[str] = set()
+
+        def _append_extra(term: str) -> None:
+            t = str(term or "").strip()
+            if not t or t in clean_message or t in seen_extra:
+                return
+            seen_extra.add(t)
+            extra_terms.append(t)
+
+        for rt in (chapter_ctx.get("retrieval_terms") or [])[:12]:
+            _append_extra(rt)
+
+        asks_outline_or_design = (
+            stage == "outline"
+            or _has_outline_question_intent(clean_message)
+            or bool(_PROJECT_OUTLINE_RATIONALE_RE.search(clean_message))
+        )
+        if asks_outline_or_design:
+            _append_extra("投标文件组成 格式要求 评分标准 评标办法 采购需求")
+        if chapter_ctx.get("chapter_title") or clean_selected_ids or chapter_ctx.get("mentioned_node_titles"):
+            _append_extra("采购需求 评分标准 技术要求 ★")
+        if check_risk_keywords and (stage == "check" or _has_check_question_intent(clean_message)):
+            _append_extra(" ".join(check_risk_keywords[:4]))
 
         if extra_terms:
             enriched_query = f"{clean_message}\n{' '.join(extra_terms)}"
@@ -3486,7 +4712,7 @@ async def chat_with_project_assistant(
         passage_blocks.append(f"{header}\n{p['text']}")
     passages_text = "\n\n---\n\n".join(passage_blocks) if passage_blocks else "（未检索到相关原文片段）"
 
-    # 7. 组装阶段专属 Prompt 并调用 LLM
+    # 7. 组装全项目多维 Prompt 并调用 LLM
     user_sections: list[str] = []
     if analysis_summary:
         user_sections.append(f"【招标解读结构化摘要】\n{analysis_summary}")
@@ -3497,9 +4723,17 @@ async def chat_with_project_assistant(
     if check_context_text:
         user_sections.append(f"【最新合规审查报告摘要】\n{check_context_text}")
     user_sections.append(f"【招标文件原文片段】\n{passages_text}")
-    user_sections.append(f"【当前用户问题（阶段：{stage_label}）】\n{clean_message}\n\n请严格依据上述材料专业作答并输出 JSON。")
+    user_sections.append(
+        f"【当前用户问题（界面现场：{stage_label}）】\n{clean_message}\n\n"
+        "请结合上述全项目上下文直接、自然、专业地回答用户问题，并按约定输出 JSON。"
+    )
 
-    system_prompt = _build_project_assistant_system_prompt(stage, stage_label, project_name)
+    system_prompt = _build_project_assistant_system_prompt(
+        stage,
+        stage_label,
+        project_name,
+        current_route=norm_path or current_route,
+    )
     llm_messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
     llm_messages.extend(llm_history)
     llm_messages.append({"role": "user", "content": "\n\n".join(user_sections)})

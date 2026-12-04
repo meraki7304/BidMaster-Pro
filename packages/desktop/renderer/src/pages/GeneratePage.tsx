@@ -94,9 +94,14 @@ import api, {
   type AiImageProviderItem,
   type AiImageActiveBinding,
 } from '../services/api';
-import { resolveChapterTopGenerateAction } from '../utils/tenderStructure';
+import {
+  computeScoreCoverageViewMetrics,
+  formatCoverageRowScore,
+  resolveChapterTopGenerateAction,
+} from '../utils/tenderStructure';
 import { useAppStore } from '../stores/appStore';
 import { useAssistantContextStore } from '../stores/assistantContextStore';
+import { serializeOutlineNodesForAssistant } from '../components/company/companyHelpers';
 import { useTaskStore } from '../stores/taskStore';
 import { usePreferencesStore } from '../stores/preferencesStore';
 import { useResponsive } from '../hooks/useResponsive';
@@ -1390,9 +1395,16 @@ function parseCoverageRate(coverage: Record<string, unknown> | null): number | n
     coverage.data && typeof coverage.data === 'object' && !Array.isArray(coverage.data)
       ? (coverage.data as Record<string, unknown>)
       : coverage;
-  if (cData.coverage_rate === undefined || cData.coverage_rate === null) return null;
-  const num = parseFloat(String(cData.coverage_rate).replace('%', ''));
-  return Number.isFinite(num) ? num : null;
+  const coveredRaw = asRecordList(cData.covered_detail);
+  const uncoveredRaw = asRecordList(cData.uncovered_detail);
+  const hasAnyMeta =
+    (cData.coverage_rate !== undefined && cData.coverage_rate !== null) ||
+    coveredRaw.length > 0 ||
+    uncoveredRaw.length > 0 ||
+    Number(cData.total_items ?? 0) > 0;
+  if (!hasAnyMeta) return null;
+  return computeScoreCoverageViewMetrics(cData, coveredRaw.length, uncoveredRaw.length)
+    .coverageRateNum;
 }
 
 /** 从评分覆盖诊断结果建立「章节标题 -> 关联评分项名称列表」映射，便于大纲树直接展示评分名称 */
@@ -1435,18 +1447,6 @@ export interface CoverageAddItem {
   scoreItem: string;
   suggestedParentId?: string;
   suggestedParentTitle?: string;
-}
-
-function hasBoundScoreMappingInOutline(nodes: OutlineNode[]): boolean {
-  for (const node of nodes) {
-    if (Array.isArray(node.score_mapping) && node.score_mapping.length > 0) {
-      return true;
-    }
-    if (Array.isArray(node.children) && node.children.length > 0 && hasBoundScoreMappingInOutline(node.children)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function findOutlineNodeByTitle(nodes: OutlineNode[], targetTitle: string): OutlineNode | null {
@@ -1498,7 +1498,6 @@ function ScoreCoveragePanel({
   onAddAllUncovered,
   onRecheck,
   rechecking = false,
-  recheckingAi = false,
 }: {
   scoreCoverage: Record<string, unknown>;
   outlineNodes: OutlineNode[];
@@ -1508,7 +1507,6 @@ function ScoreCoveragePanel({
   onAddAllUncovered: (items: CoverageAddItem[]) => Promise<void>;
   onRecheck?: () => void;
   rechecking?: boolean;
-  recheckingAi?: boolean;
 }) {
   const cData: Record<string, unknown> =
     scoreCoverage?.data && typeof scoreCoverage.data === 'object' && !Array.isArray(scoreCoverage.data)
@@ -1517,6 +1515,7 @@ function ScoreCoveragePanel({
 
   const existingTitles = collectOutlineTitles(outlineNodes);
   const usedAiBadge = Boolean(cData.used_ai);
+  const aiFallbackWarning = cData.used_ai === false;
 
   const uncoveredRaw = asRecordList(cData.uncovered_detail);
   const coveredRaw = asRecordList(cData.covered_detail);
@@ -1532,9 +1531,9 @@ function ScoreCoveragePanel({
     category: pickString(item, 'category', 'type'),
     score_item: pickString(item, 'score_item', 'item', 'name') || `未命名评分项 ${idx + 1}`,
     score:
-      item.score !== undefined && item.score !== null && String(item.score) !== ''
+      item.score !== undefined && item.score !== null && String(item.score).trim() !== ''
         ? String(item.score)
-        : '0',
+        : '',
     criteria: pickString(item, 'criteria', 'full_score_criteria', 'scoring_criteria', 'description'),
     matched_section: '',
     suggested_section: pickString(item, 'suggested_section'),
@@ -1549,9 +1548,9 @@ function ScoreCoveragePanel({
     category: pickString(item, 'category', 'type'),
     score_item: pickString(item, 'score_item', 'item', 'name') || `评分项 ${idx + 1}`,
     score:
-      item.score !== undefined && item.score !== null && String(item.score) !== ''
+      item.score !== undefined && item.score !== null && String(item.score).trim() !== ''
         ? String(item.score)
-        : '0',
+        : '',
     criteria: pickString(item, 'criteria', 'full_score_criteria', 'scoring_criteria', 'description'),
     matched_section: pickString(item, 'matched_section', 'section'),
     suggested_section: '',
@@ -1590,16 +1589,18 @@ function ScoreCoveragePanel({
     return true;
   });
 
-  const coverageRateNum = parseFloat(String(cData.coverage_rate ?? '0').replace('%', '')) || 0;
-  const coveredScore = parseFloat(String(cData.covered_score ?? 0)) || 0;
-  const totalScore = parseFloat(String(cData.total_score ?? 0)) || 0;
-  const missingScore = Math.max(0, Number((totalScore - coveredScore).toFixed(1)));
-  const coveredItemsCount = coveredRows.length || Number(cData.covered_items ?? 0);
-  const uncoveredItemsCount = uncoveredRows.length || Number(cData.uncovered_items ?? 0);
-  const totalItemsCount =
-    allRows.length || Number(cData.total_items ?? coveredItemsCount + uncoveredItemsCount);
-
-  const rateTone: Tone = coverageRateNum >= 90 ? 'success' : coverageRateNum >= 70 ? 'warning' : 'danger';
+  const {
+    coveredScore,
+    totalScore,
+    hasScores,
+    missingScore,
+    coveredItemsCount,
+    uncoveredItemsCount,
+    totalItemsCount,
+    coverageRateNum,
+    rateTone,
+    statusBadgeLabel,
+  } = computeScoreCoverageViewMetrics(cData, coveredRows.length, uncoveredRows.length);
 
   const pendingToAdd = uncoveredRows.filter((row) => {
     const targetTitle = (row.suggested_section || row.score_item).trim().toLowerCase();
@@ -1608,6 +1609,15 @@ function ScoreCoveragePanel({
 
   return (
     <div className="flex flex-col gap-3">
+      {aiFallbackWarning && (
+        <Alert variant="warning">
+          <AlertTriangle />
+          <AlertDescription>
+            当前未启用目录 AI 模型或调用异常，本次仅按标题规则粗略匹配，建议检查模型配置后点击「重新 AI 核对」。
+          </AlertDescription>
+        </Alert>
+      )}
+
       {/* 紧凑覆盖摘要条（替代 4 张大型 KPI 卡片，默认折叠逐项对照表）：标题与操作按钮同行，覆盖统计另起一行 */}
       <div className="flex min-w-0 flex-col gap-2 rounded-lg border bg-muted/50 px-4 py-3">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
@@ -1674,7 +1684,7 @@ function ScoreCoveragePanel({
                   disabled={rechecking || syncing}
                 >
                   <RefreshCw className={rechecking ? 'animate-spin' : ''} />
-                  <span>{rechecking ? (recheckingAi ? 'AI 语义核对中...' : '核对中...') : '重新核对'}</span>
+                  <span>{rechecking ? 'AI 语义核对中...' : '重新 AI 核对'}</span>
                 </Button>
               </Tooltip>
             )}
@@ -1685,21 +1695,23 @@ function ScoreCoveragePanel({
           <div className="inline-flex items-center gap-2">
             <span className="text-muted-foreground">覆盖率</span>
             <strong className={cn('text-base tabular-nums', toneTextStrong[rateTone])}>
-              {String(cData.coverage_rate ?? '0').replace('%', '')}%
+              {coverageRateNum}%
             </strong>
             <Badge variant={rateTone} size="sm">
-              {coverageRateNum >= 90 ? '良好' : coverageRateNum >= 70 ? '待补齐' : '漏分风险'}
+              {statusBadgeLabel}
             </Badge>
           </div>
 
-          <span className="text-body tabular-nums">
-            已承接 <strong>{coveredScore}</strong> / {totalScore} 分
-            {missingScore > 0 && (
-              <span className="ml-1.5 font-medium text-destructive">
-                （缺漏 {missingScore} 分）
-              </span>
-            )}
-          </span>
+          {hasScores && (
+            <span className="text-body tabular-nums">
+              已承接 <strong>{coveredScore}</strong> / {totalScore} 分
+              {missingScore > 0 && (
+                <span className="ml-1.5 font-medium text-destructive">
+                  （缺漏 {missingScore} 分）
+                </span>
+              )}
+            </span>
+          )}
 
           <span className="text-muted-foreground tabular-nums">
             已覆盖 <strong className="text-success-strong">{coveredItemsCount}</strong> / {totalItemsCount} 项
@@ -1772,6 +1784,7 @@ function ScoreCoveragePanel({
             {filteredRows.map((row) => {
               const targetTitle = (row.suggested_section || row.score_item).trim();
               const alreadyInOutline = !row.covered && existingTitles.has(targetTitle.toLowerCase());
+              const formattedScore = formatCoverageRowScore(row.score);
               const resolvedParent = !row.covered
                 ? resolveSuggestedParentNode(
                     outlineNodes,
@@ -1806,9 +1819,13 @@ function ScoreCoveragePanel({
                     {row.score_item}
                   </TableCell>
                   <TableCell className="align-top">
-                    <Badge variant="primary" className="tabular-nums">
-                      {row.score === '-' ? '-' : `${row.score}分`}
-                    </Badge>
+                    {formattedScore ? (
+                      <Badge variant="primary" className="tabular-nums">
+                        {formattedScore}
+                      </Badge>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">-</span>
+                    )}
                   </TableCell>
                   <TableCell className="align-top text-xs leading-normal text-muted-foreground">
                     {row.criteria || <span className="text-muted-foreground">-</span>}
@@ -1991,8 +2008,9 @@ export default function GeneratePage() {
 
   // Live Score Coverage inside Tab 1
   const [scoreCoverage, setScoreCoverage] = useState<Record<string, unknown> | null>(null);
+  const scoreCoverageRef = useRef<Record<string, unknown> | null>(null);
+  scoreCoverageRef.current = scoreCoverage;
   const [coverageStatus, setCoverageStatus] = useState<'idle' | 'loading' | 'ready' | 'no_matrix' | 'error'>('idle');
-  const [coverageUsingAi, setCoverageUsingAi] = useState(false);
   const [coverageInfoMsg, setCoverageInfoMsg] = useState<string>('');
   const [coverageSyncing, setCoverageSyncing] = useState(false);
   const [coverageFeedbackMsg, setCoverageFeedbackMsg] = useState<string>('');
@@ -2409,7 +2427,22 @@ export default function GeneratePage() {
   }, [aiImageActiveBinding, aiImageProvider, aiImageProviders]);
 
   const sectionScoreMap = useMemo(() => buildSectionScoreMap(scoreCoverage), [scoreCoverage]);
-  const liveCoverageRate = useMemo(() => parseCoverageRate(scoreCoverage), [scoreCoverage]);
+  const liveCoverageMetrics = useMemo(() => {
+    if (!scoreCoverage) return null;
+    const cData =
+      scoreCoverage.data && typeof scoreCoverage.data === 'object' && !Array.isArray(scoreCoverage.data)
+        ? (scoreCoverage.data as Record<string, unknown>)
+        : scoreCoverage;
+    const coveredRaw = asRecordList(cData.covered_detail);
+    const uncoveredRaw = asRecordList(cData.uncovered_detail);
+    const hasAnyMeta =
+      (cData.coverage_rate !== undefined && cData.coverage_rate !== null) ||
+      coveredRaw.length > 0 ||
+      uncoveredRaw.length > 0 ||
+      Number(cData.total_items ?? 0) > 0;
+    if (!hasAnyMeta) return null;
+    return computeScoreCoverageViewMetrics(cData, coveredRaw.length, uncoveredRaw.length);
+  }, [scoreCoverage]);
 
   // C4 大纲根节点 coverage（未映射评分项 / ★条款 / 缺失格式锚点）；大纲已手动调整时隐藏过期提醒
   const outlineRootCoverage = useMemo<OutlineCoverageSummary | null>(() => {
@@ -2503,6 +2536,10 @@ export default function GeneratePage() {
 
   const setAssistantContext = useAssistantContextStore((s) => s.setAssistantContext);
   const resetAssistantContext = useAssistantContextStore((s) => s.resetAssistantContext);
+  const assistantLiveOutlineNodes = useMemo(
+    () => serializeOutlineNodesForAssistant(outlineNodes),
+    [outlineNodes],
+  );
 
   useEffect(() => {
     if (isSelectedChapterStreaming) return;
@@ -2513,8 +2550,10 @@ export default function GeneratePage() {
       parsedDocCount: currentProjectWorkflow?.has_parsed_doc ? 1 : 0,
       activeChapterId: activeSection === 'generate' ? selectedChapterId : '',
       activeChapterTitle: activeSection === 'generate' ? selectedChapter?.title || '' : '',
-      liveOutlineNodes: outlineNodes,
+      liveOutlineNodes: assistantLiveOutlineNodes,
       liveChapterContent: activeSection === 'generate' ? streamContent : '',
+      selectedSubNodeIds: activeSection === 'generate' ? validTargetSubNodeIds : [],
+      chapterSupplement: activeSection === 'generate' ? chapterSupplement : '',
     });
   }, [
     isSelectedChapterStreaming,
@@ -2524,8 +2563,10 @@ export default function GeneratePage() {
     currentProjectWorkflow?.has_parsed_doc,
     selectedChapterId,
     selectedChapter?.title,
-    outlineNodes,
+    assistantLiveOutlineNodes,
     streamContent,
+    validTargetSubNodeIds,
+    chapterSupplement,
     setAssistantContext,
   ]);
 
@@ -2779,7 +2820,6 @@ export default function GeneratePage() {
       const projSeq = projectSeqRef.current;
       const reqSeq = ++coverageSeqRef.current;
       setCoverageStatus('loading');
-      setCoverageUsingAi(Boolean(useAi));
       setCoverageInfoMsg('');
       try {
         const res = await generateApi.evaluateScoreCoverage(
@@ -2805,7 +2845,6 @@ export default function GeneratePage() {
             setCoverageStatus('error');
             setCoverageInfoMsg(msg);
           }
-          setCoverageUsingAi(false);
           if (throwOnError) {
             throw new Error(msg);
           }
@@ -2817,7 +2856,6 @@ export default function GeneratePage() {
             : (res.data as Record<string, unknown>);
         setScoreCoverage(payload ?? null);
         setCoverageStatus('ready');
-        setCoverageUsingAi(false);
         setOutlineCoverageStale(false);
         return payload ?? null;
       } catch (e: unknown) {
@@ -2829,22 +2867,22 @@ export default function GeneratePage() {
           return null;
         }
         const msg = getApiErrorMessage(e, '覆盖率诊断失败');
-        const isMissingMatrix =
+        const isExplicitMissingMatrix =
           msg.includes('评分矩阵') ||
           msg.includes('评分细则') ||
-          msg.includes('招标解读') ||
-          msg.includes('400');
-        if (isMissingMatrix && silentNoMatrix) {
+          msg.includes('招标解读');
+        if (isExplicitMissingMatrix || (msg.includes('400') && silentNoMatrix)) {
           setScoreCoverage(null);
           setCoverageStatus('no_matrix');
           setCoverageInfoMsg(
-            '当前项目尚未在「Step 1 招标解读」中提取到评分细则，完成解读后将自动对照目录诊断评分覆盖率。',
+            isExplicitMissingMatrix
+              ? msg
+              : '当前项目尚未在「Step 1 招标解读」中提取到评分细则，完成解读后可在此使用 AI 核对目录漏项。',
           );
         } else {
           setCoverageStatus('error');
           setCoverageInfoMsg(msg);
         }
-        setCoverageUsingAi(false);
         if (throwOnError) {
           throw e instanceof Error ? e : new Error(msg);
         }
@@ -2858,9 +2896,8 @@ export default function GeneratePage() {
     (
       projectId: string,
       data: Record<string, unknown> | null,
-      triggerCoverage: boolean = true,
       expectedSeq?: number,
-      options?: { preferAiCoverage?: boolean },
+      options?: { resetCoverage?: boolean },
     ) => {
       if (
         !projectId ||
@@ -2936,22 +2973,19 @@ export default function GeneratePage() {
       collectOutlineNodeIds(parsedNodes, usedOutlineNodeIdsRef.current);
       setOutlineNodes(parsedNodes);
       setOutlineDirty(false);
+      if (options?.resetCoverage) {
+        coverageSeqRef.current += 1;
+        setScoreCoverage(null);
+        setCoverageStatus('idle');
+      }
       setOutlineCoverageStale(false);
       if (parsedNodes.length > 0) {
         setHasSavedOutline(true);
       }
       void loadChapters(projectId);
-      if (triggerCoverage) {
-        const shouldAutoUseAi = Boolean(
-          options?.preferAiCoverage &&
-            parsedNodes.length > 0 &&
-            !hasBoundScoreMappingInOutline(parsedNodes),
-        );
-        void evaluateCoverage(projectId, parsedNodes, false, true, false, shouldAutoUseAi);
-      }
       setLoading(false);
     },
-    [loadChapters, evaluateCoverage],
+    [loadChapters],
   );
 
   const loadOutlineVersions = useCallback(async (projectId: string) => {
@@ -3066,7 +3100,6 @@ export default function GeneratePage() {
           processOutlineResult(
             projectId,
             { outline: res.data.outline, mode: res.data.mode || 'aligned' },
-            true,
             reqSeq,
           );
         } else {
@@ -3077,8 +3110,10 @@ export default function GeneratePage() {
               if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
             }, 4000);
           }
-          // 尚无大纲时也静默探测是否有评分细则，便于用户直接查看待覆盖得分点或友好提示
-          void evaluateCoverage(projectId, [], false, true);
+          coverageSeqRef.current += 1;
+          setScoreCoverage(null);
+          setCoverageStatus('idle');
+          setOutlineCoverageStale(false);
         }
       } catch (e) {
         if (reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId) return;
@@ -3088,7 +3123,7 @@ export default function GeneratePage() {
         }
       }
     },
-    [processOutlineResult, evaluateCoverage, loadOutlineVersions],
+    [processOutlineResult, loadOutlineVersions],
   );
 
   const refreshSelectedChapterContent = useCallback(
@@ -3222,8 +3257,8 @@ export default function GeneratePage() {
               const wasRewrite = Boolean(isRewriteTask || resultData?.rewritten);
               const chapterCount = extractOutlineChapterCount(result);
 
-              processOutlineResult(projectId, result, true, reqSeq, {
-                preferAiCoverage: Boolean(wasRewrite || initialMeta?.hasFeedback || taskMeta?.has_feedback),
+              processOutlineResult(projectId, result, reqSeq, {
+                resetCoverage: true,
               });
               void refreshChapterNodeIdMap(projectId, reqSeq);
               void loadOutlineVersions(projectId);
@@ -3236,7 +3271,7 @@ export default function GeneratePage() {
               setOutlineSaveMsg({
                 type: 'success',
                 text: wasRewrite
-                  ? `已按修改意见重写目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}，评分覆盖率已自动刷新`
+                  ? `已按修改意见重写目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`
                   : `已重新生成标书目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
               });
               setTimeout(() => {
@@ -3876,12 +3911,23 @@ export default function GeneratePage() {
               void loadPipelineGates(projectId);
               void refreshProjects().catch(() => undefined);
 
+              if (r.apply_mode === 'replace') {
+                coverageSeqRef.current += 1;
+                setScoreCoverage(null);
+                setCoverageStatus('idle');
+                setOutlineCoverageStale(false);
+              } else if ((r.added_count ?? 0) > 0) {
+                setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
+              } else if (!scoreCoverageRef.current) {
+                setOutlineCoverageStale(false);
+              }
+
               const finalLabel = r.structure_label || curLabel;
               const msg =
                 r.apply_mode === 'replace'
                   ? `已使用「${finalLabel}」替换目录并自动保存（共 ${r.total_chapters ?? 0} 章）`
                   : (r.added_count ?? 0) > 0
-                    ? `已从「${finalLabel}」目录库追加 ${r.added_count} 个章节并自动保存，评分覆盖率已刷新`
+                    ? `已从「${finalLabel}」目录库追加 ${r.added_count} 个章节并自动保存`
                     : `「${finalLabel}」中的章节均已在目录中，无需重复追加`;
               setOutlineSaveMsg({ type: 'success', text: msg });
               setTimeout(() => {
@@ -5109,7 +5155,6 @@ export default function GeneratePage() {
     setPendingConfirmAction(null);
     setScoreCoverage(null);
     setCoverageStatus('idle');
-    setCoverageUsingAi(false);
     setCoverageInfoMsg('');
     setCoverageSyncing(false);
     setCoverageFeedbackMsg('');
@@ -5989,8 +6034,8 @@ export default function GeneratePage() {
       );
       if (!taskId) {
         const chapterCount = extractOutlineChapterCount(submitRes.data);
-        processOutlineResult(projectId, submitRes.data, true, reqSeq, {
-          preferAiCoverage: hasFeedback,
+        processOutlineResult(projectId, submitRes.data, reqSeq, {
+          resetCoverage: true,
         });
         void refreshChapterNodeIdMap(projectId, reqSeq);
         void loadOutlineVersions(projectId);
@@ -6002,7 +6047,7 @@ export default function GeneratePage() {
         setOutlineSaveMsg({
           type: 'success',
           text: effectiveRewrite
-            ? `已按修改意见重写目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}，评分覆盖率已自动刷新`
+            ? `已按修改意见重写目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`
             : hasFeedback
               ? `已按您的要求生成标书目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`
               : `已重新生成标书目录并自动同步${chapterCount > 0 ? `（共 ${chapterCount} 章）` : ''}`,
@@ -6190,7 +6235,7 @@ export default function GeneratePage() {
       setOutlineDirty(true);
       setOutlineResult(null);
       setOutlineBasis(null);
-      setOutlineCoverageStale(true);
+      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
       await generateApi.saveOutline(projectId, payloadNodes);
       if (isStale()) return;
       setOutlineDirty(false);
@@ -6199,14 +6244,16 @@ export default function GeneratePage() {
       collectOutlineNodeIds(nextNodes, usedOutlineNodeIdsRef.current);
       await loadChapters(projectId);
       if (isStale()) return;
-      const persistedNodes = await refreshChapterNodeIdMap(projectId, reqSeq, {
+      await refreshChapterNodeIdMap(projectId, reqSeq, {
         syncPersistedNodes: hadSyntheticIds,
       });
       if (isStale()) return;
       void loadOutlineVersions(projectId);
       void loadPipelineGates(projectId);
-      await evaluateCoverage(projectId, persistedNodes ?? nextNodes, false, true);
-      if (isStale()) return;
+      coverageSeqRef.current += 1;
+      setScoreCoverage(null);
+      setCoverageStatus('idle');
+      setOutlineCoverageStale(false);
 
       setOutlineSaveMsg({
         type: 'success',
@@ -6326,7 +6373,7 @@ export default function GeneratePage() {
       setOutlineNodes(nextNodes);
       setOutlineDirty(true);
       clearOutlineResultCoverage();
-      setOutlineCoverageStale(true);
+      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
       await generateApi.saveOutline(projectId, payloadNodes);
       if (isStale()) return;
       setOutlineDirty(false);
@@ -6335,17 +6382,16 @@ export default function GeneratePage() {
       collectOutlineNodeIds(nextNodes, usedOutlineNodeIdsRef.current);
       await loadChapters(projectId);
       if (isStale()) return;
-      const persistedNodes = await refreshChapterNodeIdMap(projectId, reqSeq, {
+      await refreshChapterNodeIdMap(projectId, reqSeq, {
         syncPersistedNodes: hadSyntheticIds,
       });
       if (isStale()) return;
       void loadOutlineVersions(projectId);
       void loadPipelineGates(projectId);
-      await evaluateCoverage(projectId, persistedNodes ?? nextNodes, false, true);
-      if (isStale()) return;
+      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
       setOutlineSaveMsg({
         type: 'success',
-        text: `已从「${tplLabel}」目录库追加 ${addedCount} 个章节并自动保存，评分覆盖率已刷新`,
+        text: `已从「${tplLabel}」目录库追加 ${addedCount} 个章节并自动保存`,
       });
       setStructureLoadingKey(null);
     } catch (e: unknown) {
@@ -6421,7 +6467,7 @@ export default function GeneratePage() {
     setCoverageFeedbackMsg('');
     setError('');
     try {
-      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true, false);
+      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true, true);
       if (isStale()) return;
       if (!nextPayload) {
         setOutlineDirty(true);
@@ -6529,7 +6575,7 @@ export default function GeneratePage() {
     setCoverageFeedbackMsg('');
     setError('');
     try {
-      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true, false);
+      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true, true);
       if (isStale()) return;
       if (!nextPayload) {
         setOutlineDirty(true);
@@ -6604,21 +6650,20 @@ export default function GeneratePage() {
       await generateApi.saveOutline(projectId, payloadNodes);
       if (isStale()) return;
       clearOutlineResultCoverage();
-      setOutlineCoverageStale(true);
+      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
       setOutlineDirty(false);
       outlineDirtyRef.current = false;
       setHasSavedOutline(true);
       collectOutlineNodeIds(nodesToSave, usedOutlineNodeIdsRef.current);
-      setOutlineSaveMsg({ type: 'success', text: '目录已保存，章节列表与评分覆盖诊断已同步' });
+      setOutlineSaveMsg({ type: 'success', text: '目录已保存，章节列表已同步' });
       await loadChapters(projectId);
       if (isStale()) return;
-      const persistedNodes = await refreshChapterNodeIdMap(projectId, reqSeq, {
+      await refreshChapterNodeIdMap(projectId, reqSeq, {
         syncPersistedNodes: hadSyntheticIds,
       });
       if (isStale()) return;
       void loadOutlineVersions(projectId);
       void loadPipelineGates(projectId);
-      await evaluateCoverage(projectId, persistedNodes ?? nodesToSave, false, true);
     } catch (e: unknown) {
       if (isStale()) return;
       setOutlineSaveMsg({ type: 'error', text: getApiErrorMessage(e, '目录保存失败') });
@@ -7723,9 +7768,14 @@ export default function GeneratePage() {
         processOutlineResult(
           projectId,
           { outline: res.data.outline, mode: res.data.mode || outlineModeRef.current },
-          true,
           reqSeq,
+          { resetCoverage: true },
         );
+      } else {
+        coverageSeqRef.current += 1;
+        setScoreCoverage(null);
+        setCoverageStatus('idle');
+        setOutlineCoverageStale(false);
       }
       if (Array.isArray(res.data?.versions)) {
         setOutlineVersions(res.data.versions);
@@ -8271,7 +8321,7 @@ export default function GeneratePage() {
     if (next) {
       setOutlineNodes(next);
       setOutlineDirty(true);
-      setOutlineCoverageStale(true);
+      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
     }
   };
 
@@ -8281,7 +8331,7 @@ export default function GeneratePage() {
     if (next) {
       setOutlineNodes(next);
       setOutlineDirty(true);
-      setOutlineCoverageStale(true);
+      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
     }
   };
 
@@ -8302,7 +8352,7 @@ export default function GeneratePage() {
       }
       setOutlineNodes(next);
       setOutlineDirty(true);
-      setOutlineCoverageStale(true);
+      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
     }
   };
 
@@ -8319,7 +8369,7 @@ export default function GeneratePage() {
       }
       setOutlineNodes(next);
       setOutlineDirty(true);
-      setOutlineCoverageStale(true);
+      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
       setMoveMenuNodeId(null);
     }
   };
@@ -8355,7 +8405,7 @@ export default function GeneratePage() {
     if (next) {
       setOutlineNodes(next);
       setOutlineDirty(true);
-      setOutlineCoverageStale(true);
+      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
     }
   };
 
@@ -9524,11 +9574,17 @@ export default function GeneratePage() {
             <TabsTrigger value="outline">
               <ListTree />
               <span>① 编排标书目录</span>
-              {liveCoverageRate !== null && activeSection !== 'outline' && (
+              {liveCoverageMetrics !== null && activeSection !== 'outline' && (
                 <TabsCount
-                  className={cn(liveCoverageRate >= 90 ? 'bg-success-soft text-success-strong' : 'bg-warning-soft text-warning-strong')}
+                  className={cn(
+                    liveCoverageMetrics.rateTone === 'success'
+                      ? 'bg-success-soft text-success-strong'
+                      : liveCoverageMetrics.rateTone === 'warning'
+                        ? 'bg-warning-soft text-warning-strong'
+                        : 'bg-destructive-soft text-destructive-strong',
+                  )}
                 >
-                  覆盖 {liveCoverageRate}%
+                  覆盖 {liveCoverageMetrics.coverageRateNum}%
                 </TabsCount>
               )}
             </TabsTrigger>
@@ -10435,14 +10491,20 @@ export default function GeneratePage() {
             )}
 
             {/* 目录已保存但覆盖率尚未重新核对时的过期提示（未保存修改由头部徽标提示） */}
-            {outlineCoverageStale && !outlineDirty && outlineNodes.length > 0 && coverageStatus !== 'loading' && (
-              <Alert variant="info" className="mb-3">
-                <Info />
-                <AlertDescription>目录已调整，覆盖率结果已过期</AlertDescription>
-              </Alert>
-            )}
+            {Boolean(scoreCoverage) &&
+              outlineCoverageStale &&
+              !outlineDirty &&
+              outlineNodes.length > 0 &&
+              coverageStatus !== 'loading' && (
+                <Alert variant="info" className="mb-3">
+                  <Info />
+                  <AlertDescription>
+                    目录已调整，请点击下方「重新 AI 核对」更新覆盖结果
+                  </AlertDescription>
+                </Alert>
+              )}
 
-            {/* 评分项漏项核对（防丢分检查）：置于目录树上方，生成大纲后首屏立即可见 */}
+            {/* 评分项漏项核对（防丢分检查）：置于目录树上方，默认未核对，点击按钮后执行 AI 语义核对 */}
             {selectedProjectId &&
               (outlineNodes.length > 0 ||
                 Boolean(scoreCoverage) ||
@@ -10462,22 +10524,19 @@ export default function GeneratePage() {
                         void evaluateCoverage(selectedProjectId, outlineNodes, false, false, false, true)
                       }
                       rechecking={coverageStatus === 'loading'}
-                      recheckingAi={coverageUsingAi}
                     />
                   ) : coverageStatus === 'loading' ? (
                     <Alert variant="info">
                       <Spinner aria-hidden="true" />
                       <AlertDescription>
-                        {coverageUsingAi
-                          ? 'AI 语义核对中，正在对照招标评分细则精准对齐目录...'
-                          : '正在对照招标评分表核对目录漏项...'}
+                        AI 语义核对中，正在对照招标评分细则逐项核对目录漏项...
                       </AlertDescription>
                     </Alert>
                   ) : coverageStatus === 'no_matrix' ? (
                     <Alert variant="info">
                       <Info />
                       <AlertDescription>
-                        {coverageInfoMsg || '暂未提取评分细则，完成「招标解读」后将自动核对目录漏项。'}
+                        {coverageInfoMsg || '暂未提取评分细则，完成「招标解读」后可点击「开始 AI 核对」检查目录漏项。'}
                       </AlertDescription>
                       <AlertAction>
                         <Button
@@ -10504,10 +10563,35 @@ export default function GeneratePage() {
                           }
                           disabled={coverageSyncing}
                         >
-                          <RefreshCw /> 重新核对
+                          <RefreshCw /> 重新 AI 核对
                         </Button>
                       </AlertAction>
                     </Alert>
+                  ) : outlineNodes.length > 0 && coverageStatus === 'idle' ? (
+                    <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-lg border bg-muted/50 px-4 py-3">
+                      <div className="flex min-w-0 flex-[1_1_240px] flex-col gap-1">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <Target className="size-4 shrink-0 text-muted-foreground" />
+                          <strong className="text-sm text-foreground">评分项漏项核对</strong>
+                          <Badge variant="neutral" size="sm">未核对</Badge>
+                        </div>
+                        <span className="text-xs text-muted-foreground">
+                          对照招标文件评分细则，通过 AI 语义逐项核对当前目录是否存在漏项
+                        </span>
+                      </div>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        type="button"
+                        onClick={() =>
+                          void evaluateCoverage(selectedProjectId, outlineNodes, false, false, false, true)
+                        }
+                        disabled={coverageSyncing || loading || outlineGenChecking}
+                      >
+                        <Sparkles />
+                        <span>开始 AI 核对</span>
+                      </Button>
+                    </div>
                   ) : null}
                 </div>
               )}

@@ -33,7 +33,18 @@ from sqlalchemy import select
 from core.doc_engine.tender_locator import format_multi_doc_tender_text
 from core.settings import reset_settings
 from core.skill_engine.base import SkillContext
-from services.check.skills._passage_matcher import extract_analysis_context
+from services.check.skills._passage_matcher import (
+    _normalize_scoring_points,
+    build_matrix_from_scoring_points,
+    extract_analysis_context,
+    extract_scoring_item_score,
+)
+from services.interpret.skills.scoring_matrix_skill import (
+    build_matrix_from_dimensions,
+    build_matrix_from_key_points,
+    extract_scoring_item_score as matrix_extract_scoring_item_score,
+)
+from services.interpret.skills.tender_interpret_skill import DIMENSIONS as INTERPRET_DIMENSIONS
 from services.database import async_session, close_db, init_db
 from services.generate.skills.content_expand_skill import (
     ContentExpandSkill,
@@ -1631,6 +1642,191 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(degrade_data["used_ai"])
         self.assertEqual(degrade_data["covered_items"], 2)
 
+    async def test_score_coverage_api_refreshes_stale_zero_matrix_and_handles_unscored_table(self) -> None:
+        # 场景 A：库内旧 scoring_matrix 全 0 分，从 _key_points 自动提取满分并回写 DB
+        pid_kp = await self._create_project_with_multi_docs("旧0分矩阵-key_points自动修复")
+        async with async_session()() as db:
+            db.add(
+                Analysis(
+                    project_id=pid_kp,
+                    dimensions={
+                        "_key_points": {
+                            "scoring_points": [
+                                {
+                                    "id": "SP-001",
+                                    "category": "技术",
+                                    "item": "总体架构设计",
+                                    "score": 0,
+                                    "full_score_criteria": "本项满分20分，系统架构完整、高可用",
+                                },
+                                {
+                                    "id": "SP-002",
+                                    "category": "售后",
+                                    "item": "运维保障方案",
+                                    "score": 0,
+                                    "score_tiers": [
+                                        {"level": "优", "range": [8, 10]},
+                                        {"level": "良", "range": [4, 7]},
+                                    ],
+                                },
+                            ]
+                        }
+                    },
+                    scoring_matrix={
+                        "rows": [
+                            {"item": "总体架构设计", "category": "技术", "score": 0},
+                            {"item": "运维保障方案", "category": "售后", "score": 0},
+                        ],
+                        "total_score": 0,
+                    },
+                    risk_flags={},
+                )
+            )
+            await db.commit()
+
+        await self.client.put(
+            f"/api/generate/{pid_kp}/outline",
+            json={
+                "nodes": [
+                    {
+                        "id": "ch_arch",
+                        "title": "第一章 总体架构设计方案",
+                        "level": 1,
+                        "score_mapping": ["SP-001"],
+                        "children": [],
+                    }
+                ]
+            },
+        )
+        r_kp = await self.client.get(f"/api/generate/{pid_kp}/score-coverage")
+        self.assertEqual(r_kp.status_code, 200, r_kp.text)
+        d_kp = r_kp.json()["data"]
+        self.assertEqual(d_kp["total_score"], 30.0)
+        self.assertEqual(d_kp["covered_score"], 20.0)
+        self.assertEqual(d_kp["coverage_rate"], 66.7)
+        self.assertTrue(d_kp["has_scores"])
+        self.assertEqual(d_kp["score_mode"], "weighted")
+
+        async with async_session()() as db:
+            saved_analysis = (
+                await db.execute(select(Analysis).where(Analysis.project_id == pid_kp))
+            ).scalar_one()
+            self.assertEqual(saved_analysis.scoring_matrix["total_score"], 30.0)
+            self.assertEqual(
+                [r["score"] for r in saved_analysis.scoring_matrix["rows"]],
+                [20.0, 10.0],
+            )
+
+        # 场景 B：无 _key_points，旧 scoring_matrix 全 0 分，从 dimensions['scoring'] 自动修复并回写 DB
+        pid_dim = await self._create_project_with_multi_docs("旧0分矩阵-dimensions自动修复")
+        async with async_session()() as db:
+            db.add(
+                Analysis(
+                    project_id=pid_dim,
+                    dimensions={
+                        "scoring": {
+                            "scoring_items": [
+                                {
+                                    "name": "云原生底座设计（10分）",
+                                    "description": "近3年成熟架构方案，安全可靠",
+                                },
+                                {
+                                    "name": "项目业绩证明",
+                                    "description": "近3年同类业绩不少于5个，每提供一个得2分，最高得6分",
+                                },
+                            ]
+                        }
+                    },
+                    scoring_matrix={
+                        "rows": [
+                            {"item": "云原生底座设计", "score": 0},
+                            {"item": "项目业绩证明", "score": 0},
+                        ],
+                        "total_score": 0,
+                    },
+                    risk_flags={},
+                )
+            )
+            await db.commit()
+
+        await self.client.put(
+            f"/api/generate/{pid_dim}/outline",
+            json={
+                "nodes": [
+                    {
+                        "id": "ch_cloud",
+                        "title": "第一章 云原生底座设计方案",
+                        "level": 1,
+                        "children": [],
+                    }
+                ]
+            },
+        )
+        r_dim = await self.client.get(f"/api/generate/{pid_dim}/score-coverage")
+        self.assertEqual(r_dim.status_code, 200, r_dim.text)
+        d_dim = r_dim.json()["data"]
+        self.assertEqual(d_dim["total_score"], 16.0)
+        self.assertEqual(d_dim["covered_score"], 10.0)
+        self.assertEqual(d_dim["coverage_rate"], 62.5)
+        self.assertTrue(d_dim["has_scores"])
+        self.assertEqual(d_dim["score_mode"], "weighted")
+
+        async with async_session()() as db:
+            saved_dim_analysis = (
+                await db.execute(select(Analysis).where(Analysis.project_id == pid_dim))
+            ).scalar_one()
+            self.assertEqual(saved_dim_analysis.scoring_matrix["total_score"], 16.0)
+            self.assertEqual(
+                [r["score"] for r in saved_dim_analysis.scoring_matrix["rows"]],
+                [10.0, 6.0],
+            )
+
+        # 场景 C：定性/无分值评分表（31 项全 0 分，覆盖 28 项）返回 90.3% 且不出现 0分 提示
+        pid_zero = await self._create_project_with_multi_docs("无分值31项覆盖28项API测试")
+        rows_31 = [
+            {"id": f"SP-{i:03d}", "item": f"专项评审指标{i:02d}", "category": "技术", "score": 0}
+            for i in range(1, 29)
+        ] + [
+            {"id": "SP-029", "item": "本地化售后网点证明", "category": "售后", "score": 0},
+            {"id": "SP-030", "item": "等保三级密码应用", "category": "安全", "score": 0},
+            {"id": "SP-031", "item": "应急演练灾备能力", "category": "实施", "score": 0},
+        ]
+        async with async_session()() as db:
+            db.add(
+                Analysis(
+                    project_id=pid_zero,
+                    dimensions={},
+                    scoring_matrix={"rows": rows_31, "total_score": 0},
+                    risk_flags={},
+                )
+            )
+            await db.commit()
+
+        outline_28 = [
+            {
+                "id": f"ch_{i}",
+                "title": f"第{i}章 专项评审指标{i:02d}应答",
+                "level": 1,
+                "score_mapping": [f"SP-{i:03d}"],
+                "children": [],
+            }
+            for i in range(1, 29)
+        ]
+        await self.client.put(f"/api/generate/{pid_zero}/outline", json={"nodes": outline_28})
+        r_zero = await self.client.get(f"/api/generate/{pid_zero}/score-coverage")
+        self.assertEqual(r_zero.status_code, 200, r_zero.text)
+        d_zero = r_zero.json()["data"]
+        self.assertEqual(d_zero["total_items"], 31)
+        self.assertEqual(d_zero["covered_items"], 28)
+        self.assertEqual(d_zero["uncovered_items"], 3)
+        self.assertEqual(d_zero["total_score"], 0.0)
+        self.assertEqual(d_zero["covered_score"], 0.0)
+        self.assertEqual(d_zero["coverage_rate"], 90.3)
+        self.assertFalse(d_zero["has_scores"])
+        self.assertEqual(d_zero["score_mode"], "item_count")
+        for u in d_zero["uncovered_detail"]:
+            self.assertNotIn("0分", u["suggestion"])
+
     async def test_four_level_subsection_e2e_targeted_rewrite_and_insert(self) -> None:
         pid = await self._create_project_with_multi_docs("四级小节全链路定向重写与补写测试")
         nodes = [
@@ -2075,6 +2271,277 @@ class TestScoreCoverageAndFourLevelUnitSpecs(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(s["matched"] and s["has_content"] for s in parsed_back["subsections"]))
         self.assertIn("n_2_1", parsed_back["group_boundaries"])
         self.assertIn("n_2_1_1", parsed_back["group_boundaries"])
+
+    async def test_extract_scoring_item_score_multi_source_and_anti_false_positive(self) -> None:
+        # 1) 验证源头 scoring schema 明确要求 name、score 与 description
+        scoring_dim_def = next(d for d in INTERPRET_DIMENSIONS if d["id"] == "scoring")
+        self.assertEqual(
+            scoring_dim_def["schema"]["scoring_items"],
+            "各项评分细则列表（每项含name、score数字满分值和description评判细则）",
+        )
+        self.assertIs(extract_scoring_item_score, matrix_extract_scoring_item_score)
+
+        # 2) 显式分值字段（0 / 0.0 / None / "" 绝不提前短路）+ weight 百分比过滤
+        self.assertEqual(extract_scoring_item_score({"score": 0, "max_score": 12}), 12.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0.0, "full_score": "15分"}), 15.0)
+        self.assertEqual(extract_scoring_item_score({"score": None, "points": "7.5"}), 7.5)
+        self.assertEqual(extract_scoring_item_score({"score": "", "分值": "9.5分"}), 9.5)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "满分": 8}), 8.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "weight": "30%"}), 0.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "权重": "40%"}), 0.0)
+        self.assertEqual(extract_scoring_item_score({"score": 0, "weight": "20%（10分）"}), 10.0)
+
+        # 3) score_tiers 分档数组取最高正分值
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "score_tiers": [
+                    {"level": "优", "range": [7, 10]},
+                    {"level": "良", "range": [4, 6]},
+                    {"level": "差", "range": [0, 3]},
+                ],
+            }),
+            10.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": None,
+                "score_tiers": [
+                    {"level": "一档", "max_score": 8.5},
+                    {"level": "二档", "score": 5},
+                ],
+            }),
+            8.5,
+        )
+
+        # 4) 标题末尾括号、明确上限锚点、零起点区间、句首分值声明、多档位并列
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "总体架构设计（10分）",
+                "criteria": "近3年成熟案例不少于5个",
+            }),
+            10.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "同类项目业绩",
+                "criteria": "近3年业绩，每提供一个得2分，最高得6分",
+            }),
+            6.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "应急响应预案",
+                "criteria": "根据响应速度与演练完备性得0-8分",
+            }),
+            8.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "运维保障（0～5分）",
+                "criteria": "提供驻场服务承诺",
+            }),
+            5.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "name": "培训方案",
+                "description": "5分，方案科学合理、课时安排完整",
+            }),
+            5.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "name": "现场演示",
+                "description": "优得10分，良得7分，一般得4分，差得1分",
+            }),
+            10.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "name": "系统扩展性",
+                "description": "第一档（8-10分）；第二档（4-7分）；第三档（0-3分）",
+            }),
+            10.0,
+        )
+
+        # 5) 严格防误提：“近3年”“不少于5人”“每提供一个得2分（无上限）”均不得误判为满分
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "企业业绩",
+                "criteria": "近3年完成类似项目不少于5个，团队不少于8人",
+            }),
+            0.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "认证证书",
+                "criteria": "每提供一个有效资质证书得2分",
+            }),
+            0.0,
+        )
+        self.assertEqual(
+            extract_scoring_item_score({
+                "score": 0,
+                "item": "偏离扣分项",
+                "criteria": "优得10分，每出现1项负偏离扣2分",
+            }),
+            0.0,
+        )
+
+        # 6) 各构建器统一接入验证
+        dim_matrix = build_matrix_from_dimensions({
+            "scoring": {
+                "scoring_items": [
+                    {"name": "总体架构设计（10分）", "description": "架构完整"},
+                    {"name": "业绩加分", "description": "每提供一个得2分，最高得6分"},
+                    "售后服务方案（8分）",
+                ]
+            }
+        })
+        self.assertEqual(dim_matrix["total_score"], 24.0)
+        self.assertEqual([r["score"] for r in dim_matrix["rows"]], [10.0, 6.0, 8.0])
+
+        kp_matrix = build_matrix_from_key_points({
+            "scoring_points": [
+                {"item": "安全设计", "score": 0, "max_score": 12},
+                {"item": "培训计划", "score": 0, "full_score_criteria": "得0-8分"},
+            ]
+        })
+        self.assertEqual(kp_matrix["total_score"], 20.0)
+        self.assertEqual([r["score"] for r in kp_matrix["rows"]], [12.0, 8.0])
+
+        sp_matrix = build_matrix_from_scoring_points([
+            {"item": "应急方案", "score": 0, "full_score_criteria": "5分，方案完整可行"},
+        ])
+        self.assertEqual(sp_matrix["total_score"], 5.0)
+
+        norm_from_dims = _normalize_scoring_points(
+            None,
+            None,
+            {"scoring": {"scoring_items": [{"name": "数据治理（9分）", "description": "规范清晰"}]}},
+        )
+        self.assertEqual(norm_from_dims[0]["score"], 9.0)
+
+    async def test_score_coverage_unscored_mixed_and_enrich_score_backfill(self) -> None:
+        # 1) 全无分值评分表（31 项全 0 分，覆盖 28 项、未覆盖 3 项）
+        rows_31 = [
+            {"id": f"SP-{i:03d}", "item": f"评审细则项{i:02d}", "category": "技术", "score": 0}
+            for i in range(1, 29)
+        ] + [
+            {"id": "SP-029", "item": "本地化售后网点证明", "category": "售后", "score": 0},
+            {"id": "SP-030", "item": "等保三级密码应用", "category": "安全", "score": 0},
+            {"id": "SP-031", "item": "应急演练灾备能力", "category": "实施", "score": 0},
+        ]
+        outline_28 = [
+            {
+                "id": f"n_{i}",
+                "title": f"第{i}章 评审细则项{i:02d}方案",
+                "level": 1,
+                "score_mapping": [f"SP-{i:03d}"],
+                "children": [],
+            }
+            for i in range(1, 29)
+        ]
+        res_zero = await ScoreCoverageSkill().execute(
+            SkillContext(
+                project_id="proj-zero-31",
+                db=None,
+                llm=None,
+                parameters={
+                    "scoring_matrix": {"rows": rows_31},
+                    "outline_sections": outline_28,
+                    "use_ai": False,
+                },
+            )
+        )
+        self.assertTrue(res_zero.success, res_zero.error)
+        dz = res_zero.data
+        self.assertEqual(dz["total_items"], 31)
+        self.assertEqual(dz["covered_items"], 28)
+        self.assertEqual(dz["uncovered_items"], 3)
+        self.assertEqual(dz["total_score"], 0.0)
+        self.assertEqual(dz["covered_score"], 0.0)
+        self.assertEqual(dz["coverage_rate"], 90.3)
+        self.assertFalse(dz["has_scores"])
+        self.assertEqual(dz["score_mode"], "item_count")
+        for u in dz["uncovered_detail"]:
+            self.assertNotIn("0分", u["suggestion"])
+
+        # 2) 混合分值场景（2 项有分值：30分已覆盖 + 10分未覆盖；2 项无分值：1项已覆盖 + 1项未覆盖）
+        # 平滑混合覆盖率 = (2/4)*(30/40) + (2/4)*(1/2) = 0.375 + 0.25 = 0.625 -> 62.5%
+        res_mixed = await ScoreCoverageSkill().execute(
+            SkillContext(
+                project_id="proj-mixed",
+                db=None,
+                llm=None,
+                parameters={
+                    "scoring_points": [
+                        {"id": "SP-001", "item": "核心架构设计", "category": "技术", "score": 30},
+                        {"id": "SP-002", "item": "数据容灾备份", "category": "技术", "score": 10},
+                        {"id": "SP-003", "item": "项目组织管理", "category": "实施", "score": 0},
+                        {"id": "SP-004", "item": "保密合规承诺", "category": "商务", "score": 0},
+                    ],
+                    "outline_sections": [
+                        {"id": "c1", "title": "第一章 核心架构设计", "level": 1, "score_mapping": ["SP-001"], "children": []},
+                        {"id": "c2", "title": "第二章 项目组织管理", "level": 1, "score_mapping": ["SP-003"], "children": []},
+                    ],
+                    "use_ai": False,
+                },
+            )
+        )
+        self.assertTrue(res_mixed.success, res_mixed.error)
+        dm = res_mixed.data
+        self.assertEqual(dm["coverage_rate"], 62.5)
+        self.assertTrue(dm["has_scores"])
+        self.assertEqual(dm["score_mode"], "mixed")
+        self.assertEqual(dm["total_score"], 40.0)
+        self.assertEqual(dm["covered_score"], 30.0)
+        uncov_by_item = {u["score_item"]: u for u in dm["uncovered_detail"]}
+        self.assertIn("（10分）", uncov_by_item["数据容灾备份"]["suggestion"])
+        self.assertNotIn("0分", uncov_by_item["保密合规承诺"]["suggestion"])
+
+        # 3) _enrich_with_scoring_points 回填 matrix 漏失分值
+        res_enrich = await ScoreCoverageSkill().execute(
+            SkillContext(
+                project_id="proj-enrich-score",
+                db=None,
+                llm=None,
+                parameters={
+                    "scoring_matrix": {
+                        "rows": [
+                            {"item": "信息安全防护", "category": "技术", "score": 0},
+                            {"item": "驻场运维保障", "category": "售后", "score": 0},
+                        ]
+                    },
+                    "scoring_points": [
+                        {"id": "SP-001", "item": "信息安全防护", "score": 15},
+                        {"id": "SP-002", "item": "驻场运维保障", "score": 0, "full_score_criteria": "本项满分5分"},
+                    ],
+                    "outline_sections": [
+                        {"id": "s1", "title": "第一章 信息安全防护方案", "level": 1, "score_mapping": ["SP-001"], "children": []},
+                    ],
+                    "use_ai": False,
+                },
+            )
+        )
+        self.assertTrue(res_enrich.success, res_enrich.error)
+        de = res_enrich.data
+        self.assertEqual(de["total_score"], 20.0)
+        self.assertEqual(de["covered_score"], 15.0)
+        self.assertEqual(de["coverage_rate"], 75.0)
+        self.assertTrue(de["has_scores"])
+        self.assertEqual(de["score_mode"], "weighted")
+        self.assertIn("（5分）", de["uncovered_detail"][0]["suggestion"])
 
 
 if __name__ == "__main__":

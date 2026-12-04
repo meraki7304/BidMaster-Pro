@@ -11,6 +11,8 @@ export interface AssistantLiveContext {
   activeChapterTitle: string;
   liveOutlineNodes: unknown[];
   liveChapterContent: string;
+  selectedSubNodeIds: string[];
+  chapterSupplement: string;
 }
 
 export interface AssistantContextState extends AssistantLiveContext {
@@ -27,6 +29,8 @@ const INITIAL_ASSISTANT_CONTEXT: AssistantLiveContext = {
   activeChapterTitle: '',
   liveOutlineNodes: [],
   liveChapterContent: '',
+  selectedSubNodeIds: [],
+  chapterSupplement: '',
 };
 
 /**

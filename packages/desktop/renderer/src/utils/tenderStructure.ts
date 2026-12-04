@@ -361,3 +361,128 @@ export function findPageMarkerLineIndex(content: string, page?: number | null): 
   }
   return -1;
 }
+
+export type ScoreCoverageRateTone = 'success' | 'warning' | 'danger';
+export type ScoreCoverageStatusBadgeLabel = '全部覆盖' | '待补齐' | '漏分风险';
+
+export interface ScoreCoverageViewMetrics {
+  coveredScore: number;
+  totalScore: number;
+  hasScores: boolean;
+  missingScore: number;
+  coveredItemsCount: number;
+  uncoveredItemsCount: number;
+  totalItemsCount: number;
+  coverageRateNum: number;
+  rateTone: ScoreCoverageRateTone;
+  statusBadgeLabel: ScoreCoverageStatusBadgeLabel;
+}
+
+function toFiniteNonNegativeNumber(value: unknown): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }
+  if (typeof value === 'string') {
+    const cleaned = value.trim().replace(/[分%]$/, '').trim();
+    if (!cleaned) return 0;
+    const n = Number(cleaned);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  return 0;
+}
+
+/**
+ * 计算目录页「评分项漏项核对」展示指标：
+ * - 无小项分值（totalScore <= 0）时隐藏 `0 / 0 分` 展示，且在旧数据结构返回 0% 时按项数占比兜底，
+ *   确保“已覆盖 28/31 项”不会误显示 0%；
+ * - 只要仍存在未覆盖项，状态徽标最多为 `warning / 待补齐`，仅全部覆盖时显示 `success / 全部覆盖`。
+ */
+export function computeScoreCoverageViewMetrics(
+  cData: Record<string, unknown>,
+  coveredRowsCount: number = 0,
+  uncoveredRowsCount: number = 0,
+): ScoreCoverageViewMetrics {
+  const coveredScore = toFiniteNonNegativeNumber(cData.covered_score);
+  const totalScore = toFiniteNonNegativeNumber(cData.total_score);
+  const hasScores = Boolean(cData.has_scores ?? totalScore > 0);
+  const missingScore = hasScores ? Math.max(0, Number((totalScore - coveredScore).toFixed(1))) : 0;
+
+  const safeCoveredRows =
+    Number.isFinite(coveredRowsCount) && coveredRowsCount > 0 ? Math.floor(coveredRowsCount) : 0;
+  const safeUncoveredRows =
+    Number.isFinite(uncoveredRowsCount) && uncoveredRowsCount > 0 ? Math.floor(uncoveredRowsCount) : 0;
+
+  const coveredItemsCount = safeCoveredRows || (toNonNegativeInt(cData.covered_items) ?? 0);
+  const uncoveredItemsCount = safeUncoveredRows || (toNonNegativeInt(cData.uncovered_items) ?? 0);
+  const parsedTotalRows = safeCoveredRows + safeUncoveredRows;
+  const totalItemsCount =
+    parsedTotalRows > 0
+      ? Math.max(parsedTotalRows, coveredItemsCount + uncoveredItemsCount)
+      : (toNonNegativeInt(cData.total_items) ?? coveredItemsCount + uncoveredItemsCount);
+
+  const rawRateText =
+    cData.coverage_rate !== undefined && cData.coverage_rate !== null
+      ? String(cData.coverage_rate).trim().replace(/%$/, '').trim()
+      : '';
+  const parsedRawRate = rawRateText === '' ? Number.NaN : Number(rawRateText);
+  const hasValidRawRate = Number.isFinite(parsedRawRate);
+  const rawRate = hasValidRawRate ? Math.max(0, Math.min(100, parsedRawRate)) : 0;
+
+  let coverageRateNum: number;
+  if (hasScores) {
+    coverageRateNum = hasValidRawRate
+      ? rawRate
+      : totalScore > 0
+        ? Math.round((coveredScore / totalScore) * 1000) / 10
+        : 0;
+  } else if (totalScore <= 0 && coveredItemsCount > 0 && rawRate === 0 && totalItemsCount > 0) {
+    coverageRateNum = Math.round((coveredItemsCount / totalItemsCount) * 1000) / 10;
+  } else {
+    coverageRateNum = rawRate;
+  }
+
+  const isAllUncovered = totalItemsCount > 0 && coveredItemsCount === 0 && coveredScore <= 0;
+  let rateTone: ScoreCoverageRateTone;
+  let statusBadgeLabel: ScoreCoverageStatusBadgeLabel;
+  if (totalItemsCount > 0 && uncoveredItemsCount === 0) {
+    rateTone = 'success';
+    statusBadgeLabel = '全部覆盖';
+  } else if (uncoveredItemsCount > 0 && !isAllUncovered && coverageRateNum >= 80) {
+    rateTone = 'warning';
+    statusBadgeLabel = '待补齐';
+  } else {
+    rateTone = 'danger';
+    statusBadgeLabel = '漏分风险';
+  }
+
+  return {
+    coveredScore,
+    totalScore,
+    hasScores,
+    missingScore,
+    coveredItemsCount,
+    uncoveredItemsCount,
+    totalItemsCount,
+    coverageRateNum,
+    rateTone,
+    statusBadgeLabel,
+  };
+}
+
+/** 格式化评分对照表逐行分值；缺失、`'-'` 或数值 `<= 0` 时返回 `null`（UI 展示 `-` 而非 `0分` 徽标） */
+export function formatCoverageRowScore(rawScore: unknown): string | null {
+  if (rawScore === null || rawScore === undefined) return null;
+  if (typeof rawScore !== 'number' && typeof rawScore !== 'string') return null;
+
+  let num: number;
+  if (typeof rawScore === 'number') {
+    num = rawScore;
+  } else {
+    const cleaned = rawScore.trim().replace(/分$/, '').trim();
+    if (!cleaned || cleaned === '-' || cleaned === '—') return null;
+    num = Number(cleaned);
+  }
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const normalized = Math.round(num * 100) / 100;
+  return `${normalized}分`;
+}

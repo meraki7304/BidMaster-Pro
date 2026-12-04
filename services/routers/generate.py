@@ -1828,6 +1828,7 @@ async def _evaluate_score_coverage_impl(
 
     from services.check.skills._passage_matcher import (
         build_matrix_from_scoring_points,
+        coerce_score,
         extract_analysis_context,
     )
 
@@ -1835,20 +1836,71 @@ async def _evaluate_score_coverage_impl(
     scoring_points = analysis_ctx.get("scoring_points") or []
     key_points = analysis_ctx.get("key_points")
 
-    scoring_matrix = analysis.scoring_matrix if analysis and analysis.scoring_matrix else None
-    if not scoring_matrix and scoring_points:
-        # 优先从 Analysis.dimensions["_key_points"]["scoring_points"] 自动推导评分矩阵并回写
-        scoring_matrix = build_matrix_from_scoring_points(scoring_points)
-        if scoring_matrix and analysis is not None:
-            analysis.scoring_matrix = scoring_matrix
-            await db.flush()
+    def _matrix_rows_info(matrix: Any) -> tuple[int, float]:
+        if not matrix:
+            return 0, 0.0
+        rows: list[Any] = []
+        count = 0
+        total = 0.0
+        if isinstance(matrix, list):
+            rows = matrix
+        elif isinstance(matrix, dict):
+            for std_key in ("rows", "items", "scoring_points"):
+                val = matrix.get(std_key)
+                if isinstance(val, list):
+                    rows = val
+                    break
+            else:
+                for k, v in matrix.items():
+                    if k in ("warnings", "errors", "notes"):
+                        continue
+                    if isinstance(v, list):
+                        rows.extend(v)
+                    elif isinstance(v, dict):
+                        sc, ss = _matrix_rows_info(v)
+                        count += sc
+                        total += ss
+        for r in rows:
+            if isinstance(r, dict):
+                count += 1
+                val = coerce_score(r.get("score"))
+                if val > 0:
+                    total += val
+            elif isinstance(r, str) and r.strip():
+                count += 1
+        return count, round(total, 2)
 
-    if not scoring_matrix and analysis and analysis.dimensions:
-        # 兜底：解读只产出旧 15 维度 dimensions 时，从 scoring 维度推导评分矩阵并回写
+    def matrix_score_sum(matrix: Any) -> float:
+        return _matrix_rows_info(matrix)[1]
+
+    scoring_matrix = analysis.scoring_matrix if analysis and analysis.scoring_matrix else None
+    if scoring_matrix and _matrix_rows_info(scoring_matrix)[0] == 0:
+        scoring_matrix = None
+
+    if scoring_points:
+        # 优先从 scoring_points 推导评分矩阵；若库内旧矩阵为空或全 0 分脏缓存且新矩阵有有效分值，立即刷新并回写
+        candidate_from_sp = build_matrix_from_scoring_points(scoring_points)
+        if candidate_from_sp and (
+            not scoring_matrix
+            or (matrix_score_sum(scoring_matrix) <= 0 and matrix_score_sum(candidate_from_sp) > 0)
+        ):
+            scoring_matrix = candidate_from_sp
+            if analysis is not None:
+                analysis.scoring_matrix = scoring_matrix
+                await db.flush()
+
+    if (not scoring_matrix or matrix_score_sum(scoring_matrix) <= 0) and analysis and analysis.dimensions:
+        # 兜底/修复：旧 0 分脏缓存或解读仅产出 15 维度 dimensions 时，从 scoring 维度重新推导评分矩阵并回写
         from services.interpret.skills.scoring_matrix_skill import build_matrix_from_dimensions
 
-        scoring_matrix = build_matrix_from_dimensions(analysis_ctx.get("clean_dims") or analysis.dimensions)
-        if scoring_matrix:
+        candidate_from_dims = build_matrix_from_dimensions(
+            analysis_ctx.get("clean_dims") or analysis.dimensions
+        )
+        if candidate_from_dims and (
+            not scoring_matrix
+            or (matrix_score_sum(scoring_matrix) <= 0 and matrix_score_sum(candidate_from_dims) > 0)
+        ):
+            scoring_matrix = candidate_from_dims
             analysis.scoring_matrix = scoring_matrix
             await db.flush()
 

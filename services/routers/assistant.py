@@ -69,6 +69,8 @@ async def project_assistant_chat(
             active_chapter_title=payload.active_chapter_title,
             current_outline=payload.current_outline,
             current_chapter_content=payload.current_chapter_content,
+            selected_sub_node_ids=payload.selected_sub_node_ids,
+            current_chapter_supplement=payload.current_chapter_supplement,
             save_history=payload.save_history,
         )
     except ValueError as exc:

@@ -6,6 +6,10 @@ import re
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.skills._passage_matcher import (
+    _parse_explicit_score_value,
+    extract_scoring_item_score,
+)
 from services.interpret.skills.key_points_skill import build_topic_context, verify_items_sources
 
 
@@ -52,8 +56,9 @@ def build_matrix_from_key_points(key_points: Any) -> dict:
             continue
         if not item_name:
             item_name = criteria[:40]
-        score = round(coerce_score(sp.get("score", sp.get("max_score", 0))), 2)
-        max_score = round(coerce_score(sp.get("max_score", score)), 2) or score
+        score = extract_scoring_item_score(sp)
+        explicit_max = _parse_explicit_score_value(sp.get("max_score"))
+        max_score = explicit_max if explicit_max > 0 else score
         row_obj: dict[str, Any] = {
             "seq": len(rows) + 1,
             "clause_no": str(sp.get("clause_no") or "").strip(),
@@ -123,22 +128,29 @@ def build_matrix_from_dimensions(dimensions: Any) -> dict:
             name = item.get("name") or item.get("item") or item.get("description") or ""
             if not str(name).strip():
                 continue
+            score = extract_scoring_item_score(item)
+            explicit_max = _parse_explicit_score_value(item.get("max_score"))
+            max_score = explicit_max if explicit_max > 0 else score
             rows.append({
                 "seq": len(rows) + 1,
                 "category": item.get("category", ""),
                 "item": str(name).strip(),
-                "score": round(coerce_score(item.get("score", item.get("max_score", 0))), 2),
+                "score": score,
+                "max_score": max_score,
                 "criteria": item.get("description") or item.get("criteria") or "",
                 "response_section": item.get("response_section") or item.get("suggested_section") or "",
                 "evidence_or_focus": item.get("evidence_or_focus") or "",
                 "status": "pending",
             })
         elif isinstance(item, str) and item.strip():
+            raw_text = item.strip()
+            score = extract_scoring_item_score({"name": raw_text, "description": raw_text})
             rows.append({
                 "seq": len(rows) + 1,
                 "category": "",
-                "item": item.strip(),
-                "score": 0.0,
+                "item": raw_text,
+                "score": score,
+                "max_score": score,
                 "criteria": "",
                 "response_section": "",
                 "evidence_or_focus": "",
@@ -263,8 +275,9 @@ class ScoringMatrixSkill(Skill):
             criteria = str(row.get("criteria") or row.get("full_score_criteria") or row.get("description") or "").strip()
             if not item_name and not criteria:
                 continue
-            score_val = round(coerce_score(row.get("score", row.get("weight", row.get("max_score", 0)))), 2)
-            max_score_val = round(coerce_score(row.get("max_score", score_val)), 2) or score_val
+            score_val = extract_scoring_item_score(row)
+            explicit_max = _parse_explicit_score_value(row.get("max_score"))
+            max_score_val = explicit_max if explicit_max > 0 else score_val
             row_entry: dict[str, Any] = {
                 "seq": len(matrix_rows) + 1,
                 "clause_no": str(row.get("clause_no") or row.get("clause_number") or "").strip(),

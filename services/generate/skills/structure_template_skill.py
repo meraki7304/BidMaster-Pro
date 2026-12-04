@@ -7,6 +7,10 @@ import re
 from typing import Any
 
 from core.skill_engine.base import Skill, SkillContext, SkillResult
+from services.check.skills._passage_matcher import (
+    _parse_explicit_score_value,
+    extract_scoring_item_score,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -742,7 +746,7 @@ class ScoreCoverageSkill(Skill):
                 sp_order_idx = idx_1based
             canonical_sp_id = raw_sp_id or f"SP-{sp_order_idx:03d}"
             category = str(item.get("category") or "未分类").strip() or "未分类"
-            item_score = _coerce_score(item.get("score", item.get("weight", 0)))
+            item_score = extract_scoring_item_score(item)
             criteria = str(
                 item.get("criteria")
                 or item.get("full_score_criteria")
@@ -848,14 +852,15 @@ class ScoreCoverageSkill(Skill):
                     })
             else:
                 focus_suffix = f"，重点补充：{evidence_or_focus}" if evidence_or_focus else ""
+                score_suffix = f"（{item_score:g}分）" if item_score > 0 else ""
                 if suggested_parent_title:
                     suggestion_text = (
                         f"建议在「{suggested_parent_title}」下新增子节「{suggested_section}」"
-                        f"覆盖此评分项（{item_score:g}分）{focus_suffix}"
+                        f"覆盖此评分项{score_suffix}{focus_suffix}"
                     )
                 else:
                     suggestion_text = (
-                        f"建议新增章节「{suggested_section}」覆盖此评分项（{item_score:g}分）{focus_suffix}"
+                        f"建议新增章节「{suggested_section}」覆盖此评分项{score_suffix}{focus_suffix}"
                     )
                 uncovered_items.append({
                     "sp_id": sp_id,
@@ -873,19 +878,43 @@ class ScoreCoverageSkill(Skill):
                     "suggestion": suggestion_text,
                 })
 
+        total_items = len(covered_items) + len(uncovered_items)
         total_score = round(sum(entry["score"] for entry in normalized_items), 2)
         covered_score = round(sum(item["score"] for item in covered_items), 2)
-        coverage_rate = round(covered_score / max(total_score, 1) * 100, 1)
+        scored_all = [e for e in normalized_items if e["score"] > 0]
+        has_scores = bool(total_score > 0)
+
+        if total_items == 0:
+            coverage_rate = 0.0
+            score_mode = "item_count"
+        elif len(scored_all) == total_items and total_score > 0:
+            coverage_rate = round(covered_score / total_score * 100, 1)
+            score_mode = "weighted"
+        elif total_score <= 0:
+            coverage_rate = round(len(covered_items) / total_items * 100, 1)
+            score_mode = "item_count"
+        else:
+            scored_ratio = len(scored_all) / total_items
+            unscored_total = total_items - len(scored_all)
+            unscored_covered = sum(1 for c in covered_items if c["score"] <= 0)
+            rate_val = (
+                scored_ratio * (covered_score / total_score)
+                + (1.0 - scored_ratio) * (unscored_covered / unscored_total)
+            )
+            coverage_rate = round(rate_val * 100, 1)
+            score_mode = "mixed"
 
         return SkillResult(
             success=True,
             data={
                 "coverage_rate": coverage_rate,
-                "total_items": len(covered_items) + len(uncovered_items),
+                "total_items": total_items,
                 "covered_items": len(covered_items),
                 "uncovered_items": len(uncovered_items),
                 "total_score": total_score,
                 "covered_score": covered_score,
+                "has_scores": has_scores,
+                "score_mode": score_mode,
                 "coverage_map": coverage_map,
                 "covered_detail": covered_items,
                 "uncovered_detail": uncovered_items,
@@ -920,29 +949,43 @@ class ScoreCoverageSkill(Skill):
             if not name:
                 continue
             sp_id = str(sp.get("sp_id") or sp.get("id") or "").strip()
-            items.append({
+            score_val = extract_scoring_item_score(sp)
+            explicit_max = _parse_explicit_score_value(sp.get("max_score"))
+            max_score_val = explicit_max if explicit_max > 0 else score_val
+            entry: dict[str, Any] = {
                 "id": sp_id,
                 "sp_id": sp_id,
                 "_sp_order_idx": sp_idx,
                 "name": name,
                 "item": name,
                 "category": str(sp.get("category") or "未分类"),
-                "score": _coerce_score(sp.get("score", sp.get("weight", 0))),
+                "score": score_val,
+                "max_score": max_score_val,
                 "criteria": str(sp.get("full_score_criteria") or sp.get("criteria") or sp.get("description") or ""),
                 "clause_no": str(sp.get("clause_no") or ""),
                 "evidence_or_focus": str(sp.get("evidence_or_focus") or ""),
                 "suggested_section": str(sp.get("suggested_section") or sp.get("response_section") or ""),
-            })
+            }
+            if isinstance(sp.get("score_tiers"), list):
+                entry["score_tiers"] = list(sp["score_tiers"])
+            items.append(entry)
         return items
 
     def _enrich_with_scoring_points(self, matrix_items: list[dict], scoring_points: list) -> list[dict]:
+        trailing_score_re = re.compile(
+            r"[（(\[【]\s*(?:(?:满分|分值|最高)\s*[：:为]?\s*)?\d+(?:\.\d+)?\s*分\s*[）)\]】]\s*$"
+        )
         sp_by_name: dict[str, tuple[int, dict]] = {}
+        sp_by_base_name: dict[str, tuple[int, dict]] = {}
         for sp_idx, sp in enumerate(scoring_points, start=1):
             if not isinstance(sp, dict):
                 continue
             name = str(sp.get("item") or sp.get("name") or "").strip().lower()
             if name and name not in sp_by_name:
                 sp_by_name[name] = (sp_idx, sp)
+            base_name = trailing_score_re.sub("", name).strip()
+            if base_name and base_name not in sp_by_base_name:
+                sp_by_base_name[base_name] = (sp_idx, sp)
 
         enriched: list[dict] = []
         for m_idx, item in enumerate(matrix_items, start=1):
@@ -951,8 +994,12 @@ class ScoreCoverageSkill(Skill):
             copy_item = dict(item)
             name_key = str(copy_item.get("item") or copy_item.get("name") or "").strip().lower()
             matched_sp = sp_by_name.get(name_key)
+            if not matched_sp and name_key:
+                base_key = trailing_score_re.sub("", name_key).strip()
+                matched_sp = sp_by_base_name.get(base_key)
             if matched_sp:
                 sp_idx, sp = matched_sp
+                cur_score = extract_scoring_item_score(copy_item)
                 copy_item["_sp_order_idx"] = sp_idx
                 if not copy_item.get("sp_id") and not copy_item.get("id"):
                     sp_id = str(sp.get("sp_id") or sp.get("id") or "").strip()
@@ -962,13 +1009,23 @@ class ScoreCoverageSkill(Skill):
                 if not copy_item.get("category") or copy_item.get("category") == "未分类":
                     copy_item["category"] = sp.get("category") or copy_item.get("category") or "未分类"
                 if not copy_item.get("criteria"):
-                    copy_item["criteria"] = sp.get("full_score_criteria") or sp.get("criteria") or ""
+                    copy_item["criteria"] = (
+                        sp.get("full_score_criteria") or sp.get("criteria") or sp.get("description") or ""
+                    )
                 if not copy_item.get("suggested_section") and not copy_item.get("response_section"):
                     copy_item["suggested_section"] = sp.get("suggested_section") or sp.get("response_section") or ""
                 if not copy_item.get("evidence_or_focus"):
                     copy_item["evidence_or_focus"] = sp.get("evidence_or_focus") or ""
                 if not copy_item.get("clause_no"):
                     copy_item["clause_no"] = sp.get("clause_no") or ""
+                if not copy_item.get("score_tiers") and isinstance(sp.get("score_tiers"), list):
+                    copy_item["score_tiers"] = list(sp["score_tiers"])
+                if cur_score <= 0:
+                    sp_score = extract_scoring_item_score(sp)
+                    if sp_score > 0:
+                        copy_item["score"] = sp_score
+                        existing_max = _parse_explicit_score_value(copy_item.get("max_score"))
+                        copy_item["max_score"] = existing_max if existing_max > 0 else sp_score
             else:
                 copy_item.setdefault("_sp_order_idx", m_idx)
             enriched.append(copy_item)

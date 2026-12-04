@@ -235,6 +235,8 @@ export interface ProjectAssistantCitation {
   verified?: boolean;
 }
 
+export type AssistantTabMode = 'project' | 'system';
+
 export interface ProjectAssistantChatRequest {
   message: string;
   history?: AssistantHistoryItem[];
@@ -244,6 +246,8 @@ export interface ProjectAssistantChatRequest {
   active_chapter_title?: string;
   current_outline?: unknown;
   current_chapter_content?: string;
+  selected_sub_node_ids?: string[];
+  current_chapter_supplement?: string;
   save_history?: boolean;
 }
 
@@ -563,6 +567,7 @@ export const FLOATING_ADVISOR_DOCKED_STORAGE_KEY = 'bidmaster_floating_advisor_d
 export interface OpenGlobalAssistantDetail {
   prefill?: string;
   query?: string;
+  mode?: AssistantTabMode;
 }
 
 export interface AdvisorUrlTriggerResult {
@@ -573,7 +578,11 @@ export interface AdvisorUrlTriggerResult {
 export function openGlobalAssistant(detail?: OpenGlobalAssistantDetail): void {
   if (typeof window === 'undefined') return;
   const normalizedDetail = detail
-    ? { prefill: detail.prefill ?? detail.query ?? '', query: detail.query ?? detail.prefill ?? '' }
+    ? {
+        prefill: detail.prefill ?? detail.query ?? '',
+        query: detail.query ?? detail.prefill ?? '',
+        ...(detail.mode === 'project' || detail.mode === 'system' ? { mode: detail.mode } : {}),
+      }
     : undefined;
   window.dispatchEvent(new CustomEvent(OPEN_GLOBAL_ASSISTANT_EVENT, { detail: normalizedDetail }));
 }
@@ -584,6 +593,33 @@ export function openFloatingPlacementAdvisor(detail?: { query?: string; prefill?
     ? { prefill: detail.prefill ?? detail.query ?? '', query: detail.query ?? detail.prefill ?? '' }
     : undefined;
   window.dispatchEvent(new CustomEvent(OPEN_PLACEMENT_ADVISOR_EVENT, { detail: normalizedDetail }));
+}
+
+/**
+ * 判断 URL 触发参数是否显式指向资料归类/软件指南（如 ?advisor=1 或旧链接 /knowledge?tab=advisor）。
+ * 返回 'system' 表示应强制切到「软件使用指南」Tab；返回 null 表示沿用当前页面默认 Tab。
+ */
+export function resolveAssistantUrlTriggerMode(
+  pathname: string,
+  search: string | URLSearchParams | null | undefined,
+): AssistantTabMode | null {
+  const params =
+    typeof search === 'string'
+      ? new URLSearchParams(search.startsWith('?') ? search.slice(1) : search)
+      : search instanceof URLSearchParams
+        ? new URLSearchParams(search.toString())
+        : new URLSearchParams();
+
+  const rawAdvisor = (params.get('advisor') || '').trim().toLowerCase();
+  const hasAdvisorFlag = TRUTHY_ADVISOR_FLAGS.has(rawAdvisor);
+  const isKnowledgePath = pathname === '/knowledge' || pathname.startsWith('/knowledge/');
+  const rawTab = (params.get('tab') || '').trim().toLowerCase();
+  const hasLegacyAdvisorTab = isKnowledgePath && rawTab === 'advisor';
+
+  if (hasAdvisorFlag || hasLegacyAdvisorTab) {
+    return 'system';
+  }
+  return null;
 }
 
 export function parseAdvisorUrlTrigger(
@@ -1194,29 +1230,185 @@ export function isProjectAssistantRoute(pathname: string): boolean {
   return PROJECT_ASSISTANT_ROUTES.has(cleanPath);
 }
 
+/**
+ * 计算全局 AI 助手在不同页面下的默认 Tab：
+ * - 项目主流程路由（/interpret, /generate, /check, /format, /export）且已选中项目 -> 'project'（当前项目顾问）
+ * - 其余非项目系统页或未选中项目 -> 'system'（软件使用指南）
+ */
+export function resolveDefaultAssistantTab(
+  pathname: string,
+  hasCurrentProject: boolean,
+): AssistantTabMode {
+  return hasCurrentProject && isProjectAssistantRoute(pathname) ? 'project' : 'system';
+}
+
+export interface AssistantTabTransitionInput {
+  currentTab: AssistantTabMode;
+  prevPathname: string;
+  nextPathname: string;
+  prevHasProject: boolean;
+  nextHasProject: boolean;
+  userManuallySelected: boolean;
+}
+
+export interface AssistantTabTransitionResult {
+  tab: AssistantTabMode;
+  userManuallySelected: boolean;
+}
+
+/**
+ * 路由或项目选中态变化时的智能 Tab 跟随规则：
+ * - 跨大类路由切换（项目主流程 <-> 非项目系统页）：智能跟随目标页面默认 Tab 并清除旧页面的手动锁定；
+ * - 同大类路由内切换：保留用户主动点击的 Tab；若尚未手动干预，则随项目选中态自动对齐。
+ */
+export function resolveAssistantTabOnContextChange(
+  input: AssistantTabTransitionInput,
+): AssistantTabTransitionResult {
+  const prevIsProjectRoute = isProjectAssistantRoute(input.prevPathname);
+  const nextIsProjectRoute = isProjectAssistantRoute(input.nextPathname);
+  const nextDefault = resolveDefaultAssistantTab(input.nextPathname, input.nextHasProject);
+
+  if (prevIsProjectRoute !== nextIsProjectRoute) {
+    return {
+      tab: nextDefault,
+      userManuallySelected: false,
+    };
+  }
+
+  if (input.userManuallySelected) {
+    return {
+      tab: input.currentTab,
+      userManuallySelected: true,
+    };
+  }
+
+  if (input.prevHasProject !== input.nextHasProject) {
+    return {
+      tab: nextDefault,
+      userManuallySelected: false,
+    };
+  }
+
+  return {
+    tab: input.currentTab,
+    userManuallySelected: false,
+  };
+}
+
+export interface AssistantOutlineNodeLike {
+  id?: string;
+  title?: string;
+  level?: number;
+  chapter_type?: string;
+  description?: string;
+  target_words?: number;
+  page_target?: number;
+  format_locked?: boolean;
+  is_volume?: boolean;
+  attachment_code?: string;
+  score_mapping?: unknown[];
+  req_mapping?: unknown[];
+  children?: AssistantOutlineNodeLike[];
+}
+
+/**
+ * 序列化实时大纲节点树供项目顾问使用：完整保留 1~4 级节点的溯源与生成依据属性
+ *（id, title, level, chapter_type, description, target_words, format_locked, is_volume,
+ *  attachment_code, score_mapping, req_mapping, children），确保不丢失任何评分或格式依据。
+ */
+export function serializeOutlineNodesForAssistant(
+  nodes: readonly AssistantOutlineNodeLike[] | null | undefined,
+): Array<Record<string, unknown>> {
+  if (!Array.isArray(nodes) || nodes.length === 0) return [];
+  const walk = (list: readonly AssistantOutlineNodeLike[]): Array<Record<string, unknown>> =>
+    list.map((raw) => {
+      const node = raw as AssistantOutlineNodeLike & Record<string, unknown>;
+      const item: Record<string, unknown> = {
+        id: String(node.id ?? ''),
+        title: String(node.title ?? ''),
+        level: typeof node.level === 'number' && Number.isFinite(node.level) ? node.level : 1,
+        children: Array.isArray(node.children) ? walk(node.children) : [],
+      };
+      if (typeof node.chapter_type === 'string' && node.chapter_type.trim()) {
+        item.chapter_type = node.chapter_type.trim();
+      }
+      if (typeof node.description === 'string' && node.description.trim()) {
+        item.description = node.description.trim();
+      }
+      if (typeof node.target_words === 'number' && Number.isFinite(node.target_words)) {
+        item.target_words = node.target_words;
+      }
+      if (typeof node.page_target === 'number' && Number.isFinite(node.page_target)) {
+        item.page_target = node.page_target;
+      }
+      if (typeof node.format_locked === 'boolean') {
+        item.format_locked = node.format_locked;
+      }
+      if (typeof node.is_volume === 'boolean') {
+        item.is_volume = node.is_volume;
+      }
+      if (typeof node.attachment_code === 'string' && node.attachment_code.trim()) {
+        item.attachment_code = node.attachment_code.trim();
+      }
+      if (Array.isArray(node.score_mapping) && node.score_mapping.length > 0) {
+        item.score_mapping = node.score_mapping;
+      }
+      if (Array.isArray(node.req_mapping) && node.req_mapping.length > 0) {
+        item.req_mapping = node.req_mapping;
+      }
+      return item;
+    });
+  return walk(nodes);
+}
+
 export function getProjectStageBadge(
   pathname: string,
   context: {
     stage?: 'interpret' | 'outline' | 'content' | 'other';
     tab?: string;
     activeChapterTitle?: string;
+    selectedSubNodeCount?: number;
   } = {},
-): { stage: 'interpret' | 'outline' | 'content' | 'check'; label: string } {
+): { stage: 'interpret' | 'outline' | 'content' | 'check' | 'other'; label: string } {
   const cleanPath = (pathname || '/').trim().replace(/\/+$/, '') || '/';
+  const selectedCount =
+    typeof context.selectedSubNodeCount === 'number' && context.selectedSubNodeCount > 0
+      ? Math.floor(context.selectedSubNodeCount)
+      : 0;
   if (cleanPath === '/interpret') {
-    return { stage: 'interpret', label: '招标文件问答' };
+    return { stage: 'interpret', label: '招标文件解读' };
   }
   if (cleanPath === '/generate') {
     if (context.stage === 'content' || context.tab === 'generate' || context.tab === 'supplement') {
       const chTitle = (context.activeChapterTitle || '').trim();
+      const baseLabel = chTitle ? `正文《${chTitle}》` : '正文编写与对标';
       return {
         stage: 'content',
-        label: chTitle ? `正文对标：《${chTitle}》` : '正文对标诊断',
+        label: selectedCount > 0 ? `${baseLabel}（左侧已选 ${selectedCount} 节）` : baseLabel,
       };
     }
-    return { stage: 'outline', label: '大纲对标诊断' };
+    return { stage: 'outline', label: '标书目录编排' };
   }
-  return { stage: 'check', label: '合规复核问答' };
+  if (cleanPath === '/check') {
+    return { stage: 'check', label: '合规审查复核' };
+  }
+  if (cleanPath === '/format') {
+    return { stage: 'check', label: '排版格式核对' };
+  }
+  if (cleanPath === '/export') {
+    return { stage: 'check', label: '导出终审核对' };
+  }
+  return { stage: 'other', label: '全项目综合顾问' };
+}
+
+export function formatProjectLiveContextStatus(
+  projectName: string,
+  stageLabel: string,
+): string {
+  const cleanName = (projectName || '').trim();
+  const projectPart = cleanName ? `《${cleanName}》` : '当前项目';
+  const cleanStage = (stageLabel || '').trim();
+  return cleanStage ? `${projectPart} · ${cleanStage}` : projectPart;
 }
 
 export function getProjectStageStarterQuestions(
@@ -1225,38 +1417,59 @@ export function getProjectStageStarterQuestions(
     stage?: 'interpret' | 'outline' | 'content' | 'other';
     tab?: string;
     activeChapterTitle?: string;
+    selectedSubNodeCount?: number;
   } = {},
 ): string[] {
   const badge = getProjectStageBadge(pathname, context);
+  const selectedCount =
+    typeof context.selectedSubNodeCount === 'number' && context.selectedSubNodeCount > 0
+      ? Math.floor(context.selectedSubNodeCount)
+      : 0;
   if (badge.stage === 'interpret') {
     return [
-      '投标人资格门槛与废标红线条款有哪些？',
-      '投标保证金金额、缴纳方式与截止时间是什么？',
-      '技术、商务、价格评分权重与高分加分项有哪些？',
-      '质保期多长？付款方式与验收节点如何约定？',
+      '这份标书的核心废标红线和高分胜负手有哪些？',
+      '为什么某条条款被标为风险点，怎么应答最稳妥？',
+      '帮我核对投标保证金、工期与质保付款的具体规定',
+      '技术与商务评分权重怎么分配？哪些加分项最容易拉开差距？',
     ];
   }
   if (badge.stage === 'outline') {
     return [
-      '当前大纲是否覆盖标书格式与全部评分项？有哪些漏项？',
-      '招标文件对投标文件组成和分册结构有哪些硬性规定？',
-      '哪些 ★/▲ 实质性条款需要在大纲中单独设节响应？',
-      '高分值评分项建议重点强化哪几个章节？',
+      '为什么大纲要这样划分章节？各章对应哪些得分点？',
+      '某几个小节名称为什么叫这个？合并或调整会不会丢分？',
+      '对照招标文件要求，当前大纲还有没有遗漏或可加分之处？',
+      '哪些格式锁定章节或 ★/▲ 实质性条款必须按标书原样保留？',
     ];
   }
   if (badge.stage === 'content') {
+    if (selectedCount > 0) {
+      return [
+        '左侧勾选的小节是否满足标书评分要求，哪里还显空洞？',
+        '为什么这几个小节要这样命名？分别对应哪些得分点或需求？',
+        '为什么这节会有【待补】项？需要准备什么材料支撑？',
+        '帮我结合标书采购需求构思这一节的亮点写法或量化对比表',
+      ];
+    }
     return [
-      '当前章节正文是否满足标书评分标准与 ★ 条款？还缺哪些指标？',
-      '本章对应的招标文件采购需求原文有哪些硬性参数要求？',
-      '结合评分细则，本章正文该如何补充佐证材料或量化指标？',
-      '检查当前章节正文是否存在偏离标书要求或空洞表述？',
+      '当前章节（或选中小节）是否满足标书评分要求，哪里还显空洞？',
+      '为什么这一章要分成这些小节？各小节命名和评分依据是什么？',
+      '为什么这节会有【待补】项？需要准备什么材料支撑？',
+      '帮我结合标书采购需求构思这一节的亮点写法或量化对比表',
+    ];
+  }
+  if (badge.stage === 'check') {
+    return [
+      '这些偏离或风险项在标书哪一页怎么规定的，该如何修改？',
+      '废标自查与资格审查还有哪些必须核销的关键红线？',
+      '导出前在分册装订、盖章签署和暗标格式上要注意什么？',
+      '对照评分细则，交标前还有哪些可快速提分的补强建议？',
     ];
   }
   return [
-    '当前项目有哪些高风险偏离项？如何逐条整改？',
-    '废标自查与资格审查还有哪些必须核销的关键红线？',
-    '招标文件对盖章签署、分册装订和暗标格式有哪些要求？',
-    '导出标书前需要重点核对哪些响应表与证照原件？',
+    '帮我速览当前项目的招标核心要求、高分胜负手和废标红线',
+    '当前大纲为什么这样划分章节？各章对应哪些得分点？',
+    '针对当前项目，需要提前准备哪些关键证照、业绩和【待补】素材？',
+    '这份标书在工期、质保、付款和暗标格式上有哪些容易踩坑的规定？',
   ];
 }
 

@@ -84,7 +84,7 @@ DIMENSIONS = [
             "business_weight": "商务分权重",
             "technical_weight": "技术分权重",
             "price_weight": "价格分权重",
-            "scoring_items": "各项评分细则列表（每项含name和description）",
+            "scoring_items": "各项评分细则列表（每项含name、score数字满分值和description评判细则）",
         },
     },
     {

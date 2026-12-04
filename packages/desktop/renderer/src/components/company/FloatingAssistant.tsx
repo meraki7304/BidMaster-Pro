@@ -4,9 +4,12 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
+  BookOpen,
+  Briefcase,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  FolderOpen,
   Info,
   PanelRightClose,
   PanelRightOpen,
@@ -20,22 +23,26 @@ import {
 import {
   companyApi,
   formatCitationLocation,
+  formatProjectLiveContextStatus,
   getApiErrorMessage,
   getAssistantPageContext,
   getProjectStageBadge,
   getProjectStageStarterQuestions,
   getRouteStarterQuestions,
-  isProjectAssistantRoute,
   normalizeAssistantActionRoute,
   OPEN_GLOBAL_ASSISTANT_EVENT,
   OPEN_PLACEMENT_ADVISOR_EVENT,
   parseAdvisorUrlTrigger,
   parseAssistantBlocks,
   readFloatingAdvisorDocked,
+  resolveAssistantTabOnContextChange,
+  resolveAssistantUrlTriggerMode,
+  resolveDefaultAssistantTab,
   writeFloatingAdvisorDocked,
   type AssistantActionItem,
   type AssistantHistoryItem,
   type AssistantInlineToken,
+  type AssistantTabMode,
   type OpenGlobalAssistantDetail,
   type ProjectAssistantCitation,
 } from '../../services/companyApi';
@@ -49,8 +56,17 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from '@/components/ui/empty';
 import { InputGroup, InputGroupButton, InputGroupTextarea } from '@/components/ui/input-group';
 import { Spinner } from '@/components/ui/spinner';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 
 interface ChatMessage {
@@ -67,6 +83,7 @@ interface ChatMessage {
 }
 
 interface PendingRetryState {
+  mode: AssistantTabMode;
   userMessageId: string;
   message: string;
   history: AssistantHistoryItem[];
@@ -77,6 +94,8 @@ interface PendingRetryState {
   activeChapterTitle: string;
   liveOutlineNodes: unknown[];
   liveChapterContent: string;
+  selectedSubNodeIds: string[];
+  chapterSupplement: string;
 }
 
 const MAX_HISTORY_TURNS = 8;
@@ -128,6 +147,15 @@ function sanitizeCitations(raw?: ProjectAssistantCitation[] | null): ProjectAssi
     });
   }
   return valid;
+}
+
+function getLatestAssistantId(messages: readonly ChatMessage[]): string | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].role === 'assistant') {
+      return messages[i].id;
+    }
+  }
+  return null;
 }
 
 function renderInlineTokens(tokens: AssistantInlineToken[], keyPrefix: string) {
@@ -194,6 +222,242 @@ function AssistantMessageContent({ content }: { content: string }) {
   );
 }
 
+interface AssistantMessageThreadProps {
+  messages: ChatMessage[];
+  latestAssistantId: string | null;
+  starterTitle: string;
+  starterQuestions: string[];
+  loading: boolean;
+  loadingLabel: string;
+  errorMsg: string | null;
+  canRetry: boolean;
+  onSend: (text: string) => void;
+  onRetry: () => void;
+  onNavigateAction: (route: string) => void;
+}
+
+function AssistantMessageThread({
+  messages,
+  latestAssistantId,
+  starterTitle,
+  starterQuestions,
+  loading,
+  loadingLabel,
+  errorMsg,
+  canRetry,
+  onSend,
+  onRetry,
+  onNavigateAction,
+}: AssistantMessageThreadProps) {
+  if (messages.length === 0) {
+    return (
+      <div className="flex flex-col gap-3.5 px-0.5 pt-1.5 pb-1">
+        <div className="flex flex-col gap-2">
+          <div className="pl-0.5 text-2xs font-semibold text-muted-foreground">{starterTitle}</div>
+          <div className="flex flex-col gap-1.5">
+            {starterQuestions.map((question) => (
+              <Button
+                key={question}
+                type="button"
+                variant="chip"
+                disabled={loading}
+                onClick={() => onSend(question)}
+                className={cn(
+                  'group/starter h-auto w-full justify-between gap-2 rounded-lg px-3 py-2.5 text-left text-xs leading-snug font-normal whitespace-normal',
+                  'hover:not-disabled:border-primary-border hover:not-disabled:bg-primary-soft hover:not-disabled:text-primary-strong',
+                )}
+              >
+                <span>{question}</span>
+                <ArrowRight className="size-3.5 shrink-0 text-muted-foreground/70 transition-[color,transform] group-enabled/starter:group-hover/starter:translate-x-0.5 group-enabled/starter:group-hover/starter:text-primary" />
+              </Button>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      {messages.map((msg) => {
+        const isUser = msg.role === 'user';
+        const isLatestAssistant = !isUser && msg.id === latestAssistantId;
+        const citations = !isUser && Array.isArray(msg.citations) ? msg.citations : [];
+        const verifiedCount = citations.filter((c) => c.verified).length;
+        return (
+          <div
+            key={msg.id}
+            className={cn(
+              'flex flex-col gap-2',
+              isUser ? 'max-w-[92%] items-end self-end' : 'max-w-[96%] items-start self-start',
+            )}
+          >
+            <div
+              className={cn(
+                'rounded-lg px-3 py-2.5 text-sm leading-relaxed break-words',
+                isUser
+                  ? msg.failed
+                    ? 'rounded-br-xs border border-destructive-border bg-destructive/10 text-foreground'
+                    : 'rounded-br-xs bg-primary text-primary-foreground shadow-sm shadow-primary/20'
+                  : 'rounded-bl-xs border bg-card text-body shadow-xs',
+              )}
+            >
+              {!isUser && (msg.stageLabel || msg.notMentioned) && (
+                <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                  {msg.stageLabel && (
+                    <Badge variant="neutral" size="sm" className="text-2xs">
+                      {msg.stageLabel}
+                    </Badge>
+                  )}
+                  {msg.notMentioned && (
+                    <Badge variant="warning" size="sm" className="text-2xs">
+                      招标文件未提及
+                    </Badge>
+                  )}
+                </div>
+              )}
+              {isUser ? (
+                <div className="whitespace-pre-wrap">{msg.content}</div>
+              ) : (
+                <AssistantMessageContent content={msg.content} />
+              )}
+            </div>
+
+            {isUser && msg.failed && (
+              <span className="inline-flex items-center gap-1 pr-0.5 text-2xs text-destructive">
+                <AlertCircle className="size-3" />
+                <span>发送失败（不会带入后续对话上下文）</span>
+              </span>
+            )}
+
+            {!isUser && citations.length > 0 && (
+              <Collapsible className="w-full rounded-md border bg-card/85 px-2.5 py-1.5 shadow-2xs">
+                <CollapsibleTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="h-auto min-h-7 w-full justify-between gap-2 px-1 py-0.5 text-xs font-medium text-foreground hover:not-disabled:bg-muted [&[data-state=open]>span>svg:first-child]:rotate-90"
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <ChevronRight className="size-3.5 shrink-0 transition-transform" />
+                      <Quote className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="truncate">招标原文引用片段（{citations.length} 处）</span>
+                    </span>
+                    <Badge
+                      variant={verifiedCount === citations.length ? 'success' : 'warning'}
+                      size="sm"
+                      className="shrink-0 tabular-nums"
+                    >
+                      原文核验 {verifiedCount}/{citations.length}
+                    </Badge>
+                  </Button>
+                </CollapsibleTrigger>
+                <CollapsibleContent>
+                  <div className="mt-2 space-y-2 border-t pt-2">
+                    {citations.map((cit, cIdx) => (
+                      <div
+                        key={`${msg.id}-cit-${cIdx}`}
+                        className="space-y-1 rounded-md border bg-muted/35 px-2.5 py-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="font-medium text-foreground">{formatCitationLocation(cit)}</span>
+                          {cit.verified ? (
+                            <Badge variant="success" size="sm">
+                              <CheckCircle2 className="size-3" />
+                              <span>原文已核验</span>
+                            </Badge>
+                          ) : (
+                            <Badge variant="warning" size="sm">
+                              <AlertTriangle className="size-3" />
+                              <span>未完全匹配原文</span>
+                            </Badge>
+                          )}
+                        </div>
+                        <blockquote className="m-0 border-l-2 border-primary/40 pl-2.5 text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground">
+                          {cit.quote}
+                        </blockquote>
+                      </div>
+                    ))}
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
+            )}
+
+            {!isUser && msg.actions && msg.actions.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {msg.actions.map((action) => (
+                  <Button
+                    key={`${msg.id}-${action.route}`}
+                    type="button"
+                    variant="soft"
+                    onClick={() => onNavigateAction(action.route)}
+                    className={cn(
+                      'h-auto gap-1.5 rounded-full px-2.5 py-1.5 text-xs leading-tight font-semibold whitespace-normal text-primary-strong max-md:min-h-9 pointer-coarse:min-h-9',
+                      'hover:not-disabled:border-primary hover:not-disabled:bg-primary hover:not-disabled:text-primary-foreground hover:not-disabled:shadow-xs',
+                    )}
+                  >
+                    <span>{action.label}</span>
+                    <ArrowRight className="size-3" />
+                  </Button>
+                ))}
+              </div>
+            )}
+
+            {isLatestAssistant &&
+              !loading &&
+              msg.suggestedQuestions &&
+              msg.suggestedQuestions.length > 0 && (
+                <div className="mt-0.5 flex w-full flex-col gap-1.5">
+                  <span className="pl-0.5 text-2xs font-medium text-muted-foreground">继续追问</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {msg.suggestedQuestions.map((q) => (
+                      <Button
+                        key={`${msg.id}-q-${q}`}
+                        type="button"
+                        variant="chip"
+                        onClick={() => onSend(q)}
+                        className={cn(
+                          'h-auto rounded-full px-2.5 py-1 text-left text-2xs leading-snug font-normal whitespace-normal text-muted-foreground max-md:min-h-9 pointer-coarse:min-h-9',
+                          'hover:not-disabled:border-primary-border hover:not-disabled:bg-primary-soft hover:not-disabled:text-primary-strong',
+                        )}
+                      >
+                        {q}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              )}
+          </div>
+        );
+      })}
+
+      {loading && (
+        <div className="flex max-w-[96%] flex-col items-start gap-2 self-start">
+          <div className="inline-flex items-center gap-2 rounded-lg rounded-bl-xs border bg-card px-3 py-2.5 text-xs text-muted-foreground shadow-xs">
+            <Spinner aria-hidden="true" className="size-3.5" />
+            <span>{loadingLabel}</span>
+          </div>
+        </div>
+      )}
+
+      {errorMsg && (
+        <Alert variant="danger" size="sm">
+          <AlertCircle />
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span>{errorMsg}</span>
+            {canRetry && (
+              <Button type="button" variant="secondary" size="sm" onClick={onRetry} disabled={loading}>
+                <RotateCcw />
+                <span>重试</span>
+              </Button>
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
+    </div>
+  );
+}
+
 export default function FloatingAssistant() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -211,7 +475,18 @@ export default function FloatingAssistant() {
   );
   const currentProjectName = currentProject?.name || '';
 
-  const isProjectMode = Boolean(currentProjectId && isProjectAssistantRoute(location.pathname));
+  const [assistantTab, setAssistantTab] = useState<AssistantTabMode>(() =>
+    resolveDefaultAssistantTab(location.pathname, Boolean(currentProjectId)),
+  );
+  const assistantTabRef = useRef<AssistantTabMode>(assistantTab);
+  assistantTabRef.current = assistantTab;
+  const userManuallySelectedTabRef = useRef(false);
+  const prevRouteContextRef = useRef({
+    pathname: location.pathname,
+    hasProject: Boolean(currentProjectId),
+  });
+
+  const isProjectTab = assistantTab === 'project';
 
   const isLiveCtxMatchingProject = Boolean(
     currentProjectId && liveContext.projectId && liveContext.projectId === currentProjectId,
@@ -224,33 +499,57 @@ export default function FloatingAssistant() {
   const effectiveActiveChapterTitle = isLiveCtxMatchingProject ? liveContext.activeChapterTitle : '';
   const effectiveLiveOutlineNodes = isLiveCtxMatchingProject ? liveContext.liveOutlineNodes : [];
   const effectiveLiveChapterContent = isLiveCtxMatchingProject ? liveContext.liveChapterContent : '';
+  const effectiveSelectedSubNodeIds = isLiveCtxMatchingProject ? liveContext.selectedSubNodeIds : [];
+  const effectiveChapterSupplement = isLiveCtxMatchingProject ? liveContext.chapterSupplement : '';
 
   const [open, setOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
   const [docked, setDocked] = useState<boolean>(() => readFloatingAdvisorDocked());
   const effectiveDocked = isMobile ? true : docked;
 
-  // 项目级跨阶段对话与系统通用帮助对话分桶保存，切换页面时不互相覆盖
+  // 双 Tab 严格独立会话：项目顾问与软件指南各自保存消息、加载态、错误态、重试快照与输入草稿
   const [generalMessages, setGeneralMessages] = useState<ChatMessage[]>([]);
   const [projectMessages, setProjectMessages] = useState<ChatMessage[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [clearingHistory, setClearingHistory] = useState(false);
 
-  const [inputValue, setInputValue] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [pendingRetry, setPendingRetry] = useState<PendingRetryState | null>(null);
+  const [draftByTab, setDraftByTab] = useState<Record<AssistantTabMode, string>>({
+    project: '',
+    system: '',
+  });
+  const [loadingByTab, setLoadingByTab] = useState<Record<AssistantTabMode, boolean>>({
+    project: false,
+    system: false,
+  });
+  const [errorByTab, setErrorByTab] = useState<Record<AssistantTabMode, string | null>>({
+    project: null,
+    system: null,
+  });
+  const [pendingRetryByTab, setPendingRetryByTab] = useState<
+    Record<AssistantTabMode, PendingRetryState | null>
+  >({
+    project: null,
+    system: null,
+  });
 
-  const messages = isProjectMode ? projectMessages : generalMessages;
+  const activeMessages = isProjectTab ? projectMessages : generalMessages;
+  const activeInputValue = draftByTab[assistantTab];
+  const activeLoading = loadingByTab[assistantTab];
+  const activeError = errorByTab[assistantTab];
+  const activePendingRetry = pendingRetryByTab[assistantTab];
+  const isProjectTabUnready = isProjectTab && !currentProjectId;
 
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const projectMessagesEndRef = useRef<HTMLDivElement | null>(null);
+  const generalMessagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const requestSeqRef = useRef(0);
+  const requestSeqByTabRef = useRef<Record<AssistantTabMode, number>>({ project: 0, system: 0 });
   const historySeqRef = useRef(0);
   const loadedHistoryProjectIdRef = useRef<string>('');
   const msgCounterRef = useRef(0);
-  const messagesRef = useRef<ChatMessage[]>(messages);
-  messagesRef.current = messages;
+  const projectMessagesRef = useRef<ChatMessage[]>(projectMessages);
+  projectMessagesRef.current = projectMessages;
+  const generalMessagesRef = useRef<ChatMessage[]>(generalMessages);
+  generalMessagesRef.current = generalMessages;
 
   const pageContext = useMemo(
     () => getAssistantPageContext(location.pathname, location.search),
@@ -259,37 +558,53 @@ export default function FloatingAssistant() {
 
   const projectStageBadge = useMemo(
     () =>
-      isProjectMode
-        ? getProjectStageBadge(location.pathname, {
-            stage: effectiveStage,
-            tab: pageContext.tab,
-            activeChapterTitle: effectiveActiveChapterTitle,
-          })
-        : null,
-    [isProjectMode, location.pathname, effectiveStage, pageContext.tab, effectiveActiveChapterTitle],
-  );
-
-  const starterQuestions = useMemo(
-    () =>
-      isProjectMode
-        ? getProjectStageStarterQuestions(location.pathname, {
-            stage: effectiveStage,
-            tab: pageContext.tab,
-            activeChapterTitle: effectiveActiveChapterTitle,
-          })
-        : getRouteStarterQuestions(location.pathname, location.search),
+      getProjectStageBadge(location.pathname, {
+        stage: effectiveStage,
+        tab: pageContext.tab,
+        activeChapterTitle: effectiveActiveChapterTitle,
+        selectedSubNodeCount: effectiveSelectedSubNodeIds.length,
+      }),
     [
-      isProjectMode,
       location.pathname,
-      location.search,
       effectiveStage,
       pageContext.tab,
       effectiveActiveChapterTitle,
+      effectiveSelectedSubNodeIds.length,
     ],
   );
 
+  const projectLiveStatusText = useMemo(
+    () =>
+      currentProjectId
+        ? formatProjectLiveContextStatus(currentProjectName, projectStageBadge.label)
+        : '',
+    [currentProjectId, currentProjectName, projectStageBadge.label],
+  );
+
+  const projectStarterQuestions = useMemo(
+    () =>
+      getProjectStageStarterQuestions(location.pathname, {
+        stage: effectiveStage,
+        tab: pageContext.tab,
+        activeChapterTitle: effectiveActiveChapterTitle,
+        selectedSubNodeCount: effectiveSelectedSubNodeIds.length,
+      }),
+    [
+      location.pathname,
+      effectiveStage,
+      pageContext.tab,
+      effectiveActiveChapterTitle,
+      effectiveSelectedSubNodeIds.length,
+    ],
+  );
+
+  const systemStarterQuestions = useMemo(
+    () => getRouteStarterQuestions(location.pathname, location.search),
+    [location.pathname, location.search],
+  );
+
   const showInterpretUnreadyNotice = Boolean(
-    isProjectMode && pageContext.route === '/interpret' && !effectiveHasInterpretResult,
+    isProjectTab && currentProjectId && pageContext.route === '/interpret' && !effectiveHasInterpretResult,
   );
 
   const nextMessageId = useCallback((prefix: string) => {
@@ -297,25 +612,50 @@ export default function FloatingAssistant() {
     return `${prefix}-${Date.now()}-${msgCounterRef.current}`;
   }, []);
 
-  // 切换当前项目时重置项目级问答消息与进行中请求，防止跨项目串话
+  const handleSelectTab = useCallback((nextTab: AssistantTabMode) => {
+    userManuallySelectedTabRef.current = true;
+    setAssistantTab(nextTab);
+  }, []);
+
+  // 跨大类路由变化或项目就绪态变化时智能跟随默认 Tab，同时在同大类路由内尊重用户主动点击
+  useEffect(() => {
+    const prev = prevRouteContextRef.current;
+    const nextHasProject = Boolean(currentProjectId);
+    if (prev.pathname === location.pathname && prev.hasProject === nextHasProject) {
+      return;
+    }
+    const result = resolveAssistantTabOnContextChange({
+      currentTab: assistantTabRef.current,
+      prevPathname: prev.pathname,
+      nextPathname: location.pathname,
+      prevHasProject: prev.hasProject,
+      nextHasProject,
+      userManuallySelected: userManuallySelectedTabRef.current,
+    });
+    prevRouteContextRef.current = {
+      pathname: location.pathname,
+      hasProject: nextHasProject,
+    };
+    userManuallySelectedTabRef.current = result.userManuallySelected;
+    setAssistantTab(result.tab);
+  }, [location.pathname, currentProjectId]);
+
+  // 切换当前项目时仅重置项目顾问 Tab 的消息与进行中请求，绝不干扰软件使用指南会话
   useEffect(() => {
     historySeqRef.current += 1;
     loadedHistoryProjectIdRef.current = '';
+    requestSeqByTabRef.current.project += 1;
     setProjectMessages([]);
     setHistoryLoading(false);
     setClearingHistory(false);
-    if (isProjectMode) {
-      requestSeqRef.current += 1;
-      setLoading(false);
-      setErrorMsg(null);
-      setPendingRetry(null);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setLoadingByTab((prev) => (prev.project ? { ...prev, project: false } : prev));
+    setErrorByTab((prev) => (prev.project ? { ...prev, project: null } : prev));
+    setPendingRetryByTab((prev) => (prev.project ? { ...prev, project: null } : prev));
   }, [currentProjectId]);
 
-  // 项目模式下打开助手或切换项目时自动拉取该项目已保存的问答历史
+  // 项目顾问 Tab 激活且有选中项目时，自动拉取该项目已保存的问答历史
   useEffect(() => {
-    if (!isProjectMode || !currentProjectId || !open) return;
+    if (!isProjectTab || !currentProjectId || !open) return;
     if (loadedHistoryProjectIdRef.current === currentProjectId) return;
 
     const targetProjectId = currentProjectId;
@@ -361,31 +701,58 @@ export default function FloatingAssistant() {
           setHistoryLoading(false);
         }
       });
-  }, [isProjectMode, currentProjectId, open]);
+  }, [isProjectTab, currentProjectId, open]);
 
-  // 监听全局事件（兼容新事件 OPEN_GLOBAL_ASSISTANT_EVENT 与旧事件 OPEN_PLACEMENT_ADVISOR_EVENT）
+  // 监听全局事件：OPEN_PLACEMENT_ADVISOR_EVENT 自动切到软件指南；OPEN_GLOBAL_ASSISTANT_EVENT 支持可选 mode
   useEffect(() => {
-    const handleOpenEvent = (event: Event) => {
+    const handleGlobalOpenEvent = (event: Event) => {
       const customEvent = event as CustomEvent<OpenGlobalAssistantDetail | undefined>;
       const prefill = String(customEvent?.detail?.prefill ?? customEvent?.detail?.query ?? '').trim();
+      const requestedMode = customEvent?.detail?.mode;
+      const targetTab: AssistantTabMode =
+        requestedMode === 'project' || requestedMode === 'system'
+          ? requestedMode
+          : assistantTabRef.current;
+      if (requestedMode === 'project' || requestedMode === 'system') {
+        userManuallySelectedTabRef.current = true;
+        setAssistantTab(requestedMode);
+      }
       setMounted(true);
       setOpen(true);
       if (prefill) {
-        setInputValue(prefill);
+        setDraftByTab((prev) => ({ ...prev, [targetTab]: prefill }));
       }
     };
-    window.addEventListener(OPEN_GLOBAL_ASSISTANT_EVENT, handleOpenEvent);
-    window.addEventListener(OPEN_PLACEMENT_ADVISOR_EVENT, handleOpenEvent);
+
+    const handlePlacementAdvisorEvent = (event: Event) => {
+      const customEvent = event as CustomEvent<OpenGlobalAssistantDetail | undefined>;
+      const prefill = String(customEvent?.detail?.prefill ?? customEvent?.detail?.query ?? '').trim();
+      userManuallySelectedTabRef.current = true;
+      setAssistantTab('system');
+      setMounted(true);
+      setOpen(true);
+      if (prefill) {
+        setDraftByTab((prev) => ({ ...prev, system: prefill }));
+      }
+    };
+
+    window.addEventListener(OPEN_GLOBAL_ASSISTANT_EVENT, handleGlobalOpenEvent);
+    window.addEventListener(OPEN_PLACEMENT_ADVISOR_EVENT, handlePlacementAdvisorEvent);
     return () => {
-      window.removeEventListener(OPEN_GLOBAL_ASSISTANT_EVENT, handleOpenEvent);
-      window.removeEventListener(OPEN_PLACEMENT_ADVISOR_EVENT, handleOpenEvent);
+      window.removeEventListener(OPEN_GLOBAL_ASSISTANT_EVENT, handleGlobalOpenEvent);
+      window.removeEventListener(OPEN_PLACEMENT_ADVISOR_EVENT, handlePlacementAdvisorEvent);
     };
   }, []);
 
-  // 支持 URL 参数 ?assistant=1、?advisor=1 及兼容旧链接 /knowledge?tab=advisor
+  // 支持 URL 参数 ?assistant=1、?advisor=1 及兼容旧链接 /knowledge?tab=advisor（?advisor=1 显式切到软件指南）
   useEffect(() => {
     const trigger = parseAdvisorUrlTrigger(location.pathname, location.search);
     if (!trigger.shouldOpen) return;
+    const forcedMode = resolveAssistantUrlTriggerMode(location.pathname, location.search);
+    if (forcedMode) {
+      userManuallySelectedTabRef.current = true;
+      setAssistantTab(forcedMode);
+    }
     setMounted(true);
     setOpen(true);
     if (trigger.cleanedSearch !== null) {
@@ -400,16 +767,16 @@ export default function FloatingAssistant() {
     }
   }, [location.pathname, location.search, location.hash, navigate]);
 
-  // 打开抽屉时自动聚焦输入框
+  // 打开抽屉或切换 Tab 时自动聚焦输入框
   useEffect(() => {
-    if (!open) return;
+    if (!open || isProjectTabUnready) return;
     const timer = window.setTimeout(() => {
       textareaRef.current?.focus();
     }, 40);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [open]);
+  }, [open, assistantTab, isProjectTabUnready]);
 
   // 输入框内容变化时平滑调整高度
   useEffect(() => {
@@ -417,24 +784,30 @@ export default function FloatingAssistant() {
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 96)}px`;
-  }, [inputValue, open]);
+  }, [activeInputValue, open, assistantTab]);
 
-  // 新消息或加载状态更新时自动滚到底部
+  // 双 Tab 各自独立滚到底部（仅在所属 Tab 有新消息/加载/报错更新时滚动，切 Tab 不打乱另一侧阅读位置）
   useEffect(() => {
-    if (!open) return;
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, loading, errorMsg, open]);
+    if (!open || !isProjectTab) return;
+    projectMessagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [projectMessages, loadingByTab.project, errorByTab.project, open, isProjectTab]);
+
+  useEffect(() => {
+    if (!open || isProjectTab) return;
+    generalMessagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [generalMessages, loadingByTab.system, errorByTab.system, open, isProjectTab]);
 
   const executeChatRequest = useCallback(
     async (payload: PendingRetryState) => {
-      const seq = requestSeqRef.current + 1;
-      requestSeqRef.current = seq;
-      const useProjectEndpoint = Boolean(payload.projectId);
+      const targetMode = payload.mode;
+      const seq = requestSeqByTabRef.current[targetMode] + 1;
+      requestSeqByTabRef.current[targetMode] = seq;
+      const useProjectEndpoint = targetMode === 'project' && Boolean(payload.projectId);
       const setTargetMessages = useProjectEndpoint ? setProjectMessages : setGeneralMessages;
 
-      setLoading(true);
-      setErrorMsg(null);
-      setPendingRetry(payload);
+      setLoadingByTab((prev) => ({ ...prev, [targetMode]: true }));
+      setErrorByTab((prev) => ({ ...prev, [targetMode]: null }));
+      setPendingRetryByTab((prev) => ({ ...prev, [targetMode]: payload }));
       setTargetMessages((prev) =>
         prev.map((m) => (m.id === payload.userMessageId && m.failed ? { ...m, failed: false } : m)),
       );
@@ -450,9 +823,11 @@ export default function FloatingAssistant() {
             active_chapter_title: payload.activeChapterTitle,
             current_outline: payload.liveOutlineNodes.length > 0 ? payload.liveOutlineNodes : null,
             current_chapter_content: payload.liveChapterContent,
+            selected_sub_node_ids: payload.selectedSubNodeIds,
+            current_chapter_supplement: payload.chapterSupplement,
             save_history: true,
           });
-          if (requestSeqRef.current !== seq) return;
+          if (requestSeqByTabRef.current[targetMode] !== seq) return;
 
           const data = res.data;
           const replyText =
@@ -475,7 +850,7 @@ export default function FloatingAssistant() {
               stageLabel: data?.stage_label ? String(data.stage_label) : undefined,
             },
           ]);
-          setPendingRetry(null);
+          setPendingRetryByTab((prev) => ({ ...prev, [targetMode]: null }));
         } else {
           const res = await companyApi.assistantChat({
             message: payload.message,
@@ -484,7 +859,7 @@ export default function FloatingAssistant() {
             current_tab: payload.tab,
             use_llm: true,
           });
-          if (requestSeqRef.current !== seq) return;
+          if (requestSeqByTabRef.current[targetMode] !== seq) return;
 
           const data = res.data;
           const replyText =
@@ -502,17 +877,20 @@ export default function FloatingAssistant() {
               suggestedQuestions,
             },
           ]);
-          setPendingRetry(null);
+          setPendingRetryByTab((prev) => ({ ...prev, [targetMode]: null }));
         }
       } catch (err: unknown) {
-        if (requestSeqRef.current !== seq) return;
+        if (requestSeqByTabRef.current[targetMode] !== seq) return;
         setTargetMessages((prev) =>
           prev.map((m) => (m.id === payload.userMessageId ? { ...m, failed: true } : m)),
         );
-        setErrorMsg(getApiErrorMessage(err, 'AI 助手暂时无法响应，请稍后重试'));
+        setErrorByTab((prev) => ({
+          ...prev,
+          [targetMode]: getApiErrorMessage(err, 'AI 助手暂时无法响应，请稍后重试'),
+        }));
       } finally {
-        if (requestSeqRef.current === seq) {
-          setLoading(false);
+        if (requestSeqByTabRef.current[targetMode] === seq) {
+          setLoadingByTab((prev) => ({ ...prev, [targetMode]: false }));
         }
       }
     },
@@ -520,11 +898,15 @@ export default function FloatingAssistant() {
   );
 
   const sendMessage = useCallback(
-    (rawText: string) => {
+    (rawText: string, explicitMode?: AssistantTabMode) => {
+      const targetMode = explicitMode ?? assistantTab;
       const trimmed = rawText.trim();
-      if (!trimmed || loading) return;
+      if (!trimmed || loadingByTab[targetMode]) return;
+      if (targetMode === 'project' && !currentProjectId) return;
 
-      const historySnapshot = buildCleanAssistantHistory(messagesRef.current, MAX_HISTORY_TURNS);
+      const sourceMessages =
+        targetMode === 'project' ? projectMessagesRef.current : generalMessagesRef.current;
+      const historySnapshot = buildCleanAssistantHistory(sourceMessages, MAX_HISTORY_TURNS);
 
       const userMsg: ChatMessage = {
         id: nextMessageId('user'),
@@ -532,7 +914,7 @@ export default function FloatingAssistant() {
         content: trimmed,
       };
 
-      const targetProjectId = isProjectMode && currentProjectId ? currentProjectId : null;
+      const targetProjectId = targetMode === 'project' && currentProjectId ? currentProjectId : null;
       const setTargetMessages = targetProjectId ? setProjectMessages : setGeneralMessages;
       const effectiveTab =
         pageContext.route === '/generate'
@@ -544,9 +926,10 @@ export default function FloatingAssistant() {
           : pageContext.tab;
 
       setTargetMessages((prev) => [...prev, userMsg]);
-      setInputValue('');
+      setDraftByTab((prev) => ({ ...prev, [targetMode]: '' }));
 
       void executeChatRequest({
+        mode: targetMode,
         userMessageId: userMsg.id,
         message: trimmed,
         history: historySnapshot,
@@ -557,12 +940,14 @@ export default function FloatingAssistant() {
         activeChapterTitle: targetProjectId ? effectiveActiveChapterTitle : '',
         liveOutlineNodes: targetProjectId ? effectiveLiveOutlineNodes : [],
         liveChapterContent: targetProjectId ? effectiveLiveChapterContent : '',
+        selectedSubNodeIds: targetProjectId ? effectiveSelectedSubNodeIds : [],
+        chapterSupplement: targetProjectId ? effectiveChapterSupplement : '',
       });
     },
     [
-      loading,
+      assistantTab,
+      loadingByTab,
       nextMessageId,
-      isProjectMode,
       currentProjectId,
       pageContext.route,
       pageContext.tab,
@@ -571,22 +956,30 @@ export default function FloatingAssistant() {
       effectiveActiveChapterTitle,
       effectiveLiveOutlineNodes,
       effectiveLiveChapterContent,
+      effectiveSelectedSubNodeIds,
+      effectiveChapterSupplement,
       executeChatRequest,
     ],
   );
 
-  const handleRetry = useCallback(() => {
-    if (!pendingRetry || loading) return;
-    void executeChatRequest(pendingRetry);
-  }, [pendingRetry, loading, executeChatRequest]);
+  const handleRetryForMode = useCallback(
+    (targetMode: AssistantTabMode) => {
+      const retryPayload = pendingRetryByTab[targetMode];
+      if (!retryPayload || loadingByTab[targetMode]) return;
+      void executeChatRequest(retryPayload);
+    },
+    [pendingRetryByTab, loadingByTab, executeChatRequest],
+  );
 
   const handleClearChat = useCallback(async () => {
-    requestSeqRef.current += 1;
-    setErrorMsg(null);
-    setPendingRetry(null);
-    setLoading(false);
+    const targetMode = assistantTab;
+    requestSeqByTabRef.current[targetMode] += 1;
+    setErrorByTab((prev) => ({ ...prev, [targetMode]: null }));
+    setPendingRetryByTab((prev) => ({ ...prev, [targetMode]: null }));
+    setLoadingByTab((prev) => ({ ...prev, [targetMode]: false }));
 
-    if (isProjectMode && currentProjectId) {
+    if (targetMode === 'project') {
+      if (!currentProjectId) return;
       const targetProjectId = currentProjectId;
       setProjectMessages([]);
       setClearingHistory(true);
@@ -594,7 +987,10 @@ export default function FloatingAssistant() {
         await companyApi.clearProjectAssistantHistory(targetProjectId);
         loadedHistoryProjectIdRef.current = targetProjectId;
       } catch (err: unknown) {
-        setErrorMsg(getApiErrorMessage(err, '清空项目问答记录失败，请稍后重试'));
+        setErrorByTab((prev) => ({
+          ...prev,
+          project: getApiErrorMessage(err, '清空项目问答记录失败，请稍后重试'),
+        }));
       } finally {
         setClearingHistory(false);
       }
@@ -602,7 +998,7 @@ export default function FloatingAssistant() {
       setGeneralMessages([]);
     }
     textareaRef.current?.focus();
-  }, [isProjectMode, currentProjectId]);
+  }, [assistantTab, currentProjectId]);
 
   const handleToggleOpen = useCallback(() => {
     setMounted(true);
@@ -646,17 +1042,27 @@ export default function FloatingAssistant() {
     // 严格保护中文输入法组合态，避免选词回车误发送
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     e.preventDefault();
-    sendMessage(inputValue);
+    sendMessage(activeInputValue, assistantTab);
   };
 
-  const latestAssistantId = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      if (messages[i].role === 'assistant') {
-        return messages[i].id;
-      }
-    }
-    return null;
-  }, [messages]);
+  const projectLatestAssistantId = useMemo(
+    () => getLatestAssistantId(projectMessages),
+    [projectMessages],
+  );
+  const generalLatestAssistantId = useMemo(
+    () => getLatestAssistantId(generalMessages),
+    [generalMessages],
+  );
+
+  const inputPlaceholder = isProjectTab
+    ? !currentProjectId
+      ? '请先前往工作台选择或新建项目...'
+      : canHover
+        ? '自由提问：标书要求、为什么这样生成大纲/小节命名依据、当前正文对标诊断...'
+        : '自由提问：标书要求、大纲依据或正文诊断...'
+    : canHover
+      ? '询问软件功能用法、操作步骤或企业资料放哪个库...'
+      : '询问软件用法或企业资料放哪个库...';
 
   return (
     <>
@@ -690,7 +1096,7 @@ export default function FloatingAssistant() {
             setOpen(false);
           }}
         >
-          <header className="flex shrink-0 flex-col gap-1.5 border-b bg-card py-2.5 pr-3 pl-3.5">
+          <header className="flex shrink-0 flex-col gap-2 border-b bg-card py-2.5 pr-3 pl-3.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <span
@@ -703,18 +1109,25 @@ export default function FloatingAssistant() {
               </div>
 
               <div className="inline-flex shrink-0 items-center gap-0.5">
-                {(messages.length > 0 || errorMsg) && (
-                  <Tooltip content={isProjectMode ? '清空当前项目问答记录' : '清空当前对话记录'} placement="bottom">
+                {!isProjectTabUnready && (activeMessages.length > 0 || activeError) && (
+                  <Tooltip
+                    content={isProjectTab ? '清空当前项目顾问问答记录' : '清空软件使用指南对话记录'}
+                    placement="bottom"
+                  >
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
-                      disabled={clearingHistory}
+                      disabled={isProjectTab && clearingHistory}
                       onClick={() => void handleClearChat()}
                       aria-label="清空对话"
                       className="h-7 md:px-2"
                     >
-                      {clearingHistory ? <Spinner aria-hidden="true" className="size-3" /> : <Trash2 />}
+                      {isProjectTab && clearingHistory ? (
+                        <Spinner aria-hidden="true" className="size-3" />
+                      ) : (
+                        <Trash2 />
+                      )}
                       <span>清空</span>
                     </Button>
                   </Tooltip>
@@ -751,251 +1164,146 @@ export default function FloatingAssistant() {
               </div>
             </div>
 
-            {isProjectMode && projectStageBadge && (
-              <div className="flex min-w-0 items-center gap-1.5">
-                <Badge
-                  variant="primary"
-                  size="sm"
-                  className="max-w-full min-w-0 font-medium"
-                  title={`当前项目：${currentProjectName || '当前项目'} · ${projectStageBadge.label}`}
-                >
-                  <span className="truncate">
-                    当前项目：{currentProjectName || '当前项目'} · {projectStageBadge.label}
-                  </span>
-                </Badge>
+            <Tabs
+              value={assistantTab}
+              onValueChange={(value) => {
+                if (value === 'project' || value === 'system') {
+                  handleSelectTab(value);
+                }
+              }}
+              className="gap-0"
+            >
+              <TabsList
+                variant="segmented"
+                size="sm"
+                aria-label="AI 助手模式切换"
+                className="flex w-full"
+              >
+                <TabsTrigger value="project" className="min-w-0 flex-1">
+                  <Briefcase className="size-3.5" />
+                  <span className="truncate">当前项目顾问</span>
+                </TabsTrigger>
+                <TabsTrigger value="system" className="min-w-0 flex-1">
+                  <BookOpen className="size-3.5" />
+                  <span className="truncate">软件使用指南</span>
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+
+            {isProjectTab && currentProjectId && projectLiveStatusText && (
+              <div
+                className="flex min-w-0 items-center gap-1.5 rounded-md border border-primary-border/60 bg-primary-soft/55 px-2.5 py-1 text-2xs text-primary-strong"
+                title={`${projectLiveStatusText}（可直接说“这章”“这节”或询问大纲命名与设计原因）`}
+              >
+                <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+                <span className="truncate font-medium">{projectLiveStatusText}</span>
               </div>
             )}
           </header>
 
-          <div className="min-h-0 flex-1 overflow-y-auto bg-muted/50 px-3.5 pt-3.5 pb-3" role="log" aria-live="polite">
-            {showInterpretUnreadyNotice && (
-              <Alert variant="warning" size="sm" className="mb-3">
-                <Info />
-                <AlertDescription className="text-xs leading-relaxed">
-                  当前项目尚未完成全量 AI 解读，建议先点击「开始全量 AI 解读」以解锁基于评分细则与招标原文的精准标书问答。
-                </AlertDescription>
-              </Alert>
+          {/* Tab 1：当前项目顾问（独立滚动容器与独立消息流） */}
+          <div
+            hidden={!isProjectTab}
+            className={cn(
+              'min-h-0 flex-1 overflow-y-auto bg-muted/50 px-3.5 pt-3.5 pb-3',
+              !isProjectTab && 'hidden',
             )}
-
-            {historyLoading && messages.length === 0 ? (
-              <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
-                <Spinner aria-hidden="true" className="size-4" />
-                <span>正在加载当前项目问答记录...</span>
-              </div>
-            ) : messages.length === 0 ? (
-              <div className="flex flex-col gap-3.5 px-0.5 pt-1.5 pb-1">
-                <div className="flex flex-col gap-2">
-                  <div className="pl-0.5 text-2xs font-semibold text-muted-foreground">
-                    {isProjectMode ? '当前阶段快捷追问（基于本项目招标原文）' : '当前页面常见提问'}
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    {starterQuestions.map((question) => (
-                      <Button
-                        key={question}
-                        type="button"
-                        variant="chip"
-                        disabled={loading}
-                        onClick={() => sendMessage(question)}
-                        className={cn(
-                          'group/starter h-auto w-full justify-between gap-2 rounded-lg px-3 py-2.5 text-left text-xs leading-snug font-normal whitespace-normal',
-                          'hover:not-disabled:border-primary-border hover:not-disabled:bg-primary-soft hover:not-disabled:text-primary-strong',
-                        )}
-                      >
-                        <span>{question}</span>
-                        <ArrowRight className="size-3.5 shrink-0 text-muted-foreground/70 transition-[color,transform] group-enabled/starter:group-hover/starter:translate-x-0.5 group-enabled/starter:group-hover/starter:text-primary" />
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              </div>
+            role="log"
+            aria-live="polite"
+            aria-label="当前项目顾问对话"
+          >
+            {!currentProjectId ? (
+              <Empty className="py-10">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon" tone="primary">
+                    <FolderOpen />
+                  </EmptyMedia>
+                  <EmptyTitle className="text-sm">尚未选中投标项目</EmptyTitle>
+                  <EmptyDescription className="text-xs">
+                    前往工作台选择或新建一个项目后，即可结合招标原文、大纲设计依据与正文草稿随时提问。
+                  </EmptyDescription>
+                </EmptyHeader>
+                <EmptyContent>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    onClick={() => handleActionNavigate('/dashboard')}
+                  >
+                    <span>前往工作台选择项目</span>
+                    <ArrowRight />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleSelectTab('system')}
+                  >
+                    <span>去问软件使用指南</span>
+                  </Button>
+                </EmptyContent>
+              </Empty>
             ) : (
-              <div className="flex flex-col gap-3">
-                {messages.map((msg) => {
-                  const isUser = msg.role === 'user';
-                  const isLatestAssistant = !isUser && msg.id === latestAssistantId;
-                  const citations = !isUser && Array.isArray(msg.citations) ? msg.citations : [];
-                  const verifiedCount = citations.filter((c) => c.verified).length;
-                  return (
-                    <div
-                      key={msg.id}
-                      className={cn(
-                        'flex flex-col gap-2',
-                        isUser ? 'max-w-[92%] items-end self-end' : 'max-w-[96%] items-start self-start',
-                      )}
-                    >
-                      <div
-                        className={cn(
-                          'rounded-lg px-3 py-2.5 text-sm leading-relaxed break-words',
-                          isUser
-                            ? msg.failed
-                              ? 'rounded-br-xs border border-destructive-border bg-destructive/10 text-foreground'
-                              : 'rounded-br-xs bg-primary text-primary-foreground shadow-sm shadow-primary/20'
-                            : 'rounded-bl-xs border bg-card text-body shadow-xs',
-                        )}
-                      >
-                        {!isUser && (msg.stageLabel || msg.notMentioned) && (
-                          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-                            {msg.stageLabel && (
-                              <Badge variant="neutral" size="sm" className="text-2xs">
-                                {msg.stageLabel}
-                              </Badge>
-                            )}
-                            {msg.notMentioned && (
-                              <Badge variant="warning" size="sm" className="text-2xs">
-                                招标文件未提及
-                              </Badge>
-                            )}
-                          </div>
-                        )}
-                        {isUser ? (
-                          <div className="whitespace-pre-wrap">{msg.content}</div>
-                        ) : (
-                          <AssistantMessageContent content={msg.content} />
-                        )}
-                      </div>
-
-                      {isUser && msg.failed && (
-                        <span className="inline-flex items-center gap-1 pr-0.5 text-2xs text-destructive">
-                          <AlertCircle className="size-3" />
-                          <span>发送失败（不会带入后续对话上下文）</span>
-                        </span>
-                      )}
-
-                      {!isUser && citations.length > 0 && (
-                        <Collapsible className="w-full rounded-md border bg-card/85 px-2.5 py-1.5 shadow-2xs">
-                          <CollapsibleTrigger asChild>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              className="h-auto min-h-7 w-full justify-between gap-2 px-1 py-0.5 text-xs font-medium text-foreground hover:not-disabled:bg-muted [&[data-state=open]>span>svg:first-child]:rotate-90"
-                            >
-                              <span className="inline-flex min-w-0 items-center gap-1.5">
-                                <ChevronRight className="size-3.5 shrink-0 transition-transform" />
-                                <Quote className="size-3.5 shrink-0 text-muted-foreground" />
-                                <span className="truncate">
-                                  招标原文引用片段（{citations.length} 处）
-                                </span>
-                              </span>
-                              <Badge
-                                variant={verifiedCount === citations.length ? 'success' : 'warning'}
-                                size="sm"
-                                className="shrink-0 tabular-nums"
-                              >
-                                原文核验 {verifiedCount}/{citations.length}
-                              </Badge>
-                            </Button>
-                          </CollapsibleTrigger>
-                          <CollapsibleContent>
-                            <div className="mt-2 space-y-2 border-t pt-2">
-                              {citations.map((cit, cIdx) => (
-                                <div
-                                  key={`${msg.id}-cit-${cIdx}`}
-                                  className="space-y-1 rounded-md border bg-muted/35 px-2.5 py-2 text-xs"
-                                >
-                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                    <span className="font-medium text-foreground">
-                                      {formatCitationLocation(cit)}
-                                    </span>
-                                    {cit.verified ? (
-                                      <Badge variant="success" size="sm">
-                                        <CheckCircle2 className="size-3" />
-                                        <span>原文已核验</span>
-                                      </Badge>
-                                    ) : (
-                                      <Badge variant="warning" size="sm">
-                                        <AlertTriangle className="size-3" />
-                                        <span>未完全匹配原文</span>
-                                      </Badge>
-                                    )}
-                                  </div>
-                                  <blockquote className="m-0 border-l-2 border-primary/40 pl-2.5 text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground">
-                                    {cit.quote}
-                                  </blockquote>
-                                </div>
-                              ))}
-                            </div>
-                          </CollapsibleContent>
-                        </Collapsible>
-                      )}
-
-                      {!isUser && msg.actions && msg.actions.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {msg.actions.map((action) => (
-                            <Button
-                              key={`${msg.id}-${action.route}`}
-                              type="button"
-                              variant="soft"
-                              onClick={() => handleActionNavigate(action.route)}
-                              className={cn(
-                                'h-auto gap-1.5 rounded-full px-2.5 py-1.5 text-xs leading-tight font-semibold whitespace-normal text-primary-strong max-md:min-h-9 pointer-coarse:min-h-9',
-                                'hover:not-disabled:border-primary hover:not-disabled:bg-primary hover:not-disabled:text-primary-foreground hover:not-disabled:shadow-xs',
-                              )}
-                            >
-                              <span>{action.label}</span>
-                              <ArrowRight className="size-3" />
-                            </Button>
-                          ))}
-                        </div>
-                      )}
-
-                      {isLatestAssistant &&
-                        !loading &&
-                        msg.suggestedQuestions &&
-                        msg.suggestedQuestions.length > 0 && (
-                          <div className="mt-0.5 flex w-full flex-col gap-1.5">
-                            <span className="pl-0.5 text-2xs font-medium text-muted-foreground">继续追问</span>
-                            <div className="flex flex-wrap gap-1.5">
-                              {msg.suggestedQuestions.map((q) => (
-                                <Button
-                                  key={`${msg.id}-q-${q}`}
-                                  type="button"
-                                  variant="chip"
-                                  onClick={() => sendMessage(q)}
-                                  className={cn(
-                                    'h-auto rounded-full px-2.5 py-1 text-left text-2xs leading-snug font-normal whitespace-normal text-muted-foreground max-md:min-h-9 pointer-coarse:min-h-9',
-                                    'hover:not-disabled:border-primary-border hover:not-disabled:bg-primary-soft hover:not-disabled:text-primary-strong',
-                                  )}
-                                >
-                                  {q}
-                                </Button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                    </div>
-                  );
-                })}
-
-                {loading && (
-                  <div className="flex max-w-[96%] flex-col items-start gap-2 self-start">
-                    <div className="inline-flex items-center gap-2 rounded-lg rounded-bl-xs border bg-card px-3 py-2.5 text-xs text-muted-foreground shadow-xs">
-                      <Spinner aria-hidden="true" className="size-3.5" />
-                      <span>
-                        {isProjectMode
-                          ? '正在检索招标原文并结合当前阶段对标分析...'
-                          : '正在思考中...'}
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                {errorMsg && (
-                  <Alert variant="danger" size="sm">
-                    <AlertCircle />
-                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                      <span>{errorMsg}</span>
-                      {pendingRetry && (
-                        <Button type="button" variant="secondary" size="sm" onClick={handleRetry} disabled={loading}>
-                          <RotateCcw />
-                          <span>重试</span>
-                        </Button>
-                      )}
+              <>
+                {showInterpretUnreadyNotice && (
+                  <Alert variant="warning" size="sm" className="mb-3">
+                    <Info />
+                    <AlertDescription className="text-xs leading-relaxed">
+                      当前项目尚未完成全量 AI 解读，建议先点击「开始全量 AI 解读」以解锁基于评分细则与招标原文的精准标书问答。
                     </AlertDescription>
                   </Alert>
                 )}
-              </div>
+
+                {historyLoading && projectMessages.length === 0 ? (
+                  <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+                    <Spinner aria-hidden="true" className="size-4" />
+                    <span>正在加载当前项目问答记录...</span>
+                  </div>
+                ) : (
+                  <AssistantMessageThread
+                    messages={projectMessages}
+                    latestAssistantId={projectLatestAssistantId}
+                    starterTitle="随时自由提问（已同步本项目招标原文、大纲依据与当前现场）"
+                    starterQuestions={projectStarterQuestions}
+                    loading={loadingByTab.project}
+                    loadingLabel="正在结合招标原文、大纲依据与当前项目上下文分析..."
+                    errorMsg={errorByTab.project}
+                    canRetry={Boolean(pendingRetryByTab.project)}
+                    onSend={(q) => sendMessage(q, 'project')}
+                    onRetry={() => handleRetryForMode('project')}
+                    onNavigateAction={handleActionNavigate}
+                  />
+                )}
+              </>
             )}
-            <div ref={messagesEndRef} />
+            <div ref={projectMessagesEndRef} />
+          </div>
+
+          {/* Tab 2：软件使用指南（独立滚动容器与独立消息流，完整保留原帮助与站内直达能力） */}
+          <div
+            hidden={isProjectTab}
+            className={cn(
+              'min-h-0 flex-1 overflow-y-auto bg-muted/50 px-3.5 pt-3.5 pb-3',
+              isProjectTab && 'hidden',
+            )}
+            role="log"
+            aria-live="polite"
+            aria-label="软件使用指南对话"
+          >
+            <AssistantMessageThread
+              messages={generalMessages}
+              latestAssistantId={generalLatestAssistantId}
+              starterTitle={`软件操作与资料归类常见提问 · ${pageContext.label}`}
+              starterQuestions={systemStarterQuestions}
+              loading={loadingByTab.system}
+              loadingLabel="正在思考中..."
+              errorMsg={errorByTab.system}
+              canRetry={Boolean(pendingRetryByTab.system)}
+              onSend={(q) => sendMessage(q, 'system')}
+              onRetry={() => handleRetryForMode('system')}
+              onNavigateAction={handleActionNavigate}
+            />
+            <div ref={generalMessagesEndRef} />
           </div>
 
           <div className="shrink-0 border-t bg-card px-3 pt-2.5 pb-3">
@@ -1007,24 +1315,19 @@ export default function FloatingAssistant() {
             >
               <InputGroupTextarea
                 ref={textareaRef}
-                value={inputValue}
+                value={activeInputValue}
                 onChange={(e) => {
-                  setInputValue(e.target.value);
-                  if (errorMsg) setErrorMsg(null);
+                  const nextVal = e.target.value;
+                  setDraftByTab((prev) => ({ ...prev, [assistantTab]: nextVal }));
+                  if (activeError) {
+                    setErrorByTab((prev) => ({ ...prev, [assistantTab]: null }));
+                  }
                 }}
                 onKeyDown={handleInputKeyDown}
-                placeholder={
-                  isProjectMode
-                    ? canHover
-                      ? '针对招标原文或当前阶段内容提问，Enter 发送 · Shift+Enter 换行'
-                      : '向项目 AI 助手提问...'
-                    : canHover
-                      ? '输入问题，Enter 发送 · Shift+Enter 换行'
-                      : '输入问题...'
-                }
+                placeholder={inputPlaceholder}
                 rows={1}
-                disabled={loading}
-                aria-label="向 AI 助手提问"
+                disabled={activeLoading || isProjectTabUnready}
+                aria-label={isProjectTab ? '向当前项目顾问提问' : '向软件使用指南提问'}
                 className="max-h-24 min-h-5.5 px-0 py-1 leading-normal"
               />
               {/* 发送按钮 32px，手机端用透明外扩把点击区域补到 36px（不挤占输入框宽度） */}
@@ -1032,12 +1335,12 @@ export default function FloatingAssistant() {
                 <InputGroupButton
                   variant="primary"
                   size="icon-sm"
-                  onClick={() => sendMessage(inputValue)}
-                  disabled={loading || !inputValue.trim()}
+                  onClick={() => sendMessage(activeInputValue, assistantTab)}
+                  disabled={activeLoading || isProjectTabUnready || !activeInputValue.trim()}
                   aria-label="发送消息"
                   className="relative rounded-md after:absolute after:-inset-0.5 md:pointer-fine:after:hidden disabled:border-input disabled:bg-input disabled:opacity-65"
                 >
-                  {loading ? <Spinner aria-hidden="true" className="size-4" /> : <Send className="size-4" />}
+                  {activeLoading ? <Spinner aria-hidden="true" className="size-4" /> : <Send className="size-4" />}
                 </InputGroupButton>
               </Tooltip>
             </InputGroup>

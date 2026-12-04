@@ -481,7 +481,7 @@ class ProjectStageAssistantTest(unittest.IsolatedAsyncioTestCase):
             set(AssistantChatRequest.model_fields.keys()),
             {"message", "history", "current_route", "current_tab", "use_llm"},
         )
-        # 新增 ProjectAssistantChatRequest 具备完整跨阶段上下文字段
+        # 新增 ProjectAssistantChatRequest 具备完整跨阶段上下文字段（含勾选小节与补充素材）
         self.assertEqual(
             set(ProjectAssistantChatRequest.model_fields.keys()),
             {
@@ -493,9 +493,14 @@ class ProjectStageAssistantTest(unittest.IsolatedAsyncioTestCase):
                 "active_chapter_title",
                 "current_outline",
                 "current_chapter_content",
+                "selected_sub_node_ids",
+                "current_chapter_supplement",
                 "save_history",
             },
         )
+        default_req = ProjectAssistantChatRequest(message="测试默认值")
+        self.assertEqual(default_req.selected_sub_node_ids, [])
+        self.assertEqual(default_req.current_chapter_supplement, "")
 
         pid = await self._create_project_via_api("空消息校验项目")
         for bad in ("", "   ", "\n\t"):
@@ -1119,6 +1124,452 @@ class ProjectStageAssistantTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(r_v2_hist.json()["tender_version"], v1)
         self.assertEqual(r_v2_hist.json()["total"], 0)
         self.assertEqual(r_v2_hist.json()["items"], [])
+
+    async def test_open_advisor_outline_provenance_live_merge_and_selected_sub_nodes(self) -> None:
+        """验证开放式全链路项目顾问：大纲溯源元数据融合、勾选小节聚焦、补充素材/修订/待补、跨阶段全景与去八股提示词。"""
+        pid = await self._create_project_via_api("开放式项目顾问溯源测试项目")
+        seeded = await self._seed_tender_docs_and_analysis(pid, with_analysis=True)
+
+        # 补充更丰富的 _format_spec、带溯源元数据的大纲树、含【待补】标记的正文、补充素材、历史修改意见与合规报告
+        async with async_session()() as db:
+            project = (await db.execute(select(Project).where(Project.id == pid))).scalar_one()
+            dims, matrix, risks = _make_sample_analysis_payload()
+            dims["_format_spec"] = {
+                "has_strict_format": True,
+                "volumes": ["商务资格分册", "技术响应分册", "报价分册"],
+                "required_chapters": ["第一章 商务与资格响应", "第三章 系统架构与高可用实现", "售后运维与培训方案"],
+                "required_attachments": [
+                    {"code": "附件1", "full_title": "附件1 投标函"},
+                    {"code": "附件3", "full_title": "附件3 核心技术指标响应表"},
+                ],
+                "binding": "左侧胶装，正本1份副本4份",
+            }
+            await upsert_analysis(
+                db,
+                pid,
+                dimensions=dims,
+                scoring_matrix=matrix,
+                risk_flags=risks,
+                sections=[],
+                merge=False,
+                expected_tender_version=seeded["tender_version"],
+                expected_doc_ids=[seeded["doc1_id"], seeded["doc2_id"]],
+                require_tender_docs=True,
+            )
+
+            rich_outline_tree = {
+                "chapters": [
+                    {
+                        "id": "node_1",
+                        "title": "第一章 商务与资格响应",
+                        "level": 1,
+                        "is_volume": True,
+                        "format_locked": True,
+                        "chapter_type": "business",
+                        "target_words": 1500,
+                        "req_mapping": [{"req_id": "QR-1", "marker": "★", "clause_no": "2.2"}],
+                        "description": "对应招标商务资格分册及不接受联合体红线声明",
+                        "children": [
+                            {
+                                "id": "node_1_1",
+                                "title": "1.1 投标函与独立法人声明",
+                                "level": 2,
+                                "format_locked": True,
+                                "attachment_code": "附件1",
+                                "children": [],
+                            },
+                        ],
+                    },
+                    {
+                        "id": "node_3",
+                        "title": "第三章 系统架构与高可用实现",
+                        "level": 1,
+                        "chapter_type": "tech",
+                        "target_words": 4000,
+                        "score_mapping": [{"sp_id": "SP-1", "score": 30.0}],
+                        "req_mapping": [{"req_id": "TP-1", "marker": "★", "clause_no": "4.1"}],
+                        "description": "承接30分系统架构评分大项与核心并发高可用指标",
+                        "children": [
+                            {
+                                "id": "node_3_2",
+                                "title": "3.2 核心性能与容灾设计",
+                                "level": 2,
+                                "children": [
+                                    {
+                                        "id": "node_3_2_1",
+                                        "title": "3.2.1 高可用与并发响应设计",
+                                        "level": 3,
+                                        "format_locked": True,
+                                        "attachment_code": "附件3",
+                                        "chapter_type": "tech",
+                                        "target_words": 2500,
+                                        "score_mapping": [{"sp_id": "SP-1", "score": 30.0}],
+                                        "req_mapping": [
+                                            {"req_id": "TP-1", "marker": "★", "clause_no": "4.1"},
+                                            {"req_id": "TP-2", "marker": "★", "clause_no": "4.2"},
+                                        ],
+                                        "description": "承接系统架构高可用30分评分项与★4.1/★4.2并发双活硬指标",
+                                        "children": [
+                                            {
+                                                "id": "node_3_2_1_1",
+                                                "title": "3.2.1.1 同城双活自动切换机制",
+                                                "level": 4,
+                                                "req_mapping": [{"req_id": "TP-2", "marker": "★", "clause_no": "4.2"}],
+                                                "description": "专项论证RTO不超过30秒与RPO=0切换流程",
+                                                "children": [],
+                                            }
+                                        ],
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ]
+            }
+            outline = Outline(project_id=pid, mode="aligned", tree=rich_outline_tree, score_mapping={})
+            db.add(outline)
+            await db.flush()
+
+            ch1 = Chapter(
+                project_id=pid,
+                outline_id=outline.id,
+                title="第一章 商务与资格响应",
+                content="## 1.1 投标函与独立法人声明\n我司完全响应招标资格条件，不以联合体投标。",
+                status="generated",
+                word_count=32,
+                sort_order=0,
+            )
+            ch3 = Chapter(
+                project_id=pid,
+                outline_id=outline.id,
+                title="第三章 系统架构与高可用实现",
+                content=(
+                    "## 3.2 核心性能与容灾设计\n"
+                    "### 3.2.1 高可用与并发响应设计\n"
+                    "我司采用分布式多活集群，支持 6000 TPS 并发处理，检测报告编号见【待补：CMA第三方压测报告编号】，详见第【待补：页码】页。\n\n"
+                    "#### 3.2.1.1 同城双活自动切换机制\n"
+                    "基于双中心仲裁与存储同步复制，故障自动切换 RTO≤20秒、RPO=0，演练记录见【待补：双活切换演练记录日期】。\n"
+                ),
+                status="generated",
+                word_count=175,
+                sort_order=1,
+            )
+            db.add_all([ch1, ch3])
+            await db.flush()
+            ch3_id = str(ch3.id)
+
+            outline.score_mapping = {
+                "chapters": {
+                    str(ch1.id): {"node_id": "node_1", "title": ch1.title},
+                    ch3_id: {"node_id": "node_3", "title": ch3.title},
+                }
+            }
+            cfg = dict(project.config or {})
+            cfg["chapter_supplements"] = {
+                ch3_id: "DB持久化补充素材：我司政务云底座已稳定运行3年，支持双活容灾演练。",
+            }
+            cfg["chapter_revision_history"] = {
+                ch3_id: [
+                    {
+                        "id": "rev_1",
+                        "instruction": "请补充同城双活切换演练步骤并细化压测并发指标对比表",
+                        "created_at": "2026-06-10T10:30:00",
+                    }
+                ],
+            }
+            project.config = cfg
+
+            await save_check_report(
+                db,
+                pid,
+                CheckType.DISQUALIFICATION,
+                {
+                    "risk_level": "high",
+                    "has_critical_issues": True,
+                    "conclusion": "发现 1 项高风险待补项：第三章尚未补齐第三方压力测试报告编号",
+                    "issues": [
+                        {
+                            "severity": "high",
+                            "title": "★4.1 第三方压力测试报告编号待补",
+                            "description": "正文仍存在【待补：CMA第三方压测报告编号】占位",
+                            "suggestion": "在3.2.1小节填入真实报告编号并附检测报告扫描件",
+                        }
+                    ],
+                },
+            )
+            await db.commit()
+
+        # ── Case 1：大纲阶段问“为什么 3.2.1 小节叫这个名字 / 为什么大纲这样生成”，且前端仅传极简实时大纲 ──
+        stripped_live_outline = [
+            {
+                "id": "node_1",
+                "title": "第一章 商务与资格响应",
+                "level": 1,
+                "children": [{"id": "node_1_1", "title": "1.1 投标函与独立法人声明", "level": 2, "children": []}],
+            },
+            {
+                "id": "node_3",
+                "title": "第三章 系统架构与高可用实现",
+                "level": 1,
+                "children": [
+                    {
+                        "id": "node_3_2",
+                        "title": "3.2 核心性能与容灾设计",
+                        "level": 2,
+                        "children": [
+                            {
+                                "id": "node_3_2_1",
+                                "title": "3.2.1 高可用与并发响应设计",
+                                "level": 3,
+                                "children": [
+                                    {"id": "node_3_2_1_1", "title": "3.2.1.1 同城双活自动切换机制", "level": 4, "children": []}
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+        ]
+
+        def _outline_rationale_handler(messages: list[dict]) -> dict:
+            sys_prompt = messages[0]["content"]
+            user_prompt = messages[-1]["content"]
+
+            # 1) 验证 System Prompt 为开放式资深招投标总工顾问，彻底去除僵化三段式八股强制模板
+            self.assertIn("资深招投标总工", sys_prompt)
+            self.assertIn("大纲对标诊断", sys_prompt)
+            for rigid_boilerplate in (
+                "1. **已覆盖与满足项**",
+                "2. **缺失项 / 漏项与风险**",
+                "1. **已满足的得分点/要求**",
+                "2. **未响应、指标偏离或空洞待补之处**",
+            ):
+                self.assertNotIn(rigid_boilerplate, sys_prompt)
+
+            # 2) 验证前端缺省元数据的实时大纲已自动与 DB Outline.tree 融合，输出完整生成依据溯源标签
+            self.assertIn("[分册]", user_prompt)
+            self.assertIn("[招标格式锁定·附件3]", user_prompt)
+            self.assertIn("[tech·目标2500字]", user_prompt)
+            self.assertIn("[承接评分: SP-1 系统架构与高可用实现方案(30分)]", user_prompt)
+            self.assertIn("[响应★条款: 4.1(TP-1)、4.2(TP-2)]", user_prompt)
+            self.assertIn("[编写意图: 承接系统架构高可用30分评分项与★4.1/★4.2并发双活硬指标]", user_prompt)
+
+            # 3) 验证 format_spec 与 document_structure（文件名、总页数与章节页码范围）均已注入
+            self.assertIn("附件3 核心技术指标响应表", user_prompt)
+            self.assertIn("招标原件《采购需求附件.pdf》（共17页）", user_prompt)
+            self.assertIn("P15", user_prompt)
+
+            # 4) 验证全景跨阶段视野：大纲页同样携带章节全局进度与最新合规报告摘要，且捞出对应标书原文
+            self.assertIn("【项目章节全局进度概览】", user_prompt)
+            self.assertIn("【最新合规审查报告摘要】", user_prompt)
+            self.assertIn("★4.1 第三方压力测试报告编号待补", user_prompt)
+            self.assertIn("5000 TPS", user_prompt)
+            self.assertIn("投标文件须包含商务资格分册", user_prompt)
+
+            return {
+                "answer": "3.2.1 小节之所以命名为「高可用与并发响应设计」，是因为该节点直接承接评标办法 3.1（30分）与采购需求 ★4.1/★4.2，并锁定对应附件3技术指标响应要求，不建议直接删除或合并。",
+                "citations": [
+                    {
+                        "section_or_doc": "采购需求附件.pdf · 第四章",
+                        "quote": "★4.1 系统核心交易并发处理能力不得低于5000 TPS，平均接口响应时间不超过200ms，须提供CMA或CNAS第三方压力测试报告。",
+                    }
+                ],
+                "suggested_questions": ["如果想微调 3.2.1 的子节拆分，怎样最稳妥？"],
+            }
+
+        self.gateway.handler = _outline_rationale_handler
+        r_rationale = await self.client.post(
+            f"/api/assistant/project-chat/{pid}",
+            json={
+                "message": "为什么 3.2.1 小节叫这个名字？这套大纲为什么这样生成？能合并掉吗？",
+                "current_route": "/generate",
+                "current_tab": "outline",
+                "current_outline": stripped_live_outline,
+            },
+        )
+        self.assertEqual(r_rationale.status_code, 200, r_rationale.text)
+        d_rat = r_rationale.json()
+        self.assertEqual(d_rat["stage"], "outline")
+        self.assertTrue(d_rat["citations"][0]["verified"])
+
+        # ── Case 2：正文阶段携带 selected_sub_node_ids + current_chapter_supplement + 【待补】追问 ──
+        def _selected_nodes_handler(messages: list[dict]) -> dict:
+            sys_prompt = messages[0]["content"]
+            user_prompt = messages[-1]["content"]
+
+            self.assertNotIn("1. **已满足的得分点/要求**", sys_prompt)
+            self.assertNotIn("2. **未响应、指标偏离或空洞待补之处**", sys_prompt)
+
+            # 目录树中与聚焦块中均显式标注 [★用户当前勾选关注]，且携带两个勾选节点的溯源与正文片段
+            self.assertIn("3.2.1 高可用与并发响应设计 [★用户当前勾选关注]", user_prompt)
+            self.assertIn("3.2.1.1 同城双活自动切换机制 [★用户当前勾选关注]", user_prompt)
+            self.assertIn("【用户左侧目录树当前勾选小节（聚焦原文与溯源）】", user_prompt)
+            self.assertIn("第三章 系统架构与高可用实现 > 3.2 核心性能与容灾设计 > 3.2.1 高可用与并发响应设计", user_prompt)
+            self.assertIn("基于双中心仲裁与存储同步复制", user_prompt)
+
+            # 前端传入的实时补充素材优先于 DB 旧补充素材，同时附带历史修改建议与【待补】清单
+            self.assertIn("【本章已填写补充素材】", user_prompt)
+            self.assertIn("6500 TPS实测", user_prompt)
+            self.assertIn("6名驻场资深架构师", user_prompt)
+            self.assertIn("【本章历史修改建议记录】", user_prompt)
+            self.assertIn("请补充同城双活切换演练步骤", user_prompt)
+            self.assertIn("【本章正文中的「待补」标记清单", user_prompt)
+            self.assertIn("【待补：CMA第三方压测报告编号】", user_prompt)
+            self.assertIn("【待补：双活切换演练记录日期】", user_prompt)
+            self.assertIn("【待补：页码】", user_prompt)
+
+            # 关联招标原文精准召回（通过勾选小节标题与绑定评分项/★条款增强检索词）
+            self.assertIn("5000 TPS", user_prompt)
+            self.assertIn("RTO不超过30秒", user_prompt)
+
+            return {
+                "answer": "针对左侧勾选的 3.2.1 与 3.2.1.1，建议用「标书指标 vs 我方实测值 vs 佐证材料」三栏对照表呈现 6500 TPS 与 RTO≤20秒；正文中的【待补】标记是防编造保护，需补充 CMA 报告编号与演练日期。",
+                "citations": [
+                    {
+                        "section_or_doc": "采购需求附件.pdf · ★4.2",
+                        "quote": "★4.2 系统须支持同城双活自动故障切换，RTO不超过30秒、RPO等于0。",
+                    }
+                ],
+                "suggested_questions": ["帮我直接起草一张 3.2.1 并发与双活指标响应表？"],
+            }
+
+        self.gateway.handler = _selected_nodes_handler
+        r_sel = await self.client.post(
+            f"/api/assistant/project-chat/{pid}",
+            json={
+                "message": "左侧勾选的这几个小节怎么构思表格更拿分？另外为什么正文里有【待补】标记？",
+                "current_route": "/generate",
+                "current_tab": "generate",
+                "active_chapter_id": ch3_id,
+                "active_chapter_title": "第三章 系统架构与高可用实现",
+                "selected_sub_node_ids": ["node_3_2_1", "node_3_2_1_1"],
+                "current_chapter_supplement": "我司已完成6500 TPS实测，拟派6名驻场资深架构师。",
+            },
+        )
+        self.assertEqual(r_sel.status_code, 200, r_sel.text)
+        d_sel = r_sel.json()
+        self.assertEqual(d_sel["stage"], "content")
+        self.assertTrue(d_sel["citations"][0]["verified"])
+        self.assertEqual(d_sel["citations"][0]["page"], 15)
+
+        # ── Case 3：全景跨阶段视野（在 /interpret 阶段提问也能贯通看到大纲溯源、第三章正文+DB补充素材与合规报告） ──
+        def _cross_stage_handler(messages: list[dict]) -> dict:
+            user_prompt = messages[-1]["content"]
+            self.assertIn("【招标解读结构化摘要】", user_prompt)
+            self.assertIn("【当前投标大纲目录树】", user_prompt)
+            self.assertIn("[招标格式锁定·附件3]", user_prompt)
+            self.assertIn("【当前章节正文与小节内容】", user_prompt)
+            self.assertIn("DB持久化补充素材", user_prompt)
+            self.assertIn("【最新合规审查报告摘要】", user_prompt)
+            return {
+                "answer": "跨阶段综合来看，当前最大风险是第三章 3.2.1 尚缺 CMA 压力测试报告编号。",
+                "citations": [],
+                "suggested_questions": ["除了压测报告，还有哪些高分项未覆盖？"],
+            }
+
+        self.gateway.handler = _cross_stage_handler
+        r_cross = await self.client.post(
+            f"/api/assistant/project-chat/{pid}",
+            json={
+                "message": "结合招标书、当前大纲和第三章正文草稿，现在最大的丢分风险是什么？",
+                "current_route": "/interpret",
+            },
+        )
+        self.assertEqual(r_cross.status_code, 200, r_cross.text)
+        self.assertEqual(r_cross.json()["stage"], "interpret")
+
+        # ── Case 4：大纲归一化标题兜底融合 + 超长标书下依赖勾选小节标题与 score_mapping 增强召回精准原文 ──
+        async with async_session()() as db:
+            long_filler = "\n".join(
+                f"常规办公耗材与通用包装说明条款 {i}：包装箱应防潮防震并贴具合格证标签。"
+                for i in range(1, 520)
+            )
+            doc_long = Document(
+                project_id=pid,
+                type=DocumentType.TENDER.value,
+                file_path=str(self._root / "超长通用附录.pdf"),
+                original_name="超长通用附录.pdf",
+                file_size=65536,
+                parsed_content=f"[[P:1]]\n通用商务附录\n{long_filler}\n",
+                doc_metadata={"page_count": 28, "content_sha256": "sha_long_filler_v1"},
+            )
+            db.add(doc_long)
+            await db.flush()
+            project = (await db.execute(select(Project).where(Project.id == pid))).scalar_one()
+            all_docs = list(
+                (await db.execute(select(Document).where(Document.project_id == pid))).scalars().all()
+            )
+            new_ver = resolve_current_tender_version(project, all_docs)
+            dims_long, matrix_long, risks_long = _make_sample_analysis_payload()
+            await upsert_analysis(
+                db,
+                pid,
+                dimensions=dims_long,
+                scoring_matrix=matrix_long,
+                risk_flags=risks_long,
+                sections=[],
+                merge=False,
+                expected_tender_version=new_ver,
+                expected_doc_ids=[str(d.id) for d in all_docs],
+                require_tender_docs=True,
+            )
+            await db.commit()
+
+        # 构造节点 ID 与库内不同的实时大纲，验证按归一化标题兜底补齐元数据 + 泛型提问靠 selected_sub_node_ids 精准捞回采购需求页
+        renamed_id_outline = [
+            {
+                "id": "live_ch3",
+                "title": "第三章 系统架构与高可用实现",
+                "level": 1,
+                "children": [
+                    {
+                        "id": "live_3_2",
+                        "title": "3.2 核心性能与容灾设计",
+                        "level": 2,
+                        "children": [
+                            {
+                                "id": "live_3_2_1",
+                                "title": "3.2.1 高可用与并发响应设计",
+                                "level": 3,
+                                "children": [],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+
+        def _long_doc_retrieval_handler(messages: list[dict]) -> dict:
+            user_prompt = messages[-1]["content"]
+            # 按归一化标题兜底从 DB 补齐了 live_3_2_1 的溯源元数据
+            self.assertIn("3.2.1 高可用与并发响应设计 [★用户当前勾选关注] [招标格式锁定·附件3]", user_prompt)
+            self.assertIn("[承接评分: SP-1 系统架构与高可用实现方案(30分)]", user_prompt)
+            # 即使用户提问本身不含“并发/5000 TPS/双活”，依靠勾选节点标题与绑定的评分项/★条款仍精准召回采购需求附件第15页
+            self.assertIn("5000 TPS", user_prompt)
+            self.assertIn("RTO不超过30秒", user_prompt)
+            return {
+                "answer": "勾选的 3.2.1 小节依据采购需求 ★4.1（5000 TPS）与 ★4.2（同城双活 RTO≤30秒）设立。",
+                "citations": [
+                    {
+                        "section_or_doc": "采购需求附件.pdf · ★4.1",
+                        "quote": "★4.1 系统核心交易并发处理能力不得低于5000 TPS，平均接口响应时间不超过200ms，须提供CMA或CNAS第三方压力测试报告。",
+                    }
+                ],
+            }
+
+        self.gateway.handler = _long_doc_retrieval_handler
+        r_long = await self.client.post(
+            f"/api/assistant/project-chat/{pid}",
+            json={
+                "message": "左侧勾选的这节为什么叫这个名字？标书里对应怎么要求的？",
+                "current_route": "/generate",
+                "current_tab": "generate",
+                "current_outline": renamed_id_outline,
+                "selected_sub_node_ids": ["live_3_2_1"],
+            },
+        )
+        self.assertEqual(r_long.status_code, 200, r_long.text)
+        self.assertTrue(r_long.json()["citations"][0]["verified"])
 
 
 if __name__ == "__main__":

@@ -200,6 +200,8 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
       'document_structure?: DocumentStructureData | null;',
       'format_spec?: FormatSpecData | null;',
       'target_sub_node_ids?: string[];',
+      'getScoreCoverage: (projectId: string, useAi?: boolean)',
+      'use_ai: Boolean(useAi)',
     ]) {
       assert.ok(apiSrc.includes(token), `api.ts 缺少契约定义: ${token}`);
     }
@@ -352,5 +354,47 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
 
     // 5) 无原生 confirm
     assert.strictEqual(genSrc.includes('window.confirm'), false);
+
+    // 6) 正文二级工具条整合（移除独立补充素材与扩写/润色按钮）+ 统一「按意见重写」面板（含四级小节层级选择、精修切换与内嵌补充素材）
+    assert.strictEqual(
+      genSrc.includes("aria-expanded={activeToolDrawer === 'supplement'}"),
+      false,
+      '二级工具条不应再包含独立的「补充素材」按钮',
+    );
+    assert.strictEqual(
+      genSrc.includes("aria-expanded={activeToolDrawer === 'expand'}"),
+      false,
+      '二级工具条不应再包含独立的「扩写/润色」按钮',
+    );
+    assert.strictEqual(
+      genSrc.includes("{activeToolDrawer === 'supplement' &&"),
+      false,
+      '不应再渲染独立的 supplement 抽屉块',
+    );
+    assert.strictEqual(
+      genSrc.includes("{activeToolDrawer === 'expand' &&"),
+      false,
+      '不应再渲染独立的 expand 抽屉块',
+    );
+    assert.ok(genSrc.includes('按意见生成/改写'));
+    assert.ok(genSrc.includes('扩写充实'));
+    assert.ok(genSrc.includes('专业润色'));
+    assert.ok(genSrc.includes('精简去水'));
+    assert.ok(genSrc.includes('量化指标'));
+    assert.ok(genSrc.includes('本章补充素材'));
+    assert.ok(genSrc.includes('保存素材'));
+    assert.ok(genSrc.includes('setSupplementCollapsibleOpen(true)'));
+    assert.ok(genSrc.includes('buildChapterSubtreeSelectorItems'));
+    assert.ok(genSrc.includes('toggleGroupLeafSelection'));
+
+    // 7) 目录页「评分项漏项核对」接入双层 AI 语义核对与父章挂入建议，并同步实时上下文到全局小助手
+    assert.ok(genSrc.includes('AI 语义核对中...'));
+    assert.ok(genSrc.includes('suggested_parent_id'));
+    assert.ok(genSrc.includes('suggested_parent_title'));
+    assert.ok(genSrc.includes('建议挂入《'));
+    assert.ok(genSrc.includes('补齐此项'));
+    assert.ok(genSrc.includes('resolveSuggestedParentNode'));
+    assert.ok(genSrc.includes('evaluateCoverage(selectedProjectId, outlineNodes, false, false, false, true)'));
+    assert.ok(genSrc.includes('useAssistantContextStore'));
   });
 });

@@ -18,6 +18,9 @@ import {
   type PlacementAdviseRequest,
   type PlacementAdviseResponse,
   type PlaceholderSpec,
+  type ProjectAssistantChatRequest,
+  type ProjectAssistantChatResponse,
+  type ProjectAssistantHistoryResponse,
   type UploadCompanyAssetPayload,
 } from '../components/company/companyHelpers';
 
@@ -194,4 +197,40 @@ export const companyApi = {
       current_tab: payload.current_tab ?? '',
       use_llm: payload.use_llm ?? true,
     }),
+
+  /**
+   * 项目级跨阶段 AI 助手（融合招标文件原文核验 + 大纲/正文/合规实时对标诊断）。
+   */
+  projectAssistantChat: (projectId: string, payload: ProjectAssistantChatRequest) =>
+    api.post<ProjectAssistantChatResponse>(
+      `/assistant/project-chat/${encodeURIComponent(projectId)}`,
+      {
+        message: payload.message,
+        history: payload.history ?? [],
+        current_route: payload.current_route ?? '',
+        current_tab: payload.current_tab ?? '',
+        active_chapter_id: payload.active_chapter_id ?? '',
+        active_chapter_title: payload.active_chapter_title ?? '',
+        current_outline: payload.current_outline ?? null,
+        current_chapter_content: payload.current_chapter_content ?? '',
+        save_history: payload.save_history ?? true,
+      },
+      { timeout: 180000 },
+    ),
+
+  /**
+   * 获取指定项目的跨阶段 AI 助手问答历史记录。
+   */
+  getProjectAssistantHistory: (projectId: string) =>
+    api.get<ProjectAssistantHistoryResponse>(
+      `/assistant/project-history/${encodeURIComponent(projectId)}`,
+    ),
+
+  /**
+   * 清空指定项目的跨阶段 AI 助手问答历史记录。
+   */
+  clearProjectAssistantHistory: (projectId: string) =>
+    api.delete<{ success?: boolean; project_id?: string; cleared_count?: number }>(
+      `/assistant/project-history/${encodeURIComponent(projectId)}`,
+    ),
 };

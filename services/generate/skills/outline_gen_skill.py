@@ -1208,28 +1208,34 @@ def _extract_anchored_format_section(text: str, max_chars: int = 6000) -> tuple[
     return spec["format_section"], spec["required_chapters"]
 
 
-def _format_locked_tree_text(format_tree: list[dict[str, Any]]) -> str:
-    """将提取到的招标文件锁定分册/章节/附件树格式化为完整清单文本（不截断 12+ 个附件）。"""
+def _format_locked_tree_text(format_tree: list[dict[str, Any]], *, max_depth: int = 4) -> str:
+    """将提取到的招标文件锁定分册/章节/附件树格式化为完整清单文本（支持 1~4 级，不截断 12+ 个附件）。"""
     if not format_tree:
         return ""
     lines: list[str] = []
-    for idx, node in enumerate(format_tree, start=1):
-        title = str(node.get("title") or "").strip()
-        if not title:
-            continue
-        tags: list[str] = []
-        if node.get("is_volume"):
-            tags.append("独立分册 is_volume=true")
-        if node.get("chapter_type") == "form":
-            tags.append("表单附件 chapter_type=form")
-        tag_str = f" [{' | '.join(tags)}]" if tags else ""
-        lines.append(f"{idx}. {title}{tag_str}")
-        for sub_idx, child in enumerate(node.get("children") or [], start=1):
-            ctitle = str(child.get("title") or "").strip()
-            if not ctitle:
+
+    def _walk(nodes: list[Any], prefix_nums: list[int], depth: int) -> None:
+        for idx, node in enumerate(nodes or [], start=1):
+            if not isinstance(node, dict):
                 continue
-            ctag = " [表单附件 chapter_type=form]" if child.get("chapter_type") == "form" else ""
-            lines.append(f"   {idx}.{sub_idx} {ctitle}{ctag}")
+            title = str(node.get("title") or "").strip()
+            if not title:
+                continue
+            cur_nums = [*prefix_nums, idx]
+            num_str = f"{cur_nums[0]}." if depth == 1 else ".".join(str(n) for n in cur_nums)
+            indent = "   " * (depth - 1)
+            tags: list[str] = []
+            if depth == 1 and node.get("is_volume"):
+                tags.append("独立分册 is_volume=true")
+            if node.get("chapter_type") == "form":
+                tags.append("表单附件 chapter_type=form")
+            tag_str = f" [{' | '.join(tags)}]" if tags else ""
+            lines.append(f"{indent}{num_str} {title}{tag_str}")
+            raw_children = node.get("children")
+            if isinstance(raw_children, list) and raw_children and depth < max_depth:
+                _walk(raw_children, cur_nums, depth + 1)
+
+    _walk(format_tree, [], 1)
     return "\n".join(lines)
 
 
@@ -1506,16 +1512,27 @@ def build_outline_context(
 # 节点归一化、校验与覆盖度计算
 # ─────────────────────────────────────────────
 
-def _fix_outline_node(node: dict, parent_id: str = "", seq: int = 0, level: int = 1) -> dict:
-    """Fix and normalize a single outline node while preserving enriched and format-locked fields."""
+def _fix_outline_node(
+    node: dict,
+    parent_id: str = "",
+    seq: int = 0,
+    level: int = 1,
+    *,
+    max_depth: int = 4,
+) -> dict:
+    """Fix and normalize a single outline node (levels 1~4) while preserving enriched and format-locked fields."""
     node_id = str(node.get("id", "")).strip()
     if not node_id or node_id in (" ", "null", "None"):
         node_id = f"{parent_id}.{seq}" if parent_id else str(seq)
 
-    try:
-        node_level = int(node.get("level", level))
-    except (ValueError, TypeError):
-        node_level = level
+    if parent_id:
+        node_level = min(max(1, level), max_depth)
+    else:
+        try:
+            node_level = int(node.get("level", level))
+        except (ValueError, TypeError):
+            node_level = level
+        node_level = min(max(1, node_level), max_depth)
 
     title = str(node.get("title", "")).strip()
     title = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", title)
@@ -1530,9 +1547,12 @@ def _fix_outline_node(node: dict, parent_id: str = "", seq: int = 0, level: int 
         children = []
 
     fixed_children = []
-    for i, child in enumerate(children):
-        if isinstance(child, dict):
-            fixed_children.append(_fix_outline_node(child, node_id, i + 1, node_level + 1))
+    if node_level < max_depth:
+        for i, child in enumerate(children):
+            if isinstance(child, dict):
+                fixed_children.append(
+                    _fix_outline_node(child, node_id, i + 1, node_level + 1, max_depth=max_depth)
+                )
 
     fixed: dict[str, Any] = {
         "id": node_id,
@@ -1567,8 +1587,13 @@ def _fix_outline_node(node: dict, parent_id: str = "", seq: int = 0, level: int 
             fixed["req_mapping"] = list(node["req_mapping"])
         else:
             fixed["req_mapping"] = []
-    elif explicit_ctype in _VALID_CHAPTER_TYPES:
-        fixed["chapter_type"] = explicit_ctype
+    else:
+        if explicit_ctype in _VALID_CHAPTER_TYPES:
+            fixed["chapter_type"] = explicit_ctype
+        if isinstance(node.get("score_mapping"), list) and node["score_mapping"]:
+            fixed["score_mapping"] = list(node["score_mapping"])
+        if isinstance(node.get("req_mapping"), list) and node["req_mapping"]:
+            fixed["req_mapping"] = list(node["req_mapping"])
 
     if node.get("description"):
         fixed["description"] = str(node["description"]).strip()
@@ -1715,8 +1740,14 @@ def _match_format_item(
     return None
 
 
-def _renumber_children(children: list[dict[str, Any]], parent_id: str, level: int) -> list[dict[str, Any]]:
-    """递归规范子节点 id 与 level，保留全部锁定与类型字段。"""
+def _renumber_children(
+    children: list[dict[str, Any]],
+    parent_id: str,
+    level: int,
+    *,
+    max_depth: int = 4,
+) -> list[dict[str, Any]]:
+    """递归规范子节点 id 与 level（支持 1~4 级），保留全部锁定与类型字段。"""
     out: list[dict[str, Any]] = []
     for idx, ch in enumerate(children or [], start=1):
         if not isinstance(ch, dict):
@@ -1726,7 +1757,11 @@ def _renumber_children(children: list[dict[str, Any]], parent_id: str, level: in
         node["id"] = cid
         node["level"] = level
         sub = node.get("children") if isinstance(node.get("children"), list) else []
-        node["children"] = _renumber_children(sub, cid, level + 1) if level < 3 else []
+        node["children"] = (
+            _renumber_children(sub, cid, level + 1, max_depth=max_depth)
+            if level < max_depth
+            else []
+        )
         out.append(node)
     return out
 
@@ -2234,8 +2269,13 @@ def _normalize_current_outline_chapters(current_outline: Any) -> list[dict[str, 
     return []
 
 
-def _format_outline_summary(chapters: list[dict[str, Any]], max_chars: int = 4500) -> str:
-    """将已有大纲树格式化为紧凑可读的层级文本摘要，供 LLM 按意见定向重写。"""
+def _format_outline_summary(
+    chapters: list[dict[str, Any]],
+    max_chars: int = 4500,
+    *,
+    max_depth: int = 4,
+) -> str:
+    """将已有大纲树（1~4 级）格式化为紧凑可读的层级文本摘要，供 LLM 按意见定向重写。"""
     if not chapters:
         return ""
     lines: list[str] = []
@@ -2251,6 +2291,26 @@ def _format_outline_summary(chapters: list[dict[str, Any]], max_chars: int = 450
         lines.append(line)
         used += cost
         return True
+
+    def _walk_children(nodes: list[Any], prefix_nums: list[int], depth: int) -> None:
+        if truncated or depth > max_depth:
+            return
+        indent = "   " * (depth - 1)
+        for idx, sub in enumerate(nodes or [], start=1):
+            if not isinstance(sub, dict):
+                continue
+            sub_title = str(sub.get("title") or "").strip()
+            if not sub_title:
+                continue
+            cur_nums = [*prefix_nums, idx]
+            num_str = ".".join(str(n) for n in cur_nums)
+            if not _append_line(f"{indent}{num_str} {sub_title}"):
+                return
+            sub_children = sub.get("children") if isinstance(sub.get("children"), list) else []
+            if sub_children and depth < max_depth:
+                _walk_children(sub_children, cur_nums, depth + 1)
+                if truncated:
+                    return
 
     for i, ch in enumerate(chapters, start=1):
         if not isinstance(ch, dict):
@@ -2277,25 +2337,8 @@ def _format_outline_summary(chapters: list[dict[str, Any]], max_chars: int = 450
             break
 
         children = ch.get("children") if isinstance(ch.get("children"), list) else []
-        for j, sub in enumerate(children, start=1):
-            if not isinstance(sub, dict):
-                continue
-            sub_title = str(sub.get("title") or "").strip()
-            if not sub_title:
-                continue
-            if not _append_line(f"   {i}.{j} {sub_title}"):
-                break
-            sub_children = sub.get("children") if isinstance(sub.get("children"), list) else []
-            for k, leaf in enumerate(sub_children, start=1):
-                if not isinstance(leaf, dict):
-                    continue
-                leaf_title = str(leaf.get("title") or "").strip()
-                if not leaf_title:
-                    continue
-                if not _append_line(f"      {i}.{j}.{k} {leaf_title}"):
-                    break
-            if truncated:
-                break
+        if children:
+            _walk_children(children, [i], 2)
         if truncated:
             break
 
@@ -2334,36 +2377,46 @@ def _find_matching_existing_chapter(
     return best_ch if best_score >= 8.0 else None
 
 
-def _format_single_chapter_suboutline(chapter: dict[str, Any], max_chars: int = 1200) -> str:
-    """格式化单个已有章节的二三级子目录摘要，供 Step2 参考。"""
+def _format_single_chapter_suboutline(
+    chapter: dict[str, Any],
+    max_chars: int = 1200,
+    *,
+    max_depth: int = 4,
+) -> str:
+    """格式化单个已有章节的二/三/四级子目录摘要，供 Step2 参考。"""
     children = chapter.get("children") if isinstance(chapter.get("children"), list) else []
     if not children:
         return ""
     lines: list[str] = []
     used = 0
-    for j, sub in enumerate(children, start=1):
-        if not isinstance(sub, dict):
-            continue
-        sub_title = str(sub.get("title") or "").strip()
-        if not sub_title:
-            continue
-        line = f"- {j}. {sub_title}"
-        if used + len(line) + 1 > max_chars:
-            break
-        lines.append(line)
-        used += len(line) + 1
-        sub_children = sub.get("children") if isinstance(sub.get("children"), list) else []
-        for k, leaf in enumerate(sub_children, start=1):
-            if not isinstance(leaf, dict):
+    stopped = False
+
+    def _walk(nodes: list[Any], prefix_nums: list[int], depth: int) -> None:
+        nonlocal used, stopped
+        if stopped or depth > max_depth:
+            return
+        indent = "  " * (depth - 2)
+        for idx, sub in enumerate(nodes or [], start=1):
+            if not isinstance(sub, dict):
                 continue
-            leaf_title = str(leaf.get("title") or "").strip()
-            if not leaf_title:
+            sub_title = str(sub.get("title") or "").strip()
+            if not sub_title:
                 continue
-            leaf_line = f"  - {j}.{k} {leaf_title}"
-            if used + len(leaf_line) + 1 > max_chars:
-                break
-            lines.append(leaf_line)
-            used += len(leaf_line) + 1
+            cur_nums = [*prefix_nums, idx]
+            num_str = f"{cur_nums[0]}." if depth == 2 else ".".join(str(n) for n in cur_nums)
+            line = f"{indent}- {num_str} {sub_title}"
+            if used + len(line) + 1 > max_chars:
+                stopped = True
+                return
+            lines.append(line)
+            used += len(line) + 1
+            sub_children = sub.get("children") if isinstance(sub.get("children"), list) else []
+            if sub_children and depth < max_depth:
+                _walk(sub_children, cur_nums, depth + 1)
+                if stopped:
+                    return
+
+    _walk(children, [], 2)
     return "\n".join(lines)
 
 
@@ -2516,7 +2569,7 @@ def _build_step1_messages(
             "用户明确要求直接提取指定文件与页码/章节范围内的标题结构作为投标文件目录：\n"
             "1. 必须严格以用户消息中「目标范围已提取的章节标题结构」与「用户指定招标范围原文」中的顶层章节标题为核心主干，保持原标题语义与顺序；\n"
             "2. 严禁套用无关的通用模板或招标格式附件清单覆盖用户指定页码的标题结构；\n"
-            "3. 若指定范围内存在多级标题，一级目录严格对应其中的顶层标题（其余子标题留待二级/三级展开）。\n\n"
+            "3. 若指定范围内存在多级标题，一级目录严格对应其中的顶层标题（其余子标题留待二级/三级/四级展开）。\n\n"
         )
     elif strict_active or form_only_hint_active:
         skeleton_rule = _build_strict_format_constraint_block(outline_ctx, top_only=False)
@@ -2776,7 +2829,7 @@ def _build_step2_messages(
     feedback_rule = ""
     if clean_feedback:
         scoped_sub_tip = (
-            "- 若用户指定了某文件/页码范围的标题作为大纲，请严格依据上下文「目标范围已提取的章节标题结构」和原文中属于本章的子标题展开二三级目录，不得编造偏离原文的子节；\n"
+            "- 若用户指定了某文件/页码范围的标题作为大纲，请严格依据上下文「目标范围已提取的章节标题结构」和原文中属于本章的子标题完整展开二/三/四级目录（含 1.1.1.1 等四级细项），不得编造或遗漏原文子节；\n"
             if scoped_use_headings
             else ""
         )
@@ -2784,29 +2837,30 @@ def _build_step2_messages(
             "\n\n【用户定制/修改指令（高优先级）】\n"
             "本次生成必须严格落实用户要求中涉及本章的所有指令：\n"
             + scoped_sub_tip
-            + "- 若用户要求精简、缩减或取消三级子目录（如仅保留一二级目录），请严格遵从，可将二级节点的 children 置为空数组 []；\n"
+            + "- 若用户要求精简、缩减或取消深层子目录（如仅保留一二级目录），请严格遵从，可将二级节点的 children 置为空数组 []；\n"
+            "- 若用户要求保留或展开四级细项（如 1.1.1.1），务必完整输出四级 children；\n"
             "- 若用户要求突出某类方案或增删特定子节，请在本章子目录中充分体现；\n"
             "- 对用户未要求改动的原有合理子节可适当保留延续性，同时确保覆盖本章关联的评分点与★要求。"
         )
 
     if locked_rule:
         system_msg = (
-            "你是专业的标书目录规划专家。为指定一级章节生成二三级子目录。\n"
+            "你是专业的标书目录规划专家。为指定一级章节生成二三级子目录（支持按需展开至四级细项）。\n"
             + locked_rule
             + "\n\n【输出格式】\n"
-            "每个目录节点包含 title 与 children 字段，不要超过3级，只返回JSON，不要输出任何解释：\n"
+            "每个目录节点包含 title 与 children 字段，最大深度不超过4级（支持 1.1 → 1.1.1 → 1.1.1.1），只返回JSON，不要输出任何解释：\n"
             '{"children": [{"title": "严格沿用锁定二级标题", "children": []}]}'
         )
     else:
         system_msg = (
-            "你是专业的标书目录规划专家。为指定一级章节生成二三级子目录。\n\n"
+            "你是专业的标书目录规划专家。为指定一级章节生成二三级子目录（若招标原文或指定页码包含四级细项标题如 1.1.1.1，务必完整保留至第4级）。\n\n"
             "【严格规则】\n"
-            "1. 只生成3-5个二级目录，每个二级下2-3个三级目录（若遵循用户指定页码原文标题，则按原文真实子标题数量展开），确保覆盖本章关联的评分点与★要求\n"
-            "2. 每个目录节点只有title字段，不要添加description等其他字段\n"
-            "3. 不要生成超过3级的目录\n"
+            "1. 默认生成3-5个二级目录，每个二级下2-3个三级目录；若遵循用户指定页码原文标题或招标要求存在更细子项，则严格按原文真实层级完整展开至2~4级，确保覆盖本章关联的评分点与★要求\n"
+            "2. 每个目录节点包含title和children字段，不要添加description等冗余字段\n"
+            "3. 最大目录深度不超过4级（一级章 → 二级节 → 三级小节 → 四级细项）\n"
             "4. 只返回JSON，不要输出任何解释\n\n"
             "【输出格式】\n"
-            '{"children": [{"title": "二级标题", "children": [{"title": "三级标题"}]}]}'
+            '{"children": [{"title": "二级标题", "children": [{"title": "三级标题", "children": [{"title": "四级细项标题（如有）"}]}]}]}'
             + feedback_rule
         )
 
@@ -2889,19 +2943,20 @@ def _build_one_shot_messages(
     else:
         system_msg = (
             "你是具有十年经验的资深投标文件目录规划专家。"
-            "请根据招标文件内容生成完整的三级目录大纲。\n\n"
+            "请根据招标文件内容生成完整的多级目录大纲（支持1~4级：一级章 → 二级节 → 三级小节 → 四级细项）。\n\n"
             + strict_block
             + "要求：\n"
             "1. 目录结构要全面覆盖投标文件的所有必要章节。\n"
             "2. 章节名称要专业、准确，符合投标文件规范。\n"
-            "3. 一级目录8-15个，每个一级目录下3-5个二级节，每个二级节下2-3个三级小节（若遵循用户指定页码标题则严格按目标页层级结构组织）。\n"
+            "3. 一级目录8-15个，每个一级目录下3-5个二级节，每个二级节下2-3个三级小节（若遵循用户指定页码标题或招标原文含四级细项如 1.1.1.1，则严格按原文层级组织至第4级）。\n"
             "4. 必须包含：投标函与资格审查、商务报价、技术方案、项目实施方案、售后服务方案等基本章节。\n"
             "5. 返回标准 JSON 格式，只返回 JSON，不要输出任何其他内容。\n\n"
             "JSON 格式要求：\n"
             '{"chapters": [{"id": "1", "title": "章节标题", "level": 1, "chapter_type": "tech", '
             '"score_mapping": ["SP-001"], "req_mapping": ["TP-001"], '
             '"children": [{"id": "1.1", "title": "子标题", "level": 2, '
-            '"children": [{"id": "1.1.1", "title": "小节标题", "level": 3, "children": []}]}]}]}'
+            '"children": [{"id": "1.1.1", "title": "小节标题", "level": 3, '
+            '"children": [{"id": "1.1.1.1", "title": "四级细项标题（如有）", "level": 4, "children": []}]}]}]}]}'
             + feedback_rule
         )
 
@@ -2951,8 +3006,9 @@ def _serialize_baseline_tree_for_edit(
     chapters: list[dict[str, Any]],
     *,
     level: int = 1,
+    max_depth: int = 4,
 ) -> list[dict[str, Any]]:
-    """将当前大纲基线序列化为含完整 id/title/level/children 与元属性的 JSON 树，供增量编辑使用。"""
+    """将当前大纲基线（1~4 级）序列化为含完整 id/title/level/children 与元属性的 JSON 树，供增量编辑使用。"""
     out: list[dict[str, Any]] = []
     for node in chapters or []:
         if not isinstance(node, dict):
@@ -2981,8 +3037,10 @@ def _serialize_baseline_tree_for_edit(
         if node.get("description"):
             item["description"] = str(node["description"])
         raw_children = node.get("children")
-        if isinstance(raw_children, list) and raw_children and level < 3:
-            item["children"] = _serialize_baseline_tree_for_edit(raw_children, level=level + 1)
+        if isinstance(raw_children, list) and raw_children and level < max_depth:
+            item["children"] = _serialize_baseline_tree_for_edit(
+                raw_children, level=level + 1, max_depth=max_depth
+            )
         else:
             item["children"] = []
         out.append(item)
@@ -3022,16 +3080,16 @@ def _build_incremental_edit_messages(
             + "\n请严格遵守以下规则：\n"
             "1. **指定页码标题最高优先级**：必须严格依据下方「目标范围已提取的章节标题结构」与「用户指定招标范围原文」中的真实层级标题组织目录（保留原标题语义与顺序），不得凭空编造偏离原文的目录；\n"
             "2. **语义匹配节点尽量复用原 `id`**：若新目录中某章/节与当前旧大纲中的已有节点语义一致，保留其原始 `id` 以便保留已写正文；全新重建的节点可省略 `id`；\n"
-            "3. 若用户同时要求保留部分既有非冲突章节（如投标函/报价等），按用户要求兼顾；最大层级深度不超过 3 级；\n"
+            "3. 若用户同时要求保留部分既有非冲突章节（如投标函/报价等），按用户要求兼顾；最大层级深度不超过 4 级（支持一级章、二级节、三级小节、四级细项）；\n"
             "4. 仅输出合法 JSON 对象 `{\"chapters\": [...]}`，不附加任何 Markdown 代码块解释文字。"
         )
     else:
         system_msg = (
-            "你是资深标书目录增量编辑专家。用户已手工整理好一版标书大纲树（包含稳定节点 id、层级 level、全部二三级子节 children 与评分/条款映射）。\n"
+            "你是资深标书目录增量编辑专家。用户已手工整理好一版标书大纲树（包含稳定节点 id、层级 level、全部二/三/四级子节 children 与评分/条款映射）。\n"
             "请严格执行**最小化增量编辑**，绝对遵守以下铁律：\n"
             "1. **严格按意见定向修改**：只执行「用户修改意见」明确要求的增、删、改、移、升降级操作；若用户引用了招标文件指定页码、章节或条款内容，必须严格依据下方提供的招标原文精准落实，严禁凭空编造；\n"
-            "2. **未涉及节点 100% 原样保留**：对用户未要求变动的任何一级章、二级节、三级小节，必须原封不动保留其 `id`、`title`、`children`、`chapter_type`、`score_mapping`、`req_mapping`、`target_words`、`format_locked`、`is_volume`，严禁擅自重命名、删减、改写或重刷其子目录；\n"
-            "3. **移动/升降级严保原 ID**：当用户要求把某节移动到另一章上方/下方/内部，或把小节升级为独立章节、把章节降级为子节时，必须完整保留被移动节点及其所有子孙节点的原始 `id` 与 `children`，仅将 `level` 调整为移动后的真实层级（1~3，最大深度不超过 3 级）；\n"
+            "2. **未涉及节点 100% 原样保留**：对用户未要求变动的任何一级章、二级节、三级小节、四级细项，必须原封不动保留其 `id`、`title`、`children`、`chapter_type`、`score_mapping`、`req_mapping`、`target_words`、`format_locked`、`is_volume`，严禁擅自重命名、删减、改写或重刷其子目录；\n"
+            "3. **移动/升降级严保原 ID**：当用户要求把某节移动到另一章上方/下方/内部，或把小节升级为独立章节、把章节降级为子节时，必须完整保留被移动节点及其所有子孙节点的原始 `id` 与 `children`，仅将 `level` 调整为移动后的真实层级（1~4，最大深度不超过 4 级）；\n"
             "4. **仅新增节点可不填 id**：只有用户要求全新增加的节点才省略 `id`（或使用全新不冲突的 ID），绝不复用已有节点的 `id`；\n"
             "5. 仅输出合法 JSON 对象 `{\"chapters\": [...]}`，不附加任何 Markdown 代码块解释文字。"
         )
@@ -3068,6 +3126,8 @@ def _build_incremental_edit_messages(
 def _reconcile_incremental_outline(
     edited_chapters: list[Any],
     baseline_chapters: list[dict[str, Any]],
+    *,
+    max_depth: int = 4,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """后处理对齐增量编辑结果：按稳定 id（及唯一标题回退）恢复模型遗漏的未改动属性与节点 ID。
 
@@ -3169,9 +3229,9 @@ def _reconcile_incremental_outline(
             nid = _alloc_new_id()
         restored = copy.deepcopy(node)
         restored["id"] = nid
-        restored["level"] = min(level, 3)
+        restored["level"] = min(level, max_depth)
         raw_children = restored.get("children")
-        if isinstance(raw_children, list) and raw_children and level < 3:
+        if isinstance(raw_children, list) and raw_children and level < max_depth:
             fixed_sub = []
             for ch in raw_children:
                 if isinstance(ch, dict):
@@ -3216,7 +3276,7 @@ def _reconcile_incremental_outline(
             node_out: dict[str, Any] = {
                 "id": nid,
                 "title": title,
-                "level": min(level, 3),
+                "level": min(level, max_depth),
                 "children": [],
             }
 
@@ -3265,11 +3325,11 @@ def _reconcile_incremental_outline(
                         node_out[list_key] = []
 
             if "children" in item and isinstance(item.get("children"), list):
-                if level < 3:
+                if level < max_depth:
                     node_out["children"] = _reconcile_list(item["children"], level + 1)
                 else:
                     node_out["children"] = []
-            elif matched is not None and isinstance(matched.get("children"), list) and matched["children"] and level < 3:
+            elif matched is not None and isinstance(matched.get("children"), list) and matched["children"] and level < max_depth:
                 # 若模型彻底省略了该未改动节点的 children 字段，自动找回未被移走的原子节
                 restored_children = []
                 for old_ch in matched["children"]:
@@ -3304,7 +3364,7 @@ class OutlineGenSkill(Skill):
     version = "7.1.0"
     triggers = ["大纲", "目录", "提纲"]
 
-    STEP2_MAX_TOKENS = 2048
+    STEP2_MAX_TOKENS = 3072
 
     async def execute(self, ctx: SkillContext) -> SkillResult:
         mode = ctx.parameters.get("mode", "aligned")
@@ -3636,44 +3696,57 @@ class OutlineGenSkill(Skill):
                     logger.warning(f"[OutlineGenSkill] Step2: '{chapter_title}' 子目录生成失败: {e}")
                     children = []
 
-            fixed_children = []
-            for j, child in enumerate(children):
-                if not isinstance(child, dict):
-                    continue
-                child_title = str(child.get("title", "")).strip()
-                if not child_title:
-                    continue
-                child_id = f"{i + 1}.{j + 1}"
+            def _normalize_step2_children(
+                raw_nodes: list[Any],
+                parent_id: str,
+                level: int = 2,
+                max_depth: int = 4,
+            ) -> list[dict[str, Any]]:
+                out_nodes: list[dict[str, Any]] = []
+                for idx_c, raw_item in enumerate(raw_nodes or []):
+                    if not isinstance(raw_item, dict):
+                        continue
+                    item_title = str(raw_item.get("title", "")).strip()
+                    if not item_title:
+                        continue
+                    explicit_id = _clean_node_id_str(raw_item.get("id"))
+                    node_id = explicit_id or f"{parent_id}.{idx_c + 1}"
+                    raw_sub = raw_item.get("children", [])
+                    if not isinstance(raw_sub, list):
+                        raw_sub = []
+                    nested_children = (
+                        _normalize_step2_children(raw_sub, node_id, level + 1, max_depth)
+                        if (raw_sub and level < max_depth)
+                        else []
+                    )
+                    entry: dict[str, Any] = {
+                        "id": node_id,
+                        "title": item_title,
+                        "level": level,
+                        "children": nested_children,
+                    }
+                    if raw_item.get("chapter_type"):
+                        entry["chapter_type"] = raw_item["chapter_type"]
+                    if raw_item.get("format_locked"):
+                        entry["format_locked"] = True
+                    if isinstance(raw_item.get("score_mapping"), list) and raw_item["score_mapping"]:
+                        entry["score_mapping"] = list(raw_item["score_mapping"])
+                    if isinstance(raw_item.get("req_mapping"), list) and raw_item["req_mapping"]:
+                        entry["req_mapping"] = list(raw_item["req_mapping"])
+                    if isinstance(raw_item.get("page_target"), (int, float)):
+                        entry["page_target"] = raw_item["page_target"]
+                    if isinstance(raw_item.get("target_words"), (int, float)):
+                        entry["target_words"] = raw_item["target_words"]
+                    if raw_item.get("description"):
+                        entry["description"] = str(raw_item["description"]).strip()
+                    out_nodes.append(entry)
+                return out_nodes
 
-                sub_children = child.get("children", [])
-                if not isinstance(sub_children, list):
-                    sub_children = []
-                fixed_sub = []
-                for k, sub in enumerate(sub_children):
-                    if isinstance(sub, dict):
-                        sub_title = str(sub.get("title", "")).strip()
-                        if sub_title:
-                            fixed_sub.append({
-                                "id": f"{child_id}.{k + 1}",
-                                "title": sub_title,
-                                "level": 3,
-                                "children": [],
-                            })
-
-                child_entry: dict[str, Any] = {
-                    "id": child_id,
-                    "title": child_title,
-                    "level": 2,
-                    "children": fixed_sub,
-                }
-                if child.get("chapter_type"):
-                    child_entry["chapter_type"] = child["chapter_type"]
-                if child.get("format_locked"):
-                    child_entry["format_locked"] = True
-                fixed_children.append(child_entry)
+            top_node_id = _clean_node_id_str(chapter.get("id")) or str(i + 1)
+            fixed_children = _normalize_step2_children(children, top_node_id, level=2, max_depth=4)
 
             raw_node: dict[str, Any] = {
-                "id": str(i + 1),
+                "id": top_node_id,
                 "title": chapter_title,
                 "level": 1,
                 "chapter_type": chapter.get("chapter_type"),

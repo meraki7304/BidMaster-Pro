@@ -225,6 +225,62 @@ export interface AssistantChatResponse {
   suggested_questions: string[];
 }
 
+export interface ProjectAssistantCitation {
+  section_or_doc?: string;
+  file_name?: string;
+  doc_id?: string;
+  page?: number | null;
+  line_start?: number | null;
+  quote: string;
+  verified?: boolean;
+}
+
+export interface ProjectAssistantChatRequest {
+  message: string;
+  history?: AssistantHistoryItem[];
+  current_route?: string;
+  current_tab?: string;
+  active_chapter_id?: string;
+  active_chapter_title?: string;
+  current_outline?: unknown;
+  current_chapter_content?: string;
+  save_history?: boolean;
+}
+
+export interface ProjectAssistantChatResponse {
+  success?: boolean;
+  reply: string;
+  project_id?: string;
+  project_name?: string;
+  stage?: string;
+  stage_label?: string;
+  citations?: ProjectAssistantCitation[];
+  actions?: AssistantActionItem[];
+  suggested_questions?: string[];
+  not_mentioned?: boolean;
+  engine_mode?: string;
+  llm_used?: boolean;
+}
+
+export interface ProjectAssistantHistoryTurn {
+  id?: string;
+  question?: string;
+  answer?: string;
+  citations?: ProjectAssistantCitation[];
+  not_mentioned?: boolean;
+  stage?: string;
+  stage_label?: string;
+  tender_version?: string;
+  created_at?: string;
+}
+
+export interface ProjectAssistantHistoryResponse {
+  project_id?: string;
+  tender_version?: string;
+  total?: number;
+  items?: ProjectAssistantHistoryTurn[];
+}
+
 export interface AssistantPageContext {
   route: string;
   tab: string;
@@ -656,7 +712,7 @@ const ALLOWED_ASSISTANT_QUERY_VALUES: Record<string, Set<string>> = {
   '/knowledge:tab': new Set(['kb', 'profile', 'assets']),
   '/knowledge:section': new Set(['sensitive', 'basic', 'bank', 'reps']),
   '/generate:tab': new Set(['outline', 'generate']),
-  '/generate:drawer': new Set(['supplement']),
+  '/generate:drawer': new Set(['supplement', 'revision']),
   '/check:mode': new Set(['project', 'upload']),
   '/format:tab': new Set(['format', 'check', 'diff', 'revision']),
   '/format:mode': new Set(['format', 'pdf', 'check', 'diff', 'beautify']),
@@ -1123,6 +1179,97 @@ export function getRouteStarterQuestions(
     '营业执照、历史标书和项目补遗分别放哪儿？',
     '第一次使用 BidMaster Pro 需要先配置哪些模型？',
   ];
+}
+
+export const PROJECT_ASSISTANT_ROUTES = new Set<string>([
+  '/interpret',
+  '/generate',
+  '/check',
+  '/format',
+  '/export',
+]);
+
+export function isProjectAssistantRoute(pathname: string): boolean {
+  const cleanPath = (pathname || '/').trim().replace(/\/+$/, '') || '/';
+  return PROJECT_ASSISTANT_ROUTES.has(cleanPath);
+}
+
+export function getProjectStageBadge(
+  pathname: string,
+  context: {
+    stage?: 'interpret' | 'outline' | 'content' | 'other';
+    tab?: string;
+    activeChapterTitle?: string;
+  } = {},
+): { stage: 'interpret' | 'outline' | 'content' | 'check'; label: string } {
+  const cleanPath = (pathname || '/').trim().replace(/\/+$/, '') || '/';
+  if (cleanPath === '/interpret') {
+    return { stage: 'interpret', label: '招标文件问答' };
+  }
+  if (cleanPath === '/generate') {
+    if (context.stage === 'content' || context.tab === 'generate' || context.tab === 'supplement') {
+      const chTitle = (context.activeChapterTitle || '').trim();
+      return {
+        stage: 'content',
+        label: chTitle ? `正文对标：《${chTitle}》` : '正文对标诊断',
+      };
+    }
+    return { stage: 'outline', label: '大纲对标诊断' };
+  }
+  return { stage: 'check', label: '合规复核问答' };
+}
+
+export function getProjectStageStarterQuestions(
+  pathname: string,
+  context: {
+    stage?: 'interpret' | 'outline' | 'content' | 'other';
+    tab?: string;
+    activeChapterTitle?: string;
+  } = {},
+): string[] {
+  const badge = getProjectStageBadge(pathname, context);
+  if (badge.stage === 'interpret') {
+    return [
+      '投标人资格门槛与废标红线条款有哪些？',
+      '投标保证金金额、缴纳方式与截止时间是什么？',
+      '技术、商务、价格评分权重与高分加分项有哪些？',
+      '质保期多长？付款方式与验收节点如何约定？',
+    ];
+  }
+  if (badge.stage === 'outline') {
+    return [
+      '当前大纲是否覆盖标书格式与全部评分项？有哪些漏项？',
+      '招标文件对投标文件组成和分册结构有哪些硬性规定？',
+      '哪些 ★/▲ 实质性条款需要在大纲中单独设节响应？',
+      '高分值评分项建议重点强化哪几个章节？',
+    ];
+  }
+  if (badge.stage === 'content') {
+    return [
+      '当前章节正文是否满足标书评分标准与 ★ 条款？还缺哪些指标？',
+      '本章对应的招标文件采购需求原文有哪些硬性参数要求？',
+      '结合评分细则，本章正文该如何补充佐证材料或量化指标？',
+      '检查当前章节正文是否存在偏离标书要求或空洞表述？',
+    ];
+  }
+  return [
+    '当前项目有哪些高风险偏离项？如何逐条整改？',
+    '废标自查与资格审查还有哪些必须核销的关键红线？',
+    '招标文件对盖章签署、分册装订和暗标格式有哪些要求？',
+    '导出标书前需要重点核对哪些响应表与证照原件？',
+  ];
+}
+
+export function formatCitationLocation(cit: ProjectAssistantCitation): string {
+  const docName = (cit.file_name || cit.section_or_doc || '').trim() || '招标文件原文';
+  const parts = [docName];
+  if (typeof cit.page === 'number' && Number.isFinite(cit.page) && cit.page > 0) {
+    parts.push(`第 ${Math.floor(cit.page)} 页`);
+  }
+  if (typeof cit.line_start === 'number' && Number.isFinite(cit.line_start) && cit.line_start > 0) {
+    parts.push(`第 ${Math.floor(cit.line_start)} 行`);
+  }
+  return parts.join(' · ');
 }
 
 export function parseAssistantInline(text: string): AssistantInlineToken[] {

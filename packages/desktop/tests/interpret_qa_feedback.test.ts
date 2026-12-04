@@ -9,31 +9,29 @@ function readRenderer(relPath: string): string {
   return fs.readFileSync(path.join(rendererSrcRoot, relPath), 'utf8');
 }
 
-describe('C2 招标解读按建议定向补充与招标原文追问问答（InterpretPage）', () => {
-  it('InterpretPage 落地双模式交互抽屉、快捷建议 chip、原文引用核验与同版本回退入口', () => {
+describe('C2 招标解读按建议定向补充与统一全局项目问答（InterpretPage + FloatingAssistant）', () => {
+  it('InterpretPage 本地抽屉精简为纯粹「按建议补充/重解」，并保留快捷建议、同版本回退与唤起全局小助手', () => {
     const src = readRenderer('pages/InterpretPage.tsx');
 
-    // 1) 双模式入口与抽屉
+    // 1) 本地抽屉聚焦按建议补充/重解，移除旧本地 qa 子页签
     assert.ok(src.includes('按建议补充/重解'));
     assert.ok(src.includes('向招标文件提问'));
-    assert.ok(src.includes('招标解读交互助手'));
     assert.ok(src.includes('REFINE_QUICK_PROMPTS'));
     assert.ok(src.includes('细化评分表加分项'));
     assert.ok(src.includes('重新核查资格与废标红线'));
     assert.ok(src.includes('补充商务付款与质保条款'));
-    assert.ok(src.includes('QA_QUICK_QUESTIONS'));
+    assert.strictEqual(src.includes('QA_QUICK_QUESTIONS'), false, '本地问答示例应已合并至全局 AI 小助手');
+    assert.strictEqual(src.includes('assistantDrawerTab'), false, 'InterpretPage 抽屉不应再保留双页签切换态');
+    assert.strictEqual(src.includes('/interpret/ask/'), false, '招标原文问答应统一走全局 project-chat 接口');
+    assert.strictEqual(src.includes('/interpret/qa-history/'), false, '招标问答历史应统一走全局 project-history 接口');
 
-    // 2) 直接复用现有 api 实例对接后端 C2 端点，不改 api.ts
+    // 2) 保留按建议补充/重解与版本回退端点
     assert.ok(src.includes('/interpret/refine/'));
-    assert.ok(src.includes('/interpret/ask/'));
-    assert.ok(src.includes('/interpret/qa-history/'));
     assert.ok(src.includes('/restore'));
 
-    // 3) 原文引用可展开核对与核验标识
-    assert.ok(src.includes('招标原文引用片段'));
-    assert.ok(src.includes('原文已核验'));
-    assert.ok(src.includes('未完全匹配原文'));
-    assert.ok(src.includes('清空当前会话'));
+    // 3) 唤起全局 AI 小助手并实时同步页面上下文
+    assert.ok(src.includes('OPEN_GLOBAL_ASSISTANT_EVENT'));
+    assert.ok(src.includes('useAssistantContextStore'));
 
     // 4) 同附件版本回退与跨版本 A7 只读门禁
     assert.ok(src.includes('isHistorySnapshotRestorable'));
@@ -46,10 +44,10 @@ describe('C2 招标解读按建议定向补充与招标原文追问问答（Inte
     assert.ok(src.includes('e.nativeEvent.isComposing'));
   });
 
-  it('AI 解读步骤 Tab 已移除「向招标文件提问」按钮，且全部提问入口严格门控 hasInterpretResult', () => {
+  it('AI 解读步骤 Tab 不显示「向招标文件提问」，且解读完成工作台按钮严格门控并派发全局小助手事件', () => {
     const src = readRenderer('pages/InterpretPage.tsx');
 
-    // 1) 提取 currentStep === 'interpret' 区块，严禁出现提问按钮或打开 qa 抽屉调用
+    // 1) 提取 currentStep === 'interpret' 区块，严禁出现提问按钮
     const interpretStepStart = src.indexOf("currentStep === 'interpret' && (");
     const doneStepStart = src.indexOf("currentStep === 'done' && renderDoneWorkbench()");
     assert.ok(interpretStepStart > 0 && doneStepStart > interpretStepStart, '应定位到 AI 解读步骤区块');
@@ -57,54 +55,40 @@ describe('C2 招标解读按建议定向补充与招标原文追问问答（Inte
     assert.strictEqual(
       interpretStepBlock.includes('向招标文件提问'),
       false,
-      'AI 解读步骤 Tab 下绝不能再渲染「向招标文件提问」按钮',
-    );
-    assert.strictEqual(
-      interpretStepBlock.includes("openAssistantDrawer('qa')"),
-      false,
-      'AI 解读步骤 Tab 下绝不能再触发 openAssistantDrawer("qa")',
+      'AI 解读步骤 Tab 下绝不能渲染「向招标文件提问」按钮',
     );
 
-    // 2) openAssistantDrawer 与 TabsTrigger 严格门控 hasInterpretResult
-    const openDrawerMatch = src.match(/const openAssistantDrawer = \(tab: AssistantDrawerTab\) => \{[\s\S]*?\n  \};/);
+    // 2) openAssistantDrawer 与 openGlobalTenderQaAssistant 严格门控
+    const openDrawerMatch = src.match(/const openAssistantDrawer = \(\) => \{[\s\S]*?\n  \};/);
     assert.ok(openDrawerMatch, '应存在 openAssistantDrawer 函数');
     assert.ok(openDrawerMatch[0].includes('if (!hasInterpretResult) return;'), 'openAssistantDrawer 必须在未完成解读时直接拦截');
 
+    const openGlobalMatch = src.match(/const openGlobalTenderQaAssistant = \(\) => \{[\s\S]*?\n  \};/);
+    assert.ok(openGlobalMatch, '应存在 openGlobalTenderQaAssistant 函数');
     assert.ok(
-      src.includes('<TabsTrigger value="qa" className="flex-1" disabled={!hasInterpretResult}>'),
-      '抽屉 qa 页签触发器必须受 !hasInterpretResult 禁用门控',
+      openGlobalMatch[0].includes('canUseInterpretQa(hasInterpretResult, parsedDocCount)'),
+      '向招标文件提问入口必须经 canUseInterpretQa 门控',
     );
     assert.ok(
-      src.includes('请先完成一次全量 AI 解读后再使用定向补充或向招标文件提问。'),
-      '未完成解读时的提示文案应禁止引导用户切去提问',
-    );
-    assert.strictEqual(
-      src.includes('当前可切换到「向招标文件提问」直接查询已解析原文'),
-      false,
-      '应彻底删除诱导未完成解读时直接提问的旧提示文案',
+      openGlobalMatch[0].includes('OPEN_GLOBAL_ASSISTANT_EVENT'),
+      '点击向招标文件提问应派发 OPEN_GLOBAL_ASSISTANT_EVENT 唤起全局小助手',
     );
 
-    // 3) renderDoneWorkbench 顶栏提问按钮与抽屉 qa 交互控件均受 !hasInterpretResult 禁用门控
+    // 3) renderDoneWorkbench 顶栏提问按钮受 !canUseInterpretQa 门控
     assert.ok(
-      src.includes('disabled={!hasInterpretResult || anyBusy}\n                    onClick={() => openAssistantDrawer(\'qa\')}'),
-      '解读完成工作台顶栏提问按钮需加 !hasInterpretResult 门控',
+      src.includes('disabled={!canUseInterpretQa(hasInterpretResult, parsedDocCount) || anyBusy}\n                    onClick={openGlobalTenderQaAssistant}'),
+      '解读完成工作台顶栏提问按钮需加 canUseInterpretQa 门控并调用 openGlobalTenderQaAssistant',
     );
-    assert.ok(src.includes('disabled={!hasInterpretResult || qaAsking || parsedDocCount === 0}'));
-    assert.ok(src.includes('disabled={!hasInterpretResult || qaAsking || !qaInput.trim() || parsedDocCount === 0}'));
-    assert.ok(src.includes('canUseInterpretQa(hasInterpretResult, parsedDocCount)'));
 
-    // 4) restoreProjectState 仅在 hasAnyAnalysis 为真时才加载 loadQaHistory
-    const restoreStart = src.indexOf('const restoreProjectState = useCallback(');
-    const hasAnyAnalysisBranch = src.indexOf('if (hasAnyAnalysis) {', restoreStart);
-    assert.ok(restoreStart > 0 && hasAnyAnalysisBranch > restoreStart);
-    const beforeHasAny = src.slice(restoreStart, hasAnyAnalysisBranch);
-    assert.strictEqual(
-      beforeHasAny.includes('loadQaHistory('),
-      false,
-      'restoreProjectState 在判定 hasAnyAnalysis 前不得无条件调用 loadQaHistory',
-    );
-    const afterHasAny = src.slice(hasAnyAnalysisBranch, hasAnyAnalysisBranch + 400);
-    assert.ok(afterHasAny.includes('loadQaHistory(projectId, reqSeq)'), '有解读结果时应正常加载问答历史');
+    // 4) 合并后的全局 FloatingAssistant 具备原文引用核验展示与 /interpret 未解读温和提示
+    const floatingSrc = readRenderer('components/company/FloatingAssistant.tsx');
+    assert.ok(floatingSrc.includes('招标原文引用片段'));
+    assert.ok(floatingSrc.includes('原文已核验'));
+    assert.ok(floatingSrc.includes('未完全匹配原文'));
+    assert.ok(floatingSrc.includes('showInterpretUnreadyNotice'));
+    assert.ok(floatingSrc.includes('companyApi.projectAssistantChat'));
+    assert.ok(floatingSrc.includes('companyApi.getProjectAssistantHistory'));
+    assert.ok(floatingSrc.includes('companyApi.clearProjectAssistantHistory'));
   });
 
   it('同版本历史快照回退判定遵循 A7 版本隔离底线', () => {

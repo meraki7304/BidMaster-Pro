@@ -286,7 +286,7 @@ _NUMBER_OR_STANDARD_RE = re.compile(
 )
 _PLACEHOLDER_RE = re.compile(r"【待补(?:[：:][^】]{0,60})?】")
 _SUBSECTION_HEADING_RE = re.compile(
-    r"^(?:[一二三四五六七八九十]+[、.．]\s*\S|（[一二三四五六七八九十]+）\s*\S|\d+\.\d+\s*\S|#{2,3}\s+\S)"
+    r"^(?:[一二三四五六七八九十]+[、.．]\s*\S|（[一二三四五六七八九十]+）\s*\S|\d+(?:\.\d+)+\s*\S|#{2,6}\s+\S)"
 )
 _ATTACHMENT_PREFIX_RE = re.compile(
     r"^(?:附件|格式|附表)\s*(?:\d+|[一二三四五六七八九十百零]+)"
@@ -522,7 +522,12 @@ _HEADING_PREFIX_STRIP_RE = re.compile(
 
 
 def format_section_heading(title: str, index: int, *, depth: int = 2) -> str:
-    """按规范生成子小节标题：原名已带序号/附件号时原样保留，否则补齐中文序号，绝不双重编号。"""
+    """按规范生成子小节标题：原名已带序号/附件号时原样保留，否则按真实深度补齐序号，绝不双重编号。
+
+    - depth <= 2: 一、
+    - depth == 3: （一）
+    - depth >= 4: 1. 
+    """
     clean = re.sub(r"^#+\s*", "", (title or "").strip()).strip()
     if not clean:
         clean = f"小节{index + 1}"
@@ -531,7 +536,18 @@ def format_section_heading(title: str, index: int, *, depth: int = 2) -> str:
     cn = _int_to_cn(index + 1)
     if depth <= 2:
         return f"{cn}、{clean}"
-    return f"（{cn}）{clean}"
+    if depth == 3:
+        return f"（{cn}）{clean}"
+    return f"{index + 1}. {clean}"
+
+
+def format_markdown_heading(heading_text: str, depth: int = 2) -> str:
+    """按真实目录深度为标题添加对应数量的 Markdown `#` 前缀（L2 `## `、L3 `### `、L4 `#### `，上限 6 级）。"""
+    clean = re.sub(r"^#+\s*", "", (heading_text or "").strip()).strip()
+    if not clean:
+        return ""
+    level = max(2, min(int(depth or 2), 6))
+    return f"{'#' * level} {clean}"
 
 
 def _norm_heading_cmp(text: str) -> str:
@@ -581,16 +597,26 @@ def strip_duplicate_section_heading(
     return "\n".join(lines[start:]).strip()
 
 
+def _clean_unit_node_id(raw: Any, fallback: str) -> str:
+    if raw is None:
+        return fallback
+    s = str(raw).strip()
+    if not s or s.lower() in ("null", "none", "undefined"):
+        return fallback
+    return s
+
+
 def collect_generation_units(
     outline_node: dict | None,
     *,
     parent_format_locked: bool = False,
 ) -> list[dict[str, Any]]:
-    """从一级章节大纲节点提取逐节生成单元列表（支持二/三级叶子展开）。
+    """从一级章节大纲节点递归提取有序叶子小节清单（支持二级/三级/四级及任意深度的多层级展开）。
 
-    - 直接子节点本身不含 >=2 个三级子节时，以直接子节点为单元（depth=2）；
-    - 若某直接子节点包含 >=2 个三级子节点，自动展开为三级叶子单元（depth=3），
-      并在该组首个叶子前附带 `emit_group_heading` 保证层级结构完整。
+    - 当节点无 `children` 时作为叶子单元输出，`level` / `depth` 反映真实层级（2、3、4……）；
+    - 记录完整祖先链：`ancestor_ids`、`ancestor_titles`、`ancestor_depths`、`ancestor_headings`（含 `#` 前缀）、
+      `ancestor_plain_headings`，同时保留 `parent_id`、`parent_title`、`parent_group_title`、`group_heading` 向后兼容；
+    - 跟踪已输出的 `ancestor_ids`，按需生成 `emit_group_headings`（含 `#` 前缀）与兼容字段 `emit_group_heading`。
     """
     if not isinstance(outline_node, dict):
         return []
@@ -603,42 +629,79 @@ def collect_generation_units(
 
     root_locked = bool(parent_format_locked or outline_node.get("format_locked"))
     units: list[dict[str, Any]] = []
-    for p_idx, child in enumerate(direct_children):
-        child_title = str(child.get("title") or f"小节{p_idx + 1}").strip()
-        child_locked = bool(root_locked or child.get("format_locked"))
-        child_heading = format_section_heading(child_title, p_idx, depth=2)
-        sub_children = [
-            gc for gc in (child.get("children") or []) if isinstance(gc, dict)
-        ]
-        if len(sub_children) >= 2:
-            for gc_idx, gc in enumerate(sub_children):
-                gc_title = str(gc.get("title") or f"子项{gc_idx + 1}").strip()
-                gc_locked = bool(child_locked or gc.get("format_locked"))
+    emitted_ancestor_ids: set[str] = set()
+
+    def _walk(
+        nodes: list[dict[str, Any]],
+        depth: int,
+        parent_locked: bool,
+        ancestors: list[dict[str, Any]],
+        id_prefix: str,
+    ) -> None:
+        for s_idx, node in enumerate(nodes):
+            fallback_id = f"{id_prefix}_{s_idx + 1}" if id_prefix else f"sub_{s_idx + 1}"
+            node_id = _clean_unit_node_id(node.get("id"), fallback_id)
+            default_label = f"小节{s_idx + 1}" if depth == 2 else f"子项{s_idx + 1}"
+            node_title = str(node.get("title") or default_label).strip()
+            node_locked = bool(parent_locked or node.get("format_locked"))
+            plain_heading = format_section_heading(node_title, s_idx, depth=depth)
+            md_heading = format_markdown_heading(plain_heading, depth=depth)
+
+            sub_children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            if sub_children:
+                next_ancestors = [
+                    *ancestors,
+                    {
+                        "id": node_id,
+                        "title": node_title,
+                        "depth": depth,
+                        "plain_heading": plain_heading,
+                        "md_heading": md_heading,
+                    },
+                ]
+                _walk(sub_children, depth + 1, node_locked, next_ancestors, node_id)
+            else:
+                ancestor_ids = [a["id"] for a in ancestors]
+                ancestor_titles = [a["title"] for a in ancestors]
+                ancestor_depths = [a["depth"] for a in ancestors]
+                ancestor_headings = [a["md_heading"] for a in ancestors]
+                ancestor_plain_headings = [a["plain_heading"] for a in ancestors]
+
+                pending_md_headings: list[str] = []
+                pending_plain_headings: list[str] = []
+                for anc in ancestors:
+                    if anc["id"] not in emitted_ancestor_ids:
+                        emitted_ancestor_ids.add(anc["id"])
+                        pending_md_headings.append(anc["md_heading"])
+                        pending_plain_headings.append(anc["plain_heading"])
+
+                direct_parent = ancestors[-1] if ancestors else None
                 units.append({
                     "index": len(units),
-                    "title": gc_title,
-                    "node": gc,
-                    "parent_group_title": child_title,
-                    "emit_group_heading": child_heading if gc_idx == 0 else None,
-                    "formatted_heading": format_section_heading(gc_title, gc_idx, depth=3),
-                    "depth": 3,
-                    "sibling_index": gc_idx,
-                    "chapter_type": classify_chapter_type(gc_title, gc),
-                    "format_locked": gc_locked,
+                    "sub_node_id": node_id,
+                    "title": node_title,
+                    "level": depth,
+                    "depth": depth,
+                    "node": node,
+                    "ancestor_ids": ancestor_ids,
+                    "ancestor_titles": ancestor_titles,
+                    "ancestor_depths": ancestor_depths,
+                    "ancestor_headings": ancestor_headings,
+                    "ancestor_plain_headings": ancestor_plain_headings,
+                    "parent_id": direct_parent["id"] if direct_parent else None,
+                    "parent_title": direct_parent["title"] if direct_parent else None,
+                    "parent_group_title": direct_parent["title"] if direct_parent else None,
+                    "group_heading": direct_parent["plain_heading"] if direct_parent else None,
+                    "emit_group_headings": pending_md_headings,
+                    "emit_group_heading": "\n\n".join(pending_plain_headings) or None,
+                    "formatted_heading": plain_heading,
+                    "markdown_heading": md_heading,
+                    "sibling_index": s_idx,
+                    "chapter_type": classify_chapter_type(node_title, node),
+                    "format_locked": node_locked,
                 })
-        else:
-            units.append({
-                "index": len(units),
-                "title": child_title,
-                "node": child,
-                "parent_group_title": None,
-                "emit_group_heading": None,
-                "formatted_heading": child_heading,
-                "depth": 2,
-                "sibling_index": p_idx,
-                "chapter_type": classify_chapter_type(child_title, child),
-                "format_locked": child_locked,
-            })
+
+    _walk(direct_children, depth=2, parent_locked=root_locked, ancestors=[], id_prefix="")
     return units
 
 
@@ -1469,17 +1532,19 @@ def format_outline_directory_manifest(
         cur_tag = "（当前分册）" if (is_cur and is_multi_volume) else ("（当前章节）" if is_cur else "")
         lines.append(f"{c_idx + 1}. {ch_title}{cur_tag}")
 
-        raw_children = [c for c in (ch.get("children") or []) if isinstance(c, dict)]
-        for p_idx, child in enumerate(raw_children):
-            child_title = str(child.get("title") or f"小节{p_idx + 1}").strip()
-            child_heading = format_section_heading(child_title, p_idx, depth=2)
-            lines.append(f"   - {child_heading}")
+        def _append_manifest_children(children: list[Any], depth: int) -> None:
+            valid = [c for c in (children or []) if isinstance(c, dict)]
+            indent = "   " + "  " * (depth - 2)
+            for idx_c, node in enumerate(valid):
+                default_lbl = f"小节{idx_c + 1}" if depth == 2 else f"子项{idx_c + 1}"
+                ntitle = str(node.get("title") or default_lbl).strip()
+                nheading = format_section_heading(ntitle, idx_c, depth=depth)
+                lines.append(f"{indent}- {nheading}")
+                sub = node.get("children")
+                if isinstance(sub, list) and sub and depth < 6:
+                    _append_manifest_children(sub, depth + 1)
 
-            sub_children = [gc for gc in (child.get("children") or []) if isinstance(gc, dict)]
-            for gc_idx, gc in enumerate(sub_children):
-                gc_title = str(gc.get("title") or f"子项{gc_idx + 1}").strip()
-                gc_heading = format_section_heading(gc_title, gc_idx, depth=3)
-                lines.append(f"     - {gc_heading}")
+        _append_manifest_children(ch.get("children") or [], depth=2)
 
     # 按行安全截断，避免截断在标题中间
     kept: list[str] = []
@@ -3063,13 +3128,19 @@ class ContentGenSkill(Skill):
                 cert_plan, chapter_title, sub_title
             )
 
+        ancestor_titles = [str(t).strip() for t in (unit.get("ancestor_titles") or []) if str(t or "").strip()]
+        ancestor_hint = (
+            f"本小节所属上级目录路径：{' > '.join(ancestor_titles)}"
+            if ancestor_titles
+            else ""
+        )
         prev_summary = (
             "已撰写前序小节摘要（请保持衔接且严禁重复其他小节内容）：\n"
             + "\n".join((written_summaries or [])[-4:])
             if written_summaries
             else ""
         )
-        combined_sup = "\n\n".join(p for p in (user_supplement, prev_summary, retry_hint) if p)
+        combined_sup = "\n\n".join(p for p in (user_supplement, ancestor_hint, prev_summary, retry_hint) if p)
 
         messages = cls.build_messages(
             mode=mode,
@@ -3356,6 +3427,7 @@ class ContentGenSkill(Skill):
         section_texts: list[str] = []
         still_missing: list[str] = []
         all_cert_replacements: list[dict[str, str]] = []
+        emitted_ancestor_ids: set[str] = set()
 
         for idx, unit in enumerate(units):
             sub_title = str(unit["title"])
@@ -3380,9 +3452,17 @@ class ContentGenSkill(Skill):
             body = strip_disallowed_illustrations(body, leaf_type)
 
             parts_for_unit: list[str] = []
-            if unit.get("emit_group_heading"):
-                parts_for_unit.append(str(unit["emit_group_heading"]))
-            parts_for_unit.append(f"{unit['formatted_heading']}\n{body}")
+            anc_ids = unit.get("ancestor_ids") or []
+            anc_headings = unit.get("ancestor_headings") or []
+            for a_id, a_heading in zip(anc_ids, anc_headings):
+                if a_id not in emitted_ancestor_ids:
+                    emitted_ancestor_ids.add(a_id)
+                    parts_for_unit.append(str(a_heading))
+            leaf_heading = str(
+                unit.get("markdown_heading")
+                or format_markdown_heading(str(unit["formatted_heading"]), int(unit.get("depth") or 2))
+            )
+            parts_for_unit.append(f"{leaf_heading}\n{body}")
             section_texts.append("\n\n".join(parts_for_unit))
 
         clean_preamble = (existing_preamble or "").strip()

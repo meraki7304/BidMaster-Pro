@@ -37,7 +37,6 @@ import {
   MessageSquareText,
   SlidersHorizontal,
   RotateCcw,
-  Quote,
   ListTree,
   FolderTree,
 } from 'lucide-react';
@@ -80,7 +79,9 @@ import {
   resolveFormatSpec,
 } from '../utils/tenderStructure';
 import { useAppStore } from '../stores/appStore';
+import { useAssistantContextStore } from '../stores/assistantContextStore';
 import { useTaskStore } from '../stores/taskStore';
+import { OPEN_GLOBAL_ASSISTANT_EVENT } from '../components/company/companyHelpers';
 import { hasPermission } from '../utils/permissions';
 import StepHeader from '../components/common/StepHeader';
 import Tooltip from '../components/common/Tooltip';
@@ -176,26 +177,6 @@ interface ArchivedAnalysisEntry {
   };
 }
 
-type AssistantDrawerTab = 'refine' | 'qa';
-
-interface TenderQACitation {
-  section_or_doc: string;
-  quote: string;
-  verified: boolean;
-  line_start?: number | null;
-  page?: number | null;
-}
-
-interface TenderQAItem {
-  id: string;
-  question: string;
-  answer: string;
-  citations: TenderQACitation[];
-  not_mentioned?: boolean;
-  tender_version: string;
-  created_at: string;
-}
-
 interface InterpretRefineResponse {
   success?: boolean;
   stale?: boolean;
@@ -255,14 +236,6 @@ const REFINE_FOCUS_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'deposit', label: '保证金' },
   { id: 'timeline', label: '时间节点' },
   { id: 'opening', label: '开标要求' },
-];
-
-const QA_QUICK_QUESTIONS: ReadonlyArray<string> = [
-  '是否接受联合体投标？',
-  '质保期多长？从哪天起算？',
-  '投标保证金金额、形式与缴纳截止时间？',
-  '付款方式与验收节点是如何约定的？',
-  '有哪些废标条款或实质性否定项？',
 ];
 
 function isHistorySnapshotRestorable(
@@ -1501,24 +1474,14 @@ export default function InterpretPage() {
   const [confirmRestoreHistoryId, setConfirmRestoreHistoryId] = useState<string | null>(null);
   const [restoringHistoryId, setRestoringHistoryId] = useState<string | null>(null);
 
-  // 双模式交互抽屉（按建议补充/重解 + 向招标文件提问）
+  // 本地按建议定向补充/重解抽屉（向招标文件提问已合并进右下角统一全局 AI 小助手）
   const [assistantDrawerOpen, setAssistantDrawerOpen] = useState(false);
-  const [assistantDrawerTab, setAssistantDrawerTab] = useState<AssistantDrawerTab>('refine');
   const [refineFeedback, setRefineFeedback] = useState('');
   const [refineFocusDims, setRefineFocusDims] = useState<string[]>([]);
   const [refineLoading, setRefineLoading] = useState(false);
   const [refineError, setRefineError] = useState('');
   const [refineSummary, setRefineSummary] = useState('');
   const [refineUpdatedDims, setRefineUpdatedDims] = useState<string[]>([]);
-
-  const [qaHistory, setQaHistory] = useState<TenderQAItem[]>([]);
-  const [qaLoadingHistory, setQaLoadingHistory] = useState(false);
-  const [qaInput, setQaInput] = useState('');
-  const [qaAsking, setQaAsking] = useState(false);
-  const [qaError, setQaError] = useState('');
-  const [confirmClearQa, setConfirmClearQa] = useState(false);
-  const [qaClearing, setQaClearing] = useState(false);
-  const qaEndRef = useRef<HTMLDivElement | null>(null);
 
   const pollCancelRef = useRef(false);
   const pollSessionRef = useRef(0);
@@ -1593,20 +1556,12 @@ export default function InterpretPage() {
     setConfirmRestoreHistoryId(null);
     setRestoringHistoryId(null);
     setAssistantDrawerOpen(false);
-    setAssistantDrawerTab('refine');
     setRefineFeedback('');
     setRefineFocusDims([]);
     setRefineLoading(false);
     setRefineError('');
     setRefineSummary('');
     setRefineUpdatedDims([]);
-    setQaHistory([]);
-    setQaLoadingHistory(false);
-    setQaInput('');
-    setQaAsking(false);
-    setQaError('');
-    setConfirmClearQa(false);
-    setQaClearing(false);
     setError('');
     setRestoreError('');
     setNotices([]);
@@ -1654,33 +1609,6 @@ export default function InterpretPage() {
         return items;
       } catch {
         return [];
-      }
-    },
-    [],
-  );
-
-  const loadQaHistory = useCallback(
-    async (projectId: string, expectedSeq?: number): Promise<TenderQAItem[]> => {
-      if (!projectId) return [];
-      const reqSeq = expectedSeq ?? projectSeqRef.current;
-      setQaLoadingHistory(true);
-      try {
-        const res = await api.get<{ tender_version?: string; items?: TenderQAItem[] }>(
-          `/interpret/qa-history/${encodeURIComponent(projectId)}`,
-        );
-        if (projectSeqRef.current !== reqSeq) return [];
-        const items = Array.isArray(res.data?.items) ? res.data.items : [];
-        if (res.data?.tender_version) {
-          setCurrentTenderVersion(String(res.data.tender_version));
-        }
-        setQaHistory(items);
-        return items;
-      } catch {
-        return [];
-      } finally {
-        if (projectSeqRef.current === reqSeq) {
-          setQaLoadingHistory(false);
-        }
       }
     },
     [],
@@ -2549,7 +2477,6 @@ export default function InterpretPage() {
         }
 
         if (hasAnyAnalysis) {
-          void loadQaHistory(projectId, reqSeq);
           setDimensions(validDims);
           setKeyPoints(kp);
           setMandatoryData(restoredMandatory);
@@ -2573,7 +2500,6 @@ export default function InterpretPage() {
           setActiveTab('key_points');
           setCurrentStep('done');
         } else if (data.has_parsed) {
-          setQaHistory([]);
           setDimensions(null);
           setKeyPoints(null);
           setMandatoryData(restoredMandatory);
@@ -2644,7 +2570,7 @@ export default function InterpretPage() {
         }
       }
     },
-    [loadAnalysisHistory, loadQaHistory, resumeActiveTask],
+    [loadAnalysisHistory, resumeActiveTask],
   );
 
   useEffect(() => {
@@ -2678,10 +2604,6 @@ export default function InterpretPage() {
       await loadDocuments(reqProjectId, reqSeq);
       if (projectSeqRef.current !== reqSeq) return;
       void loadAnalysisHistory(reqProjectId, reqSeq);
-      setQaHistory([]);
-      setQaError('');
-      setConfirmClearQa(false);
-      void loadQaHistory(reqProjectId, reqSeq);
       const uploadMeta = (uploadRes.data || {}) as {
         replaced_count?: number;
         tender_version?: string;
@@ -2726,10 +2648,6 @@ export default function InterpretPage() {
       const nextDocs = await loadDocuments(reqProjectId, reqSeq);
       if (projectSeqRef.current !== reqSeq) return;
       void loadAnalysisHistory(reqProjectId, reqSeq);
-      setQaHistory([]);
-      setQaError('');
-      setConfirmClearQa(false);
-      void loadQaHistory(reqProjectId, reqSeq);
       const delMeta = (delRes.data || {}) as {
         tender_version?: string;
         analysis_invalidated?: boolean;
@@ -2800,8 +2718,6 @@ export default function InterpretPage() {
         await loadDocuments(reqProjectId, reqSeq);
         if (projectSeqRef.current !== reqSeq) return;
         void loadAnalysisHistory(reqProjectId, reqSeq);
-        setQaHistory([]);
-        void loadQaHistory(reqProjectId, reqSeq);
         void refreshProjects().catch(() => undefined);
       } else {
         setCurrentStep('parse');
@@ -3192,17 +3108,19 @@ export default function InterpretPage() {
     }
   };
 
-  const openAssistantDrawer = (tab: AssistantDrawerTab) => {
+  const openAssistantDrawer = () => {
     if (!hasInterpretResult) return;
-    setAssistantDrawerTab(tab);
     setAssistantDrawerOpen(true);
     setRefineError('');
-    setQaError('');
-    setConfirmClearQa(false);
-    if (tab === 'qa' && selectedProjectId) {
-      void loadQaHistory(selectedProjectId);
-    } else if (tab === 'refine' && selectedProjectId) {
+    if (selectedProjectId) {
       void loadAnalysisHistory(selectedProjectId);
+    }
+  };
+
+  const openGlobalTenderQaAssistant = () => {
+    if (!canUseInterpretQa(hasInterpretResult, parsedDocCount)) return;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(OPEN_GLOBAL_ASSISTANT_EVENT));
     }
   };
 
@@ -3341,79 +3259,6 @@ export default function InterpretPage() {
     }
   };
 
-  const handleAskTender = async (overrideQuestion?: string) => {
-    const q = (overrideQuestion ?? qaInput).trim();
-    if (!selectedProjectId || !canUseInterpretQa(hasInterpretResult, parsedDocCount) || !q || qaAsking) return;
-    const reqSeq = projectSeqRef.current;
-    const reqProjectId = selectedProjectId;
-    setQaAsking(true);
-    setQaError('');
-    setConfirmClearQa(false);
-    try {
-      const recentHistory = qaHistory.slice(-6).map((item) => ({
-        question: item.question,
-        answer: item.answer,
-      }));
-      const res = await api.post<TenderQAItem>(
-        `/interpret/ask/${encodeURIComponent(reqProjectId)}`,
-        {
-          question: q,
-          history: recentHistory,
-        },
-        { timeout: 180000 },
-      );
-      if (projectSeqRef.current !== reqSeq) return;
-      const item = res.data;
-      if (item?.tender_version) {
-        setCurrentTenderVersion(String(item.tender_version));
-      }
-      setQaHistory((prev) => [...prev, item]);
-      if (overrideQuestion === undefined) {
-        setQaInput('');
-      }
-      setTimeout(() => {
-        qaEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-      }, 60);
-    } catch (e: unknown) {
-      if (projectSeqRef.current === reqSeq) {
-        const msg = getApiErrorMessage(e, '向招标文件提问失败，请稍后重试');
-        setQaError(msg);
-        // 若因附件变更触发 409，自动刷新历史问答与版本状态
-        const status = (e as { response?: { status?: number } })?.response?.status;
-        if (status === 409) {
-          void loadQaHistory(reqProjectId, reqSeq);
-          void loadAnalysisHistory(reqProjectId, reqSeq);
-        }
-      }
-    } finally {
-      if (projectSeqRef.current === reqSeq) {
-        setQaAsking(false);
-      }
-    }
-  };
-
-  const handleClearQaHistory = async () => {
-    if (!selectedProjectId || qaClearing) return;
-    const reqSeq = projectSeqRef.current;
-    const reqProjectId = selectedProjectId;
-    setQaClearing(true);
-    setQaError('');
-    try {
-      await api.delete(`/interpret/qa-history/${encodeURIComponent(reqProjectId)}`);
-      if (projectSeqRef.current !== reqSeq) return;
-      setQaHistory([]);
-      setConfirmClearQa(false);
-    } catch (e: unknown) {
-      if (projectSeqRef.current === reqSeq) {
-        setQaError(getApiErrorMessage(e, '清空问答记录失败'));
-      }
-    } finally {
-      if (projectSeqRef.current === reqSeq) {
-        setQaClearing(false);
-      }
-    }
-  };
-
   const handleExport = async (format: 'markdown' | 'html') => {
     if (!selectedProjectId) return;
     const reqSeq = projectSeqRef.current;
@@ -3487,6 +3332,28 @@ export default function InterpretPage() {
     Boolean(interpretResult?.success) &&
     (dimensionCount > 0 || Boolean(keyPoints && keyPoints.summary.total_points > 0));
   const hasParsedDocs = Boolean(parseResult || visibleDocuments.some((d) => d.parsed));
+
+  const setAssistantContext = useAssistantContextStore((s) => s.setAssistantContext);
+  const resetAssistantContext = useAssistantContextStore((s) => s.resetAssistantContext);
+
+  useEffect(() => {
+    setAssistantContext({
+      projectId: selectedProjectId,
+      stage: 'interpret',
+      hasInterpretResult,
+      parsedDocCount,
+      activeChapterId: '',
+      activeChapterTitle: '',
+      liveOutlineNodes: [],
+      liveChapterContent: '',
+    });
+  }, [selectedProjectId, hasInterpretResult, parsedDocCount, setAssistantContext]);
+
+  useEffect(() => {
+    return () => {
+      resetAssistantContext();
+    };
+  }, [resetAssistantContext]);
 
   // 根据项目已有数据计算可访问的最高步骤，确保完成后查看前面步骤仍可随时返回「完成」页
   const maxReachableStepIndex = useMemo(() => {
@@ -6520,7 +6387,7 @@ export default function InterpretPage() {
                     variant="soft"
                     size="sm"
                     type="button"
-                    onClick={() => openAssistantDrawer('refine')}
+                    onClick={openAssistantDrawer}
                     disabled={!hasInterpretResult || anyBusy}
                   >
                     {refineLoading ? (
@@ -6532,21 +6399,16 @@ export default function InterpretPage() {
                   </Button>
                 </Tooltip>
 
-                <Tooltip content="直接针对招标文件原文提问核对细节，回答附带逐字原文引用与核验标识。">
+                <Tooltip content="唤起右下角统一 AI 小助手，针对本项目招标文件原文提问核对细节（附带逐字原文引用与核验标识）。">
                   <Button
                     variant="soft"
                     size="sm"
                     type="button"
-                    disabled={!hasInterpretResult || anyBusy}
-                    onClick={() => openAssistantDrawer('qa')}
+                    disabled={!canUseInterpretQa(hasInterpretResult, parsedDocCount) || anyBusy}
+                    onClick={openGlobalTenderQaAssistant}
                   >
                     <MessageSquareText />
                     <span>向招标文件提问</span>
-                    {qaHistory.length > 0 && (
-                      <Badge variant="primary" className="ml-0.5 px-1.5 py-0 text-[11px] tabular-nums">
-                        {qaHistory.length}
-                      </Badge>
-                    )}
                   </Button>
                 </Tooltip>
               </div>
@@ -7976,23 +7838,18 @@ export default function InterpretPage() {
 
       <Sheet
         open={assistantDrawerOpen}
-        onOpenChange={(next) => {
-          setAssistantDrawerOpen(next);
-          if (!next) {
-            setConfirmClearQa(false);
-          }
-        }}
+        onOpenChange={setAssistantDrawerOpen}
       >
         <SheetContent
           side="right"
           size="lg"
-          closeLabel="关闭招标解读交互助手"
-          dismissible={!refineLoading && !qaAsking}
+          closeLabel="关闭按建议补充/重解"
+          dismissible={!refineLoading}
         >
           <SheetHeader>
             <SheetTitle className="flex items-center gap-2">
-              <Sparkles className="size-4.5 shrink-0 text-primary" />
-              <span>招标解读交互助手</span>
+              <SlidersHorizontal className="size-4.5 shrink-0 text-primary" />
+              <span>按建议补充/重解</span>
               {currentTenderVersion && (
                 <Badge variant="neutral" className="font-mono text-[11px]">
                   {currentTenderVersion}
@@ -8000,540 +7857,285 @@ export default function InterpretPage() {
               )}
             </SheetTitle>
             <SheetDescription>
-              按建议定向微调当前解读结果，或直接针对招标文件原文发起多轮追问核对。
+              按建议定向微调当前解读结果，保留未提及维度并支持同附件版本一键回退。
             </SheetDescription>
-            <div className="mt-2.5">
-              <Tabs
-                value={assistantDrawerTab}
-                onValueChange={(v) => {
-                  const nextTab = v as AssistantDrawerTab;
-                  if (nextTab === 'qa' && !hasInterpretResult) return;
-                  setAssistantDrawerTab(nextTab);
-                  if (nextTab === 'qa' && selectedProjectId) {
-                    void loadQaHistory(selectedProjectId);
-                  } else if (nextTab === 'refine' && selectedProjectId) {
-                    void loadAnalysisHistory(selectedProjectId);
-                  }
-                }}
-              >
-                <TabsList aria-label="交互助手模式切换" className="w-full">
-                  <TabsTrigger value="refine" className="flex-1">
-                    <SlidersHorizontal />
-                    <span>按建议补充/重解</span>
-                  </TabsTrigger>
-                  <TabsTrigger value="qa" className="flex-1" disabled={!hasInterpretResult}>
-                    <MessageSquareText />
-                    <span>向招标文件提问</span>
-                    {qaHistory.length > 0 && <TabsCount>{qaHistory.length}</TabsCount>}
-                  </TabsTrigger>
-                </TabsList>
-              </Tabs>
-            </div>
           </SheetHeader>
 
-          {assistantDrawerTab === 'refine' ? (
-            <>
-              <SheetBody className="space-y-4">
-                {!hasInterpretResult && (
-                  <Alert variant="warning">
-                    <AlertTriangle />
-                    <AlertDescription>
-                      请先完成一次全量 AI 解读后再使用定向补充或向招标文件提问。
-                    </AlertDescription>
-                  </Alert>
-                )}
+          <SheetBody className="space-y-4">
+            {!hasInterpretResult && (
+              <Alert variant="warning">
+                <AlertTriangle />
+                <AlertDescription>
+                  请先完成一次全量 AI 解读后再使用按建议补充/重解功能。
+                </AlertDescription>
+              </Alert>
+            )}
 
-                {refineError && (
-                  <Alert variant="danger" role="alert">
-                    <AlertCircle />
-                    <AlertDescription>{refineError}</AlertDescription>
-                  </Alert>
-                )}
+            {refineError && (
+              <Alert variant="danger" role="alert">
+                <AlertCircle />
+                <AlertDescription>{refineError}</AlertDescription>
+              </Alert>
+            )}
 
-                {refineSummary && !refineLoading && (
-                  <Alert variant="success">
-                    <CheckCircle2 />
-                    <AlertTitle>定向补充/修正已完成</AlertTitle>
-                    <AlertDescription className="space-y-1.5">
-                      <div>{refineSummary}</div>
-                      {refineUpdatedDims.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-0.5">
-                          {refineUpdatedDims.map((dimId) => (
-                            <Badge key={dimId} variant="success">
-                              已更新：{DIMENSION_META[dimId]?.label || dimId}
-                            </Badge>
-                          ))}
-                        </div>
-                      )}
-                    </AlertDescription>
-                  </Alert>
-                )}
-
-                {refineLoading && taskInfo && (
-                  <Alert variant="info" layout="stacked" className="px-3.5 py-3">
-                    <AlertHeader className="flex-nowrap">
-                      <AlertTitle>
-                        <Spinner className="size-3.5" aria-hidden="true" />
-                        <span>{taskInfo.message || '正在按修改建议定向补充/修正...'}</span>
-                      </AlertTitle>
-                      <div className="inline-flex shrink-0 items-center gap-2">
-                        <span className="text-xs font-semibold tabular-nums">
-                          {Math.round((taskInfo.progress || 0) * 100)}%
-                        </span>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          type="button"
-                          onClick={() => void handleCancelTask()}
-                          disabled={cancellingTask}
-                          className="h-6 px-2 py-0 text-xs"
-                        >
-                          <StopCircle />
-                          <span>{cancellingTask ? '取消中...' : '取消'}</span>
-                        </Button>
-                      </div>
-                    </AlertHeader>
-                    <Progress
-                      aria-label="定向补充任务进度"
-                      value={Math.round((taskInfo.progress || 0) * 100)}
-                      size="sm"
-                    />
-                  </Alert>
-                )}
-
-                <div className="space-y-2">
-                  <div className="text-xs font-semibold text-foreground">常用快捷修改建议</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {REFINE_QUICK_PROMPTS.map((chip) => (
-                      <Button
-                        key={chip.label}
-                        type="button"
-                        variant="chip"
-                        size="sm"
-                        disabled={refineLoading}
-                        onClick={() =>
-                          setRefineFeedback((prev) =>
-                            prev.trim() ? `${prev.trim()}\n${chip.prompt}` : chip.prompt,
-                          )
-                        }
-                        className="h-auto rounded-full px-2.5 py-1 text-xs font-normal"
-                      >
-                        <Sparkles className="size-3 text-primary" />
-                        <span>{chip.label}</span>
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">
-                      关注维度（可选，不选则按建议自动识别）
-                    </span>
-                    {refineFocusDims.length > 0 && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 px-2 text-xs text-muted-foreground"
-                        disabled={refineLoading}
-                        onClick={() => setRefineFocusDims([])}
-                      >
-                        清空选择
-                      </Button>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {REFINE_FOCUS_OPTIONS.map((opt) => {
-                      const active = refineFocusDims.includes(opt.id);
-                      return (
-                        <Button
-                          key={opt.id}
-                          type="button"
-                          variant={active ? 'soft' : 'chip'}
-                          size="sm"
-                          disabled={refineLoading}
-                          aria-pressed={active}
-                          onClick={() => toggleRefineFocusDim(opt.id)}
-                          className={cn(
-                            'h-7 px-2.5 text-xs',
-                            active && 'border-primary font-semibold text-primary',
-                          )}
-                        >
-                          {opt.label}
-                        </Button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="interpret-refine-feedback" className="text-xs font-semibold text-foreground">
-                    修改意见 / 补充解读要求
-                  </label>
-                  <Textarea
-                    id="interpret-refine-feedback"
-                    rows={4}
-                    value={refineFeedback}
-                    disabled={refineLoading || !hasInterpretResult}
-                    onChange={(e) => setRefineFeedback(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (
-                        (e.metaKey || e.ctrlKey) &&
-                        e.key === 'Enter' &&
-                        !e.nativeEvent.isComposing
-                      ) {
-                        e.preventDefault();
-                        void handleRefineSubmit();
-                      }
-                    }}
-                    placeholder="例如：按意见重点重新梳理第四章业绩加分要求，并补充合同质保期起算方式与违约责任..."
-                  />
-                  <p className="m-0 text-xs text-muted-foreground">
-                    系统将保留您未提及的已有正确维度，先自动备份修改前快照至历史记录，再基于招标原文增量更新对应维度与评分矩阵（支持 Ctrl/Cmd + Enter 提交）。
-                  </p>
-                </div>
-
-                {(() => {
-                  const sameVerSnapshots = analysisHistory.filter((item) =>
-                    isHistorySnapshotRestorable(item, currentTenderVersion, documents.length > 0),
-                  );
-                  if (sameVerSnapshots.length === 0) return null;
-                  return (
-                    <div className="space-y-2 border-t pt-3.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-foreground">
-                          同附件版本历史快照（支持一键回退 · {sameVerSnapshots.length} 条）
-                        </span>
-                      </div>
-                      <div className="space-y-2">
-                        {sameVerSnapshots.slice(0, 5).map((item) => {
-                          const isRestoringThis = restoringHistoryId === item.id;
-                          const isConfirmingThis = confirmRestoreHistoryId === item.id;
-                          return (
-                            <div
-                              key={item.id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs"
-                            >
-                              <div className="min-w-0 flex-1 space-y-0.5">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <Badge variant="neutral">{item.reason_label || item.reason}</Badge>
-                                  <span className="text-muted-foreground tabular-nums">{item.archived_at}</span>
-                                </div>
-                                {item.feedback_summary && (
-                                  <div className="truncate text-foreground/90" title={item.feedback_summary}>
-                                    建议：{item.feedback_summary}
-                                  </div>
-                                )}
-                                <div className="text-muted-foreground tabular-nums">
-                                  评分 {item.summary?.scoring_rows_count ?? 0} 项（
-                                  {formatScore(Number(item.summary?.scoring_total_score ?? 0))} 分）· 维度{' '}
-                                  {item.summary?.dimensions_count ?? 0} 个
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-1.5">
-                                {isConfirmingThis ? (
-                                  <>
-                                    <Button
-                                      type="button"
-                                      size="sm"
-                                      variant="primary"
-                                      disabled={Boolean(restoringHistoryId) || refineLoading}
-                                      onClick={() => void handleRestoreHistory(item)}
-                                    >
-                                      {isRestoringThis ? (
-                                        <Spinner className="size-3.5" aria-hidden="true" />
-                                      ) : (
-                                        <RotateCcw />
-                                      )}
-                                      <span>确认回退</span>
-                                    </Button>
-                                    <Button
-                                      type="button"
-                                      size="sm"
-                                      variant="ghost"
-                                      disabled={isRestoringThis}
-                                      onClick={() => setConfirmRestoreHistoryId(null)}
-                                    >
-                                      <span>取消</span>
-                                    </Button>
-                                  </>
-                                ) : (
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="secondary"
-                                    disabled={Boolean(restoringHistoryId) || refineLoading}
-                                    onClick={() => setConfirmRestoreHistoryId(item.id)}
-                                  >
-                                    <RotateCcw />
-                                    <span>一键回退</span>
-                                  </Button>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })()}
-              </SheetBody>
-
-              <SheetFooter>
-                <span className="text-xs text-muted-foreground">
-                  仅修改建议涉及部分，未提及维度自动保留
-                </span>
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    disabled={refineLoading}
-                    onClick={() => setAssistantDrawerOpen(false)}
-                  >
-                    关闭
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="primary"
-                    disabled={!hasInterpretResult || !refineFeedback.trim() || refineLoading || loading}
-                    onClick={() => void handleRefineSubmit()}
-                  >
-                    {refineLoading ? (
-                      <Spinner className="size-3.5" aria-hidden="true" />
-                    ) : (
-                      <SlidersHorizontal />
-                    )}
-                    <span>{refineLoading ? '定向补充中...' : '提交定向补充/重解'}</span>
-                  </Button>
-                </div>
-              </SheetFooter>
-            </>
-          ) : (
-            <>
-              <SheetBody className="flex flex-col gap-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-                  <span>
-                    基于当前 {documents.filter((d) => d.parsed).length} 份已解析招标原文回答；原文未提及将明确提示。
-                  </span>
-                  {qaHistory.length > 0 && (
-                    confirmClearQa ? (
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="danger"
-                          disabled={qaClearing}
-                          onClick={() => void handleClearQaHistory()}
-                          className="h-6 px-2 text-xs"
-                        >
-                          {qaClearing ? <Spinner className="size-3" aria-hidden="true" /> : <Trash2 />}
-                          <span>确认清空</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          disabled={qaClearing}
-                          onClick={() => setConfirmClearQa(false)}
-                          className="h-6 px-2 text-xs"
-                        >
-                          取消
-                        </Button>
-                      </div>
-                    ) : (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        disabled={qaAsking || qaClearing}
-                        onClick={() => setConfirmClearQa(true)}
-                        className="h-6 px-2 text-xs text-muted-foreground hover:text-destructive"
-                      >
-                        <Trash2 className="size-3.5" />
-                        <span>清空当前会话</span>
-                      </Button>
-                    )
-                  )}
-                </div>
-
-                {qaError && (
-                  <Alert variant="danger" role="alert">
-                    <AlertCircle />
-                    <AlertDescription>{qaError}</AlertDescription>
-                  </Alert>
-                )}
-
-                {qaLoadingHistory && qaHistory.length === 0 ? (
-                  <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
-                    <Spinner className="size-4" aria-hidden="true" />
-                    <span>正在加载当前版本问答记录...</span>
-                  </div>
-                ) : qaHistory.length === 0 ? (
-                  <div className="space-y-3 rounded-md border border-dashed bg-muted/20 p-4">
-                    <div className="text-xs font-semibold text-foreground">
-                      快速追问示例（点击直接向招标文件提问）
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {QA_QUICK_QUESTIONS.map((q) => (
-                        <Button
-                          key={q}
-                          type="button"
-                          variant="chip"
-                          size="sm"
-                          disabled={!hasInterpretResult || qaAsking || parsedDocCount === 0}
-                          onClick={() => void handleAskTender(q)}
-                          className="h-auto rounded-full px-3 py-1 text-left text-xs font-normal whitespace-normal"
-                        >
-                          <MessageSquareText className="size-3 shrink-0 text-primary" />
-                          <span>{q}</span>
-                        </Button>
+            {refineSummary && !refineLoading && (
+              <Alert variant="success">
+                <CheckCircle2 />
+                <AlertTitle>定向补充/修正已完成</AlertTitle>
+                <AlertDescription className="space-y-1.5">
+                  <div>{refineSummary}</div>
+                  {refineUpdatedDims.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {refineUpdatedDims.map((dimId) => (
+                        <Badge key={dimId} variant="success">
+                          已更新：{DIMENSION_META[dimId]?.label || dimId}
+                        </Badge>
                       ))}
                     </div>
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {refineLoading && taskInfo && (
+              <Alert variant="info" layout="stacked" className="px-3.5 py-3">
+                <AlertHeader className="flex-nowrap">
+                  <AlertTitle>
+                    <Spinner className="size-3.5" aria-hidden="true" />
+                    <span>{taskInfo.message || '正在按修改建议定向补充/修正...'}</span>
+                  </AlertTitle>
+                  <div className="inline-flex shrink-0 items-center gap-2">
+                    <span className="text-xs font-semibold tabular-nums">
+                      {Math.round((taskInfo.progress || 0) * 100)}%
+                    </span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      type="button"
+                      onClick={() => void handleCancelTask()}
+                      disabled={cancellingTask}
+                      className="h-6 px-2 py-0 text-xs"
+                    >
+                      <StopCircle />
+                      <span>{cancellingTask ? '取消中...' : '取消'}</span>
+                    </Button>
                   </div>
-                ) : (
-                  <div className="space-y-4">
-                    {qaHistory.map((turn) => {
-                      const citations = Array.isArray(turn.citations) ? turn.citations : [];
-                      const verifiedCount = citations.filter((c) => c.verified).length;
+                </AlertHeader>
+                <Progress
+                  aria-label="定向补充任务进度"
+                  value={Math.round((taskInfo.progress || 0) * 100)}
+                  size="sm"
+                />
+              </Alert>
+            )}
+
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-foreground">常用快捷修改建议</div>
+              <div className="flex flex-wrap gap-1.5">
+                {REFINE_QUICK_PROMPTS.map((chip) => (
+                  <Button
+                    key={chip.label}
+                    type="button"
+                    variant="chip"
+                    size="sm"
+                    disabled={refineLoading}
+                    onClick={() =>
+                      setRefineFeedback((prev) =>
+                        prev.trim() ? `${prev.trim()}\n${chip.prompt}` : chip.prompt,
+                      )
+                    }
+                    className="h-auto rounded-full px-2.5 py-1 text-xs font-normal"
+                  >
+                    <Sparkles className="size-3 text-primary" />
+                    <span>{chip.label}</span>
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  关注维度（可选，不选则按建议自动识别）
+                </span>
+                {refineFocusDims.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-xs text-muted-foreground"
+                    disabled={refineLoading}
+                    onClick={() => setRefineFocusDims([])}
+                  >
+                    清空选择
+                  </Button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {REFINE_FOCUS_OPTIONS.map((opt) => {
+                  const active = refineFocusDims.includes(opt.id);
+                  return (
+                    <Button
+                      key={opt.id}
+                      type="button"
+                      variant={active ? 'soft' : 'chip'}
+                      size="sm"
+                      disabled={refineLoading}
+                      aria-pressed={active}
+                      onClick={() => toggleRefineFocusDim(opt.id)}
+                      className={cn(
+                        'h-7 px-2.5 text-xs',
+                        active && 'border-primary font-semibold text-primary',
+                      )}
+                    >
+                      {opt.label}
+                    </Button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="interpret-refine-feedback" className="text-xs font-semibold text-foreground">
+                修改意见 / 补充解读要求
+              </label>
+              <Textarea
+                id="interpret-refine-feedback"
+                rows={4}
+                value={refineFeedback}
+                disabled={refineLoading || !hasInterpretResult}
+                onChange={(e) => setRefineFeedback(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    (e.metaKey || e.ctrlKey) &&
+                    e.key === 'Enter' &&
+                    !e.nativeEvent.isComposing
+                  ) {
+                    e.preventDefault();
+                    void handleRefineSubmit();
+                  }
+                }}
+                placeholder="例如：按意见重点重新梳理第四章业绩加分要求，并补充合同质保期起算方式与违约责任..."
+              />
+              <p className="m-0 text-xs text-muted-foreground">
+                系统将保留您未提及的已有正确维度，先自动备份修改前快照至历史记录，再基于招标原文增量更新对应维度与评分矩阵（支持 Ctrl/Cmd + Enter 提交）。
+              </p>
+            </div>
+
+            {(() => {
+              const sameVerSnapshots = analysisHistory.filter((item) =>
+                isHistorySnapshotRestorable(item, currentTenderVersion, documents.length > 0),
+              );
+              if (sameVerSnapshots.length === 0) return null;
+              return (
+                <div className="space-y-2 border-t pt-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-foreground">
+                      同附件版本历史快照（支持一键回退 · {sameVerSnapshots.length} 条）
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {sameVerSnapshots.slice(0, 5).map((item) => {
+                      const isRestoringThis = restoringHistoryId === item.id;
+                      const isConfirmingThis = confirmRestoreHistoryId === item.id;
                       return (
-                        <div key={turn.id} className="space-y-2">
-                          <div className="flex justify-end">
-                            <div className="max-w-[85%] rounded-lg bg-primary px-3.5 py-2 text-sm leading-relaxed text-primary-foreground shadow-xs">
-                              {turn.question}
+                        <div
+                          key={item.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge variant="neutral">{item.reason_label || item.reason}</Badge>
+                              <span className="text-muted-foreground tabular-nums">{item.archived_at}</span>
+                            </div>
+                            {item.feedback_summary && (
+                              <div className="truncate text-foreground/90" title={item.feedback_summary}>
+                                建议：{item.feedback_summary}
+                              </div>
+                            )}
+                            <div className="text-muted-foreground tabular-nums">
+                              评分 {item.summary?.scoring_rows_count ?? 0} 项（
+                              {formatScore(Number(item.summary?.scoring_total_score ?? 0))} 分）· 维度{' '}
+                              {item.summary?.dimensions_count ?? 0} 个
                             </div>
                           </div>
-
-                          <div className="rounded-lg border bg-card p-3.5 shadow-xs space-y-2.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                                <FileSearch className="size-3.5 text-primary" />
-                                <span>招标原文回答</span>
-                                {turn.not_mentioned && (
-                                  <Badge variant="warning">招标文件未提及</Badge>
-                                )}
-                              </div>
-                              {turn.created_at && (
-                                <span className="text-[11px] text-muted-foreground tabular-nums">
-                                  {turn.created_at}
-                                </span>
-                              )}
-                            </div>
-
-                            <div className="text-sm leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                              {turn.answer}
-                            </div>
-
-                            {citations.length > 0 && (
-                              <Collapsible className="rounded-md border bg-muted/35 px-2.5 py-1.5">
-                                <CollapsibleTrigger asChild>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    className="h-auto min-h-7 w-full justify-between px-1 py-0.5 text-xs font-medium text-foreground hover:not-disabled:bg-muted [&[data-state=open]>span>svg]:rotate-90"
-                                  >
-                                    <span className="inline-flex items-center gap-1.5">
-                                      <ChevronRight className="size-3.5 transition-transform" />
-                                      <Quote className="size-3.5 text-muted-foreground" />
-                                      <span>招标原文引用片段（{citations.length} 条）</span>
-                                    </span>
-                                    <Badge
-                                      variant={verifiedCount === citations.length ? 'success' : 'warning'}
-                                      className="tabular-nums"
-                                    >
-                                      原文核验 {verifiedCount}/{citations.length}
-                                    </Badge>
-                                  </Button>
-                                </CollapsibleTrigger>
-                                <CollapsibleContent>
-                                  <div className="mt-2 space-y-2 border-t pt-2">
-                                    {citations.map((cit, cIdx) => (
-                                      <div
-                                        key={`${turn.id}-cit-${cIdx}`}
-                                        className="rounded-md border bg-card px-2.5 py-2 text-xs space-y-1"
-                                      >
-                                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                          <span className="font-medium text-foreground">
-                                            {cit.section_or_doc || '招标文件原文'}
-                                            {cit.page ? ` · 第 ${cit.page} 页` : ''}
-                                            {cit.line_start ? ` · 第 ${cit.line_start} 行` : ''}
-                                          </span>
-                                          {cit.verified ? (
-                                            <Badge variant="success">
-                                              <CheckCircle2 className="size-3" />
-                                              <span>原文已核验</span>
-                                            </Badge>
-                                          ) : (
-                                            <Badge variant="warning">
-                                              <AlertTriangle className="size-3" />
-                                              <span>未完全匹配原文</span>
-                                            </Badge>
-                                          )}
-                                        </div>
-                                        <blockquote className="m-0 border-l-2 border-primary/40 pl-2.5 text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground">
-                                          {cit.quote}
-                                        </blockquote>
-                                      </div>
-                                    ))}
-                                  </div>
-                                </CollapsibleContent>
-                              </Collapsible>
+                          <div className="flex items-center gap-1.5">
+                            {isConfirmingThis ? (
+                              <>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="primary"
+                                  disabled={Boolean(restoringHistoryId) || refineLoading}
+                                  onClick={() => void handleRestoreHistory(item)}
+                                >
+                                  {isRestoringThis ? (
+                                    <Spinner className="size-3.5" aria-hidden="true" />
+                                  ) : (
+                                    <RotateCcw />
+                                  )}
+                                  <span>确认回退</span>
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={isRestoringThis}
+                                  onClick={() => setConfirmRestoreHistoryId(null)}
+                                >
+                                  <span>取消</span>
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                disabled={Boolean(restoringHistoryId) || refineLoading}
+                                onClick={() => setConfirmRestoreHistoryId(item.id)}
+                              >
+                                <RotateCcw />
+                                <span>一键回退</span>
+                              </Button>
                             )}
                           </div>
                         </div>
                       );
                     })}
-                    {qaAsking && (
-                      <div className="flex items-center gap-2 rounded-lg border bg-muted/30 px-3.5 py-2.5 text-xs text-muted-foreground">
-                        <Spinner className="size-3.5" aria-hidden="true" />
-                        <span>正在检索招标文件相关段落并核验原文引用...</span>
-                      </div>
-                    )}
-                    <div ref={qaEndRef} />
                   </div>
-                )}
-              </SheetBody>
-
-              <SheetFooter className="flex-col items-stretch gap-2">
-                <div className="flex items-end gap-2">
-                  <Textarea
-                    rows={2}
-                    value={qaInput}
-                    disabled={!hasInterpretResult || qaAsking || parsedDocCount === 0}
-                    onChange={(e) => setQaInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (
-                        e.key === 'Enter' &&
-                        !e.shiftKey &&
-                        !e.nativeEvent.isComposing
-                      ) {
-                        e.preventDefault();
-                        void handleAskTender();
-                      }
-                    }}
-                    placeholder={
-                      !hasInterpretResult
-                        ? '请先完成一次全量 AI 解读后再向招标文件提问'
-                        : parsedDocCount === 0
-                          ? '请先完成招标文件解析后再提问'
-                          : '输入要核对的具体条款，如：是否接受联合体？质保期从哪天起算？（Enter 发送，Shift+Enter 换行）'
-                    }
-                    className="min-h-14 flex-1 resize-none"
-                  />
-                  <Button
-                    type="button"
-                    variant="primary"
-                    disabled={!hasInterpretResult || qaAsking || !qaInput.trim() || parsedDocCount === 0}
-                    onClick={() => void handleAskTender()}
-                    className="shrink-0"
-                  >
-                    {qaAsking ? <Spinner className="size-3.5" aria-hidden="true" /> : <Send />}
-                    <span>{qaAsking ? '查询中...' : '提问'}</span>
-                  </Button>
                 </div>
-              </SheetFooter>
-            </>
-          )}
+              );
+            })()}
+          </SheetBody>
+
+          <SheetFooter>
+            <span className="text-xs text-muted-foreground">
+              仅修改建议涉及部分，未提及维度自动保留
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={refineLoading}
+                onClick={() => setAssistantDrawerOpen(false)}
+              >
+                关闭
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                disabled={!hasInterpretResult || !refineFeedback.trim() || refineLoading || loading}
+                onClick={() => void handleRefineSubmit()}
+              >
+                {refineLoading ? (
+                  <Spinner className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <SlidersHorizontal />
+                )}
+                <span>{refineLoading ? '定向补充中...' : '提交定向补充/重解'}</span>
+              </Button>
+            </div>
+          </SheetFooter>
         </SheetContent>
       </Sheet>
     </PageContainer>

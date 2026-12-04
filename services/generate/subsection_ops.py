@@ -21,6 +21,8 @@ from services.generate.skills.content_gen_skill import (
     _norm_heading_cmp,
     _parse_cn_or_int,
     classify_chapter_type,
+    collect_generation_units,
+    format_markdown_heading,
     format_section_heading,
     strip_duplicate_section_heading,
 )
@@ -93,70 +95,17 @@ def collect_subsection_units(
     *,
     parent_format_locked: bool = False,
 ) -> list[dict[str, Any]]:
-    """从一级章节大纲节点提取有序叶子小节清单（支持二级叶子与二级分组→三级叶子）。
+    """从一级章节大纲节点递归提取有序叶子小节清单（支持二级/三级/四级及任意深度展开）。
 
-    - 二级子节点若无三级子项，自身为 level=2 叶子小节；
-    - 二级子节点若有三级子项（>=1 个），展开为 level=3 叶子小节，保留所属二级分组元信息
-      （parent_id / parent_title / group_heading / emit_group_heading）。
+    - 当节点无 `children` 时作为叶子单元输出，`level` / `depth` 反映真实层级（2、3、4……）；
+    - 记录完整祖先链（`ancestor_ids` / `ancestor_titles` / `ancestor_depths` / `ancestor_headings`），
+      同时保留向后兼容字段（`parent_id` / `parent_title` / `parent_group_title` / `group_heading` /
+      `emit_group_headings` / `emit_group_heading`）。
     """
-    if not isinstance(outline_node, dict):
-        return []
-    raw_children = outline_node.get("children")
-    if not isinstance(raw_children, list):
-        return []
-    direct_children = [c for c in raw_children if isinstance(c, dict)]
-    if not direct_children:
-        return []
-
-    root_locked = bool(parent_format_locked or outline_node.get("format_locked"))
-    units: list[dict[str, Any]] = []
-    for p_idx, child in enumerate(direct_children):
-        child_id = _clean_sub_id(child.get("id"), f"sub_{p_idx + 1}")
-        child_title = str(child.get("title") or f"小节{p_idx + 1}").strip()
-        child_locked = bool(root_locked or child.get("format_locked"))
-        child_heading = format_section_heading(child_title, p_idx, depth=2)
-        sub_children = [gc for gc in (child.get("children") or []) if isinstance(gc, dict)]
-        if sub_children:
-            for gc_idx, gc in enumerate(sub_children):
-                gc_id = _clean_sub_id(gc.get("id"), f"{child_id}_{gc_idx + 1}")
-                gc_title = str(gc.get("title") or f"子项{gc_idx + 1}").strip()
-                gc_locked = bool(child_locked or gc.get("format_locked"))
-                units.append({
-                    "index": len(units),
-                    "sub_node_id": gc_id,
-                    "title": gc_title,
-                    "level": 3,
-                    "depth": 3,
-                    "node": gc,
-                    "parent_id": child_id,
-                    "parent_title": child_title,
-                    "parent_group_title": child_title,
-                    "group_heading": child_heading,
-                    "emit_group_heading": child_heading if gc_idx == 0 else None,
-                    "formatted_heading": format_section_heading(gc_title, gc_idx, depth=3),
-                    "sibling_index": gc_idx,
-                    "chapter_type": classify_chapter_type(gc_title, gc),
-                    "format_locked": gc_locked,
-                })
-        else:
-            units.append({
-                "index": len(units),
-                "sub_node_id": child_id,
-                "title": child_title,
-                "level": 2,
-                "depth": 2,
-                "node": child,
-                "parent_id": None,
-                "parent_title": None,
-                "parent_group_title": None,
-                "group_heading": None,
-                "emit_group_heading": None,
-                "formatted_heading": child_heading,
-                "sibling_index": p_idx,
-                "chapter_type": classify_chapter_type(child_title, child),
-                "format_locked": child_locked,
-            })
-    return units
+    return collect_generation_units(
+        outline_node,
+        parent_format_locked=parent_format_locked,
+    )
 
 
 def _scan_lines_with_offsets(text: str) -> list[dict[str, Any]]:
@@ -204,6 +153,8 @@ def _score_heading_line_match(
     raw_line: str,
     target_title: str,
     formatted_heading: str,
+    *,
+    expected_level: int | None = None,
 ) -> int:
     """计算某一行与目标小节标题的匹配置信度（0 表示不匹配）。"""
     if not _is_heading_candidate_line(raw_line):
@@ -215,20 +166,26 @@ def _score_heading_line_match(
 
     t_raw = _strip_heading_decorations(target_title)
     t_fmt = _strip_heading_decorations(formatted_heading)
+    atx_hashes = _extract_atx_hashes(raw_line)
     is_explicit_heading = bool(
-        _ATX_HEADING_RE.match(raw_line.strip())
+        atx_hashes
         or _STRUCTURED_HEADING_RE.match(raw_line.strip())
         or _BOLD_STANDALONE_RE.match(raw_line.strip())
+    )
+    level_bonus = (
+        2
+        if (expected_level is not None and atx_hashes and len(atx_hashes) == max(2, min(int(expected_level), 6)))
+        else 0
     )
 
     # Tier 1: 去装饰后完全一致
     if stripped.lower() == t_raw.lower() or (t_fmt and stripped.lower() == t_fmt.lower()):
-        return 100 if is_explicit_heading else 95
+        return (100 if is_explicit_heading else 95) + level_bonus
 
     line_tok = _extract_order_token(raw_line)
     title_tok = _extract_order_token(target_title) or _extract_order_token(formatted_heading)
 
-    # 若双方都显式带有同类编号（如 1.1 vs 1.2 或 附件1 vs 附件2）但编号不同，坚决拒绝误配
+    # 若双方都显式带有同类编号（如 1.1 vs 1.2、2.1.1 vs 2.1.1.1 或 附件1 vs 附件2）但编号不同，坚决拒绝误配
     if line_tok and title_tok and line_tok[0] == title_tok[0] and line_tok[1] != title_tok[1]:
         return 0
 
@@ -240,15 +197,15 @@ def _score_heading_line_match(
     # Tier 2: 核心标题完全一致（允许不同的编号或 # 前缀风格，如 "## 1.2 架构设计" vs "二、架构设计"）
     if line_core == title_core:
         if line_tok and title_tok and line_tok == title_tok:
-            return 98
-        return 90 if is_explicit_heading else 80
+            return 98 + level_bonus
+        return (90 if is_explicit_heading else 80) + level_bonus
 
     # Tier 3: 显式标题行且核心标题包含关系（防模型在小节标题尾部附加简短括号说明）
     if is_explicit_heading and len(title_core) >= 4:
         if title_core in line_core and len(line_core) <= len(title_core) + 12:
-            return 72
+            return 72 + level_bonus
         if line_core in title_core and len(line_core) >= 4 and len(title_core) <= len(line_core) + 8:
-            return 68
+            return 68 + level_bonus
 
     return 0
 
@@ -317,20 +274,23 @@ def parse_chapter_subsections(
     lines = _scan_lines_with_offsets(text)
     candidate_lines = [ln for ln in lines if not ln["in_fence"] and _is_heading_candidate_line(ln["raw"])]
 
-    # 1) 为每个叶子单元匹配最可靠的标题行（高分优先 + 顺次单调优先）
+    # 1) 为每个叶子单元（2/3/4+ 级）匹配最可靠的标题行（高分优先 + 顺次单调优先）
     unit_matches: dict[int, dict[str, Any]] = {}
     used_line_indices: set[int] = set()
 
-    # 收集全部候选配对 (score, unit_idx, line_idx)
     all_pairs: list[tuple[int, int, int, dict[str, Any]]] = []
     for u_idx, unit in enumerate(units):
+        u_level = int(unit.get("level") or 2)
         for ln in candidate_lines:
-            sc = _score_heading_line_match(ln["raw"], unit["title"], unit["formatted_heading"])
+            sc = _score_heading_line_match(
+                ln["raw"],
+                unit["title"],
+                unit["formatted_heading"],
+                expected_level=u_level,
+            )
             if sc > 0:
                 all_pairs.append((sc, u_idx, ln["line_index"], ln))
 
-    # 先按高分匹配（尽量保证顺序递增：同分时优先行号靠前且符合大纲顺序）
-    # 使用动态规划 / 贪心：对每个分数档从高到低匹配，保证一对一
     all_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
     for sc, u_idx, line_idx, ln in all_pairs:
         if u_idx in unit_matches or line_idx in used_line_indices:
@@ -338,31 +298,51 @@ def parse_chapter_subsections(
         unit_matches[u_idx] = ln
         used_line_indices.add(line_idx)
 
-    # 2) 识别二级分组标题行（用于三级叶子章节的组头边界，避免组头被吞进上一个小节正文）
+    # 2) 递归识别全部祖先分组标题行（二级、三级……避免任意层级祖先标题被吞进相邻小节正文）
     group_specs: dict[str, dict[str, Any]] = {}
+    group_order: list[str] = []
     for unit in units:
-        pid = unit.get("parent_id")
-        if pid and pid not in group_specs:
-            group_specs[pid] = {
-                "parent_id": pid,
-                "parent_title": str(unit.get("parent_title") or ""),
-                "group_heading": str(unit.get("group_heading") or ""),
+        anc_ids = unit.get("ancestor_ids") or []
+        anc_titles = unit.get("ancestor_titles") or []
+        anc_depths = unit.get("ancestor_depths") or []
+        anc_plain = unit.get("ancestor_plain_headings") or []
+        for a_idx, aid in enumerate(anc_ids):
+            if not aid or aid in group_specs:
+                continue
+            a_title = str(anc_titles[a_idx] if a_idx < len(anc_titles) else "")
+            a_level = int(anc_depths[a_idx] if a_idx < len(anc_depths) else (a_idx + 2))
+            a_plain_h = str(anc_plain[a_idx] if a_idx < len(anc_plain) else a_title)
+            group_specs[aid] = {
+                "parent_id": aid,
+                "parent_title": a_title,
+                "group_heading": a_plain_h,
+                "level": a_level,
+                "order": len(group_order),
             }
+            group_order.append(aid)
 
-    group_matches: dict[str, dict[str, Any]] = {}
-    for pid, gspec in group_specs.items():
-        best_ln: dict[str, Any] | None = None
-        best_sc = 0
+    group_pairs: list[tuple[int, int, int, str, dict[str, Any]]] = []
+    for aid in group_order:
+        gspec = group_specs[aid]
         for ln in candidate_lines:
             if ln["line_index"] in used_line_indices:
                 continue
-            sc = _score_heading_line_match(ln["raw"], gspec["parent_title"], gspec["group_heading"])
-            if sc > best_sc:
-                best_sc = sc
-                best_ln = ln
-        if best_ln is not None and best_sc >= 72:
-            group_matches[pid] = best_ln
-            used_line_indices.add(best_ln["line_index"])
+            sc = _score_heading_line_match(
+                ln["raw"],
+                gspec["parent_title"],
+                gspec["group_heading"],
+                expected_level=gspec["level"],
+            )
+            if sc >= 72:
+                group_pairs.append((sc, gspec["order"], ln["line_index"], aid, ln))
+
+    group_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
+    group_matches: dict[str, dict[str, Any]] = {}
+    for sc, _ord, line_idx, aid, ln in group_pairs:
+        if aid in group_matches or line_idx in used_line_indices:
+            continue
+        group_matches[aid] = ln
+        used_line_indices.add(line_idx)
 
     # 3) 组装全部结构边界并按原文偏移排序
     boundaries: list[dict[str, Any]] = []
@@ -375,10 +355,11 @@ def parse_chapter_subsections(
             "end": ln["end"],
             "raw": ln["raw"],
         })
-    for pid, ln in group_matches.items():
+    for aid, ln in group_matches.items():
         boundaries.append({
             "kind": "group",
-            "parent_id": pid,
+            "parent_id": aid,
+            "level": group_specs[aid]["level"],
             "start": ln["start"],
             "line_end": ln["line_end"],
             "end": ln["end"],
@@ -406,6 +387,7 @@ def parse_chapter_subsections(
                 "heading_line": b["raw"],
                 "start_offset": b["start"],
                 "end_offset": b["line_end"],
+                "level": b.get("level", 2),
             }
 
     preamble = text[: boundaries[0]["start"]].strip("\r\n") if boundaries else text.strip("\r\n")
@@ -413,43 +395,42 @@ def parse_chapter_subsections(
     subsections: list[dict[str, Any]] = []
     for u_idx, unit in enumerate(units):
         span = unit_spans.get(u_idx)
+        base_fields = {
+            "sub_node_id": unit["sub_node_id"],
+            "title": unit["title"],
+            "level": unit["level"],
+            "parent_id": unit["parent_id"],
+            "parent_title": unit["parent_title"],
+            "ancestor_ids": list(unit.get("ancestor_ids") or []),
+            "ancestor_titles": list(unit.get("ancestor_titles") or []),
+            "ancestor_headings": list(unit.get("ancestor_headings") or []),
+            "group_heading": unit["group_heading"],
+            "formatted_heading": unit["formatted_heading"],
+            "chapter_type": unit["chapter_type"],
+        }
         if span is not None:
             body_text = span["content"]
             wc = len(body_text.strip())
             subsections.append({
-                "sub_node_id": unit["sub_node_id"],
-                "title": unit["title"],
-                "level": unit["level"],
-                "parent_id": unit["parent_id"],
-                "parent_title": unit["parent_title"],
-                "group_heading": unit["group_heading"],
+                **base_fields,
                 "heading_line": span["heading_line"],
-                "formatted_heading": unit["formatted_heading"],
                 "content": body_text,
                 "start_offset": span["start_offset"],
                 "end_offset": span["end_offset"],
                 "word_count": wc,
                 "has_content": wc > 0,
                 "matched": True,
-                "chapter_type": unit["chapter_type"],
             })
         else:
             subsections.append({
-                "sub_node_id": unit["sub_node_id"],
-                "title": unit["title"],
-                "level": unit["level"],
-                "parent_id": unit["parent_id"],
-                "parent_title": unit["parent_title"],
-                "group_heading": unit["group_heading"],
+                **base_fields,
                 "heading_line": "",
-                "formatted_heading": unit["formatted_heading"],
                 "content": "",
                 "start_offset": None,
                 "end_offset": None,
                 "word_count": 0,
                 "has_content": False,
                 "matched": False,
-                "chapter_type": unit["chapter_type"],
             })
 
     return {
@@ -459,6 +440,67 @@ def parse_chapter_subsections(
     }
 
 
+def _detect_chapter_atx_style(
+    parsed_subsections: list[dict[str, Any]],
+    group_boundaries: dict[str, dict[str, Any]],
+) -> tuple[bool, list[tuple[int, int]]]:
+    """检测本章已有结构标题是否使用 Markdown ATX `#` 风格，并返回 `(has_any_matched, [(level, hash_count), ...])`。"""
+    has_any_matched = False
+    refs: list[tuple[int, int]] = []
+
+    for s in parsed_subsections:
+        if s.get("matched"):
+            has_any_matched = True
+            h = _extract_atx_hashes(s.get("heading_line", ""))
+            if h:
+                refs.append((int(s.get("level") or 2), len(h)))
+
+    for gb in group_boundaries.values():
+        has_any_matched = True
+        h = _extract_atx_hashes(gb.get("heading_line", ""))
+        if h:
+            refs.append((int(gb.get("level") or 2), len(h)))
+
+    return has_any_matched, refs
+
+
+def _infer_heading_line_for_level(
+    base_heading: str,
+    target_level: int,
+    parsed_subsections: list[dict[str, Any]],
+    group_boundaries: dict[str, dict[str, Any]],
+    *,
+    custom_heading_line: str = "",
+) -> str:
+    """根据本章已有小节/组头的标题风格（Markdown `#` 级别或纯序号标题）推断目标层级的标题行。
+
+    - 若已有同层级 ATX 标题，直接沿用其 `#` 数量；
+    - 若已有其他层级 ATX 标题，按层级差推算 `'#' * clamp(ref_hashes + delta, 2, 6)`；
+    - 若本章已有标题但全部为纯文本无 `#`，保持纯文本风格；
+    - 若本章为空（尚无任何已匹配标题），默认输出标准 Markdown 树形标题 `'#' * clamp(target_level, 2, 6)`。
+    """
+    if custom_heading_line.strip():
+        return custom_heading_line.strip()
+
+    clean_base = re.sub(r"^#+\s*", "", (base_heading or "").strip()).strip()
+    if not clean_base:
+        return ""
+
+    has_any_matched, refs = _detect_chapter_atx_style(parsed_subsections, group_boundaries)
+    if refs:
+        for ref_level, ref_hash_len in refs:
+            if ref_level == target_level:
+                return f"{'#' * ref_hash_len} {clean_base}"
+        ref_level, ref_hash_len = refs[0]
+        count = max(2, min(6, ref_hash_len + (target_level - ref_level)))
+        return f"{'#' * count} {clean_base}"
+
+    if has_any_matched:
+        return clean_base
+
+    return format_markdown_heading(clean_base, target_level)
+
+
 def _infer_heading_line_for_insert(
     unit: dict[str, Any],
     parsed_subsections: list[dict[str, Any]],
@@ -466,66 +508,44 @@ def _infer_heading_line_for_insert(
     *,
     custom_heading_line: str = "",
 ) -> str:
-    """根据本章已有小节的标题风格（Markdown `#` 级别或纯序号标题）推断新插入小节的标题行。"""
-    if custom_heading_line.strip():
-        return custom_heading_line.strip()
-
+    """根据本章已有小节的标题风格推断新插入小节的标题行（支持 2/3/4+ 级）。"""
     target_level = int(unit.get("level") or 2)
     base_heading = str(unit.get("formatted_heading") or unit.get("title") or "").strip()
-
-    # 优先沿用同层级已匹配小节的 # 前缀风格
-    same_level_hashes = [
-        _extract_atx_hashes(s["heading_line"])
-        for s in parsed_subsections
-        if s.get("matched") and int(s.get("level") or 2) == target_level
-    ]
-    if any(same_level_hashes):
-        hashes = next(h for h in same_level_hashes if h)
-        return f"{hashes} {base_heading}"
-
-    # 其次根据其他已匹配小节或组头推断 # 层级
-    any_hashes = [
-        (int(s.get("level") or 2), _extract_atx_hashes(s["heading_line"]))
-        for s in parsed_subsections
-        if s.get("matched") and _extract_atx_hashes(s["heading_line"])
-    ]
-    if any_hashes:
-        ref_level, ref_hashes = any_hashes[0]
-        delta = target_level - ref_level
-        count = max(2, min(6, len(ref_hashes) + delta))
-        return f"{'#' * count} {base_heading}"
-
-    if group_boundaries:
-        first_gb = next(iter(group_boundaries.values()))
-        g_hashes = _extract_atx_hashes(first_gb.get("heading_line", ""))
-        if g_hashes:
-            count = max(2, min(6, len(g_hashes) + (1 if target_level >= 3 else 0)))
-            return f"{'#' * count} {base_heading}"
-
-    return base_heading
+    return _infer_heading_line_for_level(
+        base_heading,
+        target_level,
+        parsed_subsections,
+        group_boundaries,
+        custom_heading_line=custom_heading_line,
+    )
 
 
 def _infer_group_heading_line(
     unit: dict[str, Any],
     parsed_subsections: list[dict[str, Any]],
     group_boundaries: dict[str, dict[str, Any]],
+    *,
+    ancestor_heading: str | None = None,
+    ancestor_level: int | None = None,
 ) -> str:
-    raw_group = str(unit.get("group_heading") or unit.get("parent_title") or "").strip()
+    raw_group = str(
+        ancestor_heading
+        if ancestor_heading is not None
+        else (unit.get("group_heading") or unit.get("parent_title") or "")
+    ).strip()
     if not raw_group:
         return ""
-    if group_boundaries:
-        first_gb = next(iter(group_boundaries.values()))
-        g_hashes = _extract_atx_hashes(first_gb.get("heading_line", ""))
-        if g_hashes:
-            return f"{g_hashes} {raw_group}"
-    for s in parsed_subsections:
-        if s.get("matched"):
-            h = _extract_atx_hashes(s.get("heading_line", ""))
-            if h:
-                lvl = int(s.get("level") or 2)
-                count = max(2, min(5, len(h) - (1 if lvl >= 3 else 0)))
-                return f"{'#' * count} {raw_group}"
-    return raw_group
+    lvl = (
+        int(ancestor_level)
+        if ancestor_level is not None
+        else max(2, int(unit.get("level") or 3) - 1)
+    )
+    return _infer_heading_line_for_level(
+        raw_group,
+        lvl,
+        parsed_subsections,
+        group_boundaries,
+    )
 
 
 def replace_or_insert_subsection(
@@ -605,26 +625,47 @@ def replace_or_insert_subsection(
         custom_heading_line=heading_line,
     )
     block_parts: list[str] = []
-    parent_id = unit.get("parent_id")
-    if parent_id and parent_id not in group_boundaries:
-        group_line = _infer_group_heading_line(unit, subsections, group_boundaries)
+    target_ancestor_ids = list(unit.get("ancestor_ids") or [])
+    target_ancestor_depths = list(unit.get("ancestor_depths") or [])
+    target_ancestor_plain = list(unit.get("ancestor_plain_headings") or [])
+    target_ancestor_titles = list(unit.get("ancestor_titles") or [])
+    target_ancestor_set = set(target_ancestor_ids)
+
+    # 逐级检查祖先标题（如 ## 2.1 -> ### 2.1.1），仅补齐正文中尚未出现的缺失祖先标题，绝不重复输出
+    for a_idx, aid in enumerate(target_ancestor_ids):
+        if not aid or aid in group_boundaries:
+            continue
+        a_depth = int(target_ancestor_depths[a_idx] if a_idx < len(target_ancestor_depths) else (a_idx + 2))
+        a_plain = str(
+            target_ancestor_plain[a_idx]
+            if a_idx < len(target_ancestor_plain)
+            else (target_ancestor_titles[a_idx] if a_idx < len(target_ancestor_titles) else "")
+        )
+        group_line = _infer_group_heading_line(
+            unit,
+            subsections,
+            group_boundaries,
+            ancestor_heading=a_plain,
+            ancestor_level=a_depth,
+        )
         if group_line:
             block_parts.append(group_line)
+
     block_parts.append(f"{effective_heading}\n{clean_body}")
     new_block = "\n\n".join(block_parts)
 
-    # 查找位于目标小节之后的第一个已匹配小节（若其属于另一二级分组且该分组头存在，则插在分组头之前）
+    # 查找位于目标小节之后的第一个已匹配小节或非共享祖先组头，确定精准插入点
     anchor_offset: int | None = None
     for nxt_idx in range(target_idx + 1, len(subsections)):
         nxt = subsections[nxt_idx]
+        cand_offsets: list[int] = []
         if nxt["matched"] and nxt["start_offset"] is not None:
-            cand_offset = int(nxt["start_offset"])
-            nxt_parent = nxt.get("parent_id")
-            if nxt_parent and nxt_parent != parent_id and nxt_parent in group_boundaries:
-                gb_start = int(group_boundaries[nxt_parent]["start_offset"])
-                if gb_start < cand_offset:
-                    cand_offset = gb_start
-            anchor_offset = cand_offset
+            cand_offsets.append(int(nxt["start_offset"]))
+        for nxt_aid in nxt.get("ancestor_ids") or []:
+            if nxt_aid and nxt_aid not in target_ancestor_set and nxt_aid in group_boundaries:
+                cand_offsets.append(int(group_boundaries[nxt_aid]["start_offset"]))
+        if cand_offsets:
+            anchor_offset = min(cand_offsets)
             break
 
     if anchor_offset is not None:
@@ -904,8 +945,17 @@ def resolve_target_subsection_units(
         matched_units = [
             u
             for u in units
-            if str(u.get("sub_node_id") or "").strip() in id_set
-            or (u.get("parent_id") and str(u.get("parent_id") or "").strip() in id_set)
+            if bool(
+                id_set
+                & {
+                    str(u.get("sub_node_id") or "").strip(),
+                    *(
+                        str(aid).strip()
+                        for aid in (u.get("ancestor_ids") or [])
+                        if str(aid or "").strip()
+                    ),
+                }
+            )
         ]
         if matched_units:
             return {
@@ -928,7 +978,7 @@ def resolve_target_subsection_units(
     masked_lower = masked.lower()
     matched_indices: set[int] = set()
 
-    # ① 提取指令中的合法多级小节编号（如 3.2、2.1.1），严格排除参数数值/标准号/版本号/页码/条款
+    # ① 提取指令中的合法多级小节编号（支持二级 3.2、三级 2.1.1、四级 3.2.1.1），严格排除参数数值/标准号/版本号/页码/条款
     extracted_nums: set[str] = set()
     for m in _MULTI_LEVEL_NUM_RE.finditer(masked):
         num_str = m.group(1)
@@ -944,10 +994,12 @@ def resolve_target_subsection_units(
         extracted_nums.add(num_str)
 
     unit_leaf_nums = [_extract_unit_dotted_number(str(u.get("title") or "")) for u in units]
-    unit_parent_nums = [
-        _extract_unit_dotted_number(str(u.get("parent_title") or ""))
-        if u.get("parent_title")
-        else ""
+    unit_ancestor_nums = [
+        [
+            _extract_unit_dotted_number(str(at or ""))
+            for at in (u.get("ancestor_titles") or [])
+            if at
+        ]
         for u in units
     ]
     leaf_num_set = {n for n in unit_leaf_nums if n}
@@ -956,10 +1008,15 @@ def resolve_target_subsection_units(
         for idx, leaf_num in enumerate(unit_leaf_nums):
             if leaf_num and leaf_num in extracted_nums:
                 matched_indices.add(idx)
-        # 若编号命中二级分组父标题（且未作为叶子编号存在），展开其下全部叶子单元
-        for idx, p_num in enumerate(unit_parent_nums):
-            if p_num and p_num in extracted_nums and p_num not in leaf_num_set:
-                matched_indices.add(idx)
+        # 若编号命中任意祖先父节点（二级 3.2 / 三级 3.2.1）或作为叶子编号前缀（3.2.1 -> 3.2.1.*），自动展开其下全部叶子单元
+        non_leaf_extracted = [n for n in extracted_nums if n not in leaf_num_set]
+        if non_leaf_extracted:
+            for idx, (leaf_num, anc_nums) in enumerate(zip(unit_leaf_nums, unit_ancestor_nums)):
+                if any(an in non_leaf_extracted for an in anc_nums if an):
+                    matched_indices.add(idx)
+                    continue
+                if leaf_num and any(leaf_num.startswith(f"{n}.") for n in non_leaf_extracted):
+                    matched_indices.add(idx)
 
     # ①-b 支持中文/数字序号小节指代（如 第2小节 / 第二小节 / 第2、4小节），排除“第X章第Y节”外部章引用
     for m in _ORDINAL_SUB_LIST_RE.finditer(masked):
@@ -992,6 +1049,15 @@ def resolve_target_subsection_units(
         core = _extract_unit_core_title(str(u.get("title") or ""))
         if len(core) >= 3 and core.lower() in masked_lower:
             matched_indices.add(idx)
+
+    # ②-b 若未直接点名具体叶子小节，但点名了某个二级/三级父分组的核心标题（>=3字），展开该分组下全部叶子
+    if not matched_indices:
+        for idx, u in enumerate(units):
+            for at in u.get("ancestor_titles") or []:
+                anc_core = _extract_unit_core_title(str(at or ""))
+                if len(anc_core) >= 3 and anc_core.lower() in masked_lower:
+                    matched_indices.add(idx)
+                    break
 
     if 1 <= len(matched_indices) < len(units):
         matched_units = [u for idx, u in enumerate(units) if idx in matched_indices]

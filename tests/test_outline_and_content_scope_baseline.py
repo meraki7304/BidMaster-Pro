@@ -39,18 +39,32 @@ from services.generate.skills.content_expand_skill import (
     ContentExpandSkill,
     split_text_into_chunks,
 )
-from services.generate.skills.content_gen_skill import ContentGenSkill
+from services.generate.skills.content_gen_skill import (
+    ContentGenSkill,
+    collect_generation_units,
+    format_section_heading,
+)
 from services.generate.skills.multi_agent_pipeline_skill import MultiAgentPipelineSkill
 from services.generate.skills.outline_gen_skill import (
     OutlineGenSkill,
     _build_incremental_edit_messages,
+    _fix_outline_node,
+    _format_outline_summary,
+    _format_single_chapter_suboutline,
+    _reconcile_incremental_outline,
+    _serialize_baseline_tree_for_edit,
     build_outline_context,
     extract_tender_format_spec,
 )
+from services.generate.skills.structure_template_skill import ScoreCoverageSkill
 from services.generate.subsection_ops import (
+    collect_subsection_units,
     extract_leaf_unit_existing_contents,
+    parse_chapter_subsections,
+    replace_or_insert_subsection,
     resolve_target_subsection_units,
 )
+from services.llm_factory import AgentDisabledError
 from services.main import app
 from services.models import Analysis, Chapter, Document, DocumentType, Outline, Project, User
 from services.routers import auth as auth_router
@@ -1435,6 +1449,632 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
             any("定向更新 2 个小节前备份" in str(v.get("note") or "") for v in (ch.get("versions") or [])),
             ch.get("versions"),
         )
+
+    async def test_score_coverage_dual_layer_ai_cache_writeback_and_graceful_degrade(self) -> None:
+        pid = await self._create_project_with_multi_docs("评分漏项双层AI核对与缓存回写测试")
+        scoring_points = [
+            {
+                "id": "SP-001",
+                "category": "技术",
+                "item": "信息安全等级保护设计",
+                "score": 20,
+                "full_score_criteria": "明确等保三级测评、密码应用与安全加固措施",
+            },
+            {
+                "id": "SP-002",
+                "category": "团队",
+                "item": "拟派项目负责人资历",
+                "score": 15,
+                "full_score_criteria": "项目经理具备高级职称与同类大型项目经验",
+            },
+            {
+                "id": "SP-003",
+                "category": "售后",
+                "item": "本地化售后网点证明",
+                "score": 10,
+                "full_score_criteria": "提供本地常驻服务网点房产证明或租赁合同",
+            },
+            {
+                "id": "SP-004",
+                "category": "实施",
+                "item": "故障恢复",
+                "score": 15,
+                "full_score_criteria": "提供双活容灾备份方案与故障恢复演练",
+            },
+        ]
+        scoring_matrix = {
+            "rows": [
+                {"item": sp["item"], "category": sp["category"], "score": sp["score"], "criteria": sp["full_score_criteria"]}
+                for sp in scoring_points
+            ]
+        }
+        async with async_session()() as db:
+            db.add(
+                Analysis(
+                    project_id=pid,
+                    dimensions={"_key_points": {"scoring_points": scoring_points}},
+                    scoring_matrix=scoring_matrix,
+                    risk_flags={},
+                )
+            )
+            await db.commit()
+
+        outline_nodes = [
+            {
+                "id": "ch_1",
+                "title": "第一章 项目基本信息",
+                "level": 1,
+                "children": [],
+            },
+            {
+                "id": "ch_3",
+                "title": "第三章 实施组织与灾备保障",
+                "level": 1,
+                "children": [
+                    {"id": "n_3_4", "title": "3.4 核心团队与项目经理配置", "level": 2, "children": []},
+                    {"id": "n_3_5", "title": "3.5 容灾备份与应急预案", "level": 2, "children": []},
+                ],
+            },
+            {
+                "id": "ch_5",
+                "title": "第五章 售后服务方案",
+                "level": 1,
+                "children": [],
+            },
+        ]
+        r_save = await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": outline_nodes})
+        self.assertEqual(r_save.status_code, 200, r_save.text)
+
+        # 1) 默认 use_ai=False：拒绝《项目基本信息》单泛词假覆盖《信息安全等级保护设计》
+        r_rule = await self.client.get(f"/api/generate/{pid}/score-coverage")
+        self.assertEqual(r_rule.status_code, 200, r_rule.text)
+        rule_data = r_rule.json()["data"]
+        self.assertFalse(rule_data["used_ai"])
+        self.assertNotIn("信息安全等级保护设计", rule_data["coverage_map"])
+        self.assertNotIn("拟派项目负责人资历", rule_data["coverage_map"])
+        self.assertEqual(rule_data["covered_items"], 0)
+        self.assertEqual(rule_data["uncovered_items"], 4)
+
+        # 2) POST use_ai=True：AI 语义识别同义章节并给出漏项挂靠父章，且自动将映射回写至 Outline.tree
+        ai_calls: list[list[dict[str, Any]]] = []
+
+        def _ai_cov_handler(messages: list[dict[str, Any]], _call_no: int, _kwargs: dict[str, Any]) -> dict[str, Any]:
+            ai_calls.append(messages)
+            return {
+                "results": [
+                    {
+                        "idx": 1,
+                        "covered": False,
+                        "matched_node_id": "",
+                        "matched_section": "",
+                        "suggested_section": "信息安全等级保护专项设计方案",
+                        "suggested_parent_id": "",
+                        "suggested_parent_title": "",
+                    },
+                    {
+                        "idx": 2,
+                        "covered": True,
+                        "matched_node_id": "n_3_4",
+                        "matched_section": "3.4 核心团队与项目经理配置",
+                        "suggested_section": "",
+                        "suggested_parent_id": "",
+                        "suggested_parent_title": "",
+                    },
+                    {
+                        "idx": 3,
+                        "covered": False,
+                        "matched_node_id": "",
+                        "matched_section": "",
+                        "suggested_section": "本地化售后网点及驻场证明",
+                        "suggested_parent_id": "ch_5",
+                        "suggested_parent_title": "第五章 售后服务方案",
+                    },
+                    {
+                        "idx": 4,
+                        "covered": True,
+                        "matched_node_id": "n_3_5",
+                        "matched_section": "3.5 容灾备份与应急预案",
+                        "suggested_section": "",
+                        "suggested_parent_id": "",
+                        "suggested_parent_title": "",
+                    },
+                ]
+            }
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_ScriptedLLM(_ai_cov_handler))):
+            r_ai = await self.client.post(
+                f"/api/generate/{pid}/score-coverage",
+                json={"use_ai": True},
+            )
+            self.assertEqual(r_ai.status_code, 200, r_ai.text)
+
+        self.assertEqual(len(ai_calls), 1)
+        ai_data = r_ai.json()["data"]
+        self.assertTrue(ai_data["used_ai"])
+        self.assertEqual(ai_data["covered_items"], 2)
+        self.assertEqual(ai_data["uncovered_items"], 2)
+        self.assertEqual(ai_data["coverage_map"]["拟派项目负责人资历"], "3.4 核心团队与项目经理配置")
+        self.assertEqual(ai_data["coverage_map"]["故障恢复"], "3.5 容灾备份与应急预案")
+        self.assertIn("n_3_4", ai_data["node_score_mappings"])
+        self.assertIn("n_3_5", ai_data["node_score_mappings"])
+
+        uncovered_by_name = {u["score_item"]: u for u in ai_data["uncovered_detail"]}
+        self.assertEqual(uncovered_by_name["本地化售后网点证明"]["suggested_parent_id"], "ch_5")
+        self.assertEqual(uncovered_by_name["本地化售后网点证明"]["suggested_parent_title"], "第五章 售后服务方案")
+        self.assertEqual(uncovered_by_name["信息安全等级保护设计"]["suggested_parent_id"], "")
+        self.assertEqual(uncovered_by_name["信息安全等级保护设计"]["suggested_parent_title"], "")
+
+        # 3) 验证 Outline.tree 已回写节点 score_mapping，再次普通 GET（use_ai=False）0 延迟直读命中
+        with patch.object(
+            generate_router,
+            "get_agent_llm",
+            new=AsyncMock(side_effect=AssertionError("use_ai=False 不应触发 LLM")),
+        ):
+            r_cached = await self.client.get(f"/api/generate/{pid}/score-coverage")
+            self.assertEqual(r_cached.status_code, 200, r_cached.text)
+        cached_data = r_cached.json()["data"]
+        self.assertFalse(cached_data["used_ai"])
+        self.assertEqual(cached_data["covered_items"], 2)
+        self.assertEqual(cached_data["coverage_map"]["拟派项目负责人资历"], "3.4 核心团队与项目经理配置")
+        self.assertEqual(cached_data["coverage_map"]["故障恢复"], "3.5 容灾备份与应急预案")
+        self.assertNotIn("信息安全等级保护设计", cached_data["coverage_map"])
+
+        # 4) AgentDisabledError 时优雅降级为高精度规则核对，绝不抛 500
+        with patch.object(
+            generate_router,
+            "get_agent_llm",
+            new=AsyncMock(side_effect=AgentDisabledError("outline", "目录生成智能体")),
+        ):
+            r_degrade = await self.client.get(f"/api/generate/{pid}/score-coverage?use_ai=true")
+            self.assertEqual(r_degrade.status_code, 200, r_degrade.text)
+        degrade_data = r_degrade.json()["data"]
+        self.assertFalse(degrade_data["used_ai"])
+        self.assertEqual(degrade_data["covered_items"], 2)
+
+    async def test_four_level_subsection_e2e_targeted_rewrite_and_insert(self) -> None:
+        pid = await self._create_project_with_multi_docs("四级小节全链路定向重写与补写测试")
+        nodes = [
+            {
+                "id": "nid_ch2",
+                "title": "第二章 平台架构设计",
+                "level": 1,
+                "chapter_type": "tech",
+                "children": [
+                    {
+                        "id": "n_2_1",
+                        "title": "2.1 数据处理中心",
+                        "level": 2,
+                        "children": [
+                            {
+                                "id": "n_2_1_1",
+                                "title": "2.1.1 采集子系统",
+                                "level": 3,
+                                "children": [
+                                    {"id": "n_2_1_1_1", "title": "2.1.1.1 协议适配引擎", "level": 4, "children": []},
+                                    {"id": "n_2_1_1_2", "title": "2.1.1.2 边缘缓存机制", "level": 4, "children": []},
+                                ],
+                            },
+                            {
+                                "id": "n_2_1_2",
+                                "title": "2.1.2 数据治理引擎",
+                                "level": 3,
+                                "children": [],
+                            },
+                        ],
+                    },
+                    {
+                        "id": "n_2_2",
+                        "title": "2.2 安全合规保障",
+                        "level": 2,
+                        "children": [],
+                    },
+                ],
+            }
+        ]
+        r_put = await self.client.put(f"/api/generate/{pid}/outline", json={"nodes": nodes})
+        self.assertEqual(r_put.status_code, 200, r_put.text)
+        ch_meta = ((await self.client.get(f"/api/generate/{pid}/outline")).json().get("score_mapping") or {}).get("chapters") or {}
+        cid = next(str(k) for k, v in ch_meta.items() if isinstance(v, dict) and v.get("node_id") == "nid_ch2")
+
+        # 初始状态故意缺失四级小节 2.1.1.2，验证精准补写且不重复输出 ## 2.1 / ### 2.1.1
+        block_2_1_1_1 = "#### 2.1.1.1 协议适配引擎\n【KEEP-L4-1】支持 MQTT/Modbus/GB28181 并发协议解析，严禁改动。"
+        block_2_1_2 = "### 2.1.2 数据治理引擎\n【KEEP-L3-2】元数据血缘追踪与质量评分规则，严禁改动。"
+        block_2_2 = "## 2.2 安全合规保障\n【KEEP-L2-2】通过等保三级与国密 SM4 加密认证，严禁改动。"
+        partial_md = "\n\n".join([
+            "## 2.1 数据处理中心",
+            "### 2.1.1 采集子系统",
+            block_2_1_1_1,
+            block_2_1_2,
+            block_2_2,
+        ])
+        await self.client.put(f"/api/generate/{pid}/content/{cid}", json={"content": partial_md})
+
+        # 1) 单独补写缺失的四级小节 2.1.1.2
+        fill_calls: list[str] = []
+
+        class _FillL4Gateway:
+            default_model = "mock-l4-fill"
+
+            async def stream_chat(self, *, messages, max_tokens=2048, temperature=None):
+                fill_calls.append(messages[0]["content"])
+                yield "2.1.1.2补写内容：本地环形队列与断网续传缓存，零丢包保障（L4-FILLED-2）。"
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_FillL4Gateway())):
+            r_fill = await self.client.post(
+                f"/api/generate/{pid}/content/{cid}/subsection/n_2_1_1_2/generate",
+                json={"mode": "C"},
+            )
+            self.assertEqual(r_fill.status_code, 200, r_fill.text)
+            fill_body = r_fill.json()
+
+        self.assertEqual(len(fill_calls), 1)
+        self.assertEqual(fill_body["action"], "inserted")
+        self.assertEqual(fill_body["chapter"]["status"], "generated")
+        filled_md = fill_body["chapter"]["content"]
+        self.assertEqual(filled_md.count("## 2.1 数据处理中心"), 1)
+        self.assertEqual(filled_md.count("### 2.1.1 采集子系统"), 1)
+        self.assertIn("#### 2.1.1.2 边缘缓存机制\n2.1.1.2补写内容：", filled_md)
+        self.assertIn(block_2_1_1_1, filled_md)
+        self.assertIn(block_2_1_2, filled_md)
+        self.assertIn(block_2_2, filled_md)
+        self.assertLess(filled_md.index("#### 2.1.1.1 协议适配引擎"), filled_md.index("#### 2.1.1.2 边缘缓存机制"))
+        self.assertLess(filled_md.index("#### 2.1.1.2 边缘缓存机制"), filled_md.index("### 2.1.2 数据治理引擎"))
+
+        # 2) 流式端点传入三级父节点 ID ["n_2_1_1"] 定向重写其下全部四级细项（2.1.1.1 & 2.1.1.2）
+        parent_rewrite_calls: list[str] = []
+
+        class _ParentL3RewriteGateway:
+            default_model = "mock-l3-parent-rewrite"
+
+            async def stream_chat(self, *, messages, max_tokens=2048, temperature=None):
+                sys_m = messages[0]["content"]
+                parent_rewrite_calls.append(sys_m)
+                if "本次仅撰写「2.1.1.1 协议适配引擎」" in sys_m:
+                    yield "2.1.1.1升级版：支持 12000 QPS 协议解析（L4-REWRITTEN-1）。"
+                elif "本次仅撰写「2.1.1.2 边缘缓存机制」" in sys_m:
+                    yield "2.1.1.2升级版：断网续传缓存容量 72 小时（L4-REWRITTEN-2）。"
+                else:
+                    raise AssertionError(f"不应触及父节 2.1.1 之外的小节: {sys_m[:120]}")
+
+        with patch.object(generate_router, "get_agent_llm", new=AsyncMock(return_value=_ParentL3RewriteGateway())):
+            r_stream = await self.client.post(
+                f"/api/generate/{pid}/content/stream/{cid}",
+                json={
+                    "mode": "C",
+                    "target_sub_node_ids": ["n_2_1_1"],
+                    "use_existing_content": True,
+                    "revision_instruction": "全面升级 2.1.1 采集子系统的吞吐与缓存指标",
+                },
+            )
+            self.assertEqual(r_stream.status_code, 200, r_stream.text)
+            events = self._parse_sse_events(r_stream.text)
+
+        self.assertEqual(len(parent_rewrite_calls), 2)
+        done_ev = next((ev for ev in events if ev.get("done")), None)
+        self.assertIsNotNone(done_ev)
+        self.assertEqual(done_ev["targeted_subsections"], ["n_2_1_1_1", "n_2_1_1_2"])
+
+        final_md = (await self.client.get(f"/api/generate/{pid}/content/{cid}")).json()["chapter"]["content"]
+        self.assertEqual(final_md.count("## 2.1 数据处理中心"), 1)
+        self.assertEqual(final_md.count("### 2.1.1 采集子系统"), 1)
+        self.assertIn("#### 2.1.1.1 协议适配引擎\n2.1.1.1升级版", final_md)
+        self.assertIn("#### 2.1.1.2 边缘缓存机制\n2.1.1.2升级版", final_md)
+        # 未涉及的三级兄弟 2.1.2 与二级兄弟 2.2 逐字保留
+        self.assertIn(block_2_1_2, final_md)
+        self.assertIn(block_2_2, final_md)
+
+
+class TestScoreCoverageAndFourLevelUnitSpecs(unittest.IsolatedAsyncioTestCase):
+    """任务 1 & 任务 2 核心单测：评分覆盖双层引擎 + 1~4 级大纲与四级小节递归切分/替换/点名。"""
+
+    async def test_score_coverage_rule_layer_reads_bindings_and_rejects_generic_false_positive(self) -> None:
+        outline_sections = [
+            {"id": "n1", "title": "第一章 项目基本信息", "level": 1, "children": []},
+            {"id": "n2", "title": "第二章 安全管理方案", "level": 1, "children": []},
+            {
+                "id": "n3",
+                "title": "第三章 项目实施与团队",
+                "level": 1,
+                "children": [
+                    {
+                        "id": "n3_1",
+                        "title": "3.1 组织架构",
+                        "level": 2,
+                        "children": [
+                            {
+                                "id": "n3_1_1",
+                                "title": "3.1.1 核心人员配置",
+                                "level": 3,
+                                "children": [
+                                    {
+                                        "id": "n3_1_1_1",
+                                        "title": "3.1.1.1 项目经理与技术负责人履历",
+                                        "level": 4,
+                                        "score_mapping": [{"sp_id": "SP-2", "score": 15}],
+                                        "children": [],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+            {
+                "id": "n4",
+                "title": "第四章 同类项目业绩及证明",
+                "level": 1,
+                "children": [],
+            },
+            {
+                "id": "n5",
+                "title": "第五章 售后服务方案",
+                "level": 1,
+                "score_mapping": ["sp_4"],
+                "children": [],
+            },
+        ]
+        scoring_points = [
+            {"id": "SP-001", "category": "技术", "item": "信息安全等级保护设计", "score": 20},
+            {"id": "SP-002", "category": "团队", "item": "拟派项目负责人资历", "score": 15},
+            {"id": "SP-003", "category": "商务", "item": "类似项目业绩", "score": 10},
+            {"id": "SP-004", "category": "售后", "item": "运维响应与培训承诺", "score": 15},
+        ]
+
+        res = await ScoreCoverageSkill().execute(
+            SkillContext(
+                project_id="proj-cov-rule",
+                db=None,
+                llm=None,
+                parameters={
+                    "scoring_points": scoring_points,
+                    "outline_sections": outline_sections,
+                    "use_ai": False,
+                },
+            )
+        )
+        self.assertTrue(res.success, res.error)
+        data = res.data
+        self.assertFalse(data["used_ai"])
+        # 严格拒绝《项目基本信息》/《安全管理方案》对《信息安全等级保护设计》的单泛词假覆盖！
+        self.assertNotIn("信息安全等级保护设计", data["coverage_map"])
+        # 精确直读四级节点 score_mapping（SP-2 <-> SP-002）与一级节点 score_mapping（sp_4 <-> SP-004）
+        self.assertEqual(data["coverage_map"]["拟派项目负责人资历"], "3.1.1.1 项目经理与技术负责人履历")
+        self.assertEqual(data["coverage_map"]["运维响应与培训承诺"], "第五章 售后服务方案")
+        # 未绑定但高置信专业词重合（类似项目业绩 <-> 同类项目业绩及证明）精准命中
+        self.assertEqual(data["coverage_map"]["类似项目业绩"], "第四章 同类项目业绩及证明")
+        self.assertEqual(data["covered_items"], 3)
+        self.assertEqual(data["uncovered_items"], 1)
+        self.assertEqual(data["uncovered_detail"][0]["score_item"], "信息安全等级保护设计")
+        self.assertEqual(data["uncovered_detail"][0]["suggested_parent_id"], "")
+        self.assertEqual(data["uncovered_detail"][0]["suggested_parent_title"], "")
+
+    async def test_score_coverage_ai_timeout_gracefully_falls_back_to_rule_layer(self) -> None:
+        def _timeout_handler(_messages, _call_no, _kwargs):
+            raise TimeoutError("模拟 AI 语义核对超时")
+
+        res = await ScoreCoverageSkill().execute(
+            SkillContext(
+                project_id="proj-cov-timeout",
+                db=None,
+                llm=_ScriptedLLM(_timeout_handler),
+                parameters={
+                    "scoring_points": [
+                        {"id": "SP-001", "category": "技术", "item": "信息安全等级保护设计", "score": 20},
+                        {"id": "SP-002", "category": "售后", "item": "售后服务方案", "score": 10},
+                    ],
+                    "outline_sections": [
+                        {"id": "n1", "title": "项目基本信息", "level": 1, "children": []},
+                        {"id": "n2", "title": "售后服务方案", "level": 1, "children": []},
+                    ],
+                    "use_ai": True,
+                },
+            )
+        )
+        self.assertTrue(res.success, res.error)
+        self.assertFalse(res.data["used_ai"])
+        self.assertNotIn("信息安全等级保护设计", res.data["coverage_map"])
+        self.assertEqual(res.data["coverage_map"]["售后服务方案"], "售后服务方案")
+
+    async def test_outline_gen_preserves_four_levels_end_to_end(self) -> None:
+        def _four_level_handler(messages: list[dict[str, Any]], _call_no: int, _kwargs: dict[str, Any]) -> dict[str, Any]:
+            sys_m = messages[0]["content"]
+            if "一级目录" in sys_m:
+                return {
+                    "chapters": [
+                        {"id": "ch_1", "title": "第一章 总体架构", "chapter_type": "tech"},
+                        {"id": "ch_2", "title": "第二章 实施方案", "chapter_type": "impl"},
+                        {"id": "ch_3", "title": "第三章 售后服务", "chapter_type": "service"},
+                    ]
+                }
+            return {
+                "children": [
+                    {
+                        "id": "sec_1",
+                        "title": "1.1 数据处理中心",
+                        "children": [
+                            {
+                                "id": "sub_1",
+                                "title": "1.1.1 采集子系统",
+                                "children": [
+                                    {"id": "leaf_1", "title": "1.1.1.1 协议适配引擎", "children": []},
+                                    {"id": "leaf_2", "title": "1.1.1.2 边缘缓存机制", "children": []},
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+
+        res = await OutlineGenSkill().execute(
+            SkillContext(
+                project_id="proj-l4-outline",
+                db=None,
+                llm=_ScriptedLLM(_four_level_handler),
+                parameters={"mode": "free", "document_text": "智慧城市平台建设招标文件正文内容。"},
+            )
+        )
+        self.assertTrue(res.success, res.error)
+        ch0 = res.data["outline"]["chapters"][0]
+        l2 = ch0["children"][0]
+        l3 = l2["children"][0]
+        l4_list = l3["children"]
+        self.assertEqual(l2["level"], 2)
+        self.assertEqual(l3["level"], 3)
+        self.assertEqual(len(l4_list), 2)
+        self.assertEqual([n["level"] for n in l4_list], [4, 4])
+        self.assertEqual([n["id"] for n in l4_list], ["leaf_1", "leaf_2"])
+        self.assertEqual([n["title"] for n in l4_list], ["1.1.1.1 协议适配引擎", "1.1.1.2 边缘缓存机制"])
+
+        # 验证 _fix_outline_node / _format_outline_summary / _format_single_chapter_suboutline / 增量序列化与对齐均无损保留四级
+        fixed = _fix_outline_node(ch0, "", 1, 1)
+        self.assertEqual(len(fixed["children"][0]["children"][0]["children"]), 2)
+        summary = _format_outline_summary([fixed])
+        self.assertIn("1.1.1.1 协议适配引擎", summary)
+        self.assertIn("1.1.1.2 边缘缓存机制", summary)
+        sub_summary = _format_single_chapter_suboutline(fixed)
+        self.assertIn("1.1.1.1 协议适配引擎", sub_summary)
+        serialized = _serialize_baseline_tree_for_edit([fixed])
+        self.assertEqual(len(serialized[0]["children"][0]["children"][0]["children"]), 2)
+        reconciled, _ = _reconcile_incremental_outline(serialized, [fixed])
+        self.assertEqual(
+            [n["id"] for n in reconciled[0]["children"][0]["children"][0]["children"]],
+            ["leaf_1", "leaf_2"],
+        )
+
+    async def test_four_level_subsection_ops_and_content_gen_headings(self) -> None:
+        # 1) format_section_heading 2/3/4 级编号与原编号保留
+        self.assertEqual(format_section_heading("协议适配引擎", 0, depth=4), "1. 协议适配引擎")
+        self.assertEqual(format_section_heading("边缘缓存机制", 1, depth=4), "2. 边缘缓存机制")
+        self.assertEqual(format_section_heading("2.1.1.1 协议适配引擎", 0, depth=4), "2.1.1.1 协议适配引擎")
+        self.assertEqual(format_section_heading("1. 协议适配引擎", 0, depth=4), "1. 协议适配引擎")
+
+        outline_node = {
+            "id": "ch_2",
+            "title": "第二章 平台设计",
+            "level": 1,
+            "chapter_type": "tech",
+            "children": [
+                {
+                    "id": "n_2_1",
+                    "title": "2.1 数据处理中心",
+                    "level": 2,
+                    "children": [
+                        {
+                            "id": "n_2_1_1",
+                            "title": "2.1.1 采集子系统",
+                            "level": 3,
+                            "children": [
+                                {"id": "n_2_1_1_1", "title": "2.1.1.1 协议适配引擎", "level": 4, "children": []},
+                                {"id": "n_2_1_1_2", "title": "2.1.1.2 边缘缓存机制", "level": 4, "children": []},
+                            ],
+                        },
+                        {"id": "n_2_1_2", "title": "2.1.2 数据治理引擎", "level": 3, "children": []},
+                    ],
+                },
+                {"id": "n_2_2", "title": "2.2 安全合规保障", "level": 2, "children": []},
+            ],
+        }
+
+        # 2) collect_subsection_units 与 collect_generation_units 完整祖先链与组头
+        units = collect_subsection_units(outline_node)
+        gen_units = collect_generation_units(outline_node)
+        self.assertEqual([u["sub_node_id"] for u in units], ["n_2_1_1_1", "n_2_1_1_2", "n_2_1_2", "n_2_2"])
+        self.assertEqual([u["sub_node_id"] for u in gen_units], ["n_2_1_1_1", "n_2_1_1_2", "n_2_1_2", "n_2_2"])
+        self.assertEqual([u["level"] for u in units], [4, 4, 3, 2])
+        self.assertEqual(units[0]["ancestor_ids"], ["n_2_1", "n_2_1_1"])
+        self.assertEqual(units[0]["ancestor_titles"], ["2.1 数据处理中心", "2.1.1 采集子系统"])
+        self.assertEqual(units[0]["ancestor_headings"], ["## 2.1 数据处理中心", "### 2.1.1 采集子系统"])
+        self.assertEqual(units[0]["emit_group_headings"], ["## 2.1 数据处理中心", "### 2.1.1 采集子系统"])
+        self.assertEqual(units[1]["emit_group_headings"], [])
+        self.assertEqual(units[0]["markdown_heading"], "#### 2.1.1.1 协议适配引擎")
+        self.assertEqual(units[2]["markdown_heading"], "### 2.1.2 数据治理引擎")
+        self.assertEqual(units[3]["markdown_heading"], "## 2.2 安全合规保障")
+
+        # 3) resolve_target_subsection_units：显式四级叶子/三级父节/二级父节 + 自然语言四级/三级编号展开
+        r_l4 = resolve_target_subsection_units(outline_node, target_sub_node_ids=["n_2_1_1_2"])
+        self.assertTrue(r_l4["is_targeted"])
+        self.assertEqual(r_l4["target_sub_node_ids"], ["n_2_1_1_2"])
+
+        r_l3_parent = resolve_target_subsection_units(outline_node, target_sub_node_ids=["n_2_1_1"])
+        self.assertEqual(r_l3_parent["target_sub_node_ids"], ["n_2_1_1_1", "n_2_1_1_2"])
+
+        r_l2_parent = resolve_target_subsection_units(outline_node, target_sub_node_ids=["n_2_1"])
+        self.assertEqual(r_l2_parent["target_sub_node_ids"], ["n_2_1_1_1", "n_2_1_1_2", "n_2_1_2"])
+
+        r_nl_l4 = resolve_target_subsection_units(
+            outline_node,
+            revision_instruction="重写 2.1.1.1 和 2.1.1.2，补充并发指标",
+        )
+        self.assertTrue(r_nl_l4["is_targeted"])
+        self.assertEqual(r_nl_l4["target_sub_node_ids"], ["n_2_1_1_1", "n_2_1_1_2"])
+
+        r_nl_l3 = resolve_target_subsection_units(
+            outline_node,
+            revision_instruction="把 2.1.1 重写一遍，强化断网续传说明",
+        )
+        self.assertTrue(r_nl_l3["is_targeted"])
+        self.assertEqual(r_nl_l3["target_sub_node_ids"], ["n_2_1_1_1", "n_2_1_1_2"])
+
+        # 4) 缺失三级祖先标题时插入四级小节：仅补齐缺失的 ### 2.1.1，不重复 ## 2.1，兄弟 2.1.2/2.2 逐字不变
+        partial_without_l3_header = "\n\n".join([
+            "## 2.1 数据处理中心",
+            "### 2.1.2 数据治理引擎\n治理引擎逐字锁定（VERBATIM-2.1.2）。",
+            "## 2.2 安全合规保障\n安全合规逐字锁定（VERBATIM-2.2）。",
+        ])
+        ins_res = replace_or_insert_subsection(
+            partial_without_l3_header,
+            outline_node,
+            "n_2_1_1_1",
+            "协议适配补写正文（NEW-2.1.1.1）。",
+        )
+        self.assertEqual(ins_res["action"], "inserted")
+        merged = ins_res["content"]
+        self.assertEqual(merged.count("## 2.1 数据处理中心"), 1)
+        self.assertEqual(merged.count("### 2.1.1 采集子系统"), 1)
+        self.assertIn("#### 2.1.1.1 协议适配引擎\n协议适配补写正文（NEW-2.1.1.1）。", merged)
+        self.assertIn("### 2.1.2 数据治理引擎\n治理引擎逐字锁定（VERBATIM-2.1.2）。", merged)
+        self.assertIn("## 2.2 安全合规保障\n安全合规逐字锁定（VERBATIM-2.2）。", merged)
+        self.assertLess(merged.index("## 2.1 数据处理中心"), merged.index("### 2.1.1 采集子系统"))
+        self.assertLess(merged.index("### 2.1.1 采集子系统"), merged.index("#### 2.1.1.1 协议适配引擎"))
+        self.assertLess(merged.index("#### 2.1.1.1 协议适配引擎"), merged.index("### 2.1.2 数据治理引擎"))
+
+        # 5) 整章首次生成产出严格 ## / ### / #### 树形 Markdown 且无重复祖先标题
+        def _l4_gen_handler(messages: list[dict[str, Any]], _call_no: int, _kwargs: dict[str, Any]) -> dict[str, Any]:
+            sys_m = messages[0]["content"]
+            if "2.1.1.1 协议适配引擎" in sys_m:
+                return {"content": "协议适配引擎支持主流工业与视频协议高并发接入，延迟低于 10ms。"}
+            if "2.1.1.2 边缘缓存机制" in sys_m:
+                return {"content": "边缘缓存支持 72 小时离线缓存与断点续传机制，丢包率为 0%。"}
+            if "2.1.2 数据治理引擎" in sys_m:
+                return {"content": "数据治理引擎内置 200 条清洗校验规则，准确率不低于 99.9%。"}
+            return {"content": "安全合规保障严格遵循 GB/T 22239 等保三级与国密 SM4 全链路加密。"}
+
+        gen_res = await ContentGenSkill().execute(
+            SkillContext(
+                project_id="proj-l4-gen",
+                db=None,
+                llm=_ScriptedLLM(_l4_gen_handler),
+                parameters={
+                    "mode": "C",
+                    "chapter_title": "第二章 平台设计",
+                    "chapter_outline": outline_node,
+                },
+            )
+        )
+        self.assertTrue(gen_res.success, gen_res.error)
+        md = gen_res.data["content"]
+        self.assertEqual(md.count("## 2.1 数据处理中心"), 1)
+        self.assertEqual(md.count("### 2.1.1 采集子系统"), 1)
+        self.assertIn("#### 2.1.1.1 协议适配引擎\n", md)
+        self.assertIn("#### 2.1.1.2 边缘缓存机制\n", md)
+        self.assertIn("### 2.1.2 数据治理引擎\n", md)
+        self.assertIn("## 2.2 安全合规保障\n", md)
+        # 解析回校验全部 4 个叶子小节 100% 命中
+        parsed_back = parse_chapter_subsections(md, outline_node)
+        self.assertEqual(len(parsed_back["subsections"]), 4)
+        self.assertTrue(all(s["matched"] and s["has_content"] for s in parsed_back["subsections"]))
+        self.assertIn("n_2_1", parsed_back["group_boundaries"])
+        self.assertIn("n_2_1_1", parsed_back["group_boundaries"])
 
 
 if __name__ == "__main__":

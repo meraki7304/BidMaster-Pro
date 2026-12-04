@@ -1489,7 +1489,7 @@ def _parse_flat_sections_to_outline_nodes(
     flat_sections: list[dict], structure_type: str
 ) -> list[dict]:
     roots: list[dict] = []
-    last_level1: dict | None = None
+    last_by_level: dict[int, dict] = {}
     ts = int(time.time() * 1000)
     for idx, sec in enumerate(flat_sections):
         if not isinstance(sec, dict):
@@ -1516,12 +1516,22 @@ def _parse_flat_sections_to_outline_nodes(
             node["is_volume"] = bool(sec["is_volume"])
         if sec.get("description"):
             node["description"] = str(sec["description"])
-        if level <= 1 or last_level1 is None:
+        if level <= 1 or 1 not in last_by_level:
             node["level"] = 1
             roots.append(node)
-            last_level1 = node
+            last_by_level = {1: node}
         else:
-            last_level1["children"].append(node)
+            clamped = min(level, 4)
+            parent_level = clamped - 1
+            while parent_level >= 1 and parent_level not in last_by_level:
+                parent_level -= 1
+            actual_level = parent_level + 1
+            node["level"] = actual_level
+            last_by_level[parent_level]["children"].append(node)
+            last_by_level[actual_level] = node
+            for deeper in list(last_by_level.keys()):
+                if deeper > actual_level:
+                    del last_by_level[deeper]
     return roots
 
 
@@ -1742,12 +1752,72 @@ async def generate_structure(
     }
 
 
+def _collect_outline_node_ids(nodes: list) -> set[str]:
+    """递归收集 1~4+ 级大纲树中的全部非空节点 ID。"""
+    ids: set[str] = set()
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        nid = str(node.get("id") or "").strip()
+        if nid and nid.lower() not in ("none", "null", "undefined"):
+            ids.add(nid)
+        children = node.get("children")
+        if isinstance(children, list) and children:
+            ids.update(_collect_outline_node_ids(children))
+    return ids
+
+
+def _apply_score_mappings_to_outline_tree(
+    tree: dict,
+    updated_score_mappings: dict[str, list[dict]],
+    evaluated_node_ids: set[str],
+) -> tuple[dict, bool]:
+    """将 AI 语义核对得到的 node_id -> score_mapping 回写到 Outline.tree 对应节点（支持 1~4 级）。"""
+    import copy
+
+    chapters = tree.get("chapters")
+    if not isinstance(chapters, list) or not chapters:
+        return tree, False
+
+    tree_node_ids = _collect_outline_node_ids(chapters)
+    matched_mapping_ids = set(updated_score_mappings.keys()) & tree_node_ids
+    matched_eval_ids = evaluated_node_ids & tree_node_ids
+    if not matched_mapping_ids and not matched_eval_ids:
+        return tree, False
+
+    new_tree = copy.deepcopy(tree)
+    dirty = False
+
+    def _walk(nodes: list) -> None:
+        nonlocal dirty
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            nid = str(node.get("id") or "").strip()
+            if nid and nid in updated_score_mappings:
+                new_val = copy.deepcopy(updated_score_mappings[nid])
+                if node.get("score_mapping") != new_val:
+                    node["score_mapping"] = new_val
+                    dirty = True
+            elif nid and nid in matched_eval_ids:
+                if isinstance(node.get("score_mapping"), list) and node["score_mapping"]:
+                    node["score_mapping"] = []
+                    dirty = True
+            children = node.get("children")
+            if isinstance(children, list) and children:
+                _walk(children)
+
+    _walk(new_tree["chapters"])
+    return new_tree, dirty
+
+
 async def _evaluate_score_coverage_impl(
     project_id: str,
     db: AsyncSession,
     current_user: User,
     nodes: list | None = None,
     auto_save: bool = False,
+    use_ai: bool = False,
 ) -> dict:
     project = await load_project_with_access(db, project_id, current_user)
 
@@ -1790,26 +1860,27 @@ async def _evaluate_score_coverage_impl(
 
     outline_sections: list = []
     saved_outline = False
+    db_outline: Outline | None = None
     if isinstance(nodes, list) and len(nodes) > 0:
         tree_data = _nodes_to_outline_tree(nodes)
+        outline_result = await db.execute(
+            select(Outline).where(Outline.project_id == project.id)
+        )
+        db_outline = outline_result.scalar_one_or_none()
         if auto_save:
-            outline_result = await db.execute(
-                select(Outline).where(Outline.project_id == project.id)
-            )
-            existing_outline = outline_result.scalar_one_or_none()
             if (
-                existing_outline
-                and isinstance(existing_outline.tree, dict)
-                and "coverage" in existing_outline.tree
+                db_outline
+                and isinstance(db_outline.tree, dict)
+                and "coverage" in db_outline.tree
                 and "coverage" not in tree_data
             ):
-                tree_data["coverage"] = existing_outline.tree["coverage"]
-            outline = await upsert_outline(
+                tree_data["coverage"] = db_outline.tree["coverage"]
+            db_outline = await upsert_outline(
                 db,
                 project.id,
                 tree_data,
-                mode=existing_outline.mode if existing_outline else "free",
-                score_mapping=existing_outline.score_mapping if existing_outline else {},
+                mode=db_outline.mode if db_outline else "free",
+                score_mapping=db_outline.score_mapping if db_outline else {},
                 match_by_node_id=True,
                 version_source="manual_save",
                 version_note="补齐评分章节前备份",
@@ -1823,20 +1894,33 @@ async def _evaluate_score_coverage_impl(
         outline_result = await db.execute(
             select(Outline).where(Outline.project_id == project.id)
         )
-        outline = outline_result.scalar_one_or_none()
-        if outline and outline.tree:
-            # 保留完整章节节点树（含二三级子节），供 ScoreCoverageSkill 递归匹配评分项
-            if isinstance(outline.tree, dict):
-                raw_nodes = outline.tree.get("chapters", []) or []
-            elif isinstance(outline.tree, list):
-                raw_nodes = outline.tree
+        db_outline = outline_result.scalar_one_or_none()
+        if db_outline and db_outline.tree:
+            # 保留完整章节节点树（含 1~4 级子节），供 ScoreCoverageSkill 递归匹配评分项
+            if isinstance(db_outline.tree, dict):
+                raw_nodes = db_outline.tree.get("chapters", []) or []
+            elif isinstance(db_outline.tree, list):
+                raw_nodes = db_outline.tree
             else:
                 raw_nodes = []
             outline_sections = [n for n in raw_nodes if isinstance(n, (dict, str))]
 
     from services.generate.skills.structure_template_skill import ScoreCoverageSkill
 
-    gateway = get_llm_gateway()
+    gateway = None
+    effective_use_ai = bool(use_ai)
+    if effective_use_ai:
+        from services.llm_factory import AgentDisabledError
+
+        try:
+            gateway = await get_agent_llm("outline", db, fallback_gateway=get_llm_gateway())
+        except (AgentDisabledError, Exception) as llm_err:
+            logger.warning(
+                f"[评分覆盖率] 获取 outline Agent LLM 失败，优雅降级为高精度规则核对: {llm_err}"
+            )
+            gateway = None
+            effective_use_ai = False
+
     skill = ScoreCoverageSkill()
     ctx = SkillContext(
         project_id=project_id,
@@ -1847,9 +1931,31 @@ async def _evaluate_score_coverage_impl(
             "scoring_points": scoring_points,
             "key_points": key_points,
             "outline_sections": outline_sections,
+            "use_ai": effective_use_ai,
         },
     )
     skill_result = await skill.safe_execute(ctx)
+
+    # AI 语义核对成功后，将更新后的节点 score_mapping 缓存回写到 Outline.tree 并 commit（下次普通打开 0 延迟秒读）
+    if (
+        effective_use_ai
+        and skill_result.success
+        and isinstance(skill_result.data, dict)
+        and skill_result.data.get("used_ai")
+        and db_outline is not None
+        and isinstance(db_outline.tree, dict)
+    ):
+        updated_score_mappings = skill_result.data.get("node_score_mappings")
+        if isinstance(updated_score_mappings, dict):
+            evaluated_ids = _collect_outline_node_ids(outline_sections)
+            updated_tree, dirty = _apply_score_mappings_to_outline_tree(
+                db_outline.tree,
+                updated_score_mappings,
+                evaluated_ids,
+            )
+            if dirty:
+                db_outline.tree = updated_tree
+                await db.commit()
 
     resp = {
         "success": skill_result.success,
@@ -1864,6 +1970,7 @@ async def _evaluate_score_coverage_impl(
 @router.get("/{project_id}/score-coverage")
 async def get_score_coverage(
     project_id: str,
+    use_ai: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1871,26 +1978,30 @@ async def get_score_coverage(
         project_id=project_id,
         db=db,
         current_user=current_user,
+        use_ai=use_ai,
     )
 
 
 @router.post("/{project_id}/score-coverage")
 async def evaluate_score_coverage(
     project_id: str,
+    use_ai: bool = False,
     body: dict | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """实时评估大纲评分覆盖率：支持传入前端未落库节点树并可选自动落库同步章节。"""
+    """实时评估大纲评分覆盖率：支持传入前端未落库节点树、按需 AI 语义核对并可选自动落库同步章节。"""
     payload = body if isinstance(body, dict) else {}
     nodes = payload.get("nodes")
     auto_save = bool(payload.get("auto_save", False))
+    effective_use_ai = bool(payload.get("use_ai", use_ai))
     return await _evaluate_score_coverage_impl(
         project_id=project_id,
         db=db,
         current_user=current_user,
         nodes=nodes if isinstance(nodes, list) else None,
         auto_save=auto_save,
+        use_ai=effective_use_ai,
     )
 
 
@@ -1960,6 +2071,8 @@ async def list_chapters(
                     "level": s["level"],
                     "parent_id": s["parent_id"],
                     "parent_title": s["parent_title"],
+                    "ancestor_ids": s.get("ancestor_ids", []),
+                    "ancestor_titles": s.get("ancestor_titles", []),
                     "word_count": s["word_count"],
                     "has_content": s["has_content"],
                     "matched": s["matched"],
@@ -3721,9 +3834,18 @@ async def _build_chapter_tender_context_bundle(
             chosen_sp = list(scoring_points[:16])
         else:
             mapped_sp_ids: set[str] = set()
-            for raw_sm in (chapter_meta.get("score_mapping") or []) + (
-                (outline_node.get("score_mapping") or []) if isinstance(outline_node, dict) and isinstance(outline_node.get("score_mapping"), list) else []
-            ):
+            raw_sm_entries: list[Any] = list(chapter_meta.get("score_mapping") or [])
+
+            def _collect_node_sm(node: Any) -> None:
+                if not isinstance(node, dict):
+                    return
+                if isinstance(node.get("score_mapping"), list):
+                    raw_sm_entries.extend(node["score_mapping"])
+                for child in node.get("children") or []:
+                    _collect_node_sm(child)
+
+            _collect_node_sm(outline_node)
+            for raw_sm in raw_sm_entries:
                 if isinstance(raw_sm, str):
                     mapped_sp_ids.add(raw_sm.strip())
                 elif isinstance(raw_sm, dict):
@@ -5088,6 +5210,7 @@ async def _stream_generate_chapter_impl(
                 retried_sections: list[str] = []
                 missing_sections: list[str] = []
                 assembled_sections: list[str] = []
+                emitted_ancestor_ids: set[str] = set()
                 max_leaf_retries = 2
                 emitted_preamble = False
 
@@ -5222,9 +5345,18 @@ async def _stream_generate_chapter_impl(
                     leaf_body = strip_disallowed_illustrations(leaf_body, leaf_type)
 
                     sec_parts: list[str] = []
-                    if unit.get("emit_group_heading"):
-                        sec_parts.append(str(unit["emit_group_heading"]))
-                    sec_parts.append(f"{unit['formatted_heading']}\n{leaf_body}")
+                    for a_id, a_heading in zip(
+                        unit.get("ancestor_ids") or [],
+                        unit.get("ancestor_headings") or [],
+                    ):
+                        if a_id not in emitted_ancestor_ids:
+                            emitted_ancestor_ids.add(a_id)
+                            sec_parts.append(str(a_heading))
+                    leaf_heading = str(
+                        unit.get("markdown_heading")
+                        or f"{'#' * max(2, min(int(unit.get('depth') or 2), 6))} {unit['formatted_heading']}"
+                    )
+                    sec_parts.append(f"{leaf_heading}\n{leaf_body}")
                     section_block = "\n\n".join(sec_parts)
                     assembled_sections.append(section_block)
 
@@ -6151,6 +6283,7 @@ async def _do_batch_chapters(
                         local_seen_certs: set[tuple[str, str]] = set()
                         local_cert_owners: dict[tuple[str, str], str] = {}
                         assembled_parts: list[str] = []
+                        emitted_ancestor_ids_batch: set[str] = set()
                         for u_idx, unit in enumerate(leaf_units):
                             sub_title = str(unit["title"])
                             leaf_type = str(unit["chapter_type"])
@@ -6168,9 +6301,18 @@ async def _do_batch_chapters(
                                 )
                             body_u = strip_disallowed_illustrations(body_u, leaf_type)
                             unit_blocks: list[str] = []
-                            if unit.get("emit_group_heading"):
-                                unit_blocks.append(str(unit["emit_group_heading"]))
-                            unit_blocks.append(f"{unit['formatted_heading']}\n{body_u}")
+                            for a_id, a_heading in zip(
+                                unit.get("ancestor_ids") or [],
+                                unit.get("ancestor_headings") or [],
+                            ):
+                                if a_id not in emitted_ancestor_ids_batch:
+                                    emitted_ancestor_ids_batch.add(a_id)
+                                    unit_blocks.append(str(a_heading))
+                            leaf_heading_u = str(
+                                unit.get("markdown_heading")
+                                or f"{'#' * max(2, min(int(unit.get('depth') or 2), 6))} {unit['formatted_heading']}"
+                            )
+                            unit_blocks.append(f"{leaf_heading_u}\n{body_u}")
                             assembled_parts.append("\n\n".join(unit_blocks))
                         clean_content = "\n\n".join(assembled_parts)
                         async with state_lock:

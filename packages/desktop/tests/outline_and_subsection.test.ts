@@ -3,12 +3,14 @@ import test from 'node:test';
 
 import {
   MAX_OUTLINE_LEVEL,
+  buildChapterSubtreeSelectorItems,
   canDemoteOutlineNode,
   canMoveOutlineNode,
   canPromoteOutlineNode,
   collectSubsectionUnits,
   demoteOutlineNode,
   flattenOutlineTree,
+  formatSubsectionHeading,
   moveOutlineNode,
   parseChapterSubsections,
   promoteOutlineNode,
@@ -69,7 +71,8 @@ test('C1: 跨章节移动子节（2.2 移到 1.1 上方）完整保留节点与�
   );
 });
 
-test('C1: 升级（promote）与降级（demote）正确修正整棵子树层级并受最大 3 级保护', () => {
+test('C1: 升级（promote）与降级（demote）正确修正整棵子树层级并受最大 4 级保护（第 5 级拒绝）', () => {
+  assert.equal(MAX_OUTLINE_LEVEL, 4);
   const tree = makeSampleOutline();
 
   // 一级章不可升级；2.2 可升级为一级章且其子节点 2.2.1 同步变为 level 2
@@ -97,16 +100,38 @@ test('C1: 升级（promote）与降级（demote）正确修正整棵子树层级
   assert.equal(demoted[0].children?.[0].children?.[0].id, 'node_1_2');
   assert.equal(demoted[0].children?.[0].children?.[0].level, 3);
 
-  // 2.2 带有三级子节点 2.2.1，降级到 2.1 下面会使 2.2.1 变成 level 4 -> 必须拒绝
-  assert.equal(canDemoteOutlineNode(tree, 'node_2_2', MAX_OUTLINE_LEVEL), false);
-  assert.equal(demoteOutlineNode(tree, 'node_2_2', MAX_OUTLINE_LEVEL), null);
+  // 2.2 带有三级子节点 2.2.1，降级到 2.1 下面后 2.2 变 level 3、2.2.1 变 level 4 -> 允许（支持 4 级）
+  assert.equal(canDemoteOutlineNode(tree, 'node_2_2', MAX_OUTLINE_LEVEL), true);
+  const demotedTo4 = demoteOutlineNode(tree, 'node_2_2', MAX_OUTLINE_LEVEL);
+  assert.ok(demotedTo4);
+  const moved22 = demotedTo4[1].children?.[0].children?.[0];
+  assert.equal(moved22?.id, 'node_2_2');
+  assert.equal(moved22?.level, 3);
+  assert.equal(moved22?.children?.[0].id, 'node_2_2_1');
+  assert.equal(moved22?.children?.[0].level, 4);
+
+  // 若 2.2 已含四级孙节 2.2.1.1，再次降级到 2.1 下会使孙节变成第 5 级 -> 必须拒绝
+  const treeWithLevel4: OutlineTreeNode[] = makeSampleOutline();
+  treeWithLevel4[1].children![1].children![0].children = [
+    { id: 'node_2_2_1_1', title: '2.2.1.1 演练指标清单', level: 4, children: [] },
+  ];
+  assert.equal(canDemoteOutlineNode(treeWithLevel4, 'node_2_2', MAX_OUTLINE_LEVEL), false);
+  assert.equal(demoteOutlineNode(treeWithLevel4, 'node_2_2', MAX_OUTLINE_LEVEL), null);
+  assert.equal(
+    canMoveOutlineNode(treeWithLevel4, 'node_1_2', 'node_2_2_1_1', 'inside', MAX_OUTLINE_LEVEL),
+    false,
+  );
+  assert.equal(
+    moveOutlineNode(treeWithLevel4, 'node_1_2', 'node_2_2_1_1', 'inside', MAX_OUTLINE_LEVEL),
+    null,
+  );
 
   // 禁止把父节点移动到自身后代下面（防循环）
   assert.equal(canMoveOutlineNode(tree, 'node_ch2', 'node_2_2_1', 'inside', MAX_OUTLINE_LEVEL), false);
   assert.equal(moveOutlineNode(tree, 'node_ch2', 'node_2_2_1', 'inside', MAX_OUTLINE_LEVEL), null);
 });
 
-test('C1: 扁平化投影与拖拽落点判定（上方 / 下方 / 作为子节）', () => {
+test('C1: 扁平化投影与拖拽落点判定（支持 4 级拖入，超 4 级回落 before/after）', () => {
   const tree = makeSampleOutline();
   const flatAll = flattenOutlineTree(tree);
   assert.deepEqual(
@@ -135,12 +160,23 @@ test('C1: 扁平化投影与拖拽落点判定（上方 / 下方 / 作为子节�
   });
   assert.deepEqual(intentBefore, { targetId: 'node_1_1', position: 'before' });
 
-  // 目标是三级叶子时不可作为子节放入，落点自动回落到 before / after
-  const intentLeafTarget = resolveDragDropIntent(tree, 'node_1_2', 'node_2_2_1', {
+  // 目标是三级叶子时允许作为四级子节放入
+  const intentLevel3Target = resolveDragDropIntent(tree, 'node_1_2', 'node_2_2_1', {
     deltaX: 40,
     pointerYRatio: 0.6,
   });
-  assert.deepEqual(intentLeafTarget, { targetId: 'node_2_2_1', position: 'after' });
+  assert.deepEqual(intentLevel3Target, { targetId: 'node_2_2_1', position: 'inside' });
+
+  // 目标是四级叶子时不可作为五级子节放入，落点自动回落到 before / after
+  const treeWithLevel4 = makeSampleOutline();
+  treeWithLevel4[1].children![1].children![0].children = [
+    { id: 'node_2_2_1_1', title: '2.2.1.1 演练指标清单', level: 4, children: [] },
+  ];
+  const intentLevel4LeafTarget = resolveDragDropIntent(treeWithLevel4, 'node_1_2', 'node_2_2_1_1', {
+    deltaX: 40,
+    pointerYRatio: 0.6,
+  });
+  assert.deepEqual(intentLevel4LeafTarget, { targetId: 'node_2_2_1_1', position: 'after' });
 });
 
 test('C3: Markdown 小节切分与无损替换（仅替换 1.2，前言/1.1/1.3 与代码块逐字未变）', () => {
@@ -247,4 +283,159 @@ test('C3: 三级嵌套叶子小节收集与无损替换不重复组头', () => {
     inserted.content,
     '## 2.1 核心子系统\n\n### 2.1.1 采集子系统\n采集原文。\n\n### 2.1.2 分析子系统\n分析子系统补写内容。\n\n## 2.2 验收标准\n验收原文。',
   );
+});
+
+test('C3: 四级小节递归展开、多级标题格式化、无损切分替换与祖先标题去重补齐', () => {
+  // 1) formatSubsectionHeading 支持 depth=2/3/4+ 且保留既有编号
+  assert.equal(formatSubsectionHeading('总体架构', 0, 2), '一、总体架构');
+  assert.equal(formatSubsectionHeading('采集子系统', 1, 3), '（二）采集子系统');
+  assert.equal(formatSubsectionHeading('协议接入规范', 0, 4), '1. 协议接入规范');
+  assert.equal(formatSubsectionHeading('3.2.1.1 协议接入规范', 0, 4), '3.2.1.1 协议接入规范');
+
+  const chapterNode: OutlineTreeNode = {
+    id: 'ch_tech',
+    title: '第三章 技术方案',
+    level: 1,
+    children: [
+      {
+        id: 'n_3_2',
+        title: '3.2 总体架构',
+        level: 2,
+        children: [
+          {
+            id: 'n_3_2_1',
+            title: '3.2.1 数据采集层',
+            level: 3,
+            children: [
+              { id: 'n_3_2_1_1', title: '3.2.1.1 协议接入', level: 4, children: [] },
+              { id: 'n_3_2_1_2', title: '3.2.1.2 清洗转换', level: 4, children: [] },
+            ],
+          },
+          {
+            id: 'n_3_2_2',
+            title: '3.2.2 业务中台层',
+            level: 3,
+            children: [
+              { id: 'n_3_2_2_1', title: '3.2.2.1 规则引擎', level: 4, children: [] },
+            ],
+          },
+        ],
+      },
+      { id: 'n_3_3', title: '3.3 安全设计', level: 2, children: [] },
+    ],
+  };
+
+  // 2) collectSubsectionUnits 递归展开 2/3/4 级叶子并记录完整祖先链
+  const units = collectSubsectionUnits(chapterNode);
+  assert.deepEqual(
+    units.map((u) => [u.sub_node_id, u.level, u.parent_id, u.ancestor_ids]),
+    [
+      ['n_3_2_1_1', 4, 'n_3_2_1', ['n_3_2', 'n_3_2_1']],
+      ['n_3_2_1_2', 4, 'n_3_2_1', ['n_3_2', 'n_3_2_1']],
+      ['n_3_2_2_1', 4, 'n_3_2_2', ['n_3_2', 'n_3_2_2']],
+      ['n_3_3', 2, null, []],
+    ],
+  );
+
+  // 3) 切分与无损替换四级小节，同章其他小节逐字保留
+  const baseMd = [
+    '## 3.2 总体架构',
+    '',
+    '### 3.2.1 数据采集层',
+    '',
+    '#### 3.2.1.1 协议接入',
+    '旧协议接入正文。',
+    '',
+    '## 3.3 安全设计',
+    '安全设计原文一字不改。',
+  ].join('\n');
+
+  const parsed = parseChapterSubsections(baseMd, chapterNode);
+  assert.deepEqual(
+    parsed.subsections.map((s) => [s.sub_node_id, s.matched, s.has_content]),
+    [
+      ['n_3_2_1_1', true, true],
+      ['n_3_2_1_2', false, false],
+      ['n_3_2_2_1', false, false],
+      ['n_3_3', true, true],
+    ],
+  );
+  assert.ok(parsed.groupBoundaries['n_3_2']);
+  assert.ok(parsed.groupBoundaries['n_3_2_1']);
+
+  // 补写同三级父节下缺失的 3.2.1.2：不重复输出 ## 3.2 与 ### 3.2.1，精准以 #### 插入
+  const afterInsertSibling = replaceOrInsertSubsection(
+    baseMd,
+    chapterNode,
+    'n_3_2_1_2',
+    '支持实时流式清洗与字段映射。',
+  );
+  assert.equal(afterInsertSibling.action, 'inserted');
+  assert.equal((afterInsertSibling.content.match(/## 3\.2 总体架构/g) || []).length, 1);
+  assert.equal((afterInsertSibling.content.match(/### 3\.2\.1 数据采集层/g) || []).length, 1);
+  assert.equal(
+    afterInsertSibling.content,
+    [
+      '## 3.2 总体架构',
+      '',
+      '### 3.2.1 数据采集层',
+      '',
+      '#### 3.2.1.1 协议接入',
+      '旧协议接入正文。',
+      '',
+      '#### 3.2.1.2 清洗转换',
+      '支持实时流式清洗与字段映射。',
+      '',
+      '## 3.3 安全设计',
+      '安全设计原文一字不改。',
+    ].join('\n'),
+  );
+
+  // 补写缺失三级分组 3.2.2 下的四级细项 3.2.2.1：仅补齐 ### 3.2.2，不重复 ## 3.2
+  const afterInsertNewGroup = replaceOrInsertSubsection(
+    afterInsertSibling.content,
+    chapterNode,
+    'n_3_2_2_1',
+    '内置可视化规则编排引擎。',
+  );
+  assert.equal(afterInsertNewGroup.action, 'inserted');
+  assert.equal((afterInsertNewGroup.content.match(/## 3\.2 总体架构/g) || []).length, 1);
+  assert.equal((afterInsertNewGroup.content.match(/### 3\.2\.2 业务中台层/g) || []).length, 1);
+  assert.ok(
+    afterInsertNewGroup.content.includes(
+      '### 3.2.2 业务中台层\n\n#### 3.2.2.1 规则引擎\n内置可视化规则编排引擎。\n\n## 3.3 安全设计\n安全设计原文一字不改。',
+    ),
+  );
+
+  // 4) 替换 3.2.1.1：3.2.1.2、3.2.2.1、3.3 一字不改
+  const replaced = replaceOrInsertSubsection(
+    afterInsertNewGroup.content,
+    chapterNode,
+    'n_3_2_1_1',
+    '#### 3.2.1.1 协议接入\n支持 MQTT / HTTP / GB28181 多协议接入。',
+  );
+  assert.equal(replaced.action, 'replaced');
+  assert.ok(replaced.content.includes('支持 MQTT / HTTP / GB28181 多协议接入。'));
+  assert.ok(replaced.content.includes('支持实时流式清洗与字段映射。'));
+  assert.ok(replaced.content.includes('内置可视化规则编排引擎。'));
+  assert.ok(replaced.content.includes('安全设计原文一字不改。'));
+
+  // 5) buildChapterSubtreeSelectorItems 返回带 depth / isGroup / leafIds / wordCount 的树形列表
+  const parsedBefore = parseChapterSubsections(baseMd, chapterNode);
+  const selectorItems = buildChapterSubtreeSelectorItems(chapterNode, parsedBefore.subsections);
+  assert.deepEqual(
+    selectorItems.map((it) => [it.id, it.depth, it.isGroup, it.leafIds, it.hasContent]),
+    [
+      ['n_3_2', 2, true, ['n_3_2_1_1', 'n_3_2_1_2', 'n_3_2_2_1'], true],
+      ['n_3_2_1', 3, true, ['n_3_2_1_1', 'n_3_2_1_2'], true],
+      ['n_3_2_1_1', 4, false, ['n_3_2_1_1'], true],
+      ['n_3_2_1_2', 4, false, ['n_3_2_1_2'], false],
+      ['n_3_2_2', 3, true, ['n_3_2_2_1'], false],
+      ['n_3_2_2_1', 4, false, ['n_3_2_2_1'], false],
+      ['n_3_3', 2, false, ['n_3_3'], true],
+    ],
+  );
+  assert.equal(selectorItems[0].writtenLeafCount, 1);
+  assert.equal(selectorItems[0].totalLeafCount, 3);
+  assert.ok(selectorItems[0].wordCount > 0);
 });

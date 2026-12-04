@@ -4,7 +4,7 @@
  * 2. 小章节 Markdown 确定性切分与无损回拼引擎（与后端 services/generate/subsection_ops.py 保持一致）。
  */
 
-export const MAX_OUTLINE_LEVEL = 3;
+export const MAX_OUTLINE_LEVEL = 4;
 
 export interface OutlineTreeNode {
   id: string;
@@ -19,9 +19,9 @@ export interface FlatOutlineItem<T extends OutlineTreeNode = OutlineTreeNode> {
   id: string;
   node: T;
   parentId: string | null;
-  /** 0-based nesting depth (0 = level 1 chapter, 1 = level 2 section, 2 = level 3 leaf) */
+  /** 0-based nesting depth (0 = level 1 chapter, 1 = level 2 section, 2 = level 3 subsection, 3 = level 4 detail) */
   depth: number;
-  /** 1-based outline level (1..3) */
+  /** 1-based outline level (1..4) */
   level: number;
   siblingIndex: number;
   siblingCount: number;
@@ -381,6 +381,9 @@ export interface SubsectionUnitDescriptor {
   parent_id: string | null;
   parent_title: string | null;
   group_heading: string | null;
+  ancestor_ids: string[];
+  ancestor_titles: string[];
+  ancestor_headings: string[];
   formatted_heading: string;
   sibling_index: number;
 }
@@ -392,6 +395,8 @@ export interface ParsedSubsectionItem {
   parent_id: string | null;
   parent_title: string | null;
   group_heading: string | null;
+  ancestor_ids: string[];
+  ancestor_titles: string[];
   heading_line: string;
   formatted_heading: string;
   content: string;
@@ -402,15 +407,39 @@ export interface ParsedSubsectionItem {
   matched: boolean;
 }
 
+export interface GroupBoundaryInfo {
+  heading_line: string;
+  start_offset: number;
+  end_offset: number;
+  level?: number;
+}
+
 export interface ParsedChapterSubsectionsResult {
   preamble: string;
   subsections: ParsedSubsectionItem[];
-  groupBoundaries: Record<string, { heading_line: string; start_offset: number; end_offset: number }>;
+  groupBoundaries: Record<string, GroupBoundaryInfo>;
+}
+
+export interface ChapterSubtreeSelectorItem {
+  id: string;
+  title: string;
+  /** 1-based outline level inside chapter: 2 (二级节), 3 (三级小节), 4 (四级细项) ... */
+  depth: number;
+  isGroup: boolean;
+  parentId: string | null;
+  ancestorIds: string[];
+  /** 该节点覆盖的所有叶子 sub_node_id */
+  leafIds: string[];
+  hasContent: boolean;
+  allWritten: boolean;
+  writtenLeafCount: number;
+  totalLeafCount: number;
+  wordCount: number;
 }
 
 const CN_DIGITS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
 const ALREADY_NUMBERED_HEADING_RE =
-  /^(?:第[一二三四五六七八九十百零\d]+[章节部分篇条]|[一二三四五六七八九十百零]+[、.．]|[（(][一二三四五六七八九十百零\d]+[）)]|\d+(?:\.\d+)*\s*[、.．)\s]|(?:附件|格式|附表|表|图)\s*[一二三四五六七八九十百零\d]+)/;
+  /^(?:第[一二三四五六七八九十百零\d]+[章节部分篇条]|[一二三四五六七八九十百零]+[、.．]|[（(][一二三四五六七八九十百零\d]+[）)]|\d+(?:\.\d+)+\s*[、.．)\s]?|\d+\s*[、.．)\s]|(?:附件|格式|附表|表|图)\s*[一二三四五六七八九十百零\d]+)/;
 const HEADING_PREFIX_STRIP_RE =
   /^(?:第[一二三四五六七八九十百零\d]+[章节部分篇条]\s*|[一二三四五六七八九十百零]+[、.．]\s*|[（(][一二三四五六七八九十百零\d]+[）)]\s*|\d+(?:\.\d+)*\s*[、.．)]?\s*)/;
 const ATX_HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*$/;
@@ -440,8 +469,13 @@ function intToCn(num: number): string {
 export function formatSubsectionHeading(title: string, index: number, depth: number = 2): string {
   const clean = (title || '').trim().replace(/^#+\s*/, '').trim() || `小节${index + 1}`;
   if (ALREADY_NUMBERED_HEADING_RE.test(clean)) return clean;
-  const cn = intToCn(index + 1);
-  return depth <= 2 ? `${cn}、${clean}` : `（${cn}）${clean}`;
+  if (depth <= 2) {
+    return `${intToCn(index + 1)}、${clean}`;
+  }
+  if (depth === 3) {
+    return `（${intToCn(index + 1)}）${clean}`;
+  }
+  return `${index + 1}. ${clean}`;
 }
 
 function normHeadingCmp(text: string): string {
@@ -513,7 +547,7 @@ function stripDuplicateHeadingLine(
   return (isDup ? lines.slice(start + 1) : lines.slice(start)).join('\n').trim();
 }
 
-/** 提取一级大章对应的有序叶子小节列表（支持二级叶子与二级分组→三级叶子）。 */
+/** 递归提取一级大章对应的有序叶子小节列表（完整支持二级 / 三级 / 四级及更深层级）。 */
 export function collectSubsectionUnits(
   outlineNode: OutlineTreeNode | null | undefined,
 ): SubsectionUnitDescriptor[] {
@@ -521,41 +555,47 @@ export function collectSubsectionUnits(
     return [];
   }
   const units: SubsectionUnitDescriptor[] = [];
-  outlineNode.children.forEach((child, pIdx) => {
-    const childId = String(child.id || `sub_${pIdx + 1}`).trim() || `sub_${pIdx + 1}`;
-    const childTitle = String(child.title || `小节${pIdx + 1}`).trim() || `小节${pIdx + 1}`;
-    const childHeading = formatSubsectionHeading(childTitle, pIdx, 2);
-    const subChildren = Array.isArray(child.children) ? child.children : [];
-    if (subChildren.length > 0) {
-      subChildren.forEach((gc, gcIdx) => {
-        const gcId = String(gc.id || `${childId}_${gcIdx + 1}`).trim() || `${childId}_${gcIdx + 1}`;
-        const gcTitle = String(gc.title || `子项${gcIdx + 1}`).trim() || `子项${gcIdx + 1}`;
+
+  const walk = (
+    list: OutlineTreeNode[],
+    depth: number,
+    ancestors: Array<{ id: string; title: string; heading: string; level: number }>,
+  ) => {
+    list.forEach((child, idx) => {
+      const parentPrefix = ancestors.length > 0 ? ancestors[ancestors.length - 1].id : 'sub';
+      const fallbackId = `${parentPrefix}_${idx + 1}`;
+      const nodeId = String(child.id || fallbackId).trim() || fallbackId;
+      const fallbackTitle = depth === 2 ? `小节${idx + 1}` : `子项${idx + 1}`;
+      const nodeTitle = String(child.title || fallbackTitle).trim() || fallbackTitle;
+      const nodeHeading = formatSubsectionHeading(nodeTitle, idx, depth);
+      const subChildren = Array.isArray(child.children) ? child.children : [];
+
+      if (subChildren.length > 0) {
+        walk(subChildren, depth + 1, [
+          ...ancestors,
+          { id: nodeId, title: nodeTitle, heading: nodeHeading, level: depth },
+        ]);
+      } else {
+        const directParent = ancestors.length > 0 ? ancestors[ancestors.length - 1] : null;
         units.push({
           index: units.length,
-          sub_node_id: gcId,
-          title: gcTitle,
-          level: 3,
-          parent_id: childId,
-          parent_title: childTitle,
-          group_heading: childHeading,
-          formatted_heading: formatSubsectionHeading(gcTitle, gcIdx, 3),
-          sibling_index: gcIdx,
+          sub_node_id: nodeId,
+          title: nodeTitle,
+          level: depth,
+          parent_id: directParent ? directParent.id : null,
+          parent_title: directParent ? directParent.title : null,
+          group_heading: directParent ? directParent.heading : null,
+          ancestor_ids: ancestors.map((a) => a.id),
+          ancestor_titles: ancestors.map((a) => a.title),
+          ancestor_headings: ancestors.map((a) => a.heading),
+          formatted_heading: nodeHeading,
+          sibling_index: idx,
         });
-      });
-    } else {
-      units.push({
-        index: units.length,
-        sub_node_id: childId,
-        title: childTitle,
-        level: 2,
-        parent_id: null,
-        parent_title: null,
-        group_heading: null,
-        formatted_heading: childHeading,
-        sibling_index: pIdx,
-      });
-    }
-  });
+      }
+    });
+  };
+
+  walk(outlineNode.children, 2, []);
   return units;
 }
 
@@ -666,7 +706,7 @@ function extractBodyAfterHeading(text: string, headingLineEnd: number, sectionEn
   return rawAfter.replace(/^[\r\n]+|[\r\n]+$/g, '');
 }
 
-/** 将一级章 Markdown 正文按大纲小节顺序精确切片为前言 + 各小节偏移与内容。 */
+/** 将一级章 Markdown 正文按大纲小节顺序精确切片为前言 + 各二/三/四级小节偏移与内容。 */
 export function parseChapterSubsections(
   chapterContent: string,
   outlineNode: OutlineTreeNode | null | undefined,
@@ -697,44 +737,58 @@ export function parseChapterSubsections(
     usedLineIndices.add(p.lineIndex);
   }
 
-  const groupSpecs = new Map<string, { parentTitle: string; groupHeading: string }>();
+  // 收集所有中间分组祖先节点（二级、三级及更深中间层）
+  const groupSpecs = new Map<string, { title: string; heading: string; level: number; order: number }>();
   for (const unit of units) {
-    if (unit.parent_id && !groupSpecs.has(unit.parent_id)) {
-      groupSpecs.set(unit.parent_id, {
-        parentTitle: unit.parent_title || '',
-        groupHeading: unit.group_heading || '',
-      });
+    for (let i = 0; i < unit.ancestor_ids.length; i += 1) {
+      const aid = unit.ancestor_ids[i];
+      if (aid && !groupSpecs.has(aid)) {
+        groupSpecs.set(aid, {
+          title: unit.ancestor_titles[i] || '',
+          heading: unit.ancestor_headings[i] || unit.ancestor_titles[i] || '',
+          level: i + 2,
+          order: groupSpecs.size,
+        });
+      }
     }
   }
 
-  const groupMatches = new Map<string, ScannedLine>();
+  const groupPairs: Array<{ sc: number; order: number; pid: string; level: number; lineIndex: number; ln: ScannedLine }> = [];
   for (const [pid, gspec] of groupSpecs.entries()) {
-    let bestLn: ScannedLine | null = null;
-    let bestSc = 0;
     for (const ln of candidateLines) {
       if (usedLineIndices.has(ln.lineIndex)) continue;
-      const sc = scoreHeadingLineMatch(ln.raw, gspec.parentTitle, gspec.groupHeading);
-      if (sc > bestSc) {
-        bestSc = sc;
-        bestLn = ln;
+      const sc = scoreHeadingLineMatch(ln.raw, gspec.title, gspec.heading);
+      if (sc >= 72) {
+        groupPairs.push({ sc, order: gspec.order, pid, level: gspec.level, lineIndex: ln.lineIndex, ln });
       }
     }
-    if (bestLn && bestSc >= 72) {
-      groupMatches.set(pid, bestLn);
-      usedLineIndices.add(bestLn.lineIndex);
-    }
+  }
+  groupPairs.sort((a, b) => b.sc - a.sc || a.order - b.order || a.lineIndex - b.lineIndex);
+
+  const groupMatches = new Map<string, { ln: ScannedLine; level: number }>();
+  for (const gp of groupPairs) {
+    if (groupMatches.has(gp.pid) || usedLineIndices.has(gp.lineIndex)) continue;
+    groupMatches.set(gp.pid, { ln: gp.ln, level: gp.level });
+    usedLineIndices.add(gp.lineIndex);
   }
 
   type Boundary =
     | { kind: 'unit'; unitIndex: number; start: number; lineEnd: number; raw: string }
-    | { kind: 'group'; parentId: string; start: number; lineEnd: number; raw: string };
+    | { kind: 'group'; parentId: string; level: number; start: number; lineEnd: number; raw: string };
 
   const boundaries: Boundary[] = [];
   for (const [uIdx, ln] of unitMatches.entries()) {
     boundaries.push({ kind: 'unit', unitIndex: uIdx, start: ln.start, lineEnd: ln.lineEnd, raw: ln.raw });
   }
-  for (const [pid, ln] of groupMatches.entries()) {
-    boundaries.push({ kind: 'group', parentId: pid, start: ln.start, lineEnd: ln.lineEnd, raw: ln.raw });
+  for (const [pid, gm] of groupMatches.entries()) {
+    boundaries.push({
+      kind: 'group',
+      parentId: pid,
+      level: gm.level,
+      start: gm.ln.start,
+      lineEnd: gm.ln.lineEnd,
+      raw: gm.ln.raw,
+    });
   }
   boundaries.sort((a, b) => a.start - b.start);
 
@@ -742,7 +796,7 @@ export function parseChapterSubsections(
     number,
     { heading_line: string; start_offset: number; end_offset: number; content: string }
   >();
-  const groupBoundaries: Record<string, { heading_line: string; start_offset: number; end_offset: number }> = {};
+  const groupBoundaries: Record<string, GroupBoundaryInfo> = {};
 
   for (let i = 0; i < boundaries.length; i += 1) {
     const b = boundaries[i];
@@ -761,6 +815,7 @@ export function parseChapterSubsections(
         heading_line: b.raw,
         start_offset: b.start,
         end_offset: b.lineEnd,
+        level: b.level,
       };
     }
   }
@@ -781,6 +836,8 @@ export function parseChapterSubsections(
         parent_id: unit.parent_id,
         parent_title: unit.parent_title,
         group_heading: unit.group_heading,
+        ancestor_ids: [...unit.ancestor_ids],
+        ancestor_titles: [...unit.ancestor_titles],
         heading_line: span.heading_line,
         formatted_heading: unit.formatted_heading,
         content: span.content,
@@ -798,6 +855,8 @@ export function parseChapterSubsections(
       parent_id: unit.parent_id,
       parent_title: unit.parent_title,
       group_heading: unit.group_heading,
+      ancestor_ids: [...unit.ancestor_ids],
+      ancestor_titles: [...unit.ancestor_titles],
       heading_line: '',
       formatted_heading: unit.formatted_heading,
       content: '',
@@ -812,67 +871,71 @@ export function parseChapterSubsections(
   return { preamble, subsections, groupBoundaries };
 }
 
+function inferHeadingLineForLevel(
+  baseHeading: string,
+  targetLevel: number,
+  parsedSubsections: ParsedSubsectionItem[],
+  groupBoundaries: Record<string, GroupBoundaryInfo>,
+): string {
+  const cleanHeading = (baseHeading || '').trim();
+  if (!cleanHeading) return '';
+
+  // 1) 同层级已有 ATX 标题
+  for (const s of parsedSubsections) {
+    if (s.matched && s.level === targetLevel) {
+      const h = extractAtxHashes(s.heading_line);
+      if (h) return `${h} ${cleanHeading}`;
+    }
+  }
+  for (const gb of Object.values(groupBoundaries)) {
+    if ((gb.level ?? 2) === targetLevel) {
+      const h = extractAtxHashes(gb.heading_line);
+      if (h) return `${h} ${cleanHeading}`;
+    }
+  }
+
+  // 2) 任意已匹配 ATX 标题按相对层级差推算（L2 ## / L3 ### / L4 ####）
+  for (const s of parsedSubsections) {
+    if (s.matched) {
+      const h = extractAtxHashes(s.heading_line);
+      if (h) {
+        const count = Math.max(2, Math.min(6, h.length + (targetLevel - s.level)));
+        return `${'#'.repeat(count)} ${cleanHeading}`;
+      }
+    }
+  }
+  for (const gb of Object.values(groupBoundaries)) {
+    const h = extractAtxHashes(gb.heading_line);
+    if (h) {
+      const gbLevel = gb.level ?? 2;
+      const count = Math.max(2, Math.min(6, h.length + (targetLevel - gbLevel)));
+      return `${'#'.repeat(count)} ${cleanHeading}`;
+    }
+  }
+
+  // 3) 若文档已有非 ATX 纯文本匹配标题则沿用纯文本风格，否则按标准 Markdown 层级补齐 ## / ### / ####
+  const hasAnyMatchedHeading =
+    parsedSubsections.some((s) => s.matched) || Object.keys(groupBoundaries).length > 0;
+  if (hasAnyMatchedHeading) {
+    return cleanHeading;
+  }
+  const defaultHashes = '#'.repeat(Math.max(2, Math.min(6, targetLevel)));
+  return `${defaultHashes} ${cleanHeading}`;
+}
+
 function inferHeadingLineForInsert(
   unit: SubsectionUnitDescriptor,
   parsedSubsections: ParsedSubsectionItem[],
-  groupBoundaries: Record<string, { heading_line: string; start_offset: number; end_offset: number }>,
+  groupBoundaries: Record<string, GroupBoundaryInfo>,
   customHeadingLine: string = '',
 ): string {
   if (customHeadingLine.trim()) return customHeadingLine.trim();
   const baseHeading = (unit.formatted_heading || unit.title).trim();
-
-  for (const s of parsedSubsections) {
-    if (s.matched && s.level === unit.level) {
-      const h = extractAtxHashes(s.heading_line);
-      if (h) return `${h} ${baseHeading}`;
-    }
-  }
-  for (const s of parsedSubsections) {
-    if (s.matched) {
-      const h = extractAtxHashes(s.heading_line);
-      if (h) {
-        const count = Math.max(2, Math.min(6, h.length + (unit.level - s.level)));
-        return `${'#'.repeat(count)} ${baseHeading}`;
-      }
-    }
-  }
-  const firstGb = Object.values(groupBoundaries)[0];
-  if (firstGb) {
-    const h = extractAtxHashes(firstGb.heading_line);
-    if (h) {
-      const count = Math.max(2, Math.min(6, h.length + (unit.level >= 3 ? 1 : 0)));
-      return `${'#'.repeat(count)} ${baseHeading}`;
-    }
-  }
-  return baseHeading;
-}
-
-function inferGroupHeadingLine(
-  unit: SubsectionUnitDescriptor,
-  parsedSubsections: ParsedSubsectionItem[],
-  groupBoundaries: Record<string, { heading_line: string; start_offset: number; end_offset: number }>,
-): string {
-  const rawGroup = (unit.group_heading || unit.parent_title || '').trim();
-  if (!rawGroup) return '';
-  const firstGb = Object.values(groupBoundaries)[0];
-  if (firstGb) {
-    const h = extractAtxHashes(firstGb.heading_line);
-    if (h) return `${h} ${rawGroup}`;
-  }
-  for (const s of parsedSubsections) {
-    if (s.matched) {
-      const h = extractAtxHashes(s.heading_line);
-      if (h) {
-        const count = Math.max(2, Math.min(5, h.length - (s.level >= 3 ? 1 : 0)));
-        return `${'#'.repeat(count)} ${rawGroup}`;
-      }
-    }
-  }
-  return rawGroup;
+  return inferHeadingLineForLevel(baseHeading, unit.level, parsedSubsections, groupBoundaries);
 }
 
 /**
- * 无损替换或按大纲顺序精准插入目标小节正文。
+ * 无损替换或按大纲顺序精准插入目标小节正文（完整支持二级 / 三级 / 四级小节与多级祖先标题去重补齐）。
  * 铁律：仅替换/插入目标小节 Markdown 块，同一大章下的前言与其他小节一字不改 100% 原样保留。
  */
 export function replaceOrInsertSubsection(
@@ -933,22 +996,35 @@ export function replaceOrInsertSubsection(
     options.headingLine || '',
   );
   const blockParts: string[] = [];
-  if (unit.parent_id && !parsed.groupBoundaries[unit.parent_id]) {
-    const groupLine = inferGroupHeadingLine(unit, parsed.subsections, parsed.groupBoundaries);
-    if (groupLine) blockParts.push(groupLine);
+  // 按祖先链从浅到深仅补齐正文中尚不存在的祖先组头（L2 ## / L3 ### ...），严禁重复输出已存在的父标题
+  for (let i = 0; i < unit.ancestor_ids.length; i += 1) {
+    const aid = unit.ancestor_ids[i];
+    if (aid && !parsed.groupBoundaries[aid]) {
+      const ancHeadingBase = unit.ancestor_headings[i] || unit.ancestor_titles[i] || '';
+      const ancLine = inferHeadingLineForLevel(
+        ancHeadingBase,
+        i + 2,
+        parsed.subsections,
+        parsed.groupBoundaries,
+      );
+      if (ancLine) blockParts.push(ancLine);
+    }
   }
   blockParts.push(`${effectiveHeading}\n${cleanBody}`);
   const newBlock = blockParts.join('\n\n');
 
+  const unitAncSet = new Set(unit.ancestor_ids);
   let anchorOffset: number | null = null;
   for (let nxtIdx = targetIdx + 1; nxtIdx < parsed.subsections.length; nxtIdx += 1) {
     const nxt = parsed.subsections[nxtIdx];
-    if (nxt.matched && nxt.start_offset !== null) {
-      let cand = nxt.start_offset;
-      if (nxt.parent_id && nxt.parent_id !== unit.parent_id && parsed.groupBoundaries[nxt.parent_id]) {
-        const gbStart = parsed.groupBoundaries[nxt.parent_id].start_offset;
-        if (gbStart < cand) cand = gbStart;
+    let cand: number | null = nxt.matched && nxt.start_offset !== null ? nxt.start_offset : null;
+    for (const nxtAncId of nxt.ancestor_ids) {
+      if (!unitAncSet.has(nxtAncId) && parsed.groupBoundaries[nxtAncId]) {
+        const gbStart = parsed.groupBoundaries[nxtAncId].start_offset;
+        cand = cand === null ? gbStart : Math.min(cand, gbStart);
       }
+    }
+    if (cand !== null) {
       anchorOffset = cand;
       break;
     }
@@ -978,4 +1054,185 @@ export function replaceOrInsertSubsection(
   }
 
   return { content: merged, action: 'inserted', heading_line: effectiveHeading };
+}
+
+export type ParsedSubsectionStatLike = {
+  sub_node_id: string;
+  title?: string;
+  level?: number;
+  parent_id?: string | null;
+  parent_title?: string | null;
+  ancestor_ids?: string[];
+  ancestor_titles?: string[];
+  word_count?: number;
+  has_content?: boolean;
+};
+
+/**
+ * 将当前大章下的全部二 / 三 / 四级节点（含中间分组父节点与叶子节点）整理为扁平先序树形选择列表，
+ * 供正文右侧「按意见重写」面板按层级缩进展示与父组一键全选/取消其下全部叶子小节。
+ */
+export function buildChapterSubtreeSelectorItems(
+  outlineNode: OutlineTreeNode | null | undefined,
+  parsedSubsections: ReadonlyArray<ParsedSubsectionStatLike> = [],
+): ChapterSubtreeSelectorItem[] {
+  const subById = new Map<string, ParsedSubsectionStatLike>();
+  for (const s of parsedSubsections) {
+    if (s && s.sub_node_id) {
+      subById.set(s.sub_node_id, s);
+    }
+  }
+
+  if (outlineNode && Array.isArray(outlineNode.children) && outlineNode.children.length > 0) {
+    const items: ChapterSubtreeSelectorItem[] = [];
+
+    const walk = (
+      list: OutlineTreeNode[],
+      depth: number,
+      ancestors: string[],
+    ): { leafIds: string[]; writtenLeafCount: number; wordCount: number } => {
+      const aggLeafIds: string[] = [];
+      let aggWritten = 0;
+      let aggWords = 0;
+
+      list.forEach((child, idx) => {
+        const parentPrefix = ancestors.length > 0 ? ancestors[ancestors.length - 1] : 'sub';
+        const fallbackId = `${parentPrefix}_${idx + 1}`;
+        const nodeId = String(child.id || fallbackId).trim() || fallbackId;
+        const fallbackTitle = depth === 2 ? `小节${idx + 1}` : `子项${idx + 1}`;
+        const nodeTitle = String(child.title || fallbackTitle).trim() || fallbackTitle;
+        const subChildren = Array.isArray(child.children) ? child.children : [];
+        const parentId = ancestors.length > 0 ? ancestors[ancestors.length - 1] : null;
+
+        if (subChildren.length > 0) {
+          const itemIndex = items.length;
+          // 占位以保持先序顺序，待子树汇总后回填 leafIds / wordCount
+          items.push({
+            id: nodeId,
+            title: nodeTitle,
+            depth,
+            isGroup: true,
+            parentId,
+            ancestorIds: [...ancestors],
+            leafIds: [],
+            hasContent: false,
+            allWritten: false,
+            writtenLeafCount: 0,
+            totalLeafCount: 0,
+            wordCount: 0,
+          });
+          const subAgg = walk(subChildren, depth + 1, [...ancestors, nodeId]);
+          items[itemIndex] = {
+            ...items[itemIndex],
+            leafIds: subAgg.leafIds,
+            hasContent: subAgg.writtenLeafCount > 0,
+            allWritten: subAgg.leafIds.length > 0 && subAgg.writtenLeafCount === subAgg.leafIds.length,
+            writtenLeafCount: subAgg.writtenLeafCount,
+            totalLeafCount: subAgg.leafIds.length,
+            wordCount: subAgg.wordCount,
+          };
+          aggLeafIds.push(...subAgg.leafIds);
+          aggWritten += subAgg.writtenLeafCount;
+          aggWords += subAgg.wordCount;
+        } else {
+          const stat = subById.get(nodeId);
+          const wc = Number(stat?.word_count || 0);
+          const written = Boolean(stat?.has_content || wc > 0);
+          items.push({
+            id: nodeId,
+            title: nodeTitle,
+            depth,
+            isGroup: false,
+            parentId,
+            ancestorIds: [...ancestors],
+            leafIds: [nodeId],
+            hasContent: written,
+            allWritten: written,
+            writtenLeafCount: written ? 1 : 0,
+            totalLeafCount: 1,
+            wordCount: wc,
+          });
+          aggLeafIds.push(nodeId);
+          if (written) aggWritten += 1;
+          aggWords += wc;
+        }
+      });
+
+      return { leafIds: aggLeafIds, writtenLeafCount: aggWritten, wordCount: aggWords };
+    };
+
+    walk(outlineNode.children, 2, []);
+    return items;
+  }
+
+  // 兜底：尚无大纲子树但后端已返回解析后的小节列表时，按 ancestor_ids / parent_id 重建分组层次
+  if (parsedSubsections.length === 0) return [];
+  const emittedGroups = new Map<string, ChapterSubtreeSelectorItem>();
+  const fallbackItems: ChapterSubtreeSelectorItem[] = [];
+
+  for (const sub of parsedSubsections) {
+    if (!sub?.sub_node_id) continue;
+    const ancIds =
+      Array.isArray(sub.ancestor_ids) && sub.ancestor_ids.length > 0
+        ? sub.ancestor_ids
+        : sub.parent_id
+          ? [sub.parent_id]
+          : [];
+    const ancTitles =
+      Array.isArray(sub.ancestor_titles) && sub.ancestor_titles.length === ancIds.length
+        ? sub.ancestor_titles
+        : sub.parent_title
+          ? [sub.parent_title]
+          : ancIds.map(() => '');
+    const wc = Number(sub.word_count || 0);
+    const written = Boolean(sub.has_content || wc > 0);
+
+    for (let i = 0; i < ancIds.length; i += 1) {
+      const aid = ancIds[i];
+      if (!aid) continue;
+      let grp = emittedGroups.get(aid);
+      if (!grp) {
+        grp = {
+          id: aid,
+          title: ancTitles[i] || aid,
+          depth: i + 2,
+          isGroup: true,
+          parentId: i > 0 ? ancIds[i - 1] : null,
+          ancestorIds: ancIds.slice(0, i),
+          leafIds: [],
+          hasContent: false,
+          allWritten: false,
+          writtenLeafCount: 0,
+          totalLeafCount: 0,
+          wordCount: 0,
+        };
+        emittedGroups.set(aid, grp);
+        fallbackItems.push(grp);
+      }
+      grp.leafIds.push(sub.sub_node_id);
+      grp.totalLeafCount += 1;
+      if (written) grp.writtenLeafCount += 1;
+      grp.wordCount += wc;
+      grp.hasContent = grp.writtenLeafCount > 0;
+      grp.allWritten = grp.totalLeafCount > 0 && grp.writtenLeafCount === grp.totalLeafCount;
+    }
+
+    const leafDepth = Math.max(2, Number(sub.level || ancIds.length + 2));
+    fallbackItems.push({
+      id: sub.sub_node_id,
+      title: sub.title || sub.sub_node_id,
+      depth: leafDepth,
+      isGroup: false,
+      parentId: ancIds.length > 0 ? ancIds[ancIds.length - 1] : null,
+      ancestorIds: [...ancIds],
+      leafIds: [sub.sub_node_id],
+      hasContent: written,
+      allWritten: written,
+      writtenLeafCount: written ? 1 : 0,
+      totalLeafCount: 1,
+      wordCount: wc,
+    });
+  }
+
+  return fallbackItems;
 }

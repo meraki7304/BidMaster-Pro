@@ -1619,10 +1619,31 @@ export const generateApi = {
         params: options?.asyncMode ? { async_mode: true } : undefined,
       },
     ),
-  scoreCoverage: (projectId: string) =>
-    api.get(`/generate/${projectId}/score-coverage`),
-  evaluateScoreCoverage: (projectId: string, nodes?: OutlineNode[], autoSave?: boolean) =>
-    api.post(`/generate/${projectId}/score-coverage`, { nodes, auto_save: Boolean(autoSave) }),
+  scoreCoverage: (projectId: string, useAi?: boolean) =>
+    api.get(`/generate/${projectId}/score-coverage`, {
+      params: useAi ? { use_ai: true } : undefined,
+      timeout: useAi ? 180000 : undefined,
+    }),
+  getScoreCoverage: (projectId: string, useAi?: boolean) =>
+    api.get(`/generate/${projectId}/score-coverage`, {
+      params: useAi ? { use_ai: true } : undefined,
+      timeout: useAi ? 180000 : undefined,
+    }),
+  evaluateScoreCoverage: (
+    projectId: string,
+    nodes?: OutlineNode[],
+    autoSave?: boolean,
+    useAi?: boolean,
+  ) =>
+    api.post(
+      `/generate/${projectId}/score-coverage`,
+      {
+        nodes,
+        auto_save: Boolean(autoSave),
+        use_ai: Boolean(useAi),
+      },
+      useAi ? { timeout: 180000 } : undefined,
+    ),
   startExportTask: (
     projectId: string,
     exportType: 'docx' | 'pdf' | 'package',

@@ -13,12 +13,16 @@ import {
   FALLBACK_STANDARD_ASSET_SLOTS,
   FLOATING_ADVISOR_DOCKED_STORAGE_KEY,
   formatBytes,
+  formatCitationLocation,
   formatExpiryMeta,
   getAssistantPageContext,
+  getProjectStageBadge,
+  getProjectStageStarterQuestions,
   getRouteStarterQuestions,
   getSlotMaxPdfPages,
   hasCompanyPermission,
   isMaskedSensitiveValue,
+  isProjectAssistantRoute,
   normalizeAdvisorActionRoute,
   normalizeAdvisorExamples,
   normalizeAssetSlotMeta,
@@ -36,6 +40,7 @@ import {
   validatePdfPageRangeInput,
   writeFloatingAdvisorDocked,
 } from '../renderer/src/components/company/companyHelpers';
+import { useAssistantContextStore } from '../renderer/src/stores/assistantContextStore';
 
 describe('KnowledgePage 3 页签路由与全局 AI 助手唤起触发解析', () => {
   it('默认或非法 tab 回退为 kb 且 openAdvisor 默认为 false', () => {
@@ -651,5 +656,122 @@ describe('证照库预览 URL、有效期计算、槽位校验与权限边界', 
       hasCompanyPermission({ role: 'member', permissions: ['company.read'] }, true, 'company.sensitive'),
       false,
     );
+  });
+});
+
+describe('跨阶段项目 AI 小助手（assistantContextStore / companyApi / FloatingAssistant）', () => {
+  it('正确识别项目主流程路由、阶段对标徽标、动态快捷追问与原文引用位置格式化', () => {
+    for (const r of ['/interpret', '/generate', '/check', '/format', '/export']) {
+      assert.strictEqual(isProjectAssistantRoute(r), true, `${r} 应识别为项目助手路由`);
+    }
+    for (const r of ['/dashboard', '/knowledge', '/settings', '/admin', '/news']) {
+      assert.strictEqual(isProjectAssistantRoute(r), false, `${r} 应保持通用系统助手模式`);
+    }
+
+    assert.deepStrictEqual(getProjectStageBadge('/interpret', { stage: 'interpret' }), {
+      stage: 'interpret',
+      label: '招标文件问答',
+    });
+    assert.deepStrictEqual(getProjectStageBadge('/generate', { stage: 'outline' }), {
+      stage: 'outline',
+      label: '大纲对标诊断',
+    });
+    assert.deepStrictEqual(
+      getProjectStageBadge('/generate', { stage: 'content', activeChapterTitle: '第三章 技术方案' }),
+      {
+        stage: 'content',
+        label: '正文对标：《第三章 技术方案》',
+      },
+    );
+    assert.deepStrictEqual(getProjectStageBadge('/check', {}), {
+      stage: 'check',
+      label: '合规复核问答',
+    });
+
+    const interpretQs = getProjectStageStarterQuestions('/interpret', { stage: 'interpret' });
+    const outlineQs = getProjectStageStarterQuestions('/generate', { stage: 'outline' });
+    const contentQs = getProjectStageStarterQuestions('/generate', {
+      stage: 'content',
+      activeChapterTitle: '第三章 技术方案',
+    });
+    const checkQs = getProjectStageStarterQuestions('/check', {});
+
+    assert.ok(interpretQs.some((q) => q.includes('废标') || q.includes('资格')));
+    assert.ok(outlineQs.some((q) => q.includes('大纲') && q.includes('评分项')));
+    assert.ok(contentQs.some((q) => q.includes('当前章节正文') && q.includes('★')));
+    assert.ok(checkQs.some((q) => q.includes('高风险偏离')));
+
+    assert.strictEqual(
+      formatCitationLocation({ file_name: '招标文件.pdf', page: 18, line_start: 42, quote: '原文' }),
+      '招标文件.pdf · 第 18 页 · 第 42 行',
+    );
+    assert.strictEqual(
+      formatCitationLocation({ section_or_doc: '第四章 采购需求', page: 9, quote: '原文' }),
+      '第四章 采购需求 · 第 9 页',
+    );
+  });
+
+  it('assistantContextStore 仅内存态读写（不写 localStorage）且支持完整重置', () => {
+    const storeSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'renderer/src/stores/assistantContextStore.ts'),
+      'utf-8',
+    );
+    assert.strictEqual(storeSrc.includes('localStorage.'), false);
+    assert.strictEqual(storeSrc.includes('zustand/middleware'), false);
+    assert.strictEqual(storeSrc.includes('persist('), false);
+
+    useAssistantContextStore.getState().resetAssistantContext();
+    useAssistantContextStore.getState().setAssistantContext({
+      projectId: 'proj_1',
+      stage: 'content',
+      hasInterpretResult: true,
+      parsedDocCount: 2,
+      activeChapterId: 'ch_3',
+      activeChapterTitle: '第三章 技术方案',
+      liveOutlineNodes: [{ id: 'ch_3', title: '第三章 技术方案', level: 1, children: [] }],
+      liveChapterContent: '## 3.1 总体架构\n双活部署方案。',
+    });
+
+    const snap = useAssistantContextStore.getState();
+    assert.strictEqual(snap.projectId, 'proj_1');
+    assert.strictEqual(snap.stage, 'content');
+    assert.strictEqual(snap.hasInterpretResult, true);
+    assert.strictEqual(snap.parsedDocCount, 2);
+    assert.strictEqual(snap.activeChapterId, 'ch_3');
+    assert.strictEqual(snap.activeChapterTitle, '第三章 技术方案');
+    assert.strictEqual(snap.liveOutlineNodes.length, 1);
+    assert.ok(snap.liveChapterContent.includes('双活部署方案'));
+
+    useAssistantContextStore.getState().resetAssistantContext();
+    assert.strictEqual(useAssistantContextStore.getState().stage, 'other');
+    assert.strictEqual(useAssistantContextStore.getState().activeChapterId, '');
+    assert.strictEqual(useAssistantContextStore.getState().liveOutlineNodes.length, 0);
+  });
+
+  it('companyApi 与 FloatingAssistant 完整对接项目级问答、历史读写清空与原文引用核验展示', () => {
+    const companyApiSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'renderer/src/services/companyApi.ts'),
+      'utf-8',
+    );
+    assert.ok(companyApiSrc.includes('projectAssistantChat:'));
+    assert.ok(companyApiSrc.includes('/assistant/project-chat/${encodeURIComponent(projectId)}'));
+    assert.ok(companyApiSrc.includes('getProjectAssistantHistory:'));
+    assert.ok(companyApiSrc.includes('/assistant/project-history/${encodeURIComponent(projectId)}'));
+    assert.ok(companyApiSrc.includes('clearProjectAssistantHistory:'));
+
+    const assistantSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'renderer/src/components/company/FloatingAssistant.tsx'),
+      'utf-8',
+    );
+    assert.ok(assistantSrc.includes('useAppStore'));
+    assert.ok(assistantSrc.includes('useAssistantContextStore'));
+    assert.ok(assistantSrc.includes('companyApi.projectAssistantChat'));
+    assert.ok(assistantSrc.includes('companyApi.getProjectAssistantHistory'));
+    assert.ok(assistantSrc.includes('companyApi.clearProjectAssistantHistory'));
+    assert.ok(assistantSrc.includes('companyApi.assistantChat'));
+    assert.ok(assistantSrc.includes('招标原文引用片段'));
+    assert.ok(assistantSrc.includes('原文已核验'));
+    assert.ok(assistantSrc.includes('未完全匹配原文'));
+    assert.ok(assistantSrc.includes('当前项目：'));
   });
 });

@@ -96,6 +96,7 @@ import api, {
 } from '../services/api';
 import { resolveChapterTopGenerateAction } from '../utils/tenderStructure';
 import { useAppStore } from '../stores/appStore';
+import { useAssistantContextStore } from '../stores/assistantContextStore';
 import { useTaskStore } from '../stores/taskStore';
 import { usePreferencesStore } from '../stores/preferencesStore';
 import { useResponsive } from '../hooks/useResponsive';
@@ -103,15 +104,18 @@ import { useCanHover } from '../hooks/useCanHover';
 import { hasPermission } from '../utils/permissions';
 import {
   MAX_OUTLINE_LEVEL,
+  buildChapterSubtreeSelectorItems,
   canDemoteOutlineNode,
   canMoveOutlineNode,
   canPromoteOutlineNode,
   demoteOutlineNode,
+  findNodeLocation,
   flattenOutlineTree,
   moveOutlineNode,
   parseChapterSubsections,
   promoteOutlineNode,
   resolveDragDropIntent,
+  type ChapterSubtreeSelectorItem,
   type FlatOutlineItem,
   type OutlineDropIntent,
   type OutlineMovePosition,
@@ -1420,7 +1424,68 @@ interface CoverageRow {
   criteria: string;
   matched_section: string;
   suggested_section: string;
+  suggested_parent_id: string;
+  suggested_parent_title: string;
   suggestion: string;
+}
+
+export interface CoverageAddItem {
+  title: string;
+  scoreItem: string;
+  suggestedParentId?: string;
+  suggestedParentTitle?: string;
+}
+
+function hasBoundScoreMappingInOutline(nodes: OutlineNode[]): boolean {
+  for (const node of nodes) {
+    if (Array.isArray(node.score_mapping) && node.score_mapping.length > 0) {
+      return true;
+    }
+    if (Array.isArray(node.children) && node.children.length > 0 && hasBoundScoreMappingInOutline(node.children)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findOutlineNodeByTitle(nodes: OutlineNode[], targetTitle: string): OutlineNode | null {
+  const norm = targetTitle.trim().toLowerCase();
+  if (!norm) return null;
+  for (const node of nodes) {
+    if ((node.title || '').trim().toLowerCase() === norm) {
+      return node;
+    }
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      const found = findOutlineNodeByTitle(node.children, targetTitle);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function resolveSuggestedParentNode(
+  outlineNodes: OutlineNode[],
+  suggestedParentId?: string,
+  suggestedParentTitle?: string,
+): { node: OutlineNode; depth: number } | null {
+  const pid = (suggestedParentId || '').trim();
+  if (pid) {
+    const loc = findNodeLocation(outlineNodes, pid);
+    if (loc && loc.depth < MAX_OUTLINE_LEVEL) {
+      return { node: loc.node, depth: loc.depth };
+    }
+  }
+  const ptitle = (suggestedParentTitle || '').trim();
+  if (ptitle) {
+    const matched = findOutlineNodeByTitle(outlineNodes, ptitle);
+    if (matched) {
+      const loc = findNodeLocation(outlineNodes, matched.id);
+      if (loc && loc.depth < MAX_OUTLINE_LEVEL) {
+        return { node: loc.node, depth: loc.depth };
+      }
+    }
+  }
+  return null;
 }
 
 function ScoreCoveragePanel({
@@ -1432,15 +1497,17 @@ function ScoreCoveragePanel({
   onAddAllUncovered,
   onRecheck,
   rechecking = false,
+  recheckingAi = false,
 }: {
   scoreCoverage: Record<string, unknown>;
   outlineNodes: OutlineNode[];
   syncing: boolean;
   feedbackMsg: string;
-  onAddSectionToOutline: (title: string, scoreItem: string) => Promise<void>;
-  onAddAllUncovered: (items: Array<{ title: string; scoreItem: string }>) => Promise<void>;
+  onAddSectionToOutline: (item: CoverageAddItem) => Promise<void>;
+  onAddAllUncovered: (items: CoverageAddItem[]) => Promise<void>;
   onRecheck?: () => void;
   rechecking?: boolean;
+  recheckingAi?: boolean;
 }) {
   const cData: Record<string, unknown> =
     scoreCoverage?.data && typeof scoreCoverage.data === 'object' && !Array.isArray(scoreCoverage.data)
@@ -1448,6 +1515,7 @@ function ScoreCoveragePanel({
       : scoreCoverage;
 
   const existingTitles = collectOutlineTitles(outlineNodes);
+  const usedAiBadge = Boolean(cData.used_ai);
 
   const uncoveredRaw = asRecordList(cData.uncovered_detail);
   const coveredRaw = asRecordList(cData.covered_detail);
@@ -1469,6 +1537,8 @@ function ScoreCoveragePanel({
     criteria: pickString(item, 'criteria', 'full_score_criteria', 'scoring_criteria', 'description'),
     matched_section: '',
     suggested_section: pickString(item, 'suggested_section'),
+    suggested_parent_id: pickString(item, 'suggested_parent_id'),
+    suggested_parent_title: pickString(item, 'suggested_parent_title'),
     suggestion: pickString(item, 'suggestion'),
   }));
 
@@ -1484,6 +1554,8 @@ function ScoreCoveragePanel({
     criteria: pickString(item, 'criteria', 'full_score_criteria', 'scoring_criteria', 'description'),
     matched_section: pickString(item, 'matched_section', 'section'),
     suggested_section: '',
+    suggested_parent_id: '',
+    suggested_parent_title: '',
     suggestion: pickString(item, 'suggestion'),
   }));
 
@@ -1503,6 +1575,8 @@ function ScoreCoveragePanel({
       criteria: '',
       matched_section: String(v ?? ''),
       suggested_section: '',
+      suggested_parent_id: '',
+      suggested_parent_title: '',
       suggestion: '',
     }));
   }
@@ -1539,22 +1613,30 @@ function ScoreCoveragePanel({
           <div className="flex min-w-0 flex-[1_1_200px] items-center gap-1.5">
             <Target className="size-4 shrink-0 text-success" />
             <strong className="text-sm text-foreground">评分项漏项核对</strong>
+            {usedAiBadge && (
+              <Badge variant="primary" size="sm" className="text-2xs">
+                <Sparkles className="size-3" />
+                <span>AI 语义核对</span>
+              </Badge>
+            )}
           </div>
 
           <div className="flex max-w-full flex-wrap items-center gap-2">
             {uncoveredRows.length > 0 && (
               <Tooltip
                 title="一键新增缺漏评分章节"
-                content="不会覆盖或删除您现有的目录，仅将未覆盖的评分项作为新章节追加到目录末尾并自动保存。"
+                content="不会覆盖或删除您现有的目录：有父章归属建议时优先作为子节挂入对应父章，其余追加为一级章并自动保存。"
               >
                 <Button
                   variant={pendingToAdd.length === 0 ? 'secondary' : 'primary'}
                   size="sm"
                   type="button"
                   onClick={() => {
-                    const items = pendingToAdd.map((r) => ({
+                    const items: CoverageAddItem[] = pendingToAdd.map((r) => ({
                       title: (r.suggested_section || r.score_item).trim(),
                       scoreItem: r.score_item,
+                      suggestedParentId: r.suggested_parent_id || undefined,
+                      suggestedParentTitle: r.suggested_parent_title || undefined,
                     }));
                     void onAddAllUncovered(items);
                   }}
@@ -1582,7 +1664,7 @@ function ScoreCoveragePanel({
               </span>
             </Button>
             {onRecheck && (
-              <Tooltip content="重新对照招标评分表核查目录漏项">
+              <Tooltip content="调用轻量 AI 语义核对，精准对齐同义章节并推荐缺漏项归属父章">
                 <Button
                   variant="ghost"
                   size="sm"
@@ -1591,7 +1673,7 @@ function ScoreCoveragePanel({
                   disabled={rechecking || syncing}
                 >
                   <RefreshCw className={rechecking ? 'animate-spin' : ''} />
-                  <span>{rechecking ? '核对中...' : '重新核对'}</span>
+                  <span>{rechecking ? (recheckingAi ? 'AI 语义核对中...' : '核对中...') : '重新核对'}</span>
                 </Button>
               </Tooltip>
             )}
@@ -1689,6 +1771,15 @@ function ScoreCoveragePanel({
             {filteredRows.map((row) => {
               const targetTitle = (row.suggested_section || row.score_item).trim();
               const alreadyInOutline = !row.covered && existingTitles.has(targetTitle.toLowerCase());
+              const resolvedParent = !row.covered
+                ? resolveSuggestedParentNode(
+                    outlineNodes,
+                    row.suggested_parent_id,
+                    row.suggested_parent_title,
+                  )
+                : null;
+              const displayParentTitle =
+                resolvedParent?.node.title || row.suggested_parent_title || '';
 
               return (
                 <TableRow key={row.key} tone={row.covered ? undefined : 'danger'}>
@@ -1731,7 +1822,9 @@ function ScoreCoveragePanel({
                     ) : (
                       <div>
                         <div className="text-xs font-semibold text-warning-strong">
-                          建议章节：{targetTitle}
+                          {displayParentTitle
+                            ? `建议挂入《${displayParentTitle}》→ ${targetTitle}`
+                            : `建议章节：${targetTitle}`}
                         </div>
                         {row.suggestion && (
                           <div className="mt-1 text-xs text-muted-foreground">
@@ -1750,14 +1843,21 @@ function ScoreCoveragePanel({
                       </Badge>
                     ) : (
                       <Button
-                          variant="soft"
-                          size="sm"
+                        variant="soft"
+                        size="sm"
                         type="button"
                         disabled={syncing || !targetTitle}
-                        onClick={() => void onAddSectionToOutline(targetTitle, row.score_item)}
+                        onClick={() =>
+                          void onAddSectionToOutline({
+                            title: targetTitle,
+                            scoreItem: row.score_item,
+                            suggestedParentId: row.suggested_parent_id || undefined,
+                            suggestedParentTitle: row.suggested_parent_title || undefined,
+                          })
+                        }
                         className="h-7 px-2.5 py-0"
                       >
-                        <Plus /> 新增此章
+                        <Plus /> 补齐此项
                       </Button>
                     )}
                   </TableCell>
@@ -1891,6 +1991,7 @@ export default function GeneratePage() {
   // Live Score Coverage inside Tab 1
   const [scoreCoverage, setScoreCoverage] = useState<Record<string, unknown> | null>(null);
   const [coverageStatus, setCoverageStatus] = useState<'idle' | 'loading' | 'ready' | 'no_matrix' | 'error'>('idle');
+  const [coverageUsingAi, setCoverageUsingAi] = useState(false);
   const [coverageInfoMsg, setCoverageInfoMsg] = useState<string>('');
   const [coverageSyncing, setCoverageSyncing] = useState(false);
   const [coverageFeedbackMsg, setCoverageFeedbackMsg] = useState<string>('');
@@ -1949,8 +2050,16 @@ export default function GeneratePage() {
   const [chapterHasIllustration, setChapterHasIllustration] = useState(false);
   const [chapterIllustrationUrl, setChapterIllustrationUrl] = useState<string>('');
   const [activeToolDrawer, setActiveToolDrawer] = useState<GenerateToolDrawer>(
-    () => requestedJumpDrawer || 'none',
+    () => (requestedJumpDrawer ? 'revision' : 'none'),
   );
+  // 统一「按意见重写」面板处理方式（融合原扩写/润色/精简/量化）与内嵌「本章补充素材」折叠态
+  const [revisionWorkMode, setRevisionWorkMode] = useState<
+    'rewrite' | 'expand' | 'polish' | 'condense' | 'quantify'
+  >('rewrite');
+  const [supplementCollapsibleOpen, setSupplementCollapsibleOpen] = useState<boolean>(
+    () => requestedJumpDrawer === 'supplement',
+  );
+  const [editorSelectionLength, setEditorSelectionLength] = useState<number>(0);
   const [showPlaceholderMenu, setShowPlaceholderMenu] = useState(false);
   const [placeholderMenuTab, setPlaceholderMenuTab] = useState<'company' | 'cert'>('company');
   // 手机端目录行“更多操作”菜单里选了重命名 / 添加子章节：菜单关闭后把焦点交给新出现的章节名输入框
@@ -2366,12 +2475,59 @@ export default function GeneratePage() {
     if (selectedChapter) return getSidebarSubsectionsForChapter(selectedChapter);
     return [];
   }, [chapterSubsections, selectedChapter, getSidebarSubsectionsForChapter]);
+  const selectedChapterOutlineNode = useMemo<OutlineNode | null>(() => {
+    if (!selectedChapter) return null;
+    const mappedNodeId = selectedChapter.node_id || chapterNodeIdMapRef.current[selectedChapter.id] || '';
+    return (
+      (mappedNodeId ? outlineNodes.find((n) => n.id === mappedNodeId) : undefined) ||
+      outlineNodes.find((n) => n.title.trim() === selectedChapter.title.trim()) ||
+      null
+    );
+  }, [selectedChapter, outlineNodes]);
+  const selectedChapterSelectorItems = useMemo<ChapterSubtreeSelectorItem[]>(
+    () => buildChapterSubtreeSelectorItems(selectedChapterOutlineNode, selectedChapterSubsections),
+    [selectedChapterOutlineNode, selectedChapterSubsections],
+  );
   const validTargetSubNodeIds = useMemo(() => {
     if (selectedTargetSubNodeIds.length === 0) return [];
     if (selectedChapterSubsections.length === 0) return selectedTargetSubNodeIds;
     const validSet = new Set(selectedChapterSubsections.map((s) => s.sub_node_id));
     return selectedTargetSubNodeIds.filter((id) => validSet.has(id));
   }, [selectedTargetSubNodeIds, selectedChapterSubsections]);
+
+  const setAssistantContext = useAssistantContextStore((s) => s.setAssistantContext);
+  const resetAssistantContext = useAssistantContextStore((s) => s.resetAssistantContext);
+
+  useEffect(() => {
+    if (isSelectedChapterStreaming) return;
+    setAssistantContext({
+      projectId: selectedProjectId,
+      stage: activeSection === 'generate' ? 'content' : 'outline',
+      hasInterpretResult: Boolean(currentProjectWorkflow?.interpret_completed),
+      parsedDocCount: currentProjectWorkflow?.has_parsed_doc ? 1 : 0,
+      activeChapterId: activeSection === 'generate' ? selectedChapterId : '',
+      activeChapterTitle: activeSection === 'generate' ? selectedChapter?.title || '' : '',
+      liveOutlineNodes: outlineNodes,
+      liveChapterContent: activeSection === 'generate' ? streamContent : '',
+    });
+  }, [
+    isSelectedChapterStreaming,
+    selectedProjectId,
+    activeSection,
+    currentProjectWorkflow?.interpret_completed,
+    currentProjectWorkflow?.has_parsed_doc,
+    selectedChapterId,
+    selectedChapter?.title,
+    outlineNodes,
+    streamContent,
+    setAssistantContext,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      resetAssistantContext();
+    };
+  }, [resetAssistantContext]);
 
   // Unmount cleanup（仅释放本地轮询与本地 SSE 读流，绝不取消后台任务）
   useEffect(() => {
@@ -2611,17 +2767,20 @@ export default function GeneratePage() {
       autoSave: boolean = false,
       silentNoMatrix: boolean = true,
       throwOnError: boolean = false,
+      useAi: boolean = false,
     ): Promise<Record<string, unknown> | null> => {
       if (!projectId) return null;
       const projSeq = projectSeqRef.current;
       const reqSeq = ++coverageSeqRef.current;
       setCoverageStatus('loading');
+      setCoverageUsingAi(Boolean(useAi));
       setCoverageInfoMsg('');
       try {
         const res = await generateApi.evaluateScoreCoverage(
           projectId,
           nodes && nodes.length > 0 ? nodes : undefined,
           autoSave,
+          useAi,
         );
         if (
           reqSeq !== coverageSeqRef.current ||
@@ -2640,6 +2799,7 @@ export default function GeneratePage() {
             setCoverageStatus('error');
             setCoverageInfoMsg(msg);
           }
+          setCoverageUsingAi(false);
           if (throwOnError) {
             throw new Error(msg);
           }
@@ -2651,6 +2811,7 @@ export default function GeneratePage() {
             : (res.data as Record<string, unknown>);
         setScoreCoverage(payload ?? null);
         setCoverageStatus('ready');
+        setCoverageUsingAi(false);
         setOutlineCoverageStale(false);
         return payload ?? null;
       } catch (e: unknown) {
@@ -2677,6 +2838,7 @@ export default function GeneratePage() {
           setCoverageStatus('error');
           setCoverageInfoMsg(msg);
         }
+        setCoverageUsingAi(false);
         if (throwOnError) {
           throw e instanceof Error ? e : new Error(msg);
         }
@@ -2692,6 +2854,7 @@ export default function GeneratePage() {
       data: Record<string, unknown> | null,
       triggerCoverage: boolean = true,
       expectedSeq?: number,
+      options?: { preferAiCoverage?: boolean },
     ) => {
       if (
         !projectId ||
@@ -2773,7 +2936,12 @@ export default function GeneratePage() {
       }
       void loadChapters(projectId);
       if (triggerCoverage) {
-        void evaluateCoverage(projectId, parsedNodes, false, true);
+        const shouldAutoUseAi = Boolean(
+          options?.preferAiCoverage &&
+            parsedNodes.length > 0 &&
+            !hasBoundScoreMappingInOutline(parsedNodes),
+        );
+        void evaluateCoverage(projectId, parsedNodes, false, true, false, shouldAutoUseAi);
       }
       setLoading(false);
     },
@@ -3048,7 +3216,9 @@ export default function GeneratePage() {
               const wasRewrite = Boolean(isRewriteTask || resultData?.rewritten);
               const chapterCount = extractOutlineChapterCount(result);
 
-              processOutlineResult(projectId, result, true, reqSeq);
+              processOutlineResult(projectId, result, true, reqSeq, {
+                preferAiCoverage: Boolean(wasRewrite || initialMeta?.hasFeedback || taskMeta?.has_feedback),
+              });
               void refreshChapterNodeIdMap(projectId, reqSeq);
               void loadOutlineVersions(projectId);
               void loadPipelineGates(projectId);
@@ -3839,7 +4009,8 @@ export default function GeneratePage() {
                 setExpandSelectionRange(selRange);
                 setExpandPreview(previewData);
                 setExpandMode(taskMode);
-                setActiveToolDrawer('expand');
+                setRevisionWorkMode(taskMode);
+                setActiveToolDrawer('revision');
               } else {
                 setChapterSaveMsg({
                   type: 'success',
@@ -4727,10 +4898,15 @@ export default function GeneratePage() {
         // 6) AI 章节精修（扩写/润色/精简/量化）任务恢复 / 刚完成对比预览回显
         if (activeExpand) {
           const expandCid = String(activeExpand.meta?.chapter_id || '').trim();
+          const activeExpMode = String(
+            activeExpand.meta?.mode || activeExpand.meta?.action || 'expand',
+          ) as 'expand' | 'polish' | 'condense' | 'quantify';
           if (expandCid) {
             const focusCid = selectedChapterIdRef.current || snapChapterId || '';
             if (focusCid === expandCid) {
-              setActiveToolDrawer('expand');
+              setExpandMode(activeExpMode);
+              setRevisionWorkMode(activeExpMode);
+              setActiveToolDrawer('revision');
             }
             void pollExpandTask(projectId, expandCid, activeExpand.task_id, reqSeq, activeExpand, null);
           }
@@ -4766,7 +4942,8 @@ export default function GeneratePage() {
                     setExpandPreview(expData);
                     setExpandSelectionRange(null);
                     setExpandMode(expModeVal);
-                    setActiveToolDrawer('expand');
+                    setRevisionWorkMode(expModeVal);
+                    setActiveToolDrawer('revision');
                   }
                 }
               } catch {
@@ -4926,6 +5103,7 @@ export default function GeneratePage() {
     setPendingConfirmAction(null);
     setScoreCoverage(null);
     setCoverageStatus('idle');
+    setCoverageUsingAi(false);
     setCoverageInfoMsg('');
     setCoverageSyncing(false);
     setCoverageFeedbackMsg('');
@@ -4962,6 +5140,9 @@ export default function GeneratePage() {
     setChapterHasIllustration(false);
     setChapterIllustrationUrl('');
     setActiveToolDrawer('none');
+    setRevisionWorkMode('rewrite');
+    setSupplementCollapsibleOpen(false);
+    setEditorSelectionLength(0);
     setContentDirty(false);
     setSupplementDirty(false);
     setManualEditMode(false);
@@ -5041,7 +5222,16 @@ export default function GeneratePage() {
       setAiImageProvider(snap.aiImageProvider);
     }
     if (snap?.activeToolDrawer && !requestedJumpDrawer) {
-      setActiveToolDrawer(snap.activeToolDrawer);
+      if (snap.activeToolDrawer === 'supplement') {
+        setActiveToolDrawer('revision');
+        setRevisionWorkMode('rewrite');
+        setSupplementCollapsibleOpen(true);
+      } else if (snap.activeToolDrawer === 'expand') {
+        setActiveToolDrawer('revision');
+        setRevisionWorkMode(snap.expandMode || 'expand');
+      } else {
+        setActiveToolDrawer(snap.activeToolDrawer);
+      }
     }
     setShowPipelinePanel(Boolean(snap?.showPipelinePanel));
     snapshotHydratedProjectRef.current = selectedProjectId;
@@ -5241,7 +5431,14 @@ export default function GeneratePage() {
           }
         }
         if (resolvedDrawer) {
-          setActiveToolDrawer(resolvedDrawer);
+          if (resolvedDrawer === 'supplement') {
+            setSupplementCollapsibleOpen(true);
+            setRevisionWorkMode('rewrite');
+            setActiveToolDrawer('revision');
+          } else {
+            setRevisionWorkMode('rewrite');
+            setActiveToolDrawer('revision');
+          }
         }
         if (requestedHighlight) {
           setPendingHighlight({
@@ -5453,7 +5650,14 @@ export default function GeneratePage() {
           setSubsectionRevisionInstruction(streamingJumpIntent.revision);
         }
         if (streamingJumpIntent.drawer) {
-          setActiveToolDrawer(streamingJumpIntent.drawer);
+          if (streamingJumpIntent.drawer === 'supplement') {
+            setSupplementCollapsibleOpen(true);
+            setRevisionWorkMode('rewrite');
+            setActiveToolDrawer('revision');
+          } else {
+            setRevisionWorkMode('rewrite');
+            setActiveToolDrawer('revision');
+          }
         }
       }
       if (activeSseChapterIdRef.current === selectedChapterId) {
@@ -5544,13 +5748,29 @@ export default function GeneratePage() {
     setExpandApplying(false);
     setExpandPreview(null);
     setExpandSelectionRange(null);
+    setEditorSelectionLength(0);
     setChapterLint(null);
-    setActiveToolDrawer((prev) =>
-      resolveToolDrawerAfterChapterSwitch(prev, {
+    const hasCachedBgExpand = Boolean(completedExpandByChapterRef.current[reqChapterId]);
+    if (jumpIntent?.drawer === 'supplement') {
+      setSupplementCollapsibleOpen(true);
+      setRevisionWorkMode('rewrite');
+    } else if (jumpIntent?.drawer === 'revision') {
+      setSupplementCollapsibleOpen(false);
+      setRevisionWorkMode('rewrite');
+    } else if (hasCachedBgExpand) {
+      setSupplementCollapsibleOpen(false);
+      setRevisionWorkMode(completedExpandByChapterRef.current[reqChapterId]?.mode || 'expand');
+    } else {
+      setSupplementCollapsibleOpen(false);
+      setRevisionWorkMode('rewrite');
+    }
+    setActiveToolDrawer((prev) => {
+      const resolved = resolveToolDrawerAfterChapterSwitch(prev, {
         pendingJumpDrawer: jumpIntent?.drawer || null,
-        hasCompletedExpand: Boolean(completedExpandByChapterRef.current[reqChapterId]),
-      }),
-    );
+        hasCompletedExpand: hasCachedBgExpand,
+      });
+      return resolved === 'supplement' || resolved === 'expand' ? 'revision' : resolved;
+    });
     setChapterLoading(true);
 
     generateApi
@@ -5586,15 +5806,16 @@ export default function GeneratePage() {
         if (cachedBgExpand) {
           setExpandPreview(cachedBgExpand.preview);
           setExpandSelectionRange(cachedBgExpand.selectionRange);
-          if (cachedBgExpand.mode) {
-            setExpandMode(cachedBgExpand.mode);
-          }
-          setActiveToolDrawer('expand');
+          const restoredMode = cachedBgExpand.mode || 'expand';
+          setExpandMode(restoredMode);
+          setRevisionWorkMode(restoredMode);
+          setActiveToolDrawer('revision');
         } else if (restoredExpandRef.current && restoredExpandRef.current.chapterId === reqChapterId) {
           setExpandPreview(restoredExpandRef.current.preview);
           setExpandSelectionRange(restoredExpandRef.current.selectionRange);
           if (restoredExpandRef.current.mode) {
             setExpandMode(restoredExpandRef.current.mode);
+            setRevisionWorkMode(restoredExpandRef.current.mode);
           }
           restoredExpandRef.current = null;
         }
@@ -5738,7 +5959,9 @@ export default function GeneratePage() {
       );
       if (!taskId) {
         const chapterCount = extractOutlineChapterCount(submitRes.data);
-        processOutlineResult(projectId, submitRes.data, true, reqSeq);
+        processOutlineResult(projectId, submitRes.data, true, reqSeq, {
+          preferAiCoverage: hasFeedback,
+        });
         void refreshChapterNodeIdMap(projectId, reqSeq);
         void loadOutlineVersions(projectId);
         void loadPipelineGates(projectId);
@@ -5773,7 +5996,7 @@ export default function GeneratePage() {
             : hasFeedback
               ? '正在按您的要求生成标书目录，请耐心等待（约 1-3 分钟）...'
               : '目录生成中，请耐心等待（约 1-3 分钟）...',
-          meta: { rewritten: effectiveRewrite },
+          meta: { rewritten: effectiveRewrite, hasFeedback },
         },
         effectiveRewrite,
       );
@@ -5863,7 +6086,7 @@ export default function GeneratePage() {
     [chapters],
   );
 
-  // 将标准目录库接口返回的 flatSections 转换为树形 OutlineNode[]（兼容扁平多级与嵌套 children）
+  // 将标准目录库接口返回的 flatSections 转换为树形 OutlineNode[]（兼容扁平 1~4 级与嵌套 children）
   const parseStructureSectionsToNodes = (
     flatSections: Array<Record<string, unknown>>,
     structureType: string,
@@ -5871,8 +6094,9 @@ export default function GeneratePage() {
     const roots: OutlineNode[] = [];
     let lastLevel1: OutlineNode | null = null;
     let lastLevel2: OutlineNode | null = null;
+    let lastLevel3: OutlineNode | null = null;
     const toNode = (s: Record<string, unknown>, idx: number, fallbackLevel: number): OutlineNode => {
-      const level = Number(s.level ?? fallbackLevel);
+      const level = Math.min(MAX_OUTLINE_LEVEL, Math.max(1, Number(s.level ?? fallbackLevel)));
       const rawChildren = Array.isArray(s.children)
         ? (s.children as Array<Record<string, unknown>>)
         : [];
@@ -5898,12 +6122,19 @@ export default function GeneratePage() {
         roots.push(node);
         lastLevel1 = node;
         lastLevel2 = null;
+        lastLevel3 = null;
       } else if (node.level === 2 || !lastLevel2) {
         node.level = 2;
         lastLevel1.children.push(node);
         lastLevel2 = node;
-      } else {
+        lastLevel3 = null;
+      } else if (node.level === 3 || !lastLevel3) {
+        node.level = 3;
         lastLevel2.children.push(node);
+        lastLevel3 = node;
+      } else {
+        node.level = MAX_OUTLINE_LEVEL;
+        lastLevel3.children.push(node);
       }
     });
     return roots;
@@ -6117,14 +6348,14 @@ export default function GeneratePage() {
     await startStructureTask(structureType, mode);
   };
 
-  // 从评分覆盖表补齐单个缺失章节 -> 立即保存大纲 + 同步章节 + 实时重算覆盖率
-  const handleAddCoverageSection = async (title: string, scoreItem: string) => {
+  // 从评分覆盖表补齐单个缺失项 -> 有父章建议时优先作为子节点插入对应父章下，否则追加为一级章，立即保存并重算覆盖率
+  const handleAddCoverageSection = async (item: CoverageAddItem) => {
     if (!selectedProjectId) return;
     const projectId = selectedProjectId;
     const reqSeq = projectSeqRef.current;
     const isStale = () =>
       reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
-    const cleanTitle = title.trim();
+    const cleanTitle = item.title.trim();
     if (!cleanTitle) return;
     const existing = collectOutlineTitles(outlineNodes);
     if (existing.has(cleanTitle.toLowerCase())) {
@@ -6133,15 +6364,25 @@ export default function GeneratePage() {
     }
 
     const prevRate = parseCoverageRate(scoreCoverage);
+    const parentTarget = resolveSuggestedParentNode(
+      outlineNodes,
+      item.suggestedParentId,
+      item.suggestedParentTitle,
+    );
     const newNode: OutlineNode = {
       id: allocateOutlineNodeId('cov', outlineNodes),
       title: cleanTitle,
-      level: 1,
+      level: parentTarget ? Math.min(MAX_OUTLINE_LEVEL, parentTarget.depth + 1) : 1,
       children: [],
-      score_mapping: scoreItem ? [scoreItem] : undefined,
+      score_mapping: item.scoreItem ? [item.scoreItem] : undefined,
       status: 'pending',
     };
-    const updatedNodes = [...outlineNodes, newNode];
+    const updatedNodes = parentTarget
+      ? addChildNode(outlineNodes, parentTarget.node.id, newNode)
+      : [...outlineNodes, newNode];
+    if (parentTarget) {
+      setCollapsedOutlineIds((prev) => ({ ...prev, [parentTarget.node.id]: false }));
+    }
     const hadSyntheticIds = syntheticOutlineNodeIdsRef.current.size > 0;
     const payloadNodes = prepareOutlineNodesForSave(updatedNodes, syntheticOutlineNodeIdsRef.current);
     setOutlineNodes(updatedNodes);
@@ -6150,7 +6391,7 @@ export default function GeneratePage() {
     setCoverageFeedbackMsg('');
     setError('');
     try {
-      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true);
+      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true, false);
       if (isStale()) return;
       if (!nextPayload) {
         setOutlineDirty(true);
@@ -6176,7 +6417,11 @@ export default function GeneratePage() {
           : nextRate !== null
           ? `，当前覆盖率 ${nextRate}%`
           : '';
-      setCoverageFeedbackMsg(`已补齐章节「${cleanTitle}」并自动保存同步目录${rateDelta}`);
+      setCoverageFeedbackMsg(
+        parentTarget
+          ? `已将子节「${cleanTitle}」挂入《${parentTarget.node.title}》并自动保存同步目录${rateDelta}`
+          : `已补齐章节「${cleanTitle}」并自动保存同步目录${rateDelta}`,
+      );
     } catch (e: unknown) {
       if (isStale()) return;
       setOutlineDirty(true);
@@ -6189,37 +6434,63 @@ export default function GeneratePage() {
     }
   };
 
-  // 一键补齐全部缺失章节 -> 立即保存大纲 + 同步章节 + 实时重算覆盖率
-  const handleAddAllUncoveredSections = async (items: Array<{ title: string; scoreItem: string }>) => {
+  // 一键补齐全部缺失项 -> 优先按父章归属建议插入子节点，其余追加为一级章，立即保存并重算覆盖率
+  const handleAddAllUncoveredSections = async (items: CoverageAddItem[]) => {
     if (!selectedProjectId || items.length === 0) return;
     const projectId = selectedProjectId;
     const reqSeq = projectSeqRef.current;
     const isStale = () =>
       reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
     const existing = collectOutlineTitles(outlineNodes);
-    const toAdd: OutlineNode[] = [];
+    let updatedNodes = outlineNodes;
+    let addedCount = 0;
+    let addedUnderParentCount = 0;
+    const expandedParentIds: string[] = [];
+
     items.forEach((item) => {
       const cleanTitle = item.title.trim();
       const key = cleanTitle.toLowerCase();
       if (!cleanTitle || existing.has(key)) return;
       existing.add(key);
-      toAdd.push({
-        id: allocateOutlineNodeId('cov', outlineNodes),
+      const parentTarget = resolveSuggestedParentNode(
+        updatedNodes,
+        item.suggestedParentId,
+        item.suggestedParentTitle,
+      );
+      const newNode: OutlineNode = {
+        id: allocateOutlineNodeId('cov', updatedNodes),
         title: cleanTitle,
-        level: 1,
+        level: parentTarget ? Math.min(MAX_OUTLINE_LEVEL, parentTarget.depth + 1) : 1,
         children: [],
         score_mapping: item.scoreItem ? [item.scoreItem] : undefined,
         status: 'pending',
-      });
+      };
+      if (parentTarget) {
+        updatedNodes = addChildNode(updatedNodes, parentTarget.node.id, newNode);
+        expandedParentIds.push(parentTarget.node.id);
+        addedUnderParentCount += 1;
+      } else {
+        updatedNodes = [...updatedNodes, newNode];
+      }
+      addedCount += 1;
     });
 
-    if (toAdd.length === 0) {
+    if (addedCount === 0) {
       setCoverageFeedbackMsg('所有缺失评分项均已在目录中。');
       return;
     }
 
+    if (expandedParentIds.length > 0) {
+      setCollapsedOutlineIds((prev) => {
+        const next = { ...prev };
+        expandedParentIds.forEach((pid) => {
+          next[pid] = false;
+        });
+        return next;
+      });
+    }
+
     const prevRate = parseCoverageRate(scoreCoverage);
-    const updatedNodes = [...outlineNodes, ...toAdd];
     const hadSyntheticIds = syntheticOutlineNodeIdsRef.current.size > 0;
     const payloadNodes = prepareOutlineNodesForSave(updatedNodes, syntheticOutlineNodeIdsRef.current);
     setOutlineNodes(updatedNodes);
@@ -6228,7 +6499,7 @@ export default function GeneratePage() {
     setCoverageFeedbackMsg('');
     setError('');
     try {
-      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true);
+      const nextPayload = await evaluateCoverage(projectId, payloadNodes, true, false, true, false);
       if (isStale()) return;
       if (!nextPayload) {
         setOutlineDirty(true);
@@ -6254,7 +6525,11 @@ export default function GeneratePage() {
           : nextRate !== null
           ? `，当前覆盖率 ${nextRate}%`
           : '';
-      setCoverageFeedbackMsg(`已一键补齐 ${toAdd.length} 个缺失章节并自动保存目录${rateDelta}`);
+      setCoverageFeedbackMsg(
+        addedUnderParentCount > 0
+          ? `已一键补齐 ${addedCount} 个缺漏项（其中 ${addedUnderParentCount} 项已挂入对应父章）并自动保存目录${rateDelta}`
+          : `已一键补齐 ${addedCount} 个缺失章节并自动保存目录${rateDelta}`,
+      );
     } catch (e: unknown) {
       if (isStale()) return;
       setOutlineDirty(true);
@@ -8416,7 +8691,7 @@ export default function GeneratePage() {
                           <CornerUpLeft />
                         </Button>
                       </Tooltip>
-                      <Tooltip content={canDemote ? '降级（成为上一节的子节）' : '无法降级（无前置同级或将超出 3 级）'}>
+                      <Tooltip content={canDemote ? '降级（成为上一节的子节）' : `无法降级（无前置同级或将超出 ${MAX_OUTLINE_LEVEL} 级）`}>
                         <Button
                           variant="ghost"
                           size="icon-sm"
@@ -8580,7 +8855,7 @@ export default function GeneratePage() {
                           <Edit3 />
                         </Button>
                       </Tooltip>
-                      <Tooltip content={level < MAX_OUTLINE_LEVEL ? '添加子章节' : '已达最大层级（3级）'}>
+                      <Tooltip content={level < MAX_OUTLINE_LEVEL ? '添加子章节' : `已达最大层级（${MAX_OUTLINE_LEVEL}级）`}>
                         <Button
                           variant="ghost"
                           size="icon-sm"
@@ -10092,13 +10367,20 @@ export default function GeneratePage() {
                       feedbackMsg={coverageFeedbackMsg}
                       onAddSectionToOutline={handleAddCoverageSection}
                       onAddAllUncovered={handleAddAllUncoveredSections}
-                      onRecheck={() => void evaluateCoverage(selectedProjectId, outlineNodes, false, false)}
+                      onRecheck={() =>
+                        void evaluateCoverage(selectedProjectId, outlineNodes, false, false, false, true)
+                      }
                       rechecking={coverageStatus === 'loading'}
+                      recheckingAi={coverageUsingAi}
                     />
                   ) : coverageStatus === 'loading' ? (
                     <Alert variant="info">
                       <Spinner aria-hidden="true" />
-                      <AlertDescription>正在对照招标评分表核对目录漏项...</AlertDescription>
+                      <AlertDescription>
+                        {coverageUsingAi
+                          ? 'AI 语义核对中，正在对照招标评分细则精准对齐目录...'
+                          : '正在对照招标评分表核对目录漏项...'}
+                      </AlertDescription>
                     </Alert>
                   ) : coverageStatus === 'no_matrix' ? (
                     <Alert variant="info">
@@ -10126,7 +10408,9 @@ export default function GeneratePage() {
                           variant="secondary"
                           size="sm"
                           type="button"
-                          onClick={() => void evaluateCoverage(selectedProjectId, outlineNodes, false, false)}
+                          onClick={() =>
+                            void evaluateCoverage(selectedProjectId, outlineNodes, false, false, false, true)
+                          }
                           disabled={coverageSyncing}
                         >
                           <RefreshCw /> 重新核对
@@ -11409,36 +11693,11 @@ export default function GeneratePage() {
                       </Tooltip>
 
                       <Tooltip
-                        title="补充素材"
-                        content="录入产品型号、团队、承诺等自有素材，AI 撰写时优先采用。"
-                      >
-                        <Button
-                          variant="ghost"
-                          type="button"
-                          onClick={() =>
-                            setActiveToolDrawer((prev) =>
-                              prev === 'supplement' ? 'none' : 'supplement',
-                            )
-                          }
-                          aria-expanded={activeToolDrawer === 'supplement'}
-                          className={TOOL_TOGGLE_CLASS}
-                        >
-                          <FileText className="size-3.5" />
-                          <span>补充素材</span>
-                          {supplementDirty ? (
-                            <TabsCount className="bg-warning-soft text-warning-strong">
-                              未保存
-                            </TabsCount>
-                          ) : null}
-                        </Button>
-                      </Tooltip>
-
-                      <Tooltip
                         title="按意见重写"
                         content={
                           activeSubsection
-                            ? '输入本小节修改意见，AI 仅重写当前小节，同章其他小节保持不变。'
-                            : '输入修改意见，AI 基于当前正文定向改写。'
+                            ? '输入本小节修改意见或补充素材，AI 仅重写当前小节，同章其他小节保持不变。'
+                            : '统一工作区：支持按意见生成/定向多小节重写、扩写/润色/精简/量化精修、本章补充素材与历史建议记忆。'
                         }
                       >
                         <Button
@@ -11454,6 +11713,20 @@ export default function GeneratePage() {
                         >
                           <RefreshCw className="size-3.5" />
                           <span>按意见重写</span>
+                          {expandPreview && (
+                            <TabsCount className="bg-primary-soft text-primary">
+                              待确认
+                            </TabsCount>
+                          )}
+                          {supplementDirty ? (
+                            <TabsCount className="bg-warning-soft text-warning-strong">
+                              素材未保存
+                            </TabsCount>
+                          ) : chapterSupplement.trim().length > 0 ? (
+                            <TabsCount className="bg-success-soft text-success-strong">
+                              含素材
+                            </TabsCount>
+                          ) : null}
                           {revisionHistory.length > 0 && (
                             <TabsCount
                               className={cn(activeToolDrawer === 'revision' ? 'bg-primary-soft text-primary' : 'bg-violet-soft text-violet')}
@@ -11472,31 +11745,6 @@ export default function GeneratePage() {
                               className="size-1.5 rounded-full bg-primary"
                               aria-hidden="true"
                             />
-                          )}
-                        </Button>
-                      </Tooltip>
-
-                      <Tooltip
-                        title="扩写/润色"
-                        content="一键扩写、专业润色、精简去水或量化指标，确认后再替换正文。"
-                      >
-                        <Button
-                          variant="ghost"
-                          type="button"
-                          onClick={() =>
-                            setActiveToolDrawer((prev) =>
-                              prev === 'expand' ? 'none' : 'expand',
-                            )
-                          }
-                          aria-expanded={activeToolDrawer === 'expand'}
-                          className={TOOL_TOGGLE_CLASS}
-                        >
-                          <Wand2 className="size-3.5" />
-                          <span>扩写/润色</span>
-                          {expandPreview && (
-                            <TabsCount className="bg-primary-soft text-primary">
-                              待确认
-                            </TabsCount>
                           )}
                         </Button>
                       </Tooltip>
@@ -11569,6 +11817,7 @@ export default function GeneratePage() {
                               setTimeout(() => manualEditorRef.current?.focus(), 0);
                             } else {
                               setManualEditMode(false);
+                              setEditorSelectionLength(0);
                             }
                           }}
                         >
@@ -11747,62 +11996,10 @@ export default function GeneratePage() {
                     </div>
                   )}
 
-                  {activeToolDrawer === 'supplement' && (
-                    <div
-                      className="flex flex-col gap-2.5 border-b border-b-border bg-muted/50 px-3.5 py-3 md:px-5 md:py-4"
-                    >
-                      <div
-                        className="flex flex-wrap justify-between items-center gap-2.5"
-                      >
-                        <div className="flex items-center gap-2">
-                          <FileText className="size-4 text-primary" />
-                          <span className="text-sm font-semibold text-foreground">
-                            补充素材
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <Button
-                            variant={supplementDirty ? 'primary' : 'secondary'}
-                            size="sm"
-                            type="button"
-                            onClick={() => void handleSaveSupplement()}
-                            disabled={supplementSaving || isCurrentChapterStreaming || !selectedChapterId}
-                          >
-                            {supplementSaving ? (
-                              <Spinner aria-hidden="true" className="size-3" />
-                            ) : (
-                              <Save />
-                            )}
-                            保存补充素材
-                          </Button>
-                          <Tooltip content="收起面板">
-                            <Button
-                              variant="ghost"
-                              size="icon-sm"
-                              type="button"
-                              onClick={() => setActiveToolDrawer('none')}
-                              aria-label="收起补充素材"
-                            >
-                              <X />
-                            </Button>
-                          </Tooltip>
-                        </div>
-                      </div>
-                      <Textarea
-                        rows={3}
-                        value={chapterSupplement}
-                        disabled={isCurrentChapterStreaming}
-                        onChange={(e) => {
-                          setChapterSupplement(e.target.value);
-                          setSupplementDirty(true);
-                        }}
-                        placeholder="输入产品型号、团队配置、承诺指标等自有素材，也可直接说明需参考某招标文件第几页到第几页的内容..."
-                      />
-                    </div>
-                  )}
-
                   {activeToolDrawer === 'revision' && (() => {
                     const isSubMode = Boolean(activeSubsection);
+                    const effectiveWorkMode = isSubMode ? 'rewrite' : revisionWorkMode;
+                    const isRefineMode = effectiveWorkMode !== 'rewrite';
                     const activeRevText = isSubMode ? subsectionRevisionInstruction : revisionInstruction;
                     const setActiveRevText = isSubMode
                       ? setSubsectionRevisionInstruction
@@ -11820,15 +12017,72 @@ export default function GeneratePage() {
                         ? `重写选中小节 (${validTargetSubNodeIds.length})`
                         : `生成选中小节 (${validTargetSubNodeIds.length})`
                       : '开始重写';
+
+                    const validTargetSet = new Set(validTargetSubNodeIds);
+                    const hasHierarchicalSubtree = selectedChapterSelectorItems.some(
+                      (item) => item.isGroup || item.depth >= 3,
+                    );
+
+                    type SelectorRenderRow =
+                      | { kind: 'group'; item: ChapterSubtreeSelectorItem }
+                      | { kind: 'leaves'; depth: number; parentId: string | null; items: ChapterSubtreeSelectorItem[] };
+
+                    const selectorRows: SelectorRenderRow[] = [];
+                    if (hasHierarchicalSubtree) {
+                      for (const item of selectedChapterSelectorItems) {
+                        if (item.isGroup) {
+                          selectorRows.push({ kind: 'group', item });
+                        } else {
+                          const prev = selectorRows[selectorRows.length - 1];
+                          if (
+                            prev &&
+                            prev.kind === 'leaves' &&
+                            prev.depth === item.depth &&
+                            prev.parentId === item.parentId
+                          ) {
+                            prev.items.push(item);
+                          } else {
+                            selectorRows.push({
+                              kind: 'leaves',
+                              depth: item.depth,
+                              parentId: item.parentId,
+                              items: [item],
+                            });
+                          }
+                        }
+                      }
+                    }
+
+                    const toggleGroupLeafSelection = (leafIds: string[]) => {
+                      if (leafIds.length === 0) return;
+                      setSelectedTargetSubNodeIds((prev) => {
+                        const prevSet = new Set(prev);
+                        const allSelected = leafIds.every((id) => prevSet.has(id));
+                        if (allSelected) {
+                          const dropSet = new Set(leafIds);
+                          return prev.filter((id) => !dropSet.has(id));
+                        }
+                        const next = [...prev];
+                        for (const id of leafIds) {
+                          if (!prevSet.has(id)) next.push(id);
+                        }
+                        return next;
+                      });
+                    };
+
+                    const supplementCharCount = chapterSupplement.trim().length;
+
                     return (
                       <div
-                        className="flex flex-col gap-2.5 border-b border-b-border bg-muted/50 px-3.5 py-3 md:px-5 md:py-4"
+                        className="flex flex-col gap-3 border-b border-b-border bg-muted/50 px-3.5 py-3 md:px-5 md:py-4"
                       >
-                        <div
-                          className="flex flex-wrap justify-between items-center gap-2.5"
-                        >
+                        <div className="flex flex-wrap items-center justify-between gap-2.5">
                           <div className="flex flex-wrap items-center gap-2">
-                            <RefreshCw className="size-4 text-primary" />
+                            {isRefineMode ? (
+                              <Wand2 className="size-4 text-primary" />
+                            ) : (
+                              <RefreshCw className="size-4 text-primary" />
+                            )}
                             <span className="text-sm font-semibold text-foreground">
                               {isSubMode ? '按意见重写本小节' : '按意见重写'}
                             </span>
@@ -11839,69 +12093,102 @@ export default function GeneratePage() {
                             )}
                           </div>
                           <div className="flex items-center gap-1.5">
-                            {activeRevText.trim() && (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                type="button"
-                                onClick={() => setActiveRevText('')}
-                                disabled={isRevBusy}
-                              >
-                                清空
-                              </Button>
-                            )}
-                            <Tooltip
-                              content={
-                                hasTargetSubs
-                                  ? activeRevText.trim()
-                                    ? `仅按您的修改意见定向重写已勾选的 ${validTargetSubNodeIds.length} 个小节，同章其他小节逐字原样保留`
-                                    : `仅生成/更新已勾选的 ${validTargetSubNodeIds.length} 个小节，同章其他小节逐字原样保留`
-                                  : activeRevText.trim()
-                                    ? isSubMode
-                                      ? activeHasContent
-                                        ? '基于当前小节已有正文，按您的修改建议定向重写本小节（同章其他小节保持不变）'
-                                        : '按您的写作建议单独生成本小节正文'
-                                      : activeHasContent
-                                        ? '基于当前已有正文，按您的修改建议重写完整章节'
-                                        : '按您的写作建议生成本章正文'
-                                    : '请先输入修改意见、点选快捷建议，或勾选需要定向生成的小节'
-                              }
-                            >
-                              <Button
-                                variant="primary"
-                                size="sm"
-                                type="button"
-                                disabled={
-                                  isRevBusy ||
-                                  batchRunning ||
-                                  !selectedChapterId ||
-                                  !canSubmitRevision
-                                }
-                                onClick={() => {
-                                  if (isSubMode) {
-                                    void handleGenerateSubsection({
-                                      revisionInstruction: activeRevText.trim(),
-                                    });
-                                  } else {
-                                    void handleStreamGenerate(selectedChapterId, {
-                                      revisionInstruction: activeRevText.trim() || undefined,
-                                      useExistingContent: Boolean(streamContent.trim()),
-                                      targetSubNodeIds:
-                                        validTargetSubNodeIds.length > 0
-                                          ? validTargetSubNodeIds
-                                          : undefined,
-                                    });
-                                  }
-                                }}
-                              >
-                                {isSubMode && subsectionGenerating ? (
-                                  <Spinner aria-hidden="true" className="size-3" />
-                                ) : (
-                                  <RefreshCw />
+                            {isRefineMode ? (
+                              <>
+                                {expandInstruction.trim() && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    type="button"
+                                    onClick={() => setExpandInstruction('')}
+                                    disabled={expandLoading}
+                                  >
+                                    清空
+                                  </Button>
                                 )}
-                                {submitButtonLabel}
-                              </Button>
-                            </Tooltip>
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  type="button"
+                                  disabled={expandLoading || !streamContent.trim()}
+                                  onClick={() => void handleRunChapterExpand(effectiveWorkMode)}
+                                  className="shrink-0"
+                                >
+                                  {expandLoading ? (
+                                    <Spinner aria-hidden="true" className="size-3" />
+                                  ) : (
+                                    <Sparkles />
+                                  )}
+                                  <span>{expandLoading ? '精修中...' : '开始精修'}</span>
+                                </Button>
+                              </>
+                            ) : (
+                              <>
+                                {activeRevText.trim() && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    type="button"
+                                    onClick={() => setActiveRevText('')}
+                                    disabled={isRevBusy}
+                                  >
+                                    清空
+                                  </Button>
+                                )}
+                                <Tooltip
+                                  content={
+                                    hasTargetSubs
+                                      ? activeRevText.trim()
+                                        ? `仅按您的修改意见定向重写已勾选的 ${validTargetSubNodeIds.length} 个小节，同章其他小节逐字原样保留`
+                                        : `仅生成/更新已勾选的 ${validTargetSubNodeIds.length} 个小节，同章其他小节逐字原样保留`
+                                      : activeRevText.trim()
+                                        ? isSubMode
+                                          ? activeHasContent
+                                            ? '基于当前小节已有正文，按您的修改建议定向重写本小节（同章其他小节保持不变）'
+                                            : '按您的写作建议单独生成本小节正文'
+                                          : activeHasContent
+                                            ? '基于当前已有正文，按您的修改建议重写完整章节'
+                                            : '按您的写作建议生成本章正文'
+                                        : '请先输入修改意见、点选快捷建议，或勾选需要定向生成的小节'
+                                  }
+                                >
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    type="button"
+                                    disabled={
+                                      isRevBusy ||
+                                      batchRunning ||
+                                      !selectedChapterId ||
+                                      !canSubmitRevision
+                                    }
+                                    onClick={() => {
+                                      if (isSubMode) {
+                                        void handleGenerateSubsection({
+                                          revisionInstruction: activeRevText.trim(),
+                                        });
+                                      } else {
+                                        void handleStreamGenerate(selectedChapterId, {
+                                          revisionInstruction: activeRevText.trim() || undefined,
+                                          useExistingContent: Boolean(streamContent.trim()),
+                                          targetSubNodeIds:
+                                            validTargetSubNodeIds.length > 0
+                                              ? validTargetSubNodeIds
+                                              : undefined,
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {isSubMode && subsectionGenerating ? (
+                                      <Spinner aria-hidden="true" className="size-3" />
+                                    ) : (
+                                      <RefreshCw />
+                                    )}
+                                    {submitButtonLabel}
+                                  </Button>
+                                </Tooltip>
+                              </>
+                            )}
                             <Tooltip content="收起面板">
                               <Button
                                 variant="ghost"
@@ -11916,84 +12203,555 @@ export default function GeneratePage() {
                           </div>
                         </div>
 
-                        {/* 指定小节（可多选）紧凑胶囊栏：不勾选默认整章，勾选后仅定向更新选中小节 */}
-                        {!isSubMode && selectedChapterSubsections.length >= 2 && (
-                          <div className="flex flex-col gap-1.5 rounded-md border bg-card px-3 py-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                              <span className="text-muted-foreground">
-                                作用范围：未勾选时针对整章（也可直接在意见中写“重写 3.2 和 3.5”）；勾选后仅生成/重写选中小节，其余小节逐字保留
-                              </span>
-                              <div className="flex shrink-0 items-center gap-1">
-                                {unwrittenSubs.length > 0 && (
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    type="button"
-                                    disabled={isRevBusy}
-                                    onClick={() =>
-                                      setSelectedTargetSubNodeIds(
-                                        unwrittenSubs.map((s) => s.sub_node_id),
-                                      )
-                                    }
-                                    className="h-6 px-2 text-2xs text-primary hover:not-disabled:text-primary-strong"
-                                  >
-                                    勾选待写小节
-                                  </Button>
-                                )}
-                                {validTargetSubNodeIds.length > 0 && (
-                                  <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    type="button"
-                                    disabled={isRevBusy}
-                                    onClick={() => setSelectedTargetSubNodeIds([])}
-                                    className="h-6 px-2 text-2xs text-muted-foreground"
-                                  >
-                                    清空选中
-                                  </Button>
-                                )}
-                              </div>
-                            </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {selectedChapterSubsections.map((sub) => {
-                                const isSelected = validTargetSubNodeIds.includes(sub.sub_node_id);
-                                return (
-                                  <Button
-                                    key={sub.sub_node_id}
-                                    variant={isSelected ? 'soft' : 'chip'}
-                                    size="sm"
-                                    type="button"
-                                    aria-pressed={isSelected}
-                                    disabled={isRevBusy}
-                                    onClick={() =>
-                                      setSelectedTargetSubNodeIds((prev) =>
-                                        prev.includes(sub.sub_node_id)
-                                          ? prev.filter((id) => id !== sub.sub_node_id)
-                                          : [...prev, sub.sub_node_id],
-                                      )
-                                    }
-                                    className={cn(
-                                      'h-7 max-w-full gap-1.5 px-2.5 text-xs',
-                                      isSelected &&
-                                        'border border-primary-border font-medium text-primary-strong',
-                                    )}
-                                  >
-                                    <span
-                                      className={cn(
-                                        'size-1.5 shrink-0 rounded-full',
-                                        sub.has_content ? 'bg-success' : 'bg-muted-foreground/40',
-                                      )}
-                                      aria-hidden="true"
-                                    />
-                                    <span className="truncate">{sub.title}</span>
-                                  </Button>
-                                );
-                              })}
-                            </div>
+                        {/* ① 处理方式切换条：融合按意见生成/改写与扩写/润色/精简/量化 */}
+                        {!isSubMode && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <ToggleGroup
+                              type="single"
+                              variant="segmented"
+                              rovingFocus={false}
+                              aria-label="选择重写或精修方式"
+                              value={effectiveWorkMode}
+                              disabled={isRevBusy || expandLoading}
+                              onValueChange={(next) => {
+                                if (!next) return;
+                                const mode = next as typeof revisionWorkMode;
+                                setRevisionWorkMode(mode);
+                                if (mode !== 'rewrite') {
+                                  setExpandMode(mode);
+                                }
+                              }}
+                              className="max-w-full overflow-x-auto no-scrollbar"
+                            >
+                              {([
+                                {
+                                  key: 'rewrite' as const,
+                                  label: '按意见生成/改写',
+                                  desc: '按修改意见重写整章，或勾选二/三/四级小节局部定向生成',
+                                },
+                                {
+                                  key: 'expand' as const,
+                                  label: '扩写充实',
+                                  desc: '补充技术细节与实施步骤，对比确认后应用',
+                                },
+                                {
+                                  key: 'polish' as const,
+                                  label: '专业润色',
+                                  desc: '提升标书规范表达与可读性，对比确认后应用',
+                                },
+                                {
+                                  key: 'condense' as const,
+                                  label: '精简去水',
+                                  desc: '去除冗余套话、保留干货，对比确认后应用',
+                                },
+                                {
+                                  key: 'quantify' as const,
+                                  label: '量化指标',
+                                  desc: '补充响应时效、数据指标与标准号承诺，对比确认后应用',
+                                },
+                              ]).map((m) => (
+                                <Tooltip key={m.key} content={m.desc} wrapperClassName="shrink-0">
+                                  <ToggleGroupItem value={m.key} className="px-2.5 text-xs">
+                                    <span>{m.label}</span>
+                                  </ToggleGroupItem>
+                                </Tooltip>
+                              ))}
+                            </ToggleGroup>
                           </div>
                         )}
 
-                        {/* 多轮建议上下文记忆区（默认折叠为单行摘要，避免压低输入框） */}
+                        {!isRefineMode ? (
+                          <>
+                            {/* 多级（二 / 三 / 四级）小节选择器：不勾选默认整章，父组可一键全选/取消子节 */}
+                            {!isSubMode && selectedChapterSubsections.length >= 2 && (
+                              <div className="flex flex-col gap-2 rounded-md border bg-card px-3 py-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <span className="text-muted-foreground">
+                                    作用范围：未勾选时针对整章（也可直接在意见中写“重写 3.2 和 3.5”）；勾选后仅生成/重写选中小节，其余小节逐字保留
+                                  </span>
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    {unwrittenSubs.length > 0 && (
+                                      <Button
+                                        variant="ghost"
+                                        size="sm"
+                                        type="button"
+                                        disabled={isRevBusy}
+                                        onClick={() =>
+                                          setSelectedTargetSubNodeIds(
+                                            unwrittenSubs.map((s) => s.sub_node_id),
+                                          )
+                                        }
+                                        className="h-6 px-2 text-2xs text-primary hover:not-disabled:text-primary-strong"
+                                      >
+                                        勾选待写小节
+                                      </Button>
+                                    )}
+                                    {validTargetSubNodeIds.length > 0 && (
+                                      <Button
+                                        variant="ghost"
+                                        size="sm"
+                                        type="button"
+                                        disabled={isRevBusy}
+                                        onClick={() => setSelectedTargetSubNodeIds([])}
+                                        className="h-6 px-2 text-2xs text-muted-foreground"
+                                      >
+                                        清空选中
+                                      </Button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {hasHierarchicalSubtree ? (
+                                  <div className="flex max-h-56 flex-col gap-1.5 overflow-y-auto pr-0.5">
+                                    {selectorRows.map((row, rowIdx) => {
+                                      if (row.kind === 'group') {
+                                        const grp = row.item;
+                                        const indentPx = Math.max(0, grp.depth - 2) * 16;
+                                        const selectedInGroup = grp.leafIds.filter((id) =>
+                                          validTargetSet.has(id),
+                                        ).length;
+                                        const allGroupSelected =
+                                          grp.leafIds.length > 0 &&
+                                          selectedInGroup === grp.leafIds.length;
+                                        const partialGroupSelected =
+                                          selectedInGroup > 0 && !allGroupSelected;
+                                        const levelTag =
+                                          grp.depth === 2 ? '二级' : grp.depth === 3 ? '三级' : `${grp.depth}级`;
+                                        return (
+                                          <div
+                                            key={`grp-${grp.id}`}
+                                            style={{ paddingLeft: `${indentPx}px` }}
+                                            className="flex items-center"
+                                          >
+                                            <Tooltip content={`点击一键全选 / 取消「${grp.title}」下全部 ${grp.leafIds.length} 个子节`}>
+                                              <Button
+                                                variant={
+                                                  allGroupSelected
+                                                    ? 'soft'
+                                                    : partialGroupSelected
+                                                      ? 'secondary'
+                                                      : 'ghost'
+                                                }
+                                                size="sm"
+                                                type="button"
+                                                aria-pressed={allGroupSelected}
+                                                disabled={isRevBusy}
+                                                onClick={() => toggleGroupLeafSelection(grp.leafIds)}
+                                                className={cn(
+                                                  'h-auto min-h-7 w-full justify-between gap-2 rounded-sm border px-2 py-1 text-left text-xs font-medium whitespace-normal',
+                                                  allGroupSelected
+                                                    ? 'border-primary-border bg-primary-soft/80 text-primary-strong'
+                                                    : partialGroupSelected
+                                                      ? 'border-primary-border/50 bg-muted/60 text-foreground'
+                                                      : 'border-transparent bg-muted/35 text-foreground hover:border-border hover:bg-muted/70',
+                                                )}
+                                              >
+                                                <span className="inline-flex min-w-0 items-center gap-1.5">
+                                                  <span
+                                                    className={cn(
+                                                      'size-1.5 shrink-0 rounded-full',
+                                                      grp.allWritten
+                                                        ? 'bg-success'
+                                                        : grp.hasContent
+                                                          ? 'bg-warning'
+                                                          : 'bg-muted-foreground/40',
+                                                    )}
+                                                    aria-hidden="true"
+                                                  />
+                                                  <span className="shrink-0 rounded-xs bg-background/80 px-1 py-0 text-[10px] font-normal text-muted-foreground">
+                                                    {levelTag}
+                                                  </span>
+                                                  <span className="truncate font-semibold">{grp.title}</span>
+                                                </span>
+                                                <span className="inline-flex shrink-0 items-center gap-1.5 text-2xs tabular-nums">
+                                                  <span className="text-muted-foreground">
+                                                    {grp.writtenLeafCount}/{grp.totalLeafCount} 已写
+                                                  </span>
+                                                  {selectedInGroup > 0 && (
+                                                    <Badge variant="primary" size="sm" className="h-4.5 px-1.5 text-[10px]">
+                                                      已选 {selectedInGroup}/{grp.leafIds.length}
+                                                    </Badge>
+                                                  )}
+                                                </span>
+                                              </Button>
+                                            </Tooltip>
+                                          </div>
+                                        );
+                                      }
+
+                                      const indentPx = Math.max(0, row.depth - 2) * 16;
+                                      const leafLevelTag =
+                                        row.depth === 2 ? '' : row.depth === 3 ? '三级' : '四级';
+                                      return (
+                                        <div
+                                          key={`leaves-${row.parentId || 'root'}-${row.depth}-${rowIdx}`}
+                                          style={{ paddingLeft: `${indentPx}px` }}
+                                        >
+                                          <div
+                                            className={cn(
+                                              'flex flex-wrap gap-1.5',
+                                              row.depth >= 3 && 'border-l border-border/80 pl-2.5',
+                                            )}
+                                          >
+                                            {row.items.map((leaf) => {
+                                              const isSelected = validTargetSet.has(leaf.id);
+                                              return (
+                                                <Tooltip
+                                                  key={leaf.id}
+                                                  content={
+                                                    leaf.hasContent
+                                                      ? `${leafLevelTag ? `${leafLevelTag}小节 · ` : ''}已写 ${leaf.wordCount.toLocaleString()} 字`
+                                                      : `${leafLevelTag ? `${leafLevelTag}小节 · ` : ''}待写`
+                                                  }
+                                                >
+                                                  <Button
+                                                    variant={isSelected ? 'soft' : 'chip'}
+                                                    size="sm"
+                                                    type="button"
+                                                    aria-pressed={isSelected}
+                                                    disabled={isRevBusy}
+                                                    onClick={() =>
+                                                      setSelectedTargetSubNodeIds((prev) =>
+                                                        prev.includes(leaf.id)
+                                                          ? prev.filter((id) => id !== leaf.id)
+                                                          : [...prev, leaf.id],
+                                                      )
+                                                    }
+                                                    className={cn(
+                                                      'h-7 max-w-full gap-1.5 px-2.5 text-xs',
+                                                      isSelected &&
+                                                        'border border-primary-border font-medium text-primary-strong',
+                                                    )}
+                                                  >
+                                                    <span
+                                                      className={cn(
+                                                        'size-1.5 shrink-0 rounded-full',
+                                                        leaf.hasContent ? 'bg-success' : 'bg-muted-foreground/40',
+                                                      )}
+                                                      aria-hidden="true"
+                                                    />
+                                                    <span className="truncate">{leaf.title}</span>
+                                                    <span className="shrink-0 text-[10px] text-muted-foreground">
+                                                      {leaf.hasContent ? '已写' : '待写'}
+                                                    </span>
+                                                  </Button>
+                                                </Tooltip>
+                                              );
+                                            })}
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {selectedChapterSubsections.map((sub) => {
+                                      const isSelected = validTargetSet.has(sub.sub_node_id);
+                                      return (
+                                        <Button
+                                          key={sub.sub_node_id}
+                                          variant={isSelected ? 'soft' : 'chip'}
+                                          size="sm"
+                                          type="button"
+                                          aria-pressed={isSelected}
+                                          disabled={isRevBusy}
+                                          onClick={() =>
+                                            setSelectedTargetSubNodeIds((prev) =>
+                                              prev.includes(sub.sub_node_id)
+                                                ? prev.filter((id) => id !== sub.sub_node_id)
+                                                : [...prev, sub.sub_node_id],
+                                            )
+                                          }
+                                          className={cn(
+                                            'h-7 max-w-full gap-1.5 px-2.5 text-xs',
+                                            isSelected &&
+                                              'border border-primary-border font-medium text-primary-strong',
+                                          )}
+                                        >
+                                          <span
+                                            className={cn(
+                                              'size-1.5 shrink-0 rounded-full',
+                                              sub.has_content ? 'bg-success' : 'bg-muted-foreground/40',
+                                            )}
+                                            aria-hidden="true"
+                                          />
+                                          <span className="truncate">{sub.title}</span>
+                                          <span className="shrink-0 text-[10px] text-muted-foreground">
+                                            {sub.has_content ? '已写' : '待写'}
+                                          </span>
+                                        </Button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {/* 快捷修改建议胶囊 */}
+                            <div className="flex flex-wrap gap-1.5">
+                              {QUICK_REVISION_CHIPS.map((chip) => (
+                                <Button
+                                  key={chip}
+                                  variant="chip"
+                                  size="sm"
+                                  type="button"
+                                  disabled={isRevBusy}
+                                  onClick={() => handleAppendRevisionChip(chip)}
+                                >
+                                  <Plus className="size-3" />
+                                  <span>{chip}</span>
+                                </Button>
+                              ))}
+                            </div>
+
+                            <Textarea
+                              rows={2}
+                              value={activeRevText}
+                              disabled={isRevBusy}
+                              onChange={(e) => setActiveRevText(e.target.value)}
+                              placeholder={
+                                isSubMode
+                                  ? '输入本小节修改要求（可直接说明参考某文件第几页到第几页，如“参考技术规范书第 5-10 页补充高可用切换流程与 SLA 指标”）...'
+                                  : '输入修改要求（可直接自然语言说明改哪几个小节、参考某文件第几页，如“重写 3.2.1.1 和 3.2.1.2，参考技术规范书第 5-10 页补充双活容灾指标”）...'
+                              }
+                              className="min-h-17"
+                            />
+
+                            {activeDirty && activeHasContent && (
+                              <div className="flex items-center gap-1.5 text-2xs text-warning-strong">
+                                <Info className="size-3 shrink-0" />
+                                <span>有未保存编辑，重写前将自动备份原稿。</span>
+                              </div>
+                            )}
+
+                            {expandPreview && (
+                              <Alert variant="info" size="sm">
+                                <Wand2 />
+                                <AlertDescription className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                  <span>本章有一份待确认的 AI 精修对比结果，切换至精修页签即可预览或应用。</span>
+                                  <Button
+                                    variant="soft"
+                                    size="sm"
+                                    type="button"
+                                    onClick={() => setRevisionWorkMode(expandMode)}
+                                    className="h-6 px-2 text-2xs"
+                                  >
+                                    查看精修对比
+                                  </Button>
+                                </AlertDescription>
+                              </Alert>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            {/* 扩写充实 / 专业润色 / 精简去水 / 量化指标 同面板一体化精修区 */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Input
+                                size="sm"
+                                type="number"
+                                min={200}
+                                max={20000}
+                                value={expandTargetWords}
+                                onChange={(e) => setExpandTargetWords(e.target.value)}
+                                placeholder="目标字数（可选）"
+                                className="w-full md:w-36"
+                              />
+                              <div className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground">
+                                <Info className="size-3.5 shrink-0 text-primary" />
+                                <span className="truncate">
+                                  {manualEditMode && editorSelectionLength > 0
+                                    ? `已框选编辑器局部文本（${editorSelectionLength.toLocaleString()} 字），本次将仅针对选区精修`
+                                    : '未框选局部文本，将针对当前整章精修（切换至「编辑」框选段落可局部精修）'}
+                                </span>
+                              </div>
+                            </div>
+
+                            <Textarea
+                              rows={2}
+                              value={expandInstruction}
+                              disabled={expandLoading}
+                              onChange={(e) => setExpandInstruction(e.target.value)}
+                              placeholder="输入精修意见或附加要求（可选，如：补充等保三级具体指标、突出 7×24 响应时效与备品备件承诺）..."
+                              className="min-h-15"
+                            />
+
+                            {!streamContent.trim() && (
+                              <div className="text-xs text-muted-foreground">
+                                请先生成本章正文后再使用精修功能。
+                              </div>
+                            )}
+
+                            {expandProgress && (
+                              <Alert variant="info">
+                                <Spinner aria-hidden="true" />
+                                <AlertDescription className="text-xs font-semibold">
+                                  {expandTaskChapterId && expandTaskChapterId !== selectedChapterId
+                                    ? '后台正在精修另一章节...'
+                                    : expandProgress.message}
+                                </AlertDescription>
+                                <AlertAction className="gap-2.5">
+                                  <span className="text-xs font-semibold tabular-nums">
+                                    {expandProgress.progress}%
+                                    {expandProgress.elapsed > 0 ? ` · ${expandProgress.elapsed}s` : ''}
+                                  </span>
+                                  <Button
+                                    variant="danger"
+                                    size="sm"
+                                    type="button"
+                                    onClick={() => void handleCancelExpandTask()}
+                                    className="h-6 px-2 py-0 text-2xs"
+                                  >
+                                    <Square /> 取消精修
+                                  </Button>
+                                </AlertAction>
+                                <Progress
+                                  aria-label="精修进度"
+                                  value={Math.min(100, Math.max(10, expandProgress.progress))}
+                                  className="col-span-full mt-1 h-1.25"
+                                />
+                              </Alert>
+                            )}
+
+                            {expandPreview && (
+                              <div className="flex flex-col gap-2.5 rounded-lg border border-primary-border bg-card px-3.5 py-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                                    <Badge variant="primary">
+                                      {expandSelectionRange ? '局部选区精修预览' : '精修对比预览'}
+                                    </Badge>
+                                    <span className="text-muted-foreground">
+                                      原文 {(expandPreview.original || '').length.toLocaleString()} 字 → 精修后{' '}
+                                      <strong>{(expandPreview.word_count || (expandPreview.revised || '').length).toLocaleString()} 字</strong>
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap gap-2">
+                                    <Button
+                                      variant="secondary"
+                                      size="sm"
+                                      type="button"
+                                      onClick={() => {
+                                        if (selectedChapterId) {
+                                          delete completedExpandByChapterRef.current[selectedChapterId];
+                                        }
+                                        setExpandPreview(null);
+                                        setExpandSelectionRange(null);
+                                      }}
+                                      disabled={expandApplying}
+                                    >
+                                      放弃
+                                    </Button>
+                                    <Button
+                                      variant="primary"
+                                      size="sm"
+                                      type="button"
+                                      onClick={() => void handleApplyExpandPreview()}
+                                      disabled={expandApplying}
+                                    >
+                                      <Check />
+                                      <span>
+                                        {expandApplying
+                                          ? '应用中...'
+                                          : expandSelectionRange
+                                            ? '确认替换选区并保存版本'
+                                            : '确认应用并保存版本'}
+                                      </span>
+                                    </Button>
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                                  <div>
+                                    <div className="mb-1 text-xs font-semibold text-muted-foreground">
+                                      原文片段
+                                    </div>
+                                    <pre className="m-0 max-h-60 overflow-y-auto rounded-sm border bg-muted/50 p-2.5 text-xs leading-relaxed whitespace-pre-wrap">
+                                      {expandPreview.original}
+                                    </pre>
+                                  </div>
+                                  <div>
+                                    <div className="mb-1 text-xs font-semibold text-primary">
+                                      精修后预览（尚未覆盖正文）
+                                    </div>
+                                    <pre className="m-0 max-h-60 overflow-y-auto rounded-sm border border-primary-border bg-primary-soft/50 p-2.5 text-xs leading-relaxed whitespace-pre-wrap">
+                                      {expandPreview.revised}
+                                    </pre>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {/* ② 内嵌折叠式「本章补充素材（自有产品/团队/业绩资料）」 */}
+                        <Collapsible
+                          open={supplementCollapsibleOpen}
+                          onOpenChange={setSupplementCollapsibleOpen}
+                          className="rounded-md border bg-card px-3 py-2"
+                        >
+                          <CollapsibleTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              type="button"
+                              className="h-auto max-md:min-h-9 pointer-coarse:min-h-9 w-full justify-between gap-2 p-0 text-left text-xs font-semibold whitespace-normal text-foreground hover:not-disabled:bg-transparent [&[data-state=open]>span>svg:first-child]:rotate-90"
+                            >
+                              <span className="inline-flex min-w-0 items-center gap-1.5">
+                                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground transition-transform" />
+                                <FileText className="size-3.5 shrink-0 text-primary" />
+                                <span>本章补充素材</span>
+                                <span className="hidden font-normal text-muted-foreground sm:inline">
+                                  （自有产品/团队/业绩资料）
+                                </span>
+                              </span>
+                              <span className="inline-flex shrink-0 items-center gap-1.5">
+                                {supplementCharCount > 0 && (
+                                  <Badge variant="success" size="sm" className="tabular-nums">
+                                    已填 {supplementCharCount.toLocaleString()} 字
+                                  </Badge>
+                                )}
+                                {supplementDirty && (
+                                  <Badge variant="warning" size="sm">
+                                    未保存
+                                  </Badge>
+                                )}
+                              </span>
+                            </Button>
+                          </CollapsibleTrigger>
+
+                          <CollapsibleContent className="mt-2.5 flex flex-col gap-2 border-t border-t-border pt-2.5">
+                            <Textarea
+                              rows={3}
+                              value={chapterSupplement}
+                              disabled={isCurrentChapterStreaming}
+                              onChange={(e) => {
+                                setChapterSupplement(e.target.value);
+                                setSupplementDirty(true);
+                              }}
+                              placeholder="输入产品型号、团队配置、业绩案例、承诺指标等自有素材，也可直接说明需参考某招标文件第几页到第几页的内容..."
+                            />
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-2xs text-muted-foreground">
+                                即使不单点保存，点击上方生成或重写也会自动携带当前填写的补充素材。
+                              </span>
+                              <Button
+                                variant={supplementDirty ? 'primary' : 'secondary'}
+                                size="sm"
+                                type="button"
+                                onClick={() => void handleSaveSupplement()}
+                                disabled={supplementSaving || isCurrentChapterStreaming || !selectedChapterId}
+                                className="h-7 px-2.5 text-xs"
+                              >
+                                {supplementSaving ? (
+                                  <Spinner aria-hidden="true" className="size-3" />
+                                ) : (
+                                  <Save />
+                                )}
+                                保存素材
+                              </Button>
+                            </div>
+                          </CollapsibleContent>
+                        </Collapsible>
+
+                        {/* ③ 内嵌折叠式「历史修改建议」 */}
                         {revisionHistory.length > 0 ? (
                           <Collapsible className="rounded-md border bg-card px-3 py-2">
                             <CollapsibleTrigger asChild>
@@ -12046,310 +12804,72 @@ export default function GeneratePage() {
                                 </Button>
                               </div>
 
-                            <div
-                              className={cn('flex max-h-39 flex-col gap-1.5 overflow-y-auto transition-opacity duration-150', applyRevisionHistory ? 'opacity-100' : 'opacity-55')}
-                            >
-                              {revisionHistory.map((rev, idx) => (
-                                <div
-                                  className="flex items-start justify-between gap-2 rounded-sm border bg-muted/50 px-2.5 py-1.5"
-                                  key={rev.id}
-                                >
-                                  <Tooltip
-                                    display="block"
-                                    wrapperClassName="min-w-0 flex-1"
-                                    content={
-                                      <span className="whitespace-pre-line">
-                                        {`${rev.instruction}${
-                                          rev.created_at ? `\n记录时间：${formatSnapshotTime(rev.created_at)}` : ''
-                                        }\n（点击可填入下方输入框继续补充）`}
-                                      </span>
-                                    }
+                              <div
+                                className={cn('flex max-h-39 flex-col gap-1.5 overflow-y-auto transition-opacity duration-150', applyRevisionHistory ? 'opacity-100' : 'opacity-55')}
+                              >
+                                {revisionHistory.map((rev, idx) => (
+                                  <div
+                                    className="flex items-start justify-between gap-2 rounded-sm border bg-muted/50 px-2.5 py-1.5"
+                                    key={rev.id}
                                   >
-                                  <Button
-                                    variant="ghost"
-                                    type="button"
-                                    disabled={isRevBusy}
-                                    onClick={() => handleAppendRevisionChip(rev.instruction)}
-                                    className="h-auto w-full items-start justify-start gap-1.5 rounded-none border-0 p-0 text-left text-xs leading-normal font-normal whitespace-normal text-body hover:not-disabled:bg-transparent hover:not-disabled:text-foreground max-md:min-h-9 pointer-coarse:min-h-9"
-                                  >
-                                    <span
-                                      className="mt-0.5 shrink-0 rounded-xs border border-violet-border bg-violet-soft px-1.5 py-0 text-2xs font-semibold text-violet tabular-nums"
+                                    <Tooltip
+                                      display="block"
+                                      wrapperClassName="min-w-0 flex-1"
+                                      content={
+                                        <span className="whitespace-pre-line">
+                                          {`${rev.instruction}${
+                                            rev.created_at ? `\n记录时间：${formatSnapshotTime(rev.created_at)}` : ''
+                                          }\n（点击可填入下方输入框继续补充）`}
+                                        </span>
+                                      }
                                     >
-                                      #{idx + 1}
-                                    </span>
-                                    <span className="flex-1 break-words">
-                                      {rev.instruction}
-                                    </span>
-                                    {rev.created_at && (
-                                      <span
-                                        className="ml-1 shrink-0 text-2xs text-muted-foreground tabular-nums"
+                                      <Button
+                                        variant="ghost"
+                                        type="button"
+                                        disabled={isRevBusy}
+                                        onClick={() => handleAppendRevisionChip(rev.instruction)}
+                                        className="h-auto w-full items-start justify-start gap-1.5 rounded-none border-0 p-0 text-left text-xs leading-normal font-normal whitespace-normal text-body hover:not-disabled:bg-transparent hover:not-disabled:text-foreground max-md:min-h-9 pointer-coarse:min-h-9"
                                       >
-                                        {formatSnapshotTime(rev.created_at)}
-                                      </span>
-                                    )}
-                                  </Button>
-                                  </Tooltip>
+                                        <span
+                                          className="mt-0.5 shrink-0 rounded-xs border border-violet-border bg-violet-soft px-1.5 py-0 text-2xs font-semibold text-violet tabular-nums"
+                                        >
+                                          #{idx + 1}
+                                        </span>
+                                        <span className="flex-1 break-words">
+                                          {rev.instruction}
+                                        </span>
+                                        {rev.created_at && (
+                                          <span
+                                            className="ml-1 shrink-0 text-2xs text-muted-foreground tabular-nums"
+                                          >
+                                            {formatSnapshotTime(rev.created_at)}
+                                          </span>
+                                        )}
+                                      </Button>
+                                    </Tooltip>
 
-                                  <Tooltip content="移除此条历史约束（若已过时或与新要求冲突）" wrapperClassName="shrink-0">
-                                    <Button
-                                      variant="ghost"
-                                      size="icon-sm"
-                                      type="button"
-                                      disabled={isRevBusy || revisionBusy}
-                                      onClick={() => void handleDeleteRevision(rev.id)}
-                                      aria-label={`删除第 ${idx + 1} 条历史修改建议`}
-                                      className="size-5.5 hover:not-disabled:bg-destructive-soft hover:not-disabled:text-destructive [&_svg:not([class*='size-'])]:size-3"
-                                    >
-                                      <X />
-                                    </Button>
-                                  </Tooltip>
-                                </div>
-                              ))}
-                            </div>
+                                    <Tooltip content="移除此条历史约束（若已过时或与新要求冲突）" wrapperClassName="shrink-0">
+                                      <Button
+                                        variant="ghost"
+                                        size="icon-sm"
+                                        type="button"
+                                        disabled={isRevBusy || revisionBusy}
+                                        onClick={() => void handleDeleteRevision(rev.id)}
+                                        aria-label={`删除第 ${idx + 1} 条历史修改建议`}
+                                        className="size-5.5 hover:not-disabled:bg-destructive-soft hover:not-disabled:text-destructive [&_svg:not([class*='size-'])]:size-3"
+                                      >
+                                        <X />
+                                      </Button>
+                                    </Tooltip>
+                                  </div>
+                                ))}
+                              </div>
                             </CollapsibleContent>
                           </Collapsible>
                         ) : null}
-
-                        {/* 快捷修改建议胶囊 */}
-                        <div className="flex flex-wrap gap-1.5">
-                          {QUICK_REVISION_CHIPS.map((chip) => (
-                            <Button
-                              key={chip}
-                              variant="chip"
-                              size="sm"
-                              type="button"
-                              disabled={isRevBusy}
-                              onClick={() => handleAppendRevisionChip(chip)}
-                            >
-                              <Plus className="size-3" />
-                              <span>{chip}</span>
-                            </Button>
-                          ))}
-                        </div>
-
-                        <Textarea
-                          rows={2}
-                          value={activeRevText}
-                          disabled={isRevBusy}
-                          onChange={(e) => setActiveRevText(e.target.value)}
-                          placeholder={
-                            isSubMode
-                              ? '输入本小节修改要求（可直接说明参考某文件第几页到第几页，如“参考技术规范书第 5-10 页补充高可用切换流程与 SLA 指标”）...'
-                              : '输入修改要求（可直接说明参考某文件第几页到第几页，如“参考技术规范书第 5-10 页补充双活容灾切换流程、明确售后响应时效”）...'
-                          }
-                          className="min-h-17"
-                        />
-
-                        {activeDirty && activeHasContent && (
-                          <div
-                            className="flex items-center gap-1.5 text-2xs text-warning-strong"
-                          >
-                            <Info className="size-3 shrink-0" />
-                            <span>有未保存编辑，重写前将自动备份原稿。</span>
-                          </div>
-                        )}
                       </div>
                     );
                   })()}
-
-                  {activeToolDrawer === 'expand' && (
-                    <div
-                      className="flex flex-col gap-3 border-b border-b-border bg-muted/50 px-3.5 py-3 md:px-5 md:py-4"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Wand2 className="size-4 text-primary" />
-                          <span className="text-sm font-semibold">扩写/润色</span>
-                        </div>
-                        <Tooltip content="收起">
-                          <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            type="button"
-                            onClick={() => setActiveToolDrawer('none')}
-                            aria-label="收起扩写/润色"
-                          >
-                            <X />
-                          </Button>
-                        </Tooltip>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <ToggleGroup
-                          type="single"
-                          variant="segmented"
-                          rovingFocus={false}
-                          aria-label="选择精修方式"
-                          value={expandMode}
-                          disabled={expandLoading}
-                          onValueChange={(next) => {
-                            if (next) setExpandMode(next as typeof expandMode);
-                          }}
-                        >
-                          {([
-                            { key: 'expand' as const, label: '扩写充实', desc: '补充技术细节与实施步骤' },
-                            { key: 'polish' as const, label: '专业润色', desc: '提升标书规范表达与可读性' },
-                            { key: 'condense' as const, label: '精简去水', desc: '去除冗余套话，保留干货' },
-                            { key: 'quantify' as const, label: '量化指标', desc: '补充响应时效、数据指标与标准号承诺' },
-                          ]).map((m) => (
-                            <Tooltip key={m.key} content={m.desc} wrapperClassName="shrink-0">
-                              <ToggleGroupItem value={m.key} className="px-2.5 text-xs">
-                                <span>{m.label}</span>
-                              </ToggleGroupItem>
-                            </Tooltip>
-                          ))}
-                        </ToggleGroup>
-                        <Input
-                          size="sm"
-                          type="number"
-                          min={200}
-                          max={20000}
-                          value={expandTargetWords}
-                          onChange={(e) => setExpandTargetWords(e.target.value)}
-                          placeholder="目标字数（可选）"
-                          className="w-full md:w-34.5"
-                        />
-                        <Input
-                          size="sm"
-                          type="text"
-                          value={expandInstruction}
-                          onChange={(e) => setExpandInstruction(e.target.value)}
-                          placeholder="附加精修要求（如：补充等保三级具体指标）"
-                          className="min-w-0 flex-[1_1_100%] md:flex-[1_1_220px]"
-                        />
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          type="button"
-                          disabled={expandLoading || !streamContent.trim()}
-                          onClick={() => void handleRunChapterExpand(expandMode)}
-                          className="shrink-0"
-                        >
-                          {expandLoading ? (
-                            <Spinner aria-hidden="true" className="size-3" />
-                          ) : (
-                            <Sparkles />
-                          )}
-                          <span>{expandLoading ? '精修中...' : '开始精修'}</span>
-                        </Button>
-                      </div>
-
-                      {!streamContent.trim() && (
-                        <div className="text-xs text-muted-foreground">
-                          请先生成本章正文后再使用精修功能。
-                        </div>
-                      )}
-
-                      {expandProgress && (
-                        <Alert variant="info">
-                          <Spinner aria-hidden="true" />
-                          <AlertDescription className="text-xs font-semibold">
-                            {expandTaskChapterId && expandTaskChapterId !== selectedChapterId
-                              ? '后台正在精修另一章节...'
-                              : expandProgress.message}
-                          </AlertDescription>
-                          <AlertAction className="gap-2.5">
-                            <span
-                              className="text-xs font-semibold tabular-nums"
-                            >
-                              {expandProgress.progress}%
-                              {expandProgress.elapsed > 0 ? ` · ${expandProgress.elapsed}s` : ''}
-                            </span>
-                            <Button
-                              variant="danger"
-                              size="sm"
-                              type="button"
-                              onClick={() => void handleCancelExpandTask()}
-                              className="h-6 px-2 py-0 text-2xs"
-                            >
-                              <Square /> 取消精修
-                            </Button>
-                          </AlertAction>
-                          <Progress
-                            aria-label="精修进度"
-                            value={Math.min(100, Math.max(10, expandProgress.progress))}
-                            className="col-span-full mt-1 h-1.25"
-                          />
-                        </Alert>
-                      )}
-
-                      {expandPreview && (
-                        <div
-                          className="flex flex-col gap-2.5 rounded-lg border border-primary-border bg-card px-3.5 py-3"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2 text-xs">
-                              <Badge variant="primary">
-                                {expandSelectionRange ? '局部选区精修预览' : '精修对比预览'}
-                              </Badge>
-                              <span className="text-muted-foreground">
-                                原文 {(expandPreview.original || '').length.toLocaleString()} 字 → 精修后{' '}
-                                <strong>{(expandPreview.word_count || (expandPreview.revised || '').length).toLocaleString()} 字</strong>
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap gap-2">
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                type="button"
-                                onClick={() => {
-                                  if (selectedChapterId) {
-                                    delete completedExpandByChapterRef.current[selectedChapterId];
-                                  }
-                                  setExpandPreview(null);
-                                  setExpandSelectionRange(null);
-                                }}
-                                disabled={expandApplying}
-                              >
-                                放弃
-                              </Button>
-                              <Button
-                                variant="primary"
-                                size="sm"
-                                type="button"
-                                onClick={() => void handleApplyExpandPreview()}
-                                disabled={expandApplying}
-                              >
-                                <Check />
-                                <span>
-                                  {expandApplying
-                                    ? '应用中...'
-                                    : expandSelectionRange
-                                      ? '确认替换选区并保存版本'
-                                      : '确认应用并保存版本'}
-                                </span>
-                              </Button>
-                            </div>
-                          </div>
-
-                          <div
-                            className="grid grid-cols-1 gap-2.5 md:grid-cols-2"
-                          >
-                            <div>
-                              <div className="mb-1 text-xs font-semibold text-muted-foreground">
-                                原文片段
-                              </div>
-                              <pre
-                                className="m-0 max-h-60 overflow-y-auto rounded-sm border bg-muted/50 p-2.5 text-xs leading-relaxed whitespace-pre-wrap"
-                              >
-                                {expandPreview.original}
-                              </pre>
-                            </div>
-                            <div>
-                              <div className="mb-1 text-xs font-semibold text-primary">
-                                精修后预览（尚未覆盖正文）
-                              </div>
-                              <pre
-                                className="m-0 max-h-60 overflow-y-auto rounded-sm border border-primary-border bg-primary-soft/50 p-2.5 text-xs leading-relaxed whitespace-pre-wrap"
-                              >
-                                {expandPreview.revised}
-                              </pre>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
 
                   {activeToolDrawer === 'illustration' && (
                     <div
@@ -12797,7 +13317,8 @@ export default function GeneratePage() {
                               type="button"
                               disabled={expandLoading || !streamContent.trim()}
                               onClick={() => {
-                                setActiveToolDrawer('expand');
+                                setActiveToolDrawer('revision');
+                                setRevisionWorkMode('quantify');
                                 setExpandMode('quantify');
                                 void handleRunChapterExpand('quantify');
                               }}
@@ -13070,14 +13591,10 @@ export default function GeneratePage() {
                         <Button
                           variant="ghost"
                           type="button"
-                          onClick={() => setActiveToolDrawer('supplement')}
-                        >
-                          <FileText /> 先补充本章素材
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          type="button"
-                          onClick={() => setActiveToolDrawer('revision')}
+                          onClick={() => {
+                            setRevisionWorkMode('rewrite');
+                            setActiveToolDrawer('revision');
+                          }}
                         >
                           <BookOpen /> 按意见 / 指定小节撰写
                         </Button>
@@ -13321,6 +13838,21 @@ export default function GeneratePage() {
                       <Textarea
                         ref={manualEditorRef}
                         value={activeSubsection ? subsectionContent : streamContent}
+                        onSelect={(e) => {
+                          const el = e.currentTarget;
+                          const sel = el.value.slice(el.selectionStart, el.selectionEnd).trim();
+                          setEditorSelectionLength(sel.length);
+                        }}
+                        onKeyUp={(e) => {
+                          const el = e.currentTarget;
+                          const sel = el.value.slice(el.selectionStart, el.selectionEnd).trim();
+                          setEditorSelectionLength(sel.length);
+                        }}
+                        onMouseUp={(e) => {
+                          const el = e.currentTarget;
+                          const sel = el.value.slice(el.selectionStart, el.selectionEnd).trim();
+                          setEditorSelectionLength(sel.length);
+                        }}
                         onChange={(e) => {
                           if (activeSubsection) {
                             setSubsectionContent(e.target.value);

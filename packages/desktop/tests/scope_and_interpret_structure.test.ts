@@ -14,6 +14,7 @@ import {
   resolveChapterTopGenerateAction,
   resolveDocumentStructure,
   resolveFormatSpec,
+  splitPreviewContentIntoPages,
 } from '../renderer/src/utils/tenderStructure';
 import { buildParagraphDiff } from '../renderer/src/utils/textDiff';
 
@@ -177,6 +178,16 @@ describe('招标文档结构解析、来源定位与页码范围指令纯函数'
     const previewText = '前言\n─── 第 1 页 ───\n第一页内容\n─── 第 18 页 ───\n第十八页参数';
     assert.ok(findPageMarkerLineIndex(previewText, 18) > findPageMarkerLineIndex(previewText, 1));
     assert.equal(findPageMarkerLineIndex(previewText, 99), -1);
+
+    const segments = splitPreviewContentIntoPages(previewText);
+    assert.deepEqual(segments, [
+      { page: null, text: '前言' },
+      { page: 1, text: '第一页内容' },
+      { page: 18, text: '第十八页参数' },
+    ]);
+    assert.deepEqual(splitPreviewContentIntoPages('无页码纯文本\n第二行'), [
+      { page: null, text: '无页码纯文本\n第二行' },
+    ]);
   });
 });
 
@@ -211,12 +222,25 @@ describe('前端契约与页面改造静态校验（api.ts / InterpretPage / Gen
   it('InterpretPage 落地目录与格式 Tab、来源角标、默认展开前3核心板块、15维度新字段中文标签与非零表格数修复', () => {
     const src = readRenderer('pages/InterpretPage.tsx');
 
-    // 1) 目录与格式 Tab 清爽展示文件目录、页码角标与格式清单（移除冗余按钮）
+    // 1) 目录与格式 Tab 清爽展示文件目录、页码角标与格式清单，且位于「项目基础信息」正前方
     assert.ok(src.includes("key: 'structure'"));
     assert.ok(src.includes("label: '目录与格式'"));
     assert.ok(src.includes('renderStructureTab()'));
     assert.ok(src.includes('招标文件章节目录与页码导航'));
     assert.ok(src.includes('投标文件格式与组成清单'));
+    const tabsBlockStart = src.indexOf('const tabs: Array<{');
+    const tabsBlockEnd = src.indexOf('return (', tabsBlockStart);
+    assert.ok(tabsBlockStart > 0 && tabsBlockEnd > tabsBlockStart, '应定位到解读结果 tabs 定义');
+    const tabsBlock = src.slice(tabsBlockStart, tabsBlockEnd);
+    const tabKeys = [...tabsBlock.matchAll(/key:\s*'([^']+)'/g)].map((m) => m[1]);
+    assert.deepEqual(
+      tabKeys,
+      ['key_points', 'mandatory', 'scoring_matrix', 'risk_alert', 'structure', 'dimensions'],
+      '「目录与格式」页签应排在「项目基础信息」正前方',
+    );
+    assert.ok(src.includes('<PreviewDocumentBody'), '预览弹窗应使用结构化分页定位组件 PreviewDocumentBody');
+    assert.ok(src.includes('{ paginate_fallback: true }'), '前端预览原文应透传 paginate_fallback 以兼容旧文档分页定位');
+    assert.ok(src.includes('handleJumpPreviewPage'), '预览弹窗应支持手动输入页码跳转');
     assert.strictEqual(src.includes('以此范围去生成大纲'), false, '目录与格式 Tab 不再展示冗余的「以此范围去生成大纲」按钮');
     assert.strictEqual(src.includes('复制指令'), false, '目录与格式 Tab 不再展示冗余的「复制指令」按钮');
     assert.strictEqual(

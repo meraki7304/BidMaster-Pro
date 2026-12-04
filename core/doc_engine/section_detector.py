@@ -275,7 +275,7 @@ class SectionDetector:
                 })
 
         if toc:
-            raw_nodes = self._merge_pdf_toc(raw_nodes, toc, doc_infos, lines)
+            raw_nodes = self._merge_pdf_toc(raw_nodes, toc, doc_infos, lines, line_pages)
 
         return self._finalize_sections(raw_nodes, doc_infos, lines, line_pages, line_is_anchor)
 
@@ -285,6 +285,7 @@ class SectionDetector:
         toc: list[dict[str, Any]],
         doc_infos: dict[int, dict[str, Any]],
         lines: list[str],
+        line_pages: dict[int, int | None] | None = None,
     ) -> list[dict[str, Any]]:
         if not toc or not doc_infos:
             return nodes
@@ -373,6 +374,9 @@ class SectionDetector:
                 continue
 
             line_start = _locate_line_for_toc(doc_info, title, page_no)
+            inferred_page = page_no
+            if inferred_page is None and line_pages:
+                inferred_page = line_pages.get(line_start)
             merged.append({
                 "_doc_seq": target_seq,
                 "_order": len(merged) + idx + 1,
@@ -380,7 +384,7 @@ class SectionDetector:
                 "level": level,
                 "doc_id": doc_info["doc_id"],
                 "file_name": doc_info["file_name"],
-                "page_start": page_no,
+                "page_start": inferred_page,
                 "page_end": None,
                 "line_start": line_start,
                 "line_end": line_start,
@@ -486,6 +490,40 @@ class SectionDetector:
             return []
         lines = text.splitlines()
         total_lines = max(1, len(lines))
+
+        # 扫描行级文档与页码上下文，为 AI 兜底章节反查真实起止行与起止页码
+        line_pages: dict[int, int | None] = {}
+        line_doc_ids: dict[int, str] = {}
+        line_file_names: dict[int, str] = {}
+        line_is_anchor: set[int] = set()
+        cur_doc_id = default_doc_id
+        cur_file_name = default_file_name
+        cur_page: int | None = None
+        max_page_by_doc: dict[tuple[str, str], int] = {}
+
+        for ln_no, raw_ln in enumerate(lines, start=1):
+            st = raw_ln.strip()
+            dm = DOC_ANCHOR_RE.match(st)
+            if dm:
+                cur_doc_id = dm.group(1).strip()
+                cur_file_name = dm.group(2).strip()
+                cur_page = None
+                line_is_anchor.add(ln_no)
+            else:
+                pm = PAGE_ANCHOR_RE.match(st)
+                if pm:
+                    cur_page = int(pm.group(1))
+                    key = (cur_doc_id, cur_file_name)
+                    if cur_page > max_page_by_doc.get(key, 0):
+                        max_page_by_doc[key] = cur_page
+                    line_is_anchor.add(ln_no)
+            line_pages[ln_no] = cur_page
+            line_doc_ids[ln_no] = cur_doc_id
+            line_file_names[ln_no] = cur_file_name
+
+        norm_lines = [_normalize_title_key(ln) for ln in lines]
+        search_from = 0
+
         normalized: list[dict[str, Any]] = []
         for idx, item in enumerate(ai_sections, start=1):
             if not isinstance(item, dict):
@@ -497,17 +535,100 @@ class SectionDetector:
                 level = max(1, min(6, int(item.get("level") or 1)))
             except (TypeError, ValueError):
                 level = 1
+
+            matched_line: int | None = None
+            raw_ls = item.get("line_start")
+            if raw_ls is not None:
+                try:
+                    ls_int = int(raw_ls)
+                    if 1 <= ls_int <= total_lines:
+                        matched_line = ls_int
+                except (TypeError, ValueError):
+                    pass
+
+            if matched_line is None:
+                t_key = _normalize_title_key(title)
+                if t_key:
+                    for i in range(search_from, len(norm_lines)):
+                        ln_key = norm_lines[i]
+                        if ln_key and (t_key == ln_key or (len(t_key) >= 3 and t_key in ln_key)):
+                            matched_line = i + 1
+                            search_from = i + 1
+                            break
+                    if matched_line is None:
+                        for i in range(0, min(search_from, len(norm_lines))):
+                            ln_key = norm_lines[i]
+                            if ln_key and (t_key == ln_key or (len(t_key) >= 3 and t_key in ln_key)):
+                                matched_line = i + 1
+                                break
+
+            ls = matched_line if matched_line is not None else 1
+            inferred_doc_id = str(item.get("doc_id") or line_doc_ids.get(ls) or default_doc_id)
+            inferred_file_name = str(item.get("file_name") or line_file_names.get(ls) or default_file_name)
+            ps = item.get("page_start")
+            if ps is None and matched_line is not None:
+                ps = line_pages.get(matched_line)
+            if ps is None and line_pages:
+                ps = line_pages.get(1)
+
             normalized.append({
                 "id": str(item.get("id") or f"sec_{idx}"),
                 "title": title,
                 "level": level,
-                "doc_id": str(item.get("doc_id") or default_doc_id),
-                "file_name": str(item.get("file_name") or default_file_name),
-                "page_start": item.get("page_start"),
+                "doc_id": inferred_doc_id,
+                "file_name": inferred_file_name,
+                "page_start": ps,
                 "page_end": item.get("page_end"),
-                "line_start": int(item.get("line_start") or 1),
+                "line_start": ls,
                 "line_end": int(item.get("line_end") or total_lines),
             })
+
+        # 回填缺失的 line_end / page_end
+        for idx, sec in enumerate(normalized):
+            if sec["page_end"] is not None:
+                continue
+            ps = sec["page_start"]
+            if ps is None:
+                continue
+            lvl = sec["level"]
+            sec_doc_key = (sec["doc_id"], sec["file_name"])
+            next_peer = None
+            for j in range(idx + 1, len(normalized)):
+                cand = normalized[j]
+                if (cand["doc_id"], cand["file_name"]) != sec_doc_key:
+                    break
+                if cand["level"] <= lvl:
+                    next_peer = cand
+                    break
+            if next_peer is not None:
+                raw_end = max(sec["line_start"], next_peer["line_start"] - 1)
+                trimmed_end = raw_end
+                while trimmed_end > sec["line_start"]:
+                    ln_txt = lines[trimmed_end - 1].strip() if 1 <= trimmed_end <= len(lines) else ""
+                    if not ln_txt or trimmed_end in line_is_anchor:
+                        if trimmed_end in line_is_anchor:
+                            p_val = line_pages.get(trimmed_end)
+                            if next_peer["page_start"] is None or p_val == next_peer["page_start"]:
+                                trimmed_end -= 1
+                                continue
+                            break
+                        trimmed_end -= 1
+                        continue
+                    break
+                le = max(sec["line_start"], trimmed_end)
+                sec["line_end"] = le
+            else:
+                le = total_lines
+                sec["line_end"] = le
+            max_p = int(ps)
+            for ln in range(sec["line_start"], min(le, total_lines) + 1):
+                p_val = line_pages.get(ln)
+                if p_val is not None and p_val > max_p:
+                    max_p = p_val
+            if next_peer is None and sec_doc_key in max_page_by_doc:
+                max_p = max(max_p, max_page_by_doc[sec_doc_key])
+            sec["page_end"] = max_p
+
         return normalized
 
     async def _ai_detect(self, text: str) -> list[dict]:

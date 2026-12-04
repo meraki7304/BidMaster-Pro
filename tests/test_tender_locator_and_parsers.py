@@ -849,6 +849,70 @@ class TenderLocatorTest(unittest.TestCase):
         self.assertIn("评分细则第3页：技术方案占50分", ctx_eval["scoped_text"])
         self.assertNotIn("评标办法第2页", ctx_eval["scoped_text"])
 
+    def test_legacy_unanchored_doc_virtual_pagination_and_shorthand_ranges(self) -> None:
+        # 1) 无 [[P:n]] 锚点的历史老文档，通过统一确定性虚拟分页也能按文件名+页码精准引用
+        p1_block = "第一章 招标公告\n" + ("本项目建设政务云基础设施与统一运维平台，满足高可用要求。\n" * 45)
+        p2_block = "第二章 技术规格与评分要求\n" + ("★核心节点吞吐量不低于 20000 TPS，支持双活容灾与分钟级切换。\n" * 45)
+        legacy_corpus = f"[[DOC:old1|招标文件.pdf]]\n{p1_block}\n{p2_block}"
+
+        ctx_legacy = extract_scoped_context(legacy_corpus, "请参考《招标文件.pdf》第2页编写技术方案")
+        self.assertTrue(ctx_legacy["has_scope"])
+        self.assertTrue(ctx_legacy["matched"], ctx_legacy)
+        self.assertFalse(ctx_legacy["use_headings_as_outline"])
+        self.assertIn("[第 2 页]", ctx_legacy["scoped_text"])
+        self.assertIn("20000 TPS", ctx_legacy["scoped_text"])
+        self.assertEqual(ctx_legacy["summary_label"], "《招标文件.pdf》第 2 页（估算页码）")
+
+        # 2) 简写页码范围（第2页-3 / 页码范围：1-2页）与「按…生成大纲」标题意图
+        avail = [{"doc_id": "old1", "file_name": "招标文件.pdf", "page_count": 3}]
+        dirs_short = parse_user_scope_directives("按《招标文件.pdf》第2页-3生成大纲", available_docs=avail)
+        self.assertEqual(len(dirs_short), 1)
+        self.assertEqual(dirs_short[0]["page_start"], 2)
+        self.assertEqual(dirs_short[0]["page_end"], 3)
+
+        dirs_short2 = parse_user_scope_directives("引用 招标文件.pdf 页码范围：1-2页 核对需求", available_docs=avail)
+        self.assertEqual(len(dirs_short2), 1)
+        self.assertEqual(dirs_short2[0]["page_start"], 1)
+        self.assertEqual(dirs_short2[0]["page_end"], 2)
+
+        ctx_ref = extract_scoped_context(legacy_corpus, "引用 招标文件.pdf 页码范围：1-2页 核对需求")
+        self.assertTrue(ctx_ref["matched"])
+        self.assertFalse(ctx_ref["use_headings_as_outline"])
+
+        ctx_outline = extract_scoped_context(legacy_corpus, "按《招标文件.pdf》第1页-2生成大纲")
+        self.assertTrue(ctx_outline["matched"])
+        self.assertTrue(ctx_outline["use_headings_as_outline"])
+        self.assertTrue(
+            any("第一章 招标公告" in h["title"] or "第二章 技术规格与评分要求" in h["title"] for h in ctx_outline["extracted_headings"]),
+            ctx_outline["extracted_headings"],
+        )
+
+    def test_section_detector_ai_normalization_fills_page_range(self) -> None:
+        corpus = (
+            "[[DOC:d1|招标书.pdf]]\n"
+            "[[P:1]]\n"
+            "第一章 招标公告\n"
+            "项目概况说明。\n"
+            "[[P:2]]\n"
+            "第二章 技术要求\n"
+            "系统架构详细指标。\n"
+        )
+        detector = SectionDetector()
+        normalized = detector._normalize_ai_sections(
+            [
+                {"title": "第一章 招标公告", "level": 1},
+                {"title": "第二章 技术要求", "level": 1},
+            ],
+            corpus,
+        )
+        self.assertEqual(len(normalized), 2)
+        self.assertEqual(normalized[0]["page_start"], 1)
+        self.assertEqual(normalized[0]["page_end"], 1)
+        self.assertEqual(normalized[0]["doc_id"], "d1")
+        self.assertEqual(normalized[0]["file_name"], "招标书.pdf")
+        self.assertEqual(normalized[1]["page_start"], 2)
+        self.assertEqual(normalized[1]["page_end"], 2)
+
 
 class _DummyEmbedder:
     model_name = "test-embed-v1"

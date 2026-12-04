@@ -208,6 +208,121 @@ def format_paged_blocks(
     return "[[P:1]]\n" + "\n".join(single_blocks), 1, False
 
 
+_VIRTUAL_PAGE_ANCHOR_LINE_RE = re.compile(r"^\[\[P:(\d+)\]\]\s*$")
+_VIRTUAL_DOC_ANCHOR_LINE_RE = re.compile(r"^\[\[DOC:[^|\]]*\|[^\]]+\]\]\s*$")
+_VIRTUAL_EXPLICIT_BREAK_RE = re.compile(r"\x0c|\\page(?![a-zA-Z0-9_])")
+
+
+def has_page_anchors(text: str | None) -> bool:
+    """判断解析文本中是否已包含至少一个规范的 `[[P:n]]` 页码锚点行。"""
+    if not text or "[[P:" not in text:
+        return False
+    return any(_VIRTUAL_PAGE_ANCHOR_LINE_RE.match(ln.strip()) for ln in text.splitlines())
+
+
+def _split_plain_text_into_paged_blocks(text: str) -> list[str]:
+    """按显式分页符与段落/Markdown表格边界切分无页码文本块（与 TxtParser 口径一致）。"""
+    if not text or not text.strip():
+        return []
+    raw_pages = _VIRTUAL_EXPLICIT_BREAK_RE.split(text)
+    has_explicit_break = len(raw_pages) > 1
+    blocks: list[str] = []
+
+    for page_idx, raw_page in enumerate(raw_pages):
+        if page_idx > 0:
+            blocks.append("\x0c")
+        if has_explicit_break:
+            cleaned_page = raw_page.strip("\r\n")
+            if cleaned_page.strip():
+                blocks.append(cleaned_page)
+            continue
+
+        lines = raw_page.splitlines()
+        i = 0
+        n = len(lines)
+        while i < n:
+            line = lines[i]
+            stripped = line.strip()
+            if not stripped:
+                i += 1
+                continue
+            if stripped.startswith("|") or stripped.count("|") >= 2:
+                tbl_lines = [line]
+                j = i + 1
+                while j < n and (
+                    lines[j].strip().startswith("|") or lines[j].strip().count("|") >= 2
+                ):
+                    tbl_lines.append(lines[j])
+                    j += 1
+                blocks.append("\n".join(tbl_lines))
+                i = j
+            else:
+                blocks.append(line)
+                i += 1
+    return blocks
+
+
+def ensure_virtual_page_anchors(
+    text: str | None,
+    *,
+    page_count_hint: int | None = None,
+) -> tuple[str, int, bool]:
+    """为缺少 `[[P:n]]` 锚点的存量/纯文本内容提供确定性估算分页，确保目录、预览与范围引用页码一致。
+
+    返回值: `(anchored_text, page_count, used_virtual_pagination)`
+    - 若输入已包含规范 `[[P:n]]` 锚点，原样返回 `(text, max_page, False)`；
+    - 若输入不含 `[[P:n]]`，按统一算法切分估算页码并返回 `(paged_text, page_count, True)`。
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return "", 0, False
+
+    raw_lines = raw.splitlines()
+    max_existing_page = 0
+    for ln in raw_lines:
+        m = _VIRTUAL_PAGE_ANCHOR_LINE_RE.match(ln.strip())
+        if m:
+            pno = int(m.group(1))
+            if pno > max_existing_page:
+                max_existing_page = pno
+    if max_existing_page > 0:
+        return raw, max_existing_page, False
+
+    doc_header = ""
+    body_lines: list[str] = []
+    for ln in raw_lines:
+        st = ln.strip()
+        if _VIRTUAL_DOC_ANCHOR_LINE_RE.match(st):
+            if not doc_header:
+                doc_header = st
+            continue
+        body_lines.append(ln)
+
+    body_text = "\n".join(body_lines)
+    blocks = _split_plain_text_into_paged_blocks(body_text)
+    if not blocks:
+        return raw, 0, False
+
+    target_page_chars = 1050
+    estimate_threshold = 1200
+    if isinstance(page_count_hint, int) and page_count_hint > 1:
+        total_chars = sum(len(b) for b in blocks if b != "\x0c")
+        if total_chars > 0:
+            target_page_chars = max(220, min(1800, total_chars // page_count_hint))
+            estimate_threshold = min(1200, target_page_chars)
+
+    paged_text, page_count, _ = format_paged_blocks(
+        blocks,
+        estimate_threshold=estimate_threshold,
+        target_page_chars=target_page_chars,
+    )
+    if not paged_text:
+        return raw, 0, False
+    if doc_header:
+        paged_text = f"{doc_header}\n{paged_text}"
+    return paged_text, page_count, True
+
+
 def detect_word_file_kind(file_path: str) -> str:
     """基于文件头魔数嗅探真实文档类型，不盲信扩展名。
 

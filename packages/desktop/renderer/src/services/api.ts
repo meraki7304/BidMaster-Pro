@@ -375,6 +375,7 @@ export interface InterpretDocumentItem {
   created_at: string;
   page_count?: number | null;
   page_estimated?: boolean;
+  has_page_anchors?: boolean;
   char_count?: number;
   table_count?: number;
   section_count?: number;
@@ -387,6 +388,8 @@ export interface InterpretDocumentPreviewResponse {
   parsed_content?: string;
   doc_metadata?: Record<string, unknown>;
   page_count?: number | null;
+  page_estimated?: boolean;
+  has_page_anchors?: boolean;
   total_length?: number;
 }
 
@@ -405,6 +408,7 @@ export interface DocumentStructureFile {
   file_name: string;
   page_count?: number | null;
   page_estimated?: boolean;
+  has_page_anchors?: boolean;
   char_count?: number;
   table_count?: number;
   sections?: InterpretSectionItem[];
@@ -604,6 +608,8 @@ export interface InterpretAnalysisResponse {
   has_parsed: boolean;
   has_analysis: boolean;
   analysis: InterpretAnalysisPayload | null;
+  document_structure?: DocumentStructureData | null;
+  format_spec?: FormatSpecData | null;
   parse_info: {
     text_length: number;
     doc_metadata: Record<string, unknown> | null;
@@ -1041,8 +1047,27 @@ export const interpretApi = {
   },
   listDocuments: (projectId: string) =>
     api.get<{ documents: InterpretDocumentItem[] }>(`/interpret/documents/${projectId}`),
-  getDocument: (documentId: string) =>
-    api.get<InterpretDocumentPreviewResponse>(`/interpret/document/${documentId}`),
+  getDocument: (
+    documentId: string,
+    params?: {
+      page_start?: number;
+      page_end?: number;
+      paginate_fallback?: boolean;
+    },
+  ) =>
+    api.get<InterpretDocumentPreviewResponse>(`/interpret/document/${documentId}`, {
+      params: params
+        ? {
+            ...(typeof params.page_start === 'number' && params.page_start > 0
+              ? { page_start: Math.floor(params.page_start) }
+              : {}),
+            ...(typeof params.page_end === 'number' && params.page_end > 0
+              ? { page_end: Math.floor(params.page_end) }
+              : {}),
+            ...(params.paginate_fallback ? { paginate_fallback: true } : {}),
+          }
+        : undefined,
+    }),
   deleteDocument: (documentId: string) =>
     api.delete<{ success: boolean; deleted_id?: string; tender_doc_id?: string | null }>(
       `/interpret/document/${encodeURIComponent(documentId)}`,

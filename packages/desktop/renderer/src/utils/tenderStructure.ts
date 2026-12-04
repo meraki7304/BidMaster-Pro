@@ -190,6 +190,11 @@ export function resolveDocumentStructure(params: {
           file_name: f.file_name || matchedDoc?.file_name || `招标文件 ${idx + 1}`,
           page_count: f.page_count ?? matchedDoc?.page_count ?? null,
           page_estimated: f.page_estimated ?? matchedDoc?.page_estimated ?? false,
+          ...(f.has_page_anchors !== undefined
+            ? { has_page_anchors: Boolean(f.has_page_anchors) }
+            : matchedDoc?.has_page_anchors !== undefined
+              ? { has_page_anchors: Boolean(matchedDoc.has_page_anchors) }
+              : {}),
           char_count: f.char_count ?? matchedDoc?.char_count,
           table_count: f.table_count ?? matchedDoc?.table_count,
           sections,
@@ -345,6 +350,55 @@ export function resolveChapterTopGenerateAction(params: {
   if (!params.hasExistingContent) return 'generate_fresh';
   if (params.revisionInstruction.trim().length > 0) return 'rewrite_with_instruction';
   return 'confirm_overwrite_fresh';
+}
+
+export interface PreviewPageSegment {
+  page: number | null;
+  text: string;
+}
+
+const PREVIEW_PAGE_HEADER_LINE_RE = /^(?:─+\s*第\s*(\d+)\s*页\s*─+|\[\[P:(\d+)\]\])\s*$/;
+
+/**
+ * 将后端文档预览文本按 `─── 第 N 页 ───` / `[[P:N]]` 切分为结构化页块，
+ * 供弹窗渲染真实页锚点 DOM 并精准滚动定位（无页标时保留为单个整体文本块）。
+ */
+export function splitPreviewContentIntoPages(content: string): PreviewPageSegment[] {
+  if (!content) return [];
+  const lines = content.split(/\r?\n/);
+  const segments: PreviewPageSegment[] = [];
+  let currentPage: number | null = null;
+  let buf: string[] = [];
+  let foundAnyMarker = false;
+
+  const flush = () => {
+    const joined = buf.join('\n').replace(/^\n+|\n+$/g, '');
+    if (currentPage !== null || joined) {
+      segments.push({ page: currentPage, text: joined });
+    }
+    buf = [];
+  };
+
+  for (const line of lines) {
+    const m = PREVIEW_PAGE_HEADER_LINE_RE.exec(line.trim());
+    if (m) {
+      if (foundAnyMarker || buf.some((l) => l.trim().length > 0)) {
+        flush();
+      } else {
+        buf = [];
+      }
+      foundAnyMarker = true;
+      currentPage = Number(m[1] || m[2]);
+    } else {
+      buf.push(line);
+    }
+  }
+  flush();
+
+  if (!foundAnyMarker) {
+    return [{ page: null, text: content }];
+  }
+  return segments;
 }
 
 export function findPageMarkerLineIndex(content: string, page?: number | null): number {

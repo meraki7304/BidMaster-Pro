@@ -9,12 +9,17 @@ function readRenderer(relPath: string): string {
   return fs.readFileSync(path.join(rendererSrcRoot, relPath), 'utf8');
 }
 
-describe('C2 招标解读按建议定向补充与统一全局项目问答（InterpretPage + FloatingAssistant）', () => {
-  it('InterpretPage 本地抽屉精简为纯粹「按建议补充/重解」，完全移除独立的「向招标文件提问」按钮并保留版本回退', () => {
+describe('C2 招标解读统一重新解读与定向补充及全局项目问答（InterpretPage + FloatingAssistant）', () => {
+  it('InterpretPage 将「按建议补充/重解」与「重新解读」合并为统一内联面板，移除独立抽屉与提问按钮并保留版本回退', () => {
     const src = readRenderer('pages/InterpretPage.tsx');
 
-    // 1) 本地抽屉聚焦按建议补充/重解，彻底移除旧本地 qa 与独立的「向招标文件提问」按钮
-    assert.ok(src.includes('按建议补充/重解'));
+    // 1) 合并为统一「重新解读」内联面板（留空直接全量重解，填写建议按意见定向补充），移除独立抽屉与旧提问入口
+    assert.strictEqual(src.includes('按建议补充/重解'), false, 'InterpretPage 应已将「按建议补充/重解」合并至统一「重新解读」入口');
+    assert.strictEqual(src.includes('assistantDrawerOpen'), false, 'InterpretPage 不应再残留独立侧滑抽屉态');
+    assert.strictEqual(src.includes('openAssistantDrawer'), false, 'InterpretPage 不应再残留 openAssistantDrawer');
+    assert.ok(src.includes('showReinterpretBar'));
+    assert.ok(src.includes('toggleReinterpretBar'));
+    assert.ok(src.includes('handleUnifiedReinterpretSubmit'));
     assert.strictEqual(src.includes('向招标文件提问'), false, 'InterpretPage 应彻底移除独立的「向招标文件提问」按钮');
     assert.strictEqual(src.includes('openGlobalTenderQaAssistant'), false, 'InterpretPage 不应再残留唤起提问按钮辅助函数');
     assert.strictEqual(src.includes('OPEN_GLOBAL_ASSISTANT_EVENT'), false, 'InterpretPage 不应再单独派发全局提问唤起事件');
@@ -27,7 +32,7 @@ describe('C2 招标解读按建议定向补充与统一全局项目问答（Inte
     assert.strictEqual(src.includes('/interpret/ask/'), false, '招标原文问答应统一走全局 project-chat 接口');
     assert.strictEqual(src.includes('/interpret/qa-history/'), false, '招标问答历史应统一走全局 project-history 接口');
 
-    // 2) 保留按建议补充/重解与版本回退端点
+    // 2) 保留按建议定向补充与版本回退端点
     assert.ok(src.includes('/interpret/refine/'));
     assert.ok(src.includes('/restore'));
 
@@ -45,7 +50,7 @@ describe('C2 招标解读按建议定向补充与统一全局项目问答（Inte
     assert.ok(src.includes('e.nativeEvent.isComposing'));
   });
 
-  it('InterpretPage 顶栏聚焦核心操作（无独立提问按钮），招标原文引用核验能力完整承载于全局 FloatingAssistant', () => {
+  it('InterpretPage 顶栏统一「重新解读」单入口，招标原文引用核验能力完整承载于全局 FloatingAssistant', () => {
     const src = readRenderer('pages/InterpretPage.tsx');
 
     // 1) AI 解读步骤与解读完成工作台顶栏均不渲染「向招标文件提问」
@@ -63,18 +68,28 @@ describe('C2 招标解读按建议定向补充与统一全局项目问答（Inte
     assert.ok(doneWorkbenchStart > 0, '应定位到 renderDoneWorkbench');
     const doneHeaderBlock = src.slice(doneWorkbenchStart, doneWorkbenchStart + 4500);
     assert.ok(doneHeaderBlock.includes('增补/重传文件'));
-    assert.ok(doneHeaderBlock.includes('按建议补充/重解'));
     assert.ok(doneHeaderBlock.includes('重新解读'));
+    assert.ok(doneHeaderBlock.includes('onClick={toggleReinterpretBar}'));
+    assert.strictEqual(
+      doneHeaderBlock.includes('按建议补充/重解'),
+      false,
+      '解读完成工作台顶栏不应再并列展示独立的「按建议补充/重解」按钮',
+    );
     assert.strictEqual(
       doneHeaderBlock.includes('向招标文件提问'),
       false,
       '解读完成工作台顶栏不应再渲染独立的「向招标文件提问」按钮',
     );
 
-    // 2) openAssistantDrawer 严格门控
-    const openDrawerMatch = src.match(/const openAssistantDrawer = \(\) => \{[\s\S]*?\n  \};/);
-    assert.ok(openDrawerMatch, '应存在 openAssistantDrawer 函数');
-    assert.ok(openDrawerMatch[0].includes('if (!hasInterpretResult) return;'), 'openAssistantDrawer 必须在未完成解读时直接拦截');
+    // 2) handleUnifiedReinterpretSubmit 根据意见是否为空自动分流定向补充 / 全量重解
+    const unifiedSubmitMatch = src.match(/const handleUnifiedReinterpretSubmit = async \(\) => \{[\s\S]*?\n  \};/);
+    assert.ok(unifiedSubmitMatch, '应存在 handleUnifiedReinterpretSubmit 函数');
+    assert.ok(
+      unifiedSubmitMatch[0].includes('refineFeedback.trim() && hasInterpretResult'),
+      '填写建议且已完成解读时才走定向补充，未完成解读或留空则走全量重解',
+    );
+    assert.ok(unifiedSubmitMatch[0].includes('handleRefineSubmit()'));
+    assert.ok(unifiedSubmitMatch[0].includes('handleInterpret()'));
 
     // 3) 合并后的全局 FloatingAssistant 完整承载原文引用核验展示与 /interpret 未解读温和提示
     const floatingSrc = readRenderer('components/company/FloatingAssistant.tsx');

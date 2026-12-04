@@ -4181,17 +4181,23 @@ async def _convert_notice_to_project_impl(
                 uncommitted_primary_path = md_path
                 md_path.write_bytes(md_bytes)
 
+                from core.doc_engine.parsers.legacy_doc import ensure_virtual_page_anchors
+
+                paged_md_text, md_page_count, _ = ensure_virtual_page_anchors(md_text)
                 primary_doc = Document(
                     project_id=project.id,
                     type=DocumentType.TENDER.value,
                     file_path=str(md_path),
                     original_name=orig_md_name,
                     file_size=len(md_bytes),
-                    parsed_content=md_text,
+                    parsed_content=paged_md_text or md_text,
                     doc_metadata={
                         "source": "tender_notice",
                         "notice_id": notice_id_str,
                         "source_url": row.url,
+                        "page_count": md_page_count,
+                        "page_estimated": md_page_count > 1,
+                        "has_page_anchors": md_page_count > 0,
                     },
                 )
                 op_db.add(primary_doc)

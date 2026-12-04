@@ -473,17 +473,28 @@ def _render_document_preview(
     page_start: int | None = None,
     page_end: int | None = None,
     max_chars: int = 200000,
+    paginate_fallback: bool = False,
+    page_count_hint: int | None = None,
 ) -> tuple[str, int]:
-    """渲染单文档预览：含 [[P:n]] 时保留可读页分隔并支持按页切片；无页码锚点时原样兼容返回。"""
+    """渲染单文档预览：含 [[P:n]] 时保留可读页分隔并支持按页切片；老数据按需使用确定性估算分页或原样兼容返回。"""
+    from core.doc_engine.parsers.legacy_doc import ensure_virtual_page_anchors
     from core.doc_engine.parsers.pdf_parser import DOC_ANCHOR_RE, PAGE_ANCHOR_RE
 
     raw_lines = parsed_content.splitlines()
     has_page_anchor = any(PAGE_ANCHOR_RE.match(ln.strip()) for ln in raw_lines)
 
     if not has_page_anchor:
-        cleaned_lines = [ln for ln in raw_lines if not DOC_ANCHOR_RE.match(ln.strip())]
-        full_text = "\n".join(cleaned_lines)
-        return full_text[:max_chars], len(full_text)
+        if paginate_fallback or page_start is not None or page_end is not None:
+            virtual_content, _, _ = ensure_virtual_page_anchors(
+                parsed_content,
+                page_count_hint=page_count_hint,
+            )
+            raw_lines = virtual_content.splitlines()
+            has_page_anchor = any(PAGE_ANCHOR_RE.match(ln.strip()) for ln in raw_lines)
+        if not has_page_anchor:
+            cleaned_lines = [ln for ln in raw_lines if not DOC_ANCHOR_RE.match(ln.strip())]
+            full_text = "\n".join(cleaned_lines)
+            return full_text[:max_chars], len(full_text)
 
     norm_start = page_start
     norm_end = page_end
@@ -535,7 +546,9 @@ def build_project_document_structure(parsed_docs: Sequence[Any]) -> dict[str, An
     """基于已解析文档集合构建全书多文件目录树与平铺章节列表。
 
     兼容 ORM Document 对象及字典输入，每份文档独立运行 SectionDetector().detect 并融合 PDF TOC。
+    对缺少 `[[P:n]]` 锚点的存量文档自动使用确定性估算分页，确保目录页码、预览跳转与生成页范围引用口径一致。
     """
+    from core.doc_engine.parsers.legacy_doc import ensure_virtual_page_anchors, has_page_anchors
     from core.doc_engine.parsers.pdf_parser import strip_page_anchors
     from core.doc_engine.section_detector import SectionDetector
 
@@ -564,8 +577,20 @@ def build_project_document_structure(parsed_docs: Sequence[Any]) -> dict[str, An
         if not parsed_content.strip():
             continue
 
-        page_count = _infer_doc_page_count(parsed_content, doc_meta)
-        page_estimated = bool(doc_meta.get("page_estimated", False))
+        real_anchors = has_page_anchors(parsed_content)
+        meta_page_count = _infer_doc_page_count(parsed_content, doc_meta)
+        if real_anchors:
+            working_content = parsed_content
+            page_count = meta_page_count
+            page_estimated = bool(doc_meta.get("page_estimated", False))
+        else:
+            working_content, est_pages, _ = ensure_virtual_page_anchors(
+                parsed_content,
+                page_count_hint=meta_page_count,
+            )
+            page_count = est_pages or meta_page_count
+            page_estimated = True
+
         char_count = len(strip_page_anchors(parsed_content))
         table_count = _safe_non_negative_int(doc_meta.get("table_count"), 0)
         toc = doc_meta.get("toc") if isinstance(doc_meta.get("toc"), list) else None
@@ -574,7 +599,7 @@ def build_project_document_structure(parsed_docs: Sequence[Any]) -> dict[str, An
             raw_detected = precomputed_sections
         else:
             raw_detected = detector.detect(
-                parsed_content,
+                working_content,
                 toc=toc,
                 default_doc_id=doc_id,
                 default_file_name=file_name,
@@ -609,6 +634,7 @@ def build_project_document_structure(parsed_docs: Sequence[Any]) -> dict[str, An
             "file_name": file_name,
             "page_count": page_count,
             "page_estimated": page_estimated,
+            "has_page_anchors": real_anchors,
             "char_count": char_count,
             "table_count": table_count,
             "sections": file_sections,
@@ -637,15 +663,65 @@ def _extract_document_structure_view(bundle: dict[str, Any] | None) -> dict[str,
     }
 
 
+def _is_stored_structure_stale_for_docs(
+    stored: dict[str, Any],
+    parsed_docs: Sequence[Document],
+) -> bool:
+    """判断已持久化的 _document_structure 是否相对当前 parsed_docs 已过期或缺失页码。"""
+    if not parsed_docs:
+        return False
+    from core.doc_engine.parsers.legacy_doc import has_page_anchors
+
+    stored_files = stored.get("files")
+    if not isinstance(stored_files, list) or len(stored_files) != len(parsed_docs):
+        return True
+
+    docs_by_id = {str(d.id): d for d in parsed_docs}
+    for f in stored_files:
+        if not isinstance(f, dict):
+            return True
+        did = str(f.get("doc_id") or "")
+        doc = docs_by_id.get(did)
+        if doc is None:
+            return True
+        live_has_anchors = has_page_anchors(doc.parsed_content or "")
+        if "has_page_anchors" not in f:
+            # 旧版持久化快照未带 has_page_anchors 标记：若缺少页码或章节全无页码则动态重算
+            secs = f.get("sections") if isinstance(f.get("sections"), list) else []
+            if not _safe_positive_int(f.get("page_count")):
+                return True
+            if secs and not any(
+                _safe_positive_int(s.get("page_start")) or _safe_positive_int(s.get("page_end"))
+                for s in secs
+                if isinstance(s, dict)
+            ):
+                return True
+        elif bool(f.get("has_page_anchors")) != live_has_anchors:
+            return True
+        secs = f.get("sections") if isinstance(f.get("sections"), list) else []
+        if secs and not any(
+            _safe_positive_int(s.get("page_start")) or _safe_positive_int(s.get("page_end"))
+            for s in secs
+            if isinstance(s, dict)
+        ):
+            return True
+    return False
+
+
 def _resolve_analysis_document_structure(
     raw_dims: dict | None,
     parsed_docs: Sequence[Document],
     fallback_sections: list | None = None,
 ) -> dict[str, Any] | None:
-    """优先读 dimensions['_document_structure']，老项目或未落库时用 parsed_docs + analysis.sections 动态兜底构造。"""
+    """优先读 dimensions['_document_structure']，存量缺失页码或文档已重解析时用 parsed_docs 动态重算。"""
     if isinstance(raw_dims, dict):
         stored = raw_dims.get("_document_structure")
-        if isinstance(stored, dict) and isinstance(stored.get("files"), list) and stored["files"]:
+        if (
+            isinstance(stored, dict)
+            and isinstance(stored.get("files"), list)
+            and stored["files"]
+            and not _is_stored_structure_stale_for_docs(stored, parsed_docs)
+        ):
             return _extract_document_structure_view(stored)
 
     if parsed_docs:
@@ -943,6 +1019,7 @@ async def list_documents(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    from core.doc_engine.parsers.legacy_doc import ensure_virtual_page_anchors, has_page_anchors
     from core.doc_engine.parsers.pdf_parser import strip_page_anchors
     from core.doc_engine.section_detector import SectionDetector
 
@@ -971,9 +1048,14 @@ async def list_documents(
         meta = d.doc_metadata if isinstance(d.doc_metadata, dict) else {}
         raw_content = d.parsed_content or ""
         is_parsed = bool(raw_content.strip())
+        real_anchors = has_page_anchors(raw_content) if is_parsed else False
         char_count = len(strip_page_anchors(raw_content)) if is_parsed else 0
         page_count = _infer_doc_page_count(raw_content, meta) if is_parsed else _safe_positive_int(meta.get("page_count"))
         page_estimated = bool(meta.get("page_estimated", False))
+        if is_parsed and not real_anchors:
+            _, est_pages, _ = ensure_virtual_page_anchors(raw_content, page_count_hint=page_count)
+            page_count = est_pages or page_count
+            page_estimated = True
         table_count = _safe_non_negative_int(meta.get("table_count"), 0)
 
         if "section_count" in meta and meta.get("section_count") is not None:
@@ -1001,6 +1083,7 @@ async def list_documents(
             "parsed": is_parsed,
             "page_count": page_count,
             "page_estimated": page_estimated,
+            "has_page_anchors": real_anchors,
             "char_count": char_count,
             "table_count": table_count,
             "section_count": section_count,
@@ -1096,9 +1179,12 @@ async def get_document_content(
     document_id: str,
     page_start: int | None = Query(None, ge=1, description="起始页码（1-based，可选）"),
     page_end: int | None = Query(None, ge=1, description="结束页码（1-based，可选）"),
+    paginate_fallback: bool = Query(False, description="无原生页码锚点时是否按确定性估算页码渲染分隔"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    from core.doc_engine.parsers.legacy_doc import ensure_virtual_page_anchors, has_page_anchors
+
     result = await db.execute(select(Document).where(Document.id == document_id))
     doc = result.scalar_one_or_none()
     if not doc:
@@ -1106,18 +1192,28 @@ async def get_document_content(
     # 文档内容按所属项目校验归属，防止越权读取他人项目文件
     await load_project_with_access(db, str(doc.project_id), current_user)
 
+    meta = doc.doc_metadata if isinstance(doc.doc_metadata, dict) else {}
+    raw_content = doc.parsed_content or ""
+    real_anchors = has_page_anchors(raw_content) if raw_content.strip() else False
+    meta_page_count = _infer_doc_page_count(raw_content, meta)
+
     content_preview = None
     total_length = 0
-    if doc.parsed_content:
+    page_count = meta_page_count
+    page_estimated = bool(meta.get("page_estimated", False))
+    if raw_content:
+        if not real_anchors and (paginate_fallback or page_start is not None or page_end is not None):
+            _, est_pages, _ = ensure_virtual_page_anchors(raw_content, page_count_hint=meta_page_count)
+            page_count = est_pages or meta_page_count
+            page_estimated = True
         content_preview, total_length = _render_document_preview(
-            doc.parsed_content,
+            raw_content,
             page_start=page_start,
             page_end=page_end,
             max_chars=200000,
+            paginate_fallback=paginate_fallback,
+            page_count_hint=meta_page_count,
         )
-
-    meta = doc.doc_metadata if isinstance(doc.doc_metadata, dict) else {}
-    page_count = _infer_doc_page_count(doc.parsed_content, meta)
 
     return {
         "id": str(doc.id),
@@ -1127,6 +1223,8 @@ async def get_document_content(
         "content": content_preview,
         "parsed_content": content_preview,
         "page_count": page_count,
+        "page_estimated": page_estimated,
+        "has_page_anchors": real_anchors,
         "total_length": total_length,
         "doc_metadata": doc.doc_metadata,
         "created_at": doc.created_at.isoformat() if doc.created_at else None,
@@ -1479,12 +1577,30 @@ async def _do_parse(
 
     parsed_docs_count = len(parsed_payloads)
 
-    # 4) 短写事务二：校验 tender_version 后单独落库多文件完整章节检测结果
+    # 4) 短写事务二：校验 tender_version 后单独落库多文件完整章节检测结果，并同步刷新已有分析的 _document_structure
+    parsed_doc_struct_view = _extract_document_structure_view(doc_struct_bundle)
     async with session_factory() as write_db:
         try:
+            existing_ana = (
+                await write_db.execute(
+                    select(Analysis)
+                    .where(Analysis.project_id == project_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            refreshed_dims: dict[str, Any] | None = None
+            if (
+                existing_ana is not None
+                and isinstance(existing_ana.dimensions, dict)
+                and parsed_doc_struct_view
+                and parsed_doc_struct_view.get("files")
+            ):
+                refreshed_dims = dict(existing_ana.dimensions)
+                refreshed_dims["_document_structure"] = parsed_doc_struct_view
             await upsert_analysis(
                 write_db,
                 project_id,
+                dimensions=refreshed_dims,
                 sections=sections if sections else [],
                 merge=False,
                 expected_tender_version=target_version,
@@ -1754,6 +1870,7 @@ async def _do_interpret(
             {
                 "doc_id": str(d.id),
                 "file_name": d.original_name or str(d.id),
+                "file_path": str(d.file_path or ""),
                 "parsed_content": d.parsed_content or "",
                 "doc_metadata": dict(d.doc_metadata) if isinstance(d.doc_metadata, dict) else {},
             }
@@ -1775,6 +1892,77 @@ async def _do_interpret(
 
         combined_text = _format_tender_docs_corpus(docs)
         gateway = await get_agent_llm("interpret", read_db, fallback_gateway=get_llm_gateway())
+
+    # 1.5) 对缺少 [[P:n]] 锚点的存量 PDF/Word 文档自动按原文件重解析补齐精确页码（不持 DB 锁）
+    from core.doc_engine.parsers.legacy_doc import has_page_anchors
+
+    upgraded_docs_payload: dict[str, tuple[str, dict[str, Any]]] = {}
+    for snap in parsed_docs_snap:
+        if has_page_anchors(snap["parsed_content"]):
+            continue
+        fp_str = snap.get("file_path") or ""
+        fp = Path(fp_str) if fp_str else None
+        ext = fp.suffix.lower() if fp is not None else ""
+        if fp is None or ext not in {".pdf", ".docx", ".doc", ".wps"}:
+            continue
+        try:
+            if not fp.is_file() or fp.stat().st_size <= 0:
+                continue
+            from core.doc_engine import get_parser
+
+            parser = get_parser(ext)
+            reparsed = await asyncio.to_thread(parser.parse, str(fp))
+            if reparsed.text.strip() and has_page_anchors(reparsed.text):
+                next_meta = _merge_doc_metadata_preserving_hash(snap["doc_metadata"], reparsed.metadata)
+                next_meta["table_count"] = _safe_non_negative_int(
+                    next_meta.get("table_count"), len(reparsed.tables)
+                )
+                doc_pages = _infer_doc_page_count(reparsed.text, next_meta)
+                if doc_pages is not None and doc_pages > 0:
+                    next_meta["page_count"] = doc_pages
+                snap["parsed_content"] = reparsed.text
+                snap["doc_metadata"] = next_meta
+                upgraded_docs_payload[snap["doc_id"]] = (reparsed.text, next_meta)
+        except Exception as reparse_exc:
+            logger.debug(
+                "[全量解读] 存量文档补齐原文件页码锚点跳过(%s): %s",
+                snap["file_name"],
+                reparse_exc,
+            )
+
+    if upgraded_docs_payload:
+        from core.doc_engine.tender_locator import format_multi_doc_tender_text
+
+        combined_text = format_multi_doc_tender_text([
+            {
+                "doc_id": item["doc_id"],
+                "file_name": item["file_name"],
+                "text": item["parsed_content"],
+            }
+            for item in parsed_docs_snap
+        ])
+        async with session_factory() as upgrade_db:
+            try:
+                _, fresh_upgrade_docs, _ = await verify_tender_version(
+                    upgrade_db,
+                    project_id,
+                    target_version,
+                    expected_doc_ids=target_doc_ids,
+                    require_tender_docs=True,
+                )
+                up_by_id = {str(d.id): d for d in fresh_upgrade_docs}
+                for did, (txt_v, meta_v) in upgraded_docs_payload.items():
+                    target_doc = up_by_id.get(did)
+                    if target_doc is not None:
+                        target_doc.parsed_content = txt_v
+                        target_doc.doc_metadata = meta_v
+                await upgrade_db.commit()
+            except StaleTenderVersionError as stale_exc:
+                await upgrade_db.rollback()
+                return _stale_task_result(target_version, stale_exc.current_version, str(stale_exc))
+            except Exception:
+                await upgrade_db.rollback()
+                logger.warning("[全量解读] 存量文档页码回写失败，本次继续在内存中执行解读")
 
     # 2) 阶段一：15 维度解读（进度 0.0 -> 0.55，不持 DB 写锁/读快照）
     async def progress_cb_dims(skill_name: str, event: str, data: dict):

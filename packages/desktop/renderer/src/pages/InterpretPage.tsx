@@ -34,10 +34,10 @@ import {
   StopCircle,
   ArrowRight,
   Settings,
-  SlidersHorizontal,
   RotateCcw,
   ListTree,
   FolderTree,
+  Plus,
 } from 'lucide-react';
 import api, {
   interpretApi,
@@ -75,6 +75,7 @@ import {
   normalizeSourceRef,
   resolveDocumentStructure,
   resolveFormatSpec,
+  splitPreviewContentIntoPages,
 } from '../utils/tenderStructure';
 import { useAppStore } from '../stores/appStore';
 import { useAssistantContextStore } from '../stores/assistantContextStore';
@@ -96,16 +97,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty';
+import { Input } from '@/components/ui/input';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group';
-import {
-  Sheet,
-  SheetBody,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
 import { Spinner } from '@/components/ui/spinner';
 import { Tabs, TabsContent, TabsCount, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
@@ -132,6 +125,7 @@ interface ParseResult {
   tables_count: number;
   sections_count: number;
   sections: InterpretSectionItem[];
+  document_structure?: DocumentStructureData | null;
   doc_metadata: Record<string, unknown>;
 }
 
@@ -1395,6 +1389,142 @@ const DIMENSION_ORDER = [
   'risk',
 ];
 
+function PreviewDocumentBody({
+  content,
+  targetPage,
+  targetPageEnd,
+  targetTitle,
+  jumpNonce,
+}: {
+  content: string;
+  targetPage?: number | null;
+  targetPageEnd?: number | null;
+  targetTitle?: string | null;
+  jumpNonce: number;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const segments = useMemo(() => splitPreviewContentIntoPages(content), [content]);
+  const hasStructuredPages = useMemo(
+    () => segments.some((seg) => seg.page !== null),
+    [segments],
+  );
+
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root) return;
+    if (!targetPage && !targetTitle) return;
+
+    const scrollToTarget = () => {
+      const scrollEl =
+        (root.closest('[data-slot="dialog-body"]') as HTMLElement | null) ||
+        root.parentElement;
+      if (!scrollEl) return;
+
+      if (targetPage) {
+        const pageEl = root.querySelector<HTMLElement>(`[data-preview-page="${targetPage}"]`);
+        if (pageEl) {
+          const containerRect = scrollEl.getBoundingClientRect();
+          const targetRect = pageEl.getBoundingClientRect();
+          const nextTop = scrollEl.scrollTop + (targetRect.top - containerRect.top) - 12;
+          scrollEl.scrollTop = Math.max(0, Math.floor(nextTop));
+          return;
+        }
+      }
+
+      if (targetTitle) {
+        const needle = targetTitle.trim();
+        if (!needle) return;
+        if (hasStructuredPages) {
+          const hitSeg = segments.find((seg) => seg.text.includes(needle));
+          if (hitSeg && hitSeg.page !== null) {
+            const pageEl = root.querySelector<HTMLElement>(`[data-preview-page="${hitSeg.page}"]`);
+            if (pageEl) {
+              const containerRect = scrollEl.getBoundingClientRect();
+              const targetRect = pageEl.getBoundingClientRect();
+              const nextTop = scrollEl.scrollTop + (targetRect.top - containerRect.top) - 12;
+              scrollEl.scrollTop = Math.max(0, Math.floor(nextTop));
+              return;
+            }
+          }
+        }
+        const idx = content.indexOf(needle);
+        if (idx >= 0 && content.length > 0) {
+          const ratio = idx / content.length;
+          scrollEl.scrollTop = Math.max(0, Math.floor(scrollEl.scrollHeight * ratio) - 24);
+        }
+      }
+    };
+
+    const raf1 = requestAnimationFrame(() => {
+      scrollToTarget();
+    });
+    const timer = window.setTimeout(scrollToTarget, 80);
+    return () => {
+      cancelAnimationFrame(raf1);
+      window.clearTimeout(timer);
+    };
+  }, [content, segments, hasStructuredPages, targetPage, targetTitle, jumpNonce]);
+
+  if (!hasStructuredPages) {
+    return (
+      <div ref={containerRef}>
+        <pre className="m-0 font-sans text-sm leading-relaxed whitespace-pre-wrap break-words text-body">
+          {content}
+        </pre>
+      </div>
+    );
+  }
+
+  const rangeStart = targetPage ?? null;
+  const rangeEnd = targetPageEnd ?? targetPage ?? null;
+
+  return (
+    <div ref={containerRef} className="flex flex-col gap-3">
+      {segments.map((seg, idx) => {
+        const isHighlighted =
+          seg.page !== null &&
+          rangeStart !== null &&
+          rangeEnd !== null &&
+          seg.page >= Math.min(rangeStart, rangeEnd) &&
+          seg.page <= Math.max(rangeStart, rangeEnd);
+        return (
+          <div
+            key={seg.page !== null ? `page-${seg.page}-${idx}` : `seg-${idx}`}
+            data-preview-page={seg.page !== null ? String(seg.page) : undefined}
+            className={cn(
+              'rounded-md border px-3.5 py-2.5 transition-colors',
+              isHighlighted
+                ? 'border-primary/40 bg-primary-soft/35'
+                : 'border-border/70 bg-card',
+            )}
+          >
+            {seg.page !== null && (
+              <div className="mb-2 flex items-center justify-between gap-2 border-b border-border/60 pb-1.5">
+                <span
+                  className={cn(
+                    'font-mono text-xs font-semibold tabular-nums',
+                    isHighlighted ? 'text-primary' : 'text-muted-foreground',
+                  )}
+                >
+                  第 {seg.page} 页
+                </span>
+                {isHighlighted && (
+                  <Badge variant="primary" className="text-2xs">
+                    当前定位页
+                  </Badge>
+                )}
+              </div>
+            )}
+            <pre className="m-0 font-sans text-sm leading-relaxed whitespace-pre-wrap break-words text-body">
+              {seg.text || '（本页无提取文本）'}
+            </pre>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export default function InterpretPage() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -1455,14 +1585,21 @@ export default function InterpretPage() {
   const [taskInfo, setTaskInfo] = useState<TaskInfo | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<{
+    docId: string;
     name: string;
     content: string;
     metadata: Record<string, unknown>;
     pageCount?: number | null;
+    pageEstimated?: boolean;
+    hasPageAnchors?: boolean;
     totalLength?: number;
     targetPage?: number | null;
+    targetPageEnd?: number | null;
+    targetTitle?: string | null;
+    isPageSlice?: boolean;
+    jumpNonce: number;
   } | null>(null);
-  const previewPreRef = useRef<HTMLPreElement | null>(null);
+  const [previewJumpInput, setPreviewJumpInput] = useState('');
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [currentTenderVersion, setCurrentTenderVersion] = useState<string>('');
@@ -1471,8 +1608,8 @@ export default function InterpretPage() {
   const [confirmRestoreHistoryId, setConfirmRestoreHistoryId] = useState<string | null>(null);
   const [restoringHistoryId, setRestoringHistoryId] = useState<string | null>(null);
 
-  // 本地按建议定向补充/重解抽屉（招标文件原文问答由右下角全局常驻 AI 小助手统一承接）
-  const [assistantDrawerOpen, setAssistantDrawerOpen] = useState(false);
+  // 统一「重新解读」内联面板（留空直接全量重解，填写意见则按建议定向补充/修正；招标问答由右下角全局 AI 小助手统一承接）
+  const [showReinterpretBar, setShowReinterpretBar] = useState(false);
   const [refineFeedback, setRefineFeedback] = useState('');
   const [refineFocusDims, setRefineFocusDims] = useState<string[]>([]);
   const [refineLoading, setRefineLoading] = useState(false);
@@ -1485,6 +1622,7 @@ export default function InterpretPage() {
   const taskRunSeqRef = useRef(0);
   const restoreSeqRef = useRef(0);
   const projectSeqRef = useRef(0);
+  const visibleDocumentsRef = useRef<DocInfo[]>([]);
   const pendingRouteNoticesRef = useRef<string[]>(
     Array.isArray((location.state as { notices?: unknown } | null)?.notices)
       ? ((location.state as { notices: unknown[] }).notices || []).map((x) => String(x)).filter(Boolean)
@@ -1546,13 +1684,14 @@ export default function InterpretPage() {
     setDeletingDocId(null);
     setReplaceInterpret(false);
     setPreviewDoc(null);
+    setPreviewJumpInput('');
     setPreviewLoadingId(null);
     setCurrentTenderVersion('');
     setAnalysisHistory([]);
     setViewingHistoryEntry(null);
     setConfirmRestoreHistoryId(null);
     setRestoringHistoryId(null);
-    setAssistantDrawerOpen(false);
+    setShowReinterpretBar(false);
     setRefineFeedback('');
     setRefineFocusDims([]);
     setRefineLoading(false);
@@ -1735,12 +1874,33 @@ export default function InterpretPage() {
         const syncRes = await interpretApi.getAnalysis(projectId);
         if (projectSeqRef.current !== reqSeq) return;
         const syncAnalysis = syncRes.data.analysis;
+        const syncDocs = visibleDocumentsRef.current;
         if (syncAnalysis) {
           const syncDimsRaw = stripInternalKeys(syncAnalysis.dimensions);
           const syncDims = hasValidDimensions(syncDimsRaw) ? syncDimsRaw : null;
           const syncKp = normalizeKeyPoints(syncAnalysis.key_points);
           const syncSm = normalizeScoringMatrix(syncAnalysis.scoring_matrix);
           const syncRf = normalizeRiskFlags(syncAnalysis.risk_flags);
+          const syncRawDimsObj =
+            syncAnalysis.dimensions &&
+            typeof syncAnalysis.dimensions === 'object' &&
+            !Array.isArray(syncAnalysis.dimensions)
+              ? (syncAnalysis.dimensions as Record<string, unknown>)
+              : null;
+          const syncSections = Array.isArray(syncAnalysis.sections) ? syncAnalysis.sections : [];
+          const syncDocStruct = resolveDocumentStructure({
+            documentStructure: syncAnalysis.document_structure ?? syncRes.data.document_structure,
+            rawDimensions: syncRawDimsObj,
+            fallbackSections: syncSections,
+            fallbackDocs: syncDocs,
+          });
+          const syncFmtSpec = resolveFormatSpec({
+            formatSpec: syncAnalysis.format_spec ?? syncRes.data.format_spec,
+            rawDimensions: syncRawDimsObj,
+          });
+          if (syncSections.length > 0) setAnalysisSections(syncSections);
+          if (syncDocStruct.files.length > 0) setDocumentStructure(syncDocStruct);
+          if (syncFmtSpec) setFormatSpec(syncFmtSpec);
           if (syncDims) setDimensions(syncDims);
           if (syncKp) setKeyPoints(syncKp);
           if (syncSm) setScoringMatrix(syncSm);
@@ -1755,6 +1915,9 @@ export default function InterpretPage() {
                 key_points: syncKp ?? prev?.data?.key_points,
                 scoring_matrix: syncSm ?? prev?.data?.scoring_matrix,
                 risk_flags: syncRf ?? prev?.data?.risk_flags,
+                ...(syncSections.length > 0 ? { sections: syncSections } : {}),
+                ...(syncDocStruct.files.length > 0 ? { document_structure: syncDocStruct } : {}),
+                ...(syncFmtSpec ? { format_spec: syncFmtSpec } : {}),
               },
             }));
           }
@@ -1795,7 +1958,7 @@ export default function InterpretPage() {
       result: (ParseResult & { success?: boolean; error?: string; warnings?: string[] }) | null,
     ) => {
       if (result === null || projectSeqRef.current !== reqSeq) return;
-      await loadDocuments(reqProjectId, reqSeq);
+      const latestDocs = await loadDocuments(reqProjectId, reqSeq);
       if (projectSeqRef.current !== reqSeq) return;
       void useTaskStore.getState().syncTasks(reqProjectId).catch(() => undefined);
       if (result.success === false) {
@@ -1803,6 +1966,18 @@ export default function InterpretPage() {
         return;
       }
       setParseResult(result);
+      const parsedSections = Array.isArray(result.sections) ? result.sections : [];
+      if (parsedSections.length > 0) {
+        setAnalysisSections(parsedSections);
+      }
+      const nextParsedStructure = resolveDocumentStructure({
+        documentStructure: result.document_structure,
+        fallbackSections: parsedSections,
+        fallbackDocs: latestDocs,
+      });
+      if (nextParsedStructure.files.length > 0) {
+        setDocumentStructure(nextParsedStructure);
+      }
       if (result.warnings && result.warnings.length > 0) {
         setNotices(result.warnings);
       }
@@ -1852,13 +2027,17 @@ export default function InterpretPage() {
       ) {
         setMandatoryData(payloadRawMandatory as Record<string, unknown>);
       }
+      const topDocStructure = (result as InterpretResult & { document_structure?: DocumentStructureData | null })
+        .document_structure;
+      const topFormatSpec = (result as InterpretResult & { format_spec?: FormatSpecData | null }).format_spec;
       const nextDocStructure = resolveDocumentStructure({
-        documentStructure: payload.document_structure,
+        documentStructure: payload.document_structure ?? topDocStructure,
         rawDimensions: rawDimsObj,
         fallbackSections: Array.isArray(payload.sections) ? payload.sections : undefined,
+        fallbackDocs: visibleDocumentsRef.current,
       });
       const nextFormatSpec = resolveFormatSpec({
-        formatSpec: payload.format_spec,
+        formatSpec: payload.format_spec ?? topFormatSpec,
         rawDimensions: rawDimsObj,
       });
       if (nextDocStructure.files.length > 0) {
@@ -2109,6 +2288,7 @@ export default function InterpretPage() {
       setRefineSummary(summaryText);
       setRefineUpdatedDims(Array.isArray(body.updated_dimensions) ? body.updated_dimensions : []);
       setRefineFeedback('');
+      setRefineFocusDims([]);
       setRefineError('');
       setNotices([
         `定向补充完成：${summaryText}（修改前版本已自动归档至历史记录，支持同版本一键回退）`,
@@ -2409,13 +2589,13 @@ export default function InterpretPage() {
             : null;
 
         const restoredStructure = resolveDocumentStructure({
-          documentStructure: data.analysis?.document_structure,
+          documentStructure: data.analysis?.document_structure ?? data.document_structure,
           rawDimensions: rawAnalysisDims,
           fallbackSections: sections,
           fallbackDocs: restoredDocs,
         });
         const restoredFormatSpec = resolveFormatSpec({
-          formatSpec: data.analysis?.format_spec,
+          formatSpec: data.analysis?.format_spec ?? data.format_spec,
           rawDimensions: rawAnalysisDims,
         });
         setAnalysisSections(sections);
@@ -3105,12 +3285,27 @@ export default function InterpretPage() {
     }
   };
 
-  const openAssistantDrawer = () => {
-    if (!hasInterpretResult) return;
-    setAssistantDrawerOpen(true);
-    setRefineError('');
-    if (selectedProjectId) {
-      void loadAnalysisHistory(selectedProjectId);
+  const toggleReinterpretBar = () => {
+    setShowReinterpretBar((prev) => {
+      const next = !prev;
+      if (next) {
+        setRefineError('');
+        if (selectedProjectId) {
+          void loadAnalysisHistory(selectedProjectId);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleUnifiedReinterpretSubmit = async () => {
+    if (loading || refineLoading) return;
+    if (refineFeedback.trim() && hasInterpretResult) {
+      setShowReinterpretBar(false);
+      await handleRefineSubmit();
+    } else {
+      setShowReinterpretBar(false);
+      await handleInterpret();
     }
   };
 
@@ -3301,6 +3496,7 @@ export default function InterpretPage() {
     () => documents.filter((d) => String(d.type || '').toLowerCase() !== 'bid'),
     [documents],
   );
+  visibleDocumentsRef.current = visibleDocuments;
   const parsedDocCount = useMemo(
     () => visibleDocuments.filter((d) => d.parsed).length,
     [visibleDocuments],
@@ -3411,31 +3607,94 @@ export default function InterpretPage() {
     );
   };
 
-  const handlePreviewDoc = async (docId: string, docName: string, targetPage?: number | null) => {
+  const handlePreviewDoc = async (
+    docId: string,
+    docName: string,
+    targetPage?: number | null,
+    options?: {
+      targetPageEnd?: number | null;
+      targetTitle?: string | null;
+      forceFull?: boolean;
+    },
+  ) => {
     if (previewLoadingId) return;
     const reqSeq = projectSeqRef.current;
+    const normalizedTargetPage =
+      typeof targetPage === 'number' && Number.isFinite(targetPage) && targetPage > 0
+        ? Math.floor(targetPage)
+        : null;
+    const normalizedTargetPageEnd =
+      typeof options?.targetPageEnd === 'number' &&
+      Number.isFinite(options.targetPageEnd) &&
+      options.targetPageEnd > 0
+        ? Math.floor(options.targetPageEnd)
+        : normalizedTargetPage;
     setPreviewLoadingId(docId);
     try {
-      const res = await interpretApi.getDocument(docId);
+      const res = await interpretApi.getDocument(docId, { paginate_fallback: true });
       if (projectSeqRef.current !== reqSeq) return;
-      const data = res.data || {};
-      const previewContent =
+      let data = res.data || {};
+      let previewContent =
         data.content || data.parsed_content || '（文件尚未解析，请先执行解析步骤）';
+      let isPageSlice = false;
+      const totalLen =
+        typeof data.total_length === 'number' ? data.total_length : previewContent.length;
+
+      // 超长文档（>20万字）若目标页已被截断在全文尾部外，自动按目标页区间精确切片拉取
+      if (
+        normalizedTargetPage &&
+        !options?.forceFull &&
+        totalLen > previewContent.length &&
+        findPageMarkerLineIndex(previewContent, normalizedTargetPage) < 0
+      ) {
+        const sliceEnd = Math.max(
+          normalizedTargetPageEnd ?? normalizedTargetPage,
+          normalizedTargetPage + 4,
+        );
+        const sliceRes = await interpretApi.getDocument(docId, {
+          page_start: normalizedTargetPage,
+          page_end: sliceEnd,
+          paginate_fallback: true,
+        });
+        if (projectSeqRef.current !== reqSeq) return;
+        const sliceData = sliceRes.data || {};
+        const sliceContent = sliceData.content || sliceData.parsed_content || '';
+        if (sliceContent.trim()) {
+          data = sliceData;
+          previewContent = sliceContent;
+          isPageSlice = true;
+        }
+      }
+
+      setPreviewJumpInput(normalizedTargetPage ? String(normalizedTargetPage) : '');
       setPreviewDoc({
+        docId,
         name: data.file_name || docName,
         content: previewContent,
         metadata: data.doc_metadata || {},
         pageCount: data.page_count ?? null,
+        pageEstimated: Boolean(data.page_estimated),
+        hasPageAnchors:
+          typeof data.has_page_anchors === 'boolean' ? data.has_page_anchors : undefined,
         totalLength: typeof data.total_length === 'number' ? data.total_length : previewContent.length,
-        targetPage: targetPage ?? null,
+        targetPage: normalizedTargetPage,
+        targetPageEnd: normalizedTargetPageEnd,
+        targetTitle: options?.targetTitle?.trim() || null,
+        isPageSlice,
+        jumpNonce: Date.now(),
       });
     } catch (e: unknown) {
       if (projectSeqRef.current === reqSeq) {
         setPreviewDoc({
+          docId,
           name: docName,
           content: `加载失败：${getApiErrorMessage(e, '无法读取文件内容')}`,
           metadata: {},
           targetPage: null,
+          targetPageEnd: null,
+          targetTitle: null,
+          isPageSlice: false,
+          jumpNonce: Date.now(),
         });
       }
     } finally {
@@ -3445,19 +3704,29 @@ export default function InterpretPage() {
     }
   };
 
-  useEffect(() => {
-    if (!previewDoc?.targetPage || !previewPreRef.current) return;
-    const el = previewPreRef.current;
-    const markerIdx = findPageMarkerLineIndex(previewDoc.content, previewDoc.targetPage);
-    if (markerIdx < 0) return;
-    const ratio = previewDoc.content.length > 0 ? markerIdx / previewDoc.content.length : 0;
-    const scrollParent = el.parentElement;
-    if (scrollParent) {
-      requestAnimationFrame(() => {
-        scrollParent.scrollTop = Math.max(0, Math.floor(scrollParent.scrollHeight * ratio) - 24);
-      });
+  const handleJumpPreviewPage = async (rawPage: number) => {
+    if (!previewDoc || !Number.isFinite(rawPage) || rawPage <= 0) return;
+    const maxPage = previewDoc.pageCount && previewDoc.pageCount > 0 ? previewDoc.pageCount : rawPage;
+    const clampedPage = Math.max(1, Math.min(Math.floor(rawPage), maxPage));
+    setPreviewJumpInput(String(clampedPage));
+    if (findPageMarkerLineIndex(previewDoc.content, clampedPage) >= 0) {
+      setPreviewDoc((prev) =>
+        prev
+          ? {
+              ...prev,
+              targetPage: clampedPage,
+              targetPageEnd: clampedPage,
+              targetTitle: null,
+              jumpNonce: prev.jumpNonce + 1,
+            }
+          : prev,
+      );
+      return;
     }
-  }, [previewDoc]);
+    await handlePreviewDoc(previewDoc.docId, previewDoc.name, clampedPage, {
+      targetPageEnd: Math.min(maxPage, clampedPage + 4),
+    });
+  };
 
   const resolvePreviewTargetDoc = useCallback(
     (source?: TenderSourceRef | null): DocInfo | null => {
@@ -3981,7 +4250,10 @@ export default function InterpretPage() {
               const matchedDoc =
                 visibleDocuments.find((d) => d.id === fileItem.doc_id) ||
                 visibleDocuments.find((d) => d.file_name === fileItem.file_name) ||
-                null;
+                (visibleDocuments.length === 1 ? visibleDocuments[0] : null);
+              const needsReparseForExactPages =
+                fileItem.has_page_anchors === false ||
+                (matchedDoc?.has_page_anchors === false);
 
               return (
                 <Card key={`${fileItem.doc_id}-${fIdx}`} className="gap-0 overflow-hidden py-0 md:py-0">
@@ -3999,6 +4271,21 @@ export default function InterpretPage() {
                     </div>
                     {matchedDoc && (
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {needsReparseForExactPages && (
+                          <Tooltip content="当前文件页码按字数估算，重新解析可提取原 PDF/Word 精确页码">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              type="button"
+                              disabled={loading || refineLoading}
+                              onClick={() => void handleParse()}
+                              className="h-7 px-2 text-xs text-primary"
+                            >
+                              <RefreshCw className="size-3" />
+                              <span>重新解析精确页码</span>
+                            </Button>
+                          </Tooltip>
+                        )}
                         <Button
                           variant="secondary"
                           size="sm"
@@ -4023,6 +4310,18 @@ export default function InterpretPage() {
                       fileItem.sections.map((sec, sIdx) => {
                         const pageRange = formatPageRangeLabel(sec.page_start, sec.page_end);
                         const indentPx = Math.max(0, Math.min((sec.level || 1) - 1, 4)) * 18;
+                        const handleOpenSectionPreview = () => {
+                          if (!matchedDoc || previewLoadingId !== null) return;
+                          void handlePreviewDoc(
+                            matchedDoc.id,
+                            matchedDoc.file_name,
+                            sec.page_start ?? sec.page_end ?? null,
+                            {
+                              targetPageEnd: sec.page_end ?? sec.page_start ?? null,
+                              targetTitle: sec.title,
+                            },
+                          );
+                        };
                         return (
                           <div
                             key={sec.id || `${sec.title}-${sIdx}`}
@@ -4041,30 +4340,43 @@ export default function InterpretPage() {
                                       ? '三级'
                                       : `${sec.level}级`}
                               </Badge>
-                              <span
-                                className={cn(
-                                  'min-w-0 break-words',
-                                  sec.level <= 1 ? 'font-semibold text-foreground' : 'text-body',
-                                )}
-                              >
-                                {sec.title}
-                              </span>
+                              {matchedDoc ? (
+                                <button
+                                  type="button"
+                                  disabled={previewLoadingId !== null}
+                                  onClick={handleOpenSectionPreview}
+                                  title={
+                                    pageRange
+                                      ? `点击预览《${matchedDoc.file_name}》${pageRange}`
+                                      : `点击预览《${matchedDoc.file_name}》并定位至「${sec.title}」`
+                                  }
+                                  className={cn(
+                                    'min-w-0 cursor-pointer break-words text-left transition-colors hover:text-primary hover:underline disabled:cursor-not-allowed disabled:opacity-60',
+                                    sec.level <= 1 ? 'font-semibold text-foreground' : 'text-body',
+                                  )}
+                                >
+                                  {sec.title}
+                                </button>
+                              ) : (
+                                <span
+                                  className={cn(
+                                    'min-w-0 break-words',
+                                    sec.level <= 1 ? 'font-semibold text-foreground' : 'text-body',
+                                  )}
+                                >
+                                  {sec.title}
+                                </span>
+                              )}
                             </div>
-                            {pageRange && (
-                              <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
-                                {matchedDoc ? (
+                            <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+                              {pageRange ? (
+                                matchedDoc ? (
                                   <Tooltip content={`预览并定位至《${matchedDoc.file_name}》${pageRange}`}>
                                     <BadgeButton
                                       variant="primary"
                                       type="button"
                                       disabled={previewLoadingId !== null}
-                                      onClick={() =>
-                                        void handlePreviewDoc(
-                                          matchedDoc.id,
-                                          matchedDoc.file_name,
-                                          sec.page_start ?? sec.page_end,
-                                        )
-                                      }
+                                      onClick={handleOpenSectionPreview}
                                       className="font-mono text-2xs tabular-nums"
                                     >
                                       {pageRange}
@@ -4074,9 +4386,22 @@ export default function InterpretPage() {
                                   <Badge variant="primary" className="font-mono text-2xs tabular-nums">
                                     {pageRange}
                                   </Badge>
-                                )}
-                              </div>
-                            )}
+                                )
+                              ) : matchedDoc ? (
+                                <Tooltip content={`预览并定位至「${sec.title}」`}>
+                                  <BadgeButton
+                                    variant="neutral"
+                                    type="button"
+                                    disabled={previewLoadingId !== null}
+                                    onClick={handleOpenSectionPreview}
+                                    className="text-2xs"
+                                  >
+                                    <Eye className="size-3" />
+                                    <span>预览</span>
+                                  </BadgeButton>
+                                </Tooltip>
+                              ) : null}
+                            </div>
                           </div>
                         );
                       })
@@ -6316,13 +6641,6 @@ export default function InterpretPage() {
         icon: <ListChecks className="size-4" />,
       },
       {
-        key: 'structure',
-        label: '目录与格式',
-        desc: '查看各招标文件章节目录树、起止页码与《投标文件格式与组成清单》',
-        icon: <FolderTree className="size-4" />,
-        count: structureBadgeCount > 0 ? structureBadgeCount : undefined,
-      },
-      {
         key: 'mandatory',
         label: '废标红线核验',
         desc: '汇总不可偏离的 ★/▲ 参数、废标条款、资格与商务底线',
@@ -6341,6 +6659,13 @@ export default function InterpretPage() {
         icon: <ShieldAlert className="size-4" />,
       },
       {
+        key: 'structure',
+        label: '目录与格式',
+        desc: '查看各招标文件章节目录树、起止页码与《投标文件格式与组成清单》',
+        icon: <FolderTree className="size-4" />,
+        count: structureBadgeCount > 0 ? structureBadgeCount : undefined,
+      },
+      {
         key: 'dimensions',
         label: '项目基础信息',
         desc: '项目概况、时间节点、保证金、开标要求与联系人台账',
@@ -6356,7 +6681,7 @@ export default function InterpretPage() {
           icon={<CheckCircle2 />}
           iconTone="success"
           title="解读结果总览"
-          // 两组按钮：文件（增补/重传）与结果（重新解读、导出报告）；放不下时以组为单位换行，结果组不拆开
+          // 两组按钮：文件（增补/重传）与结果（统一重新解读、导出报告）；放不下时以组为单位换行，结果组不拆开
           actionsClassName="justify-end"
           actions={
             <>
@@ -6371,38 +6696,29 @@ export default function InterpretPage() {
                 <span>增补/重传文件</span>
               </Button>
 
-              <Tooltip content="按你的修改意见定向补充或修正特定维度与评分细则，保留未提及的已有结果，并自动归档修改前版本。">
-                <Button
-                  variant="soft"
-                  size="sm"
-                  type="button"
-                  onClick={openAssistantDrawer}
-                  disabled={!hasInterpretResult || anyBusy}
-                >
-                  {refineLoading ? (
-                    <Spinner className="size-3.5" aria-hidden="true" />
-                  ) : (
-                    <SlidersHorizontal />
-                  )}
-                  <span>按建议补充/重解</span>
-                </Button>
-              </Tooltip>
-
               <div className="flex flex-nowrap items-center gap-2">
-              <Tooltip content="重新分析整本招标书，刷新全部基础信息、重点清单、评分细则与风险。">
+              <Tooltip
+                title="重新解读"
+                content="展开后留空可直接重新全量解读；填写建议则按要求定向补充或修正（未提及维度原样保留，修改前自动归档）。"
+              >
                 <Button
-                  variant="secondary"
+                  variant={showReinterpretBar ? 'soft' : 'secondary'}
                   size="sm"
                   type="button"
-                  onClick={handleInterpret}
+                  aria-expanded={showReinterpretBar}
+                  onClick={toggleReinterpretBar}
                   disabled={anyBusy}
                 >
-                  {loading ? (
+                  {loading || refineLoading ? (
                     <Spinner className="size-3.5" aria-hidden="true" />
                   ) : (
                     <RefreshCw />
                   )}
-                  <span>重新解读</span>
+                  <span>{refineLoading ? '定向补充中...' : loading ? '解读中...' : '重新解读'}</span>
+                  {!(loading || refineLoading) && refineFeedback.trim() && (
+                    <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />
+                  )}
+                  {!(loading || refineLoading) && (showReinterpretBar ? <ChevronDown /> : <ChevronRight />)}
                 </Button>
               </Tooltip>
 
@@ -6488,6 +6804,276 @@ export default function InterpretPage() {
           }
         />
 
+        {/* 按需展开的统一「重新解读」内联面板（留空直接全量重解，填写要求时按意见定向补充/修正） */}
+        {showReinterpretBar && (
+          <div className="mb-3.5 flex flex-col gap-2.5 rounded-lg border bg-muted/50 px-4 py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground max-md:min-w-0 max-md:flex-1">
+                {refineFeedback.trim() && hasInterpretResult ? (
+                  <span className="font-medium text-foreground">
+                    已填写建议：将定向补充/修正相关维度，未提及部分原样保留
+                  </span>
+                ) : (
+                  <label
+                    htmlFor="interpret-reinterpret-replace"
+                    className="inline-flex cursor-pointer items-center gap-1.5 select-none"
+                  >
+                    <Checkbox
+                      id="interpret-reinterpret-replace"
+                      checked={replaceInterpret}
+                      disabled={anyBusy}
+                      onCheckedChange={(v) => setReplaceInterpret(v === true)}
+                    />
+                    <span>覆盖历史解读（留空直接全量重解；勾选后清空旧结果）</span>
+                  </label>
+                )}
+                {currentTenderVersion && (
+                  <Badge variant="neutral" className="font-mono text-[11px]">
+                    {currentTenderVersion}
+                  </Badge>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 max-md:order-last max-md:basis-full md:ml-auto">
+                {(refineFeedback.trim() || refineFocusDims.length > 0) && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    onClick={() => {
+                      setRefineFeedback('');
+                      setRefineFocusDims([]);
+                    }}
+                    disabled={anyBusy}
+                  >
+                    清空
+                  </Button>
+                )}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  type="button"
+                  onClick={() => void handleUnifiedReinterpretSubmit()}
+                  disabled={anyBusy}
+                >
+                  {loading || refineLoading ? (
+                    <Spinner className="size-3.5" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw />
+                  )}
+                  <span>
+                    {refineLoading
+                      ? '定向补充中...'
+                      : loading
+                        ? '解读中...'
+                        : '重新解读'}
+                  </span>
+                </Button>
+              </div>
+
+              <Tooltip content="收起面板" wrapperClassName="md:-ml-1">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  type="button"
+                  onClick={() => setShowReinterpretBar(false)}
+                  aria-label="收起重新解读面板"
+                >
+                  <X />
+                </Button>
+              </Tooltip>
+            </div>
+
+            {refineError && (
+              <Alert variant="danger" role="alert">
+                <AlertCircle />
+                <AlertDescription>{refineError}</AlertDescription>
+              </Alert>
+            )}
+
+            {refineSummary && !refineLoading && (
+              <Alert variant="success">
+                <CheckCircle2 />
+                <AlertTitle>上次定向补充已完成</AlertTitle>
+                <AlertDescription className="space-y-1.5">
+                  <div>{refineSummary}</div>
+                  {refineUpdatedDims.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {refineUpdatedDims.map((dimId) => (
+                        <Badge key={dimId} variant="success">
+                          已更新：{DIMENSION_META[dimId]?.label || dimId}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {/* 快捷补充/重解建议胶囊 */}
+            <div className="flex flex-wrap gap-1.5">
+              {REFINE_QUICK_PROMPTS.map((chip) => (
+                <Button
+                  key={chip.label}
+                  type="button"
+                  variant="chip"
+                  size="sm"
+                  disabled={anyBusy || !hasInterpretResult}
+                  onClick={() =>
+                    setRefineFeedback((prev) =>
+                      prev.trim() ? `${prev.trim()}\n${chip.prompt}` : chip.prompt,
+                    )
+                  }
+                >
+                  <Plus className="size-3" />
+                  <span>{chip.label}</span>
+                </Button>
+              ))}
+            </div>
+
+            <Textarea
+              id="interpret-refine-feedback"
+              rows={2}
+              value={refineFeedback}
+              disabled={anyBusy}
+              onChange={(e) => setRefineFeedback(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  (e.metaKey || e.ctrlKey) &&
+                  e.key === 'Enter' &&
+                  !e.nativeEvent.isComposing
+                ) {
+                  e.preventDefault();
+                  void handleUnifiedReinterpretSubmit();
+                }
+              }}
+              placeholder="选填：留空直接全量重新解读；填写要求则按意见定向补充/修正（如“重点核查第四章业绩加分与质保期违约条款”，支持 Ctrl/Cmd + Enter 提交）..."
+              className="min-h-17"
+            />
+
+            {hasInterpretResult && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs text-muted-foreground">关注维度（可选）：</span>
+                {REFINE_FOCUS_OPTIONS.map((opt) => {
+                  const active = refineFocusDims.includes(opt.id);
+                  return (
+                    <Button
+                      key={opt.id}
+                      type="button"
+                      variant={active ? 'soft' : 'chip'}
+                      size="sm"
+                      disabled={anyBusy}
+                      aria-pressed={active}
+                      onClick={() => toggleRefineFocusDim(opt.id)}
+                      className={cn(
+                        'h-6.5 px-2 text-xs',
+                        active && 'border-primary font-semibold text-primary',
+                      )}
+                    >
+                      {opt.label}
+                    </Button>
+                  );
+                })}
+                {refineFocusDims.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-xs text-muted-foreground"
+                    disabled={anyBusy}
+                    onClick={() => setRefineFocusDims([])}
+                  >
+                    清空选择
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {(() => {
+              const sameVerSnapshots = analysisHistory.filter((item) =>
+                isHistorySnapshotRestorable(item, currentTenderVersion, documents.length > 0),
+              );
+              if (sameVerSnapshots.length === 0) return null;
+              return (
+                <div className="space-y-1.5 border-t pt-2.5">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    同附件版本历史快照（支持一键回退 · {sameVerSnapshots.length} 条）
+                  </div>
+                  <div className="space-y-1.5">
+                    {sameVerSnapshots.slice(0, 3).map((item) => {
+                      const isRestoringThis = restoringHistoryId === item.id;
+                      const isConfirmingThis = confirmRestoreHistoryId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge variant="neutral">{item.reason_label || item.reason}</Badge>
+                              <span className="text-muted-foreground tabular-nums">{item.archived_at}</span>
+                              <span className="text-muted-foreground tabular-nums">
+                                评分 {item.summary?.scoring_rows_count ?? 0} 项（
+                                {formatScore(Number(item.summary?.scoring_total_score ?? 0))} 分）· 维度{' '}
+                                {item.summary?.dimensions_count ?? 0} 个
+                              </span>
+                            </div>
+                            {item.feedback_summary && (
+                              <div className="truncate text-foreground/90" title={item.feedback_summary}>
+                                建议：{item.feedback_summary}
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {isConfirmingThis ? (
+                              <>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="primary"
+                                  disabled={Boolean(restoringHistoryId) || anyBusy}
+                                  onClick={() => void handleRestoreHistory(item)}
+                                >
+                                  {isRestoringThis ? (
+                                    <Spinner className="size-3.5" aria-hidden="true" />
+                                  ) : (
+                                    <RotateCcw />
+                                  )}
+                                  <span>确认回退</span>
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={isRestoringThis}
+                                  onClick={() => setConfirmRestoreHistoryId(null)}
+                                >
+                                  <span>取消</span>
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                disabled={Boolean(restoringHistoryId) || anyBusy}
+                                onClick={() => setConfirmRestoreHistoryId(item.id)}
+                              >
+                                <RotateCcw />
+                                <span>一键回退</span>
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        )}
+
         {/* 全量解读及 4 类单项后台任务的内联进度条 */}
         {anyBusy && taskInfo && (
           <Alert variant="info" layout="stacked" className="mb-4 px-4 py-3">
@@ -6552,10 +7138,10 @@ export default function InterpretPage() {
 
           {/* 当前激活标签页主体内容 */}
           <TabsContent value="key_points">{activeTab === 'key_points' && renderKeyPointsTab()}</TabsContent>
-          <TabsContent value="structure">{activeTab === 'structure' && renderStructureTab()}</TabsContent>
           <TabsContent value="mandatory">{activeTab === 'mandatory' && renderMandatoryTab()}</TabsContent>
           <TabsContent value="scoring_matrix">{activeTab === 'scoring_matrix' && renderScoringMatrixTab()}</TabsContent>
           <TabsContent value="risk_alert">{activeTab === 'risk_alert' && renderRiskAlertTab()}</TabsContent>
+          <TabsContent value="structure">{activeTab === 'structure' && renderStructureTab()}</TabsContent>
           <TabsContent value="dimensions">{activeTab === 'dimensions' && renderDimensionsTab()}</TabsContent>
         </Tabs>
       </div>
@@ -7163,6 +7749,18 @@ export default function InterpretPage() {
                     >
                       {parseResult.sections.map((s, i) => {
                         const pageRange = formatPageRangeLabel(s.page_start, s.page_end);
+                        const matchedDoc =
+                          (s.doc_id ? visibleDocuments.find((d) => d.id === s.doc_id) : undefined) ||
+                          (s.file_name
+                            ? visibleDocuments.find(
+                                (d) =>
+                                  d.file_name === s.file_name ||
+                                  d.file_name.includes(s.file_name || '') ||
+                                  (s.file_name || '').includes(d.file_name),
+                              )
+                            : undefined) ||
+                          (visibleDocuments.length === 1 ? visibleDocuments[0] : undefined);
+                        const previewTargetPage = s.page_start ?? s.page_end ?? null;
                         return (
                         <div
                           className="flex flex-wrap items-center gap-1.5 text-sm leading-relaxed text-body"
@@ -7176,15 +7774,54 @@ export default function InterpretPage() {
                           >
                             {s.level === 1 ? '一级' : s.level === 2 ? '二级' : s.level === 3 ? '三级' : `${s.level}级`}
                           </span>
-                          <span>{s.title}</span>
+                          {matchedDoc ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handlePreviewDoc(
+                                  matchedDoc.id,
+                                  s.file_name || matchedDoc.file_name,
+                                  previewTargetPage,
+                                  {
+                                    targetPageEnd: s.page_end ?? s.page_start ?? null,
+                                    targetTitle: s.title,
+                                  },
+                                )
+                              }
+                              className="cursor-pointer text-left hover:text-primary hover:underline"
+                            >
+                              {s.title}
+                            </button>
+                          ) : (
+                            <span>{s.title}</span>
+                          )}
                           {s.file_name && visibleDocuments.length > 1 && (
                             <span className="text-2xs text-muted-foreground">({s.file_name})</span>
                           )}
-                          {pageRange && (
+                          {pageRange && matchedDoc ? (
+                            <BadgeButton
+                              variant="neutral"
+                              disabled={previewLoadingId === matchedDoc.id}
+                              onClick={() =>
+                                void handlePreviewDoc(
+                                  matchedDoc.id,
+                                  s.file_name || matchedDoc.file_name,
+                                  previewTargetPage,
+                                  {
+                                    targetPageEnd: s.page_end ?? s.page_start ?? null,
+                                    targetTitle: s.title,
+                                  },
+                                )
+                              }
+                              className="font-mono text-2xs tabular-nums"
+                            >
+                              {pageRange}
+                            </BadgeButton>
+                          ) : pageRange ? (
                             <Badge variant="neutral" className="font-mono text-2xs tabular-nums">
                               {pageRange}
                             </Badge>
-                          )}
+                          ) : null}
                         </div>
                         );
                       })}
@@ -7656,7 +8293,7 @@ export default function InterpretPage() {
               <DialogBody className="space-y-4">
                 {viewingHistoryEntry.feedback_summary && (
                   <Alert variant="info">
-                    <SlidersHorizontal />
+                    <Sparkles />
                     <AlertDescription>
                       触发备份的修改建议：{viewingHistoryEntry.feedback_summary}
                     </AlertDescription>
@@ -7764,24 +8401,33 @@ export default function InterpretPage() {
             {(() => {
               const metaEntries = formatDocMetadataEntries(previewDoc.metadata);
               const pageCountBadge = formatPageCountLabel(previewDoc.pageCount);
+              const targetRangeText = previewDoc.targetPage
+                ? previewDoc.targetPageEnd && previewDoc.targetPageEnd > previewDoc.targetPage
+                  ? `定位至第 ${previewDoc.targetPage}–${previewDoc.targetPageEnd} 页`
+                  : `定位至第 ${previewDoc.targetPage} 页`
+                : null;
+              const canJumpPage = typeof previewDoc.pageCount === 'number' && previewDoc.pageCount > 1;
               const hasTopBar =
                 metaEntries.length > 0 ||
                 Boolean(pageCountBadge) ||
                 Boolean(previewDoc.totalLength) ||
-                Boolean(previewDoc.targetPage);
+                Boolean(targetRangeText) ||
+                Boolean(previewDoc.isPageSlice) ||
+                canJumpPage;
               if (!hasTopBar) return null;
               return (
                 <div
-                  className="flex shrink-0 flex-wrap gap-2 border-b bg-muted/50 px-4 py-2.5 md:px-5"
+                  className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/50 px-4 py-2.5 md:px-5"
                 >
-                  {previewDoc.targetPage && (
+                  {targetRangeText && (
                     <Badge variant="primary" className="tabular-nums">
-                      定位至第 {previewDoc.targetPage} 页
+                      {targetRangeText}
                     </Badge>
                   )}
                   {pageCountBadge && (
                     <Badge variant="neutral" className="tabular-nums">
                       页数：{pageCountBadge}
+                      {previewDoc.pageEstimated ? '（估算分页）' : ''}
                     </Badge>
                   )}
                   {typeof previewDoc.totalLength === 'number' && previewDoc.totalLength > 0 && (
@@ -7796,323 +8442,72 @@ export default function InterpretPage() {
                       </span>
                     </Badge>
                   ))}
+                  {previewDoc.isPageSlice && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      className="h-6 px-2 text-xs"
+                      disabled={previewLoadingId === previewDoc.docId}
+                      onClick={() =>
+                        void handlePreviewDoc(previewDoc.docId, previewDoc.name, previewDoc.targetPage, {
+                          targetPageEnd: previewDoc.targetPageEnd,
+                          targetTitle: previewDoc.targetTitle,
+                          forceFull: true,
+                        })
+                      }
+                    >
+                      查看全文
+                    </Button>
+                  )}
+                  {canJumpPage && (
+                    <form
+                      className="ml-auto flex items-center gap-1.5"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const pageNo = Number.parseInt(previewJumpInput, 10);
+                        if (Number.isFinite(pageNo) && pageNo > 0) {
+                          void handleJumpPreviewPage(pageNo);
+                        }
+                      }}
+                    >
+                      <span className="text-xs text-muted-foreground">跳转页码</span>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={previewDoc.pageCount ?? undefined}
+                        value={previewJumpInput}
+                        onChange={(e) => setPreviewJumpInput(e.target.value)}
+                        aria-label="跳转至指定页码"
+                        placeholder="页码"
+                        className="h-7 w-18 px-2 text-xs tabular-nums"
+                      />
+                      <Button
+                        type="submit"
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 px-2 text-xs"
+                        disabled={previewLoadingId === previewDoc.docId || !previewJumpInput.trim()}
+                      >
+                        跳转
+                      </Button>
+                    </form>
+                  )}
                 </div>
               );
             })()}
             <DialogBody>
-              <pre
-                ref={previewPreRef}
-                className="m-0 font-sans text-sm leading-relaxed whitespace-pre-wrap break-words text-body"
-              >
-                {previewDoc.content}
-              </pre>
+              <PreviewDocumentBody
+                content={previewDoc.content}
+                targetPage={previewDoc.targetPage}
+                targetPageEnd={previewDoc.targetPageEnd}
+                targetTitle={previewDoc.targetTitle}
+                jumpNonce={previewDoc.jumpNonce}
+              />
             </DialogBody>
           </DialogContent>
         )}
       </Dialog>
-
-      <Sheet
-        open={assistantDrawerOpen}
-        onOpenChange={setAssistantDrawerOpen}
-      >
-        <SheetContent
-          side="right"
-          size="lg"
-          closeLabel="关闭按建议补充/重解"
-          dismissible={!refineLoading}
-        >
-          <SheetHeader>
-            <SheetTitle className="flex items-center gap-2">
-              <SlidersHorizontal className="size-4.5 shrink-0 text-primary" />
-              <span>按建议补充/重解</span>
-              {currentTenderVersion && (
-                <Badge variant="neutral" className="font-mono text-[11px]">
-                  {currentTenderVersion}
-                </Badge>
-              )}
-            </SheetTitle>
-            <SheetDescription>
-              按建议定向微调当前解读结果，保留未提及维度并支持同附件版本一键回退。
-            </SheetDescription>
-          </SheetHeader>
-
-          <SheetBody className="space-y-4">
-            {!hasInterpretResult && (
-              <Alert variant="warning">
-                <AlertTriangle />
-                <AlertDescription>
-                  请先完成一次全量 AI 解读后再使用按建议补充/重解功能。
-                </AlertDescription>
-              </Alert>
-            )}
-
-            {refineError && (
-              <Alert variant="danger" role="alert">
-                <AlertCircle />
-                <AlertDescription>{refineError}</AlertDescription>
-              </Alert>
-            )}
-
-            {refineSummary && !refineLoading && (
-              <Alert variant="success">
-                <CheckCircle2 />
-                <AlertTitle>定向补充/修正已完成</AlertTitle>
-                <AlertDescription className="space-y-1.5">
-                  <div>{refineSummary}</div>
-                  {refineUpdatedDims.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-0.5">
-                      {refineUpdatedDims.map((dimId) => (
-                        <Badge key={dimId} variant="success">
-                          已更新：{DIMENSION_META[dimId]?.label || dimId}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
-                </AlertDescription>
-              </Alert>
-            )}
-
-            {refineLoading && taskInfo && (
-              <Alert variant="info" layout="stacked" className="px-3.5 py-3">
-                <AlertHeader className="flex-nowrap">
-                  <AlertTitle>
-                    <Spinner className="size-3.5" aria-hidden="true" />
-                    <span>{taskInfo.message || '正在按修改建议定向补充/修正...'}</span>
-                  </AlertTitle>
-                  <div className="inline-flex shrink-0 items-center gap-2">
-                    <span className="text-xs font-semibold tabular-nums">
-                      {Math.round((taskInfo.progress || 0) * 100)}%
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      type="button"
-                      onClick={() => void handleCancelTask()}
-                      disabled={cancellingTask}
-                      className="h-6 px-2 py-0 text-xs"
-                    >
-                      <StopCircle />
-                      <span>{cancellingTask ? '取消中...' : '取消'}</span>
-                    </Button>
-                  </div>
-                </AlertHeader>
-                <Progress
-                  aria-label="定向补充任务进度"
-                  value={Math.round((taskInfo.progress || 0) * 100)}
-                  size="sm"
-                />
-              </Alert>
-            )}
-
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-foreground">常用快捷修改建议</div>
-              <div className="flex flex-wrap gap-1.5">
-                {REFINE_QUICK_PROMPTS.map((chip) => (
-                  <Button
-                    key={chip.label}
-                    type="button"
-                    variant="chip"
-                    size="sm"
-                    disabled={refineLoading}
-                    onClick={() =>
-                      setRefineFeedback((prev) =>
-                        prev.trim() ? `${prev.trim()}\n${chip.prompt}` : chip.prompt,
-                      )
-                    }
-                    className="h-auto rounded-full px-2.5 py-1 text-xs font-normal"
-                  >
-                    <Sparkles className="size-3 text-primary" />
-                    <span>{chip.label}</span>
-                  </Button>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-foreground">
-                  关注维度（可选，不选则按建议自动识别）
-                </span>
-                {refineFocusDims.length > 0 && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-2 text-xs text-muted-foreground"
-                    disabled={refineLoading}
-                    onClick={() => setRefineFocusDims([])}
-                  >
-                    清空选择
-                  </Button>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {REFINE_FOCUS_OPTIONS.map((opt) => {
-                  const active = refineFocusDims.includes(opt.id);
-                  return (
-                    <Button
-                      key={opt.id}
-                      type="button"
-                      variant={active ? 'soft' : 'chip'}
-                      size="sm"
-                      disabled={refineLoading}
-                      aria-pressed={active}
-                      onClick={() => toggleRefineFocusDim(opt.id)}
-                      className={cn(
-                        'h-7 px-2.5 text-xs',
-                        active && 'border-primary font-semibold text-primary',
-                      )}
-                    >
-                      {opt.label}
-                    </Button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label htmlFor="interpret-refine-feedback" className="text-xs font-semibold text-foreground">
-                修改意见 / 补充解读要求
-              </label>
-              <Textarea
-                id="interpret-refine-feedback"
-                rows={4}
-                value={refineFeedback}
-                disabled={refineLoading || !hasInterpretResult}
-                onChange={(e) => setRefineFeedback(e.target.value)}
-                onKeyDown={(e) => {
-                  if (
-                    (e.metaKey || e.ctrlKey) &&
-                    e.key === 'Enter' &&
-                    !e.nativeEvent.isComposing
-                  ) {
-                    e.preventDefault();
-                    void handleRefineSubmit();
-                  }
-                }}
-                placeholder="例如：按意见重点重新梳理第四章业绩加分要求，并补充合同质保期起算方式与违约责任..."
-              />
-              <p className="m-0 text-xs text-muted-foreground">
-                系统将保留您未提及的已有正确维度，先自动备份修改前快照至历史记录，再基于招标原文增量更新对应维度与评分矩阵（支持 Ctrl/Cmd + Enter 提交）。
-              </p>
-            </div>
-
-            {(() => {
-              const sameVerSnapshots = analysisHistory.filter((item) =>
-                isHistorySnapshotRestorable(item, currentTenderVersion, documents.length > 0),
-              );
-              if (sameVerSnapshots.length === 0) return null;
-              return (
-                <div className="space-y-2 border-t pt-3.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-foreground">
-                      同附件版本历史快照（支持一键回退 · {sameVerSnapshots.length} 条）
-                    </span>
-                  </div>
-                  <div className="space-y-2">
-                    {sameVerSnapshots.slice(0, 5).map((item) => {
-                      const isRestoringThis = restoringHistoryId === item.id;
-                      const isConfirmingThis = confirmRestoreHistoryId === item.id;
-                      return (
-                        <div
-                          key={item.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs"
-                        >
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Badge variant="neutral">{item.reason_label || item.reason}</Badge>
-                              <span className="text-muted-foreground tabular-nums">{item.archived_at}</span>
-                            </div>
-                            {item.feedback_summary && (
-                              <div className="truncate text-foreground/90" title={item.feedback_summary}>
-                                建议：{item.feedback_summary}
-                              </div>
-                            )}
-                            <div className="text-muted-foreground tabular-nums">
-                              评分 {item.summary?.scoring_rows_count ?? 0} 项（
-                              {formatScore(Number(item.summary?.scoring_total_score ?? 0))} 分）· 维度{' '}
-                              {item.summary?.dimensions_count ?? 0} 个
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            {isConfirmingThis ? (
-                              <>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="primary"
-                                  disabled={Boolean(restoringHistoryId) || refineLoading}
-                                  onClick={() => void handleRestoreHistory(item)}
-                                >
-                                  {isRestoringThis ? (
-                                    <Spinner className="size-3.5" aria-hidden="true" />
-                                  ) : (
-                                    <RotateCcw />
-                                  )}
-                                  <span>确认回退</span>
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="ghost"
-                                  disabled={isRestoringThis}
-                                  onClick={() => setConfirmRestoreHistoryId(null)}
-                                >
-                                  <span>取消</span>
-                                </Button>
-                              </>
-                            ) : (
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="secondary"
-                                disabled={Boolean(restoringHistoryId) || refineLoading}
-                                onClick={() => setConfirmRestoreHistoryId(item.id)}
-                              >
-                                <RotateCcw />
-                                <span>一键回退</span>
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })()}
-          </SheetBody>
-
-          <SheetFooter>
-            <span className="text-xs text-muted-foreground">
-              仅修改建议涉及部分，未提及维度自动保留
-            </span>
-            <div className="flex items-center gap-2">
-              <Button
-                type="button"
-                variant="secondary"
-                disabled={refineLoading}
-                onClick={() => setAssistantDrawerOpen(false)}
-              >
-                关闭
-              </Button>
-              <Button
-                type="button"
-                variant="primary"
-                disabled={!hasInterpretResult || !refineFeedback.trim() || refineLoading || loading}
-                onClick={() => void handleRefineSubmit()}
-              >
-                {refineLoading ? (
-                  <Spinner className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <SlidersHorizontal />
-                )}
-                <span>{refineLoading ? '定向补充中...' : '提交定向补充/重解'}</span>
-              </Button>
-            </div>
-          </SheetFooter>
-        </SheetContent>
-      </Sheet>
     </PageContainer>
   );
 }

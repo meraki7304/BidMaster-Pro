@@ -954,6 +954,81 @@ class InterpretFullFlowAPITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sla_rows[0]["source"]["file_name"], "附件2_技术与评分.txt")
         self.assertEqual(sla_rows[0]["source"]["page"], 2)
 
+        # 9) 老项目无 [[P:n]] 锚点 + 过期 _document_structure：自动估算页码、支持 paginate_fallback/按页切片、重解析同步刷新
+        long_p1 = "第一章 采购公告\n" + ("第一部分项目背景与资格要求说明文本。" * 65)
+        long_p2 = "第二章 评标办法\n" + ("第二部分技术方案与售后SLA评分细则要求。" * 65)
+        legacy_plain = f"{long_p1}\n\n{long_p2}"
+        async with async_session()() as db:
+            d_main = (await db.execute(select(Document).where(Document.id == main_doc_id))).scalar_one()
+            d_main.parsed_content = legacy_plain
+            d_main.doc_metadata = {"char_count": len(legacy_plain)}
+            ana_row = (await db.execute(select(Analysis).where(Analysis.project_id == project_id))).scalar_one()
+            stale_dims = dict(ana_row.dimensions or {})
+            stale_dims["_document_structure"] = {
+                "total_files": 1,
+                "total_pages": 0,
+                "total_sections": 1,
+                "files": [
+                    {
+                        "doc_id": main_doc_id,
+                        "file_name": "主招标文件.txt",
+                        "page_count": None,
+                        "sections": [
+                            {"id": "stale_1", "title": "第一章 采购公告", "level": 1, "page_start": None, "page_end": None}
+                        ],
+                    }
+                ],
+            }
+            ana_row.dimensions = stale_dims
+            await db.commit()
+
+        # GET /analysis 检测到旧结构缺少页码，动态通过统一估算分页回补页码
+        r_ana_legacy = await self.client.get(f"/api/interpret/analysis/{project_id}")
+        self.assertEqual(r_ana_legacy.status_code, 200, r_ana_legacy.text)
+        legacy_struct = r_ana_legacy.json()["document_structure"]
+        main_file_entry = next(f for f in legacy_struct["files"] if f["doc_id"] == main_doc_id)
+        self.assertFalse(main_file_entry.get("has_page_anchors", True))
+        self.assertTrue(main_file_entry.get("page_estimated"))
+        self.assertGreaterEqual(main_file_entry["page_count"], 2)
+        self.assertTrue(
+            all(sec.get("page_start") is not None for sec in main_file_entry["sections"]),
+            main_file_entry["sections"],
+        )
+
+        # GET /document/{id}?paginate_fallback=true 渲染可读页分隔，按页切片也能命中第 2 页
+        r_fb_full = await self.client.get(
+            f"/api/interpret/document/{main_doc_id}",
+            params={"paginate_fallback": True},
+        )
+        self.assertEqual(r_fb_full.status_code, 200, r_fb_full.text)
+        fb_full = r_fb_full.json()
+        self.assertTrue(fb_full["page_estimated"])
+        self.assertFalse(fb_full["has_page_anchors"])
+        self.assertIn("─── 第 1 页 ───", fb_full["content"])
+        self.assertIn("─── 第 2 页 ───", fb_full["content"])
+
+        r_fb_p2 = await self.client.get(
+            f"/api/interpret/document/{main_doc_id}",
+            params={"page_start": 2, "page_end": 2},
+        )
+        self.assertEqual(r_fb_p2.status_code, 200, r_fb_p2.text)
+        self.assertIn("─── 第 2 页 ───", r_fb_p2.json()["content"])
+        self.assertNotIn("─── 第 1 页 ───", r_fb_p2.json()["content"])
+
+        # 重新解析后立即刷新 Analysis.dimensions._document_structure 恢复精确 [[P:n]] 页码
+        r_reparse = await self.client.post(f"/api/interpret/parse/{project_id}")
+        self.assertEqual(r_reparse.status_code, 200, r_reparse.text)
+        reparse_task = await self._wait_task(r_reparse.json()["task_id"])
+        self.assertEqual(reparse_task["status"], "completed", reparse_task)
+
+        r_ana_after = await self.client.get(f"/api/interpret/analysis/{project_id}")
+        self.assertEqual(r_ana_after.status_code, 200, r_ana_after.text)
+        after_main = next(
+            f for f in r_ana_after.json()["document_structure"]["files"] if f["doc_id"] == main_doc_id
+        )
+        self.assertTrue(after_main["has_page_anchors"])
+        self.assertEqual(after_main["page_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

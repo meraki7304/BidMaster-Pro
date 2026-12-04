@@ -286,6 +286,11 @@ _OUTLINE_HEADING_INTENT_PATTERNS = [
     re.compile(
         r"(?:大纲|目录)[^，,。；;\n]{0,12}(?:直接)?(?:采用|沿用|照搬|按|用)[^。；;\n]{0,90}(?:标题|目录)"
     ),
+    re.compile(
+        r"(?:按|按照|根据|依据|依照|以|用|把|将|参考|参照|引用|指定)[^。；;\n]{0,90}"
+        r"(?:页|[Pp]\.?\s*\d|第\s*(?:\d+|[一二两三四五六七八九十百千零〇]+)\s*(?:部分|[章篇编册卷节]))"
+        r"[^，,。；;\n]{0,16}(?:来)?(?:生成|重新生成|重写|重构|重建|编排|制定|输出|构建)(?:标书|投标|最终|完整|新)?(?:大纲|目录)"
+    ),
     re.compile(r"(?:作为|当作|当做|当成|用作|当)(?:标书|投标|最终|完整)?(?:大纲|目录)"),
 ]
 
@@ -306,6 +311,15 @@ _PAGE_RANGE_PATTERNS = [
     # 12页起至25页 / 12页到25页 / 12页开始到第25页 / 30~45页 / 30至45页 / 30-45页
     re.compile(
         rf"(?:从\s*|(?<![A-Za-z0-9\.\-]))({_NUM_TOKEN_PAT})\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*({_NUM_TOKEN_PAT})\s*页"
+    ),
+    # 第25页-42 / 25页到42（前数显式带“页”，后数省略“页”且不接其他单位）
+    re.compile(
+        rf"(?:从\s*|(?<![A-Za-z0-9\.\-]))第?\s*({_NUM_TOKEN_PAT})\s*页\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*(\d{{1,4}})"
+        rf"(?![A-Za-z0-9\.])(?!\s*(?:%|％|万元|亿元|元|天|年|月|日|小时|分钟|秒|章|节|条|款|分|项|份|个|台|套))"
+    ),
+    # 页码 25-42 / 页码范围：25~42 / 页码范围 25到42页
+    re.compile(
+        rf"页码(?:范围)?\s*[:：为]?\s*(?:从\s*)?第?\s*(\d{{1,4}})\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*(\d{{1,4}})\s*页?(?![A-Za-z0-9])"
     ),
     # P30-P45 / p12~18 / P.10-20 / 从P12起至P25
     re.compile(
@@ -337,15 +351,17 @@ _CLAUSE_BREAK_RE = re.compile(r"[。；;\n]")
 _PAGE_AHEAD_RE = re.compile(
     rf"^\s*(?:的|中|里)?\s*(?:从\s*)?(?:"
     rf"第\s*{_NUM_TOKEN_PAT}\s*页"
+    rf"|页码(?:范围)?\s*[:：为]?\s*(?:从\s*)?第?\s*\d"
     rf"|[Pp]\.?\s*\d"
-    rf"|{_NUM_TOKEN_PAT}\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*{_NUM_TOKEN_PAT}\s*页"
+    rf"|{_NUM_TOKEN_PAT}\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*{_NUM_TOKEN_PAT}\s*页?"
     rf")"
 )
 _PAGE_OR_SECTION_AHEAD_RE = re.compile(
     rf"^\s*(?:的|中|里)?\s*(?:从\s*)?(?:"
     rf"第\s*{_NUM_TOKEN_PAT}\s*(?:页|{_SEC_UNIT_PAT})"
+    rf"|页码(?:范围)?\s*[:：为]?\s*(?:从\s*)?第?\s*\d"
     rf"|[Pp]\.?\s*\d"
-    rf"|{_NUM_TOKEN_PAT}\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*{_NUM_TOKEN_PAT}\s*页"
+    rf"|{_NUM_TOKEN_PAT}\s*页?\s*{_PAGE_RANGE_CONNECTOR_PAT}\s*第?\s*{_NUM_TOKEN_PAT}\s*页?"
     rf")"
 )
 
@@ -1321,6 +1337,44 @@ def _truncate_scoped_text(text: str, max_chars: int) -> str:
     return text[:cut].rstrip() + suffix
 
 
+def _ensure_parsed_doc_pages(
+    doc: dict[str, Any],
+    *,
+    page_count_hint: int | None = None,
+) -> dict[int, str]:
+    """若文档尚未含 `[[P:n]]` 锚点，按统一确定性估算分页补齐虚拟页映射（与目录及预览保持一致）。"""
+    pages = doc.get("pages")
+    if isinstance(pages, dict) and pages:
+        return pages
+    raw_text = str(doc.get("raw_text") or "")
+    if not raw_text.strip():
+        return {}
+    from core.doc_engine.parsers.legacy_doc import ensure_virtual_page_anchors
+
+    virtual_text, est_count, used_virtual = ensure_virtual_page_anchors(
+        raw_text,
+        page_count_hint=page_count_hint,
+    )
+    if not virtual_text or est_count <= 0:
+        return {}
+    pages_lines: dict[int, list[str]] = {}
+    current_page: int | None = None
+    for ln in virtual_text.splitlines():
+        pm = PAGE_ANCHOR_RE.match(ln.strip())
+        if pm:
+            current_page = int(pm.group(1))
+            pages_lines.setdefault(current_page, [])
+        elif current_page is not None:
+            pages_lines[current_page].append(ln)
+    built_pages = {pno: "\n".join(lines).strip() for pno, lines in sorted(pages_lines.items())}
+    if built_pages:
+        doc["pages"] = built_pages
+        doc["page_count"] = max(built_pages.keys())
+        if used_virtual:
+            doc["page_estimated"] = True
+    return built_pages
+
+
 def extract_scoped_context(
     corpus_text: str,
     instruction: str,
@@ -1333,18 +1387,25 @@ def extract_scoped_context(
     use_headings = _detect_outline_heading_intent(instruction)
     docs = parse_multi_doc_corpus(corpus_text)
 
+    hint_by_id: dict[str, int] = {}
+    hint_by_name: dict[str, int] = {}
     # 合并 available_docs 与语料内解析出的实际文档页数
     effective_docs_meta: list[dict[str, Any]] = []
     if available_docs:
         norm_avail = _normalize_available_docs(available_docs)
         for ad in norm_avail:
+            if ad["page_count"] and ad["page_count"] > 0:
+                if ad["doc_id"]:
+                    hint_by_id[ad["doc_id"]] = ad["page_count"]
+                if ad["file_name"]:
+                    hint_by_name[ad["file_name"]] = ad["page_count"]
             matched_parsed = _find_parsed_doc(docs, doc_id=ad["doc_id"], file_name=ad["file_name"])
             effective_docs_meta.append({
                 "doc_id": ad["doc_id"] or (matched_parsed["doc_id"] if matched_parsed else ""),
                 "file_name": ad["file_name"],
                 "page_count": (
                     matched_parsed["page_count"]
-                    if matched_parsed is not None
+                    if (matched_parsed is not None and matched_parsed["page_count"] > 0)
                     else (ad["page_count"] or 0)
                 ),
             })
@@ -1357,6 +1418,11 @@ def extract_scoped_context(
             }
             for d in docs
         ]
+
+    def _hint_for_doc(doc_item: dict[str, Any]) -> int | None:
+        did = str(doc_item.get("doc_id") or "")
+        fname = str(doc_item.get("file_name") or "")
+        return hint_by_id.get(did) or hint_by_name.get(fname)
 
     effective_sections = sections
     if effective_sections is None and corpus_text and re.search(rf"第\s*{_NUM_TOKEN_PAT}\s*{_SEC_UNIT_PAT}|附件\s*{_NUM_TOKEN_PAT}", instruction or ""):
@@ -1395,6 +1461,11 @@ def extract_scoped_context(
         if scope_type == "page_range":
             p_start = int(d["page_start"])
             p_end = int(d["page_end"])
+            # 若指令未指明文件名且存在无原生页码锚点的存量文档，先补齐估算页映射以便跨文档命中
+            if not d["doc_id"] and not d["file_name"]:
+                for cand_doc in docs:
+                    if not cand_doc.get("pages") and cand_doc.get("clean_text"):
+                        _ensure_parsed_doc_pages(cand_doc, page_count_hint=_hint_for_doc(cand_doc))
             target = _find_parsed_doc(
                 docs,
                 doc_id=d["doc_id"],
@@ -1407,6 +1478,8 @@ def extract_scoped_context(
                 continue
 
             pages = target["pages"]
+            if not pages and target.get("clean_text"):
+                pages = _ensure_parsed_doc_pages(target, page_count_hint=_hint_for_doc(target))
             found_pages = [p for p in range(p_start, p_end + 1) if p in pages]
             if not found_pages:
                 range_desc = f"第 {p_start} 页" if p_start == p_end else f"第 {p_start}–{p_end} 页"
@@ -1431,10 +1504,11 @@ def extract_scoped_context(
             raw_anchored_chunks.append(raw_chunk)
             rendered_chunks.append(render_page_annotated_text(raw_chunk, include_doc_header=True))
 
+            est_tag = "（估算页码）" if target.get("page_estimated") else ""
             if found_pages[0] == found_pages[-1]:
-                labels.append(f"《{target['file_name']}》第 {found_pages[0]} 页")
+                labels.append(f"《{target['file_name']}》第 {found_pages[0]} 页{est_tag}")
             else:
-                labels.append(f"《{target['file_name']}》第 {found_pages[0]}–{found_pages[-1]} 页")
+                labels.append(f"《{target['file_name']}》第 {found_pages[0]}–{found_pages[-1]} 页{est_tag}")
 
         elif scope_type == "section":
             line_start = d.get("line_start")

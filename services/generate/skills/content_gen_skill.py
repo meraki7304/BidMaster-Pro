@@ -2746,6 +2746,14 @@ class ContentGenSkill(Skill):
         else:
             raise ValueError(f"未知模式: {mode}（可选 A/B/C/D）")
 
+        if has_scoped_match:
+            scoped_label = str(scoped_context.get("summary_label") or "目标范围").strip()
+            system += (
+                f"\n【用户指定招标范围最高优先级约束】用户已明确要求参考/引用「{scoped_label}」，"
+                "必须优先依据下方【用户指定招标范围原文】中的具体条款、技术参数、结构要求与约束逐点展开与落实，"
+                "严禁忽略指定页码/文件原文而仅写泛泛套话。"
+            )
+
         # 所有模式统一注入「公司专属事实反幻觉红线」（有据直填、无据严禁编造、精准标【待补】）
         system += "\n" + COMPANY_FACT_ANTI_HALLUCINATION_RULES
 
@@ -3083,7 +3091,7 @@ class ContentGenSkill(Skill):
             or (tender_context and "【用户指定招标范围原文" in tender_context)
         )
         if leaf_type == "cover":
-            section_tender_ctx = (tender_context or "")[:1400]
+            section_tender_ctx = (tender_context or "")[: (8000 if has_scoped_block else 1400)]
             leaf_kb_ctx = ""
         elif leaf_type in ("pricing", "form", "index"):
             section_tender_ctx = (tender_context or "")[: (12000 if has_scoped_block else 3200)]

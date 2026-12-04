@@ -892,7 +892,11 @@ async def _get_project_multi_doc_corpus(
             meta = d.doc_metadata if isinstance(d.doc_metadata, dict) else {}
             pc = meta.get("page_count")
             if pc is None:
-                p_nums = [int(m.group(1)) for m in PAGE_ANCHOR_RE.finditer(d.parsed_content or "")]
+                p_nums = [
+                    int(m.group(1))
+                    for ln in (d.parsed_content or "").splitlines()
+                    if (m := PAGE_ANCHOR_RE.match(ln.strip()))
+                ]
                 pc = max(p_nums) if p_nums else None
             else:
                 try:
@@ -1116,10 +1120,16 @@ async def _do_generate_outline(
                 await db.commit()
                 if task is not None:
                     task.progress = 1.0
+                    scoped_lbl = str(
+                        (skill_result.data or {}).get("scoped_summary_label")
+                        or (outline_data.get("scoped_summary_label") if isinstance(outline_data, dict) else "")
+                        or ""
+                    ).strip()
+                    scoped_tag = f"，已引用 {scoped_lbl}" if scoped_lbl else ""
                     task.progress_message = (
-                        f"大纲按意见重写完成（共 {len(chapters)} 章）"
+                        f"大纲按意见重写完成（共 {len(chapters)} 章{scoped_tag}）"
                         if is_rewrite
-                        else f"大纲生成完成（共 {len(chapters)} 章）"
+                        else f"大纲生成完成（共 {len(chapters)} 章{scoped_tag}）"
                     )
 
             return {
@@ -3656,6 +3666,13 @@ async def _prepare_subsection_generation_snapshot(
     tender_context = ctx_bundle["text"]
     tender_raw_text = ctx_bundle.get("tender_raw_text", "")
     scoped_context = ctx_bundle.get("scoped_context")
+    if task is not None and isinstance(scoped_context, dict):
+        if scoped_context.get("matched") and scoped_context.get("summary_label"):
+            task.progress_message = (
+                f"已引用 {scoped_context['summary_label']}，正在准备小节《{sub_title}》上下文..."
+            )
+        elif scoped_context.get("has_scope") and scoped_context.get("unmatched_hint"):
+            task.progress_message = f"提示：{str(scoped_context['unmatched_hint'])[:80]}"
     outline_manifest = ctx_bundle.get("outline_manifest", "")
     project_info = ctx_bundle.get("project_info")
     score_items = ctx_bundle["score_items"]
@@ -5637,11 +5654,20 @@ async def _stream_generate_chapter_impl(
         in_selfcheck = False
         emitted_chars = 0
         delim_len = max(len(SELFCHECK_DELIMITER) + 4, 20)
-        task.progress_message = (
-            f"正在定向更新《{ctitle}》选中的 {len(target_units)} 个小节..."
-            if is_targeted_subs
-            else f"正在生成《{ctitle}》..."
+        scoped_suffix = (
+            f"（已引用 {scoped_context['summary_label']}）"
+            if isinstance(scoped_context, dict)
+            and scoped_context.get("matched")
+            and scoped_context.get("summary_label")
+            else ""
         )
+        task.progress_message = (
+            f"正在定向更新《{ctitle}》选中的 {len(target_units)} 个小节{scoped_suffix}..."
+            if is_targeted_subs
+            else f"正在生成《{ctitle}》{scoped_suffix}..."
+        )
+        if scoped_suffix:
+            job.broadcast({"progress": 0.05, "progress_message": task.progress_message})
         completeness_report: dict[str, Any] | None = None
 
         def _emit(part: str, *, custom_progress_msg: str | None = None, custom_progress: float | None = None) -> None:
@@ -7728,7 +7754,12 @@ async def _do_expand_chapter(
                 return {"success": False, "error": "任务已取消"}
             if task is not None:
                 task.progress = 0.45
-                task.progress_message = f"AI 正在对《{chapter.title}》执行「{mode_label}」..."
+                scoped_hint_tag = ""
+                if isinstance(tender_context, str) and "【用户指定招标范围原文（" in tender_context:
+                    m_lbl = re.search(r"【用户指定招标范围原文（([^，）]+)", tender_context)
+                    if m_lbl:
+                        scoped_hint_tag = f"（已引用 {m_lbl.group(1)}）"
+                task.progress_message = f"AI 正在对《{chapter.title}》执行「{mode_label}」{scoped_hint_tag}..."
 
             gateway = await get_agent_llm("content", bg_db, fallback_gateway=get_llm_gateway())
             skill = ContentExpandSkill()

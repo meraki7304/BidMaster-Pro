@@ -146,7 +146,7 @@ function InputGroupInput({ className, ...props }: Omit<React.ComponentProps<'inp
     <Input
       data-slot="input-group-control"
       className={cn(
-        'h-full flex-1 rounded-none border-0 bg-transparent shadow-none hover:border-0 focus-visible:ring-0 disabled:bg-transparent',
+        'h-full flex-1 rounded-none border-0 bg-transparent shadow-none hover:border-0 focus-visible:outline-none focus-visible:outline-0 disabled:bg-transparent',
         'group-data-[size=sm]/input-group:px-2.5 md:group-data-[size=sm]/input-group:text-xs',
         className,
       )}
@@ -160,7 +160,7 @@ function InputGroupTextarea({ className, ...props }: React.ComponentProps<'texta
     <Textarea
       data-slot="input-group-control"
       className={cn(
-        'flex-1 resize-none rounded-none border-0 bg-transparent py-2.5 shadow-none hover:border-0 focus-visible:ring-0 disabled:bg-transparent',
+        'flex-1 resize-none rounded-none border-0 bg-transparent py-2.5 shadow-none hover:border-0 focus-visible:outline-none focus-visible:outline-0 disabled:bg-transparent',
         className,
       )}
       {...props}

@@ -2662,6 +2662,62 @@ class TestScopedOutlineAndContentEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ol_final["score_coverage_stale"])
         self.assertEqual(len(ol_final["outline"]["chapters"]), 2)
 
+    async def test_multi_doc_corpus_counts_multiline_page_anchors_and_outline_surfaces_scope_warnings(self) -> None:
+        # 1) 验证 _get_project_multi_doc_corpus 在缺少 doc_metadata.page_count 时，能正确从多行文本 [[P:n]] 统计总页数
+        pid = await self._create_project_with_multi_docs("多行页码锚点计数与引用提示验证")
+        async with async_session()() as db:
+            docs_rows = list((await db.execute(select(Document).where(Document.project_id == pid))).scalars().all())
+            for d_row in docs_rows:
+                d_row.doc_metadata = {}
+            await db.commit()
+            proj = (await db.execute(select(Project).where(Project.id == pid))).scalar_one()
+            corpus_text, avail_docs = await generate_router._get_project_multi_doc_corpus(db, proj)
+        self.assertTrue(avail_docs)
+        by_name = {d["file_name"]: d for d in avail_docs}
+        self.assertGreaterEqual(by_name["招标文件.pdf"]["page_count"], 12)
+
+        # 2) 验证 OutlineGenSkill 命中指定页码时返回 scoped_summary_label，未命中时把提示透传至 warnings
+        def _ok_handler(messages: list[dict[str, Any]], _call_idx: int, _kwargs: dict[str, Any]) -> dict[str, Any]:
+            sys_m = messages[0]["content"]
+            if "一级目录" in sys_m:
+                return {"chapters": [{"title": "第一章 核心技术要求", "chapter_type": "tech"}]}
+            return {"children": [{"title": "1.1 系统性能指标", "children": []}]}
+
+        res_hit = await OutlineGenSkill().execute(
+            SkillContext(
+                project_id=pid,
+                db=None,
+                llm=_ScriptedLLM(_ok_handler),
+                parameters={
+                    "mode": "aligned",
+                    "document_text": corpus_text,
+                    "available_docs": avail_docs,
+                    "feedback": "按《招标文件.pdf》第12-13页生成大纲",
+                },
+            )
+        )
+        self.assertTrue(res_hit.success, res_hit.error)
+        self.assertIn("招标文件.pdf", res_hit.data.get("scoped_summary_label") or "")
+
+        res_miss = await OutlineGenSkill().execute(
+            SkillContext(
+                project_id=pid,
+                db=None,
+                llm=_ScriptedLLM(_ok_handler),
+                parameters={
+                    "mode": "aligned",
+                    "document_text": corpus_text,
+                    "available_docs": avail_docs,
+                    "feedback": "按《不存在的文件.pdf》第999页生成大纲",
+                },
+            )
+        )
+        self.assertTrue(res_miss.success, res_miss.error)
+        self.assertTrue(
+            any("不存在的文件.pdf" in w or "未匹配" in w or "未能" in w for w in (res_miss.warnings or [])),
+            res_miss.warnings,
+        )
+
 
 class TestScoreCoverageAndFourLevelUnitSpecs(unittest.IsolatedAsyncioTestCase):
     """任务 1 & 任务 2 核心单测：评分覆盖双层引擎 + 1~4 级大纲与四级小节递归切分/替换/点名。"""

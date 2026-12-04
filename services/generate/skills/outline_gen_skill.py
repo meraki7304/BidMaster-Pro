@@ -3574,6 +3574,13 @@ class OutlineGenSkill(Skill):
                 if meta.get("target_words"):
                     ch["target_words"] = meta["target_words"]
 
+        scoped_ctx = outline_ctx.get("scoped_context") if isinstance(outline_ctx.get("scoped_context"), dict) else {}
+        scoped_warnings: list[str] = []
+        if scoped_ctx.get("has_scope") and not scoped_ctx.get("matched") and scoped_ctx.get("unmatched_hint"):
+            scoped_warnings.append(f"指定引用范围未命中：{scoped_ctx['unmatched_hint']}")
+        if scoped_ctx.get("matched") and scoped_ctx.get("summary_label"):
+            enriched["scoped_summary_label"] = str(scoped_ctx["summary_label"])
+
         logger.info(
             f"[OutlineGenSkill] 增量大纲编辑完成: chapters={len(enriched.get('chapters') or [])}, "
             f"matched_baseline_nodes={len(matched_baseline_by_id)}, 耗时={time.monotonic()-t0:.2f}s"
@@ -3585,7 +3592,13 @@ class OutlineGenSkill(Skill):
                 "mode": mode,
                 "rewritten": True,
                 "incremental": True,
+                **(
+                    {"scoped_summary_label": str(scoped_ctx["summary_label"])}
+                    if scoped_ctx.get("matched") and scoped_ctx.get("summary_label")
+                    else {}
+                ),
             },
+            warnings=scoped_warnings,
         )
 
     async def _step_by_step_generate(
@@ -3774,10 +3787,25 @@ class OutlineGenSkill(Skill):
         if scoped_use_headings:
             aligned["scoped_outline_applied"] = True
             aligned["scoped_summary_label"] = str(scoped_ctx.get("summary_label") or "")
+        elif scoped_ctx.get("matched") and scoped_ctx.get("summary_label"):
+            aligned["scoped_summary_label"] = str(scoped_ctx["summary_label"])
+        scoped_warnings: list[str] = []
+        if scoped_ctx.get("has_scope") and not scoped_ctx.get("matched") and scoped_ctx.get("unmatched_hint"):
+            scoped_warnings.append(f"指定引用范围未命中：{scoped_ctx['unmatched_hint']}")
         outline = _enrich_and_compute_coverage(aligned, outline_ctx, mode)
         return SkillResult(
             success=True,
-            data={"outline": outline, "mode": mode, "rewritten": bool(clean_feedback and baseline_chapters)},
+            data={
+                "outline": outline,
+                "mode": mode,
+                "rewritten": bool(clean_feedback and baseline_chapters),
+                **(
+                    {"scoped_summary_label": str(scoped_ctx["summary_label"])}
+                    if scoped_ctx.get("matched") and scoped_ctx.get("summary_label")
+                    else {}
+                ),
+            },
+            warnings=scoped_warnings,
         )
 
     async def _one_shot_generate(
@@ -3824,8 +3852,23 @@ class OutlineGenSkill(Skill):
         if scoped_use_headings:
             aligned["scoped_outline_applied"] = True
             aligned["scoped_summary_label"] = str(scoped_ctx.get("summary_label") or "")
+        elif scoped_ctx.get("matched") and scoped_ctx.get("summary_label"):
+            aligned["scoped_summary_label"] = str(scoped_ctx["summary_label"])
+        scoped_warnings: list[str] = []
+        if scoped_ctx.get("has_scope") and not scoped_ctx.get("matched") and scoped_ctx.get("unmatched_hint"):
+            scoped_warnings.append(f"指定引用范围未命中：{scoped_ctx['unmatched_hint']}")
         enriched = _enrich_and_compute_coverage(aligned, outline_ctx, mode)
         return SkillResult(
             success=True,
-            data={"outline": enriched, "mode": mode, "rewritten": bool(clean_feedback and baseline_chapters)},
+            data={
+                "outline": enriched,
+                "mode": mode,
+                "rewritten": bool(clean_feedback and baseline_chapters),
+                **(
+                    {"scoped_summary_label": str(scoped_ctx["summary_label"])}
+                    if scoped_ctx.get("matched") and scoped_ctx.get("summary_label")
+                    else {}
+                ),
+            },
+            warnings=scoped_warnings,
         )

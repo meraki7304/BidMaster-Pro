@@ -196,6 +196,13 @@ class ContentExpandSkill(Skill):
 
         explicit_temp = ctx.parameters.get("temperature")
 
+        has_scoped_ref = "【用户指定招标范围原文" in context_instruction
+        scoped_ref_rule = (
+            "\n5. 用户指定了具体招标文件或页码范围原文，必须优先核对并严格落实【用户指定招标范围原文】中的具体条款、参数指标与格式要求"
+            if has_scoped_ref
+            else ""
+        )
+
         def _build_chunk_messages(chunk_text: str, idx: int, chunk_target_words: int | None) -> list[dict]:
             word_count_instruction = ""
             if chunk_target_words:
@@ -214,7 +221,7 @@ class ContentExpandSkill(Skill):
 1. 保持专业性和准确性
 2. 内容必须针对项目实际情况，不得使用空洞的通用模板套话（如"高度重视""全力以赴""万无一失""行业领先"）
 3. 术语使用规范统一，保留原有的标准 Markdown 表格结构与小节标题层级
-4. 逻辑清晰，层次分明{word_count_instruction}
+4. 逻辑清晰，层次分明{scoped_ref_rule}{word_count_instruction}
 
 返回JSON:
 {{

@@ -1940,23 +1940,87 @@ export const checkApi = {
     api.delete<{ success: boolean; deleted: number }>(`/check/${projectId}/bid-documents`),
 };
 
+export interface ExportVolumeGroup {
+  title: string;
+  chapter_ids: string[];
+}
+
 export interface ExportVolumeItem {
   volume_index: number;
   chapter_id: string;
   title: string;
   docx_path: string;
+  docx_download_url?: string;
   filename: string;
   pdf_path?: string | null;
+  pdf_filename?: string | null;
+  pdf_download_url?: string | null;
+  requested_formats?: string[];
+  actual_formats?: string[];
+  missing_formats?: string[];
+  pdf_status?: 'not_requested' | 'completed' | 'failed' | string;
+  pdf_error?: string | null;
   sub_section_count: number;
   word_count: number;
+  chapter_ids?: string[];
+  chapter_titles?: string[];
+  chapter_count?: number;
+}
+
+export interface ExportVolumesPayload {
+  template: string;
+  include_pdf?: boolean;
+  copy_type?: string;
+  company_profile_id?: string;
+  enable_watermark?: boolean;
+  watermark_text?: string;
+  allow_expired_certs?: boolean;
+  is_draft?: boolean;
+  export_version?: string;
+  volume_groups?: ExportVolumeGroup[];
+}
+
+export interface PackageProjectPayload {
+  template?: string;
+  include_pdf?: boolean;
+  split_volumes?: boolean;
+  copy_type?: string;
+  company_profile_id?: string;
+  enable_watermark?: boolean;
+  watermark_text?: string;
+  allow_expired_certs?: boolean;
+  is_draft?: boolean;
+  export_version?: string;
+  volume_groups?: ExportVolumeGroup[];
 }
 
 export interface ExportVolumesResponse {
   project_id: string;
+  export_id?: string;
+  export_version?: string;
+  is_draft?: boolean;
   template: string;
+  include_pdf?: boolean;
+  status?: 'completed' | 'partial' | string;
+  all_completed?: boolean;
   zip_path: string;
   zip_filename: string;
+  download_url?: string;
   volumes: ExportVolumeItem[];
+  missing_items?: Array<{
+    volume_index: number;
+    chapter_id?: string;
+    volume_title: string;
+    format: string;
+    reason: string;
+  }>;
+  warnings?: string[];
+}
+
+export interface PackageProjectResponse extends ExportVolumesResponse {
+  split_volumes?: boolean;
+  output_path?: string;
+  filename?: string;
 }
 
 export interface TemplateFillField {
@@ -2068,11 +2132,20 @@ export const formatApi = {
     }),
   exportVolumes: (
     projectId: string,
-    payload: { template: string; include_pdf?: boolean },
+    payload: ExportVolumesPayload,
   ) =>
     api.post<ExportVolumesResponse>(
       `/format/export-volumes/${encodeURIComponent(projectId)}`,
       payload,
+      { timeout: 300000 },
+    ),
+  packageProject: (
+    projectId: string,
+    payload?: PackageProjectPayload,
+  ) =>
+    api.post<PackageProjectResponse>(
+      `/format/package/${encodeURIComponent(projectId)}`,
+      payload || {},
       { timeout: 300000 },
     ),
   getProjectCover: (projectId: string) =>

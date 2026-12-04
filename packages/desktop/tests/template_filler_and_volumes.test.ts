@@ -111,8 +111,13 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
     assert.ok(apiSrc.includes('/format/export-volumes/'));
     assert.ok(apiSrc.includes('export interface TemplateFillField'));
     assert.ok(apiSrc.includes('export interface TemplateFillResponse'));
+    assert.ok(apiSrc.includes('export interface ExportVolumeGroup'));
     assert.ok(apiSrc.includes('export interface ExportVolumeItem'));
     assert.ok(apiSrc.includes('export interface ExportVolumesResponse'));
+    assert.ok(apiSrc.includes('volume_groups?: ExportVolumeGroup[]'));
+    assert.ok(apiSrc.includes('chapter_ids?: string[]'));
+    assert.ok(apiSrc.includes('chapter_titles?: string[]'));
+    assert.ok(apiSrc.includes('chapter_count?: number'));
     assert.ok(apiSrc.includes('export interface PendingManualItem'));
     assert.ok(apiSrc.includes('pending_manual_items?: PendingManualItem[]'));
     assert.ok(apiSrc.includes('pending_manual_count?: number'));
@@ -174,13 +179,20 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
     assert.strictEqual(/#[0-9a-fA-F]{3,8}\b/.test(pageSrc), false, '禁止硬编码十六进制颜色');
   });
 
-  it('ExportPage、StyleTemplateSettingsPanel 与 GeneratePage 完整支持分册独立导出、需人工补充定位清单、部队采购模板与小节进度', () => {
+  it('ExportPage、StyleTemplateSettingsPanel、PageHelpGuide 与 GeneratePage 完整支持自定义分册独立导出、需人工补充定位清单、大纲快捷补充指令与小节进度', () => {
     const exportSrc = read('pages/ExportPage.tsx');
     const settingsPanelSrc = read('components/settings/StyleTemplateSettingsPanel.tsx');
     const generateSrc = read('pages/GeneratePage.tsx');
+    const helpGuideSrc = read('components/common/PageHelpGuide.tsx');
 
     assert.ok(exportSrc.includes('部队采购标书'));
     assert.ok(exportSrc.includes('分册独立导出（拆分为多个 Word 文件）'));
+    assert.ok(exportSrc.includes('按顶层每章成册'));
+    assert.ok(exportSrc.includes('智能拆分为三册'));
+    assert.ok(exportSrc.includes('智能拆分为两册'));
+    assert.ok(exportSrc.includes('buildPresetVolumeGroups'));
+    assert.ok(exportSrc.includes('buildExportVolumeGroupsPayload'));
+    assert.ok(exportSrc.includes('volume_groups: effectiveVolumeGroups'));
     assert.ok(exportSrc.includes('formatApi.exportVolumes'));
     assert.ok(exportSrc.includes('formatApi.download('));
 
@@ -195,8 +207,42 @@ describe('需求书填充、分册导出与部队采购标书 UI/API 契约静�
 
     assert.ok(settingsPanelSrc.includes("'部队采购标书'"));
 
-    assert.ok(generateSrc.includes("key: 'military'"));
-    assert.ok(generateSrc.includes('部队采购标书（三册）'));
+    // GeneratePage 已移除旧「常用章节模板」与「部队采购标书（三册）」模板抽屉，收口为 outlineFeedback 快捷补充指令
+    assert.strictEqual(
+      generateSrc.includes('STRUCTURE_TEMPLATES'),
+      false,
+      'GeneratePage 不应再包含旧 STRUCTURE_TEMPLATES',
+    );
+    assert.strictEqual(
+      generateSrc.includes('常用章节模板'),
+      false,
+      'GeneratePage 不应再包含旧「常用章节模板」入口',
+    );
+    assert.strictEqual(
+      generateSrc.includes('部队采购标书（三册）'),
+      false,
+      '部队采购三册拆册已由导出页承担，GeneratePage 不应保留旧模板入口',
+    );
+    assert.ok(generateSrc.includes('QUICK_OUTLINE_SUPPLEMENT_CHIPS'));
+    assert.ok(generateSrc.includes('快捷补充指令：'));
+    assert.ok(generateSrc.includes('补全投标函与声明'));
+    assert.ok(generateSrc.includes('补全资格审查材料'));
+    assert.ok(generateSrc.includes('补全商务与报价'));
+    assert.ok(generateSrc.includes('补全售后服务方案'));
+    assert.ok(generateSrc.includes('handleAppendOutlineFeedbackChip(item.instruction'));
+    assert.strictEqual(
+      (generateSrc.match(/\{quickSupplementChipsBar\}/g) || []).length,
+      2,
+      'GeneratePage 空态要求区与已有目录重新生成面板均应在 outlineFeedback 输入框下方渲染快捷补充指令栏',
+    );
+    assert.strictEqual(
+      helpGuideSrc.includes('常用章节模板'),
+      false,
+      'PageHelpGuide 不应残留旧「常用章节模板」文案',
+    );
+    assert.ok(helpGuideSrc.includes('快捷补充指令'));
+    assert.ok(helpGuideSrc.includes('自定义分册'));
+
     assert.ok(generateSrc.includes('selectedChapterTaskProgressMsg'));
     assert.ok(generateSrc.includes('batchProgress.message'));
     // GeneratePage 消费来自导出页「前往该章补充」的 ?chapterId=&highlight= 参数并在应用一次后清理

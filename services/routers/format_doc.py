@@ -277,6 +277,11 @@ class ProjectFormatCheckPayload(BaseModel):
     copy_type: str | None = None
 
 
+class VolumeGroupItem(BaseModel):
+    title: str = ""
+    chapter_ids: list[str]
+
+
 class ExportVolumesPayload(BaseModel):
     template: str = "通用标准标书"
     include_pdf: bool = False
@@ -287,6 +292,7 @@ class ExportVolumesPayload(BaseModel):
     allow_expired_certs: bool = False
     is_draft: bool = False
     export_version: str | None = None
+    volume_groups: list[VolumeGroupItem] | None = None
 
 
 class PackageProjectPayload(BaseModel):
@@ -300,6 +306,7 @@ class PackageProjectPayload(BaseModel):
     allow_expired_certs: bool | None = None
     is_draft: bool | None = None
     export_version: str | None = None
+    volume_groups: list[VolumeGroupItem] | None = None
 
 
 class FormatIteratePayload(BaseModel):
@@ -2318,6 +2325,7 @@ async def export_project_volumes_route(
             expected_export_version=req.export_version,
             user_id=str(current_user.id),
             llm=get_llm_gateway(),
+            volume_groups=[g.model_dump() for g in req.volume_groups] if req.volume_groups is not None else None,
         )
     except ExportBlockedError as exc:
         return JSONResponse(
@@ -2432,6 +2440,8 @@ async def package_project_route(
             pkg_params["enable_watermark"] = payload.enable_watermark
         if payload.watermark_text is not None:
             pkg_params["watermark_text"] = payload.watermark_text
+        if payload.volume_groups is not None:
+            pkg_params["volume_groups"] = [g.model_dump() for g in payload.volume_groups]
 
     pkg_res = await BidPackageSkill().safe_execute(
         SkillContext(
@@ -2448,6 +2458,8 @@ async def package_project_route(
                 status_code=int(pkg_res.data.get("status_code") or 400),
                 content={"detail": err, **pkg_res.data},
             )
+        if isinstance(pkg_res.data, dict) and pkg_res.data.get("status_code") in (400, 404, 409):
+            raise HTTPException(status_code=int(pkg_res.data["status_code"]), detail=err)
         if "项目不存在" in err:
             raise HTTPException(status_code=404, detail=err)
         if "没有已生成正文" in err or "导出已拦截" in err:

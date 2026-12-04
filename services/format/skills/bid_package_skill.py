@@ -91,6 +91,7 @@ class BidPackageSkill(Skill):
                 "enable_watermark",
                 "watermark_text",
                 "allow_expired_certs",
+                "volume_groups",
             ):
                 if forward_key in ctx.parameters and ctx.parameters[forward_key] is not None:
                     vol_kwargs[forward_key] = ctx.parameters[forward_key]
@@ -107,8 +108,10 @@ class BidPackageSkill(Skill):
                         **exc.payload,
                     },
                 )
-            except (LookupError, ValueError) as exc:
-                return SkillResult(success=False, error=str(exc))
+            except LookupError as exc:
+                return SkillResult(success=False, error=str(exc), data={"status_code": 404})
+            except ValueError as exc:
+                return SkillResult(success=False, error=str(exc), data={"status_code": 400})
             except Exception as exc:
                 return SkillResult(success=False, error=f"分册打包失败：{exc}")
 

@@ -27,7 +27,6 @@ import {
   RefreshCw,
   BookOpen,
   Eye,
-  Layers,
   Target,
   History,
   RotateCcw,
@@ -185,45 +184,6 @@ const TOOL_TOGGLE_CLASS = cn(
   'aria-expanded:font-semibold aria-expanded:text-primary aria-expanded:after:bg-primary hover:not-disabled:aria-expanded:text-primary',
 );
 
-const STRUCTURE_TEMPLATES = [
-  {
-    key: 'bid_letter',
-    label: '投标函与声明',
-    desc: '常用法定函件框架',
-    examples: '含：投标函、法定代表人身份证明、授权委托书、投标承诺书等',
-  },
-  {
-    key: 'qualification',
-    label: '资格审查材料',
-    desc: '资质与业绩证明框架',
-    examples: '含：营业执照、企业资质证书、财务状况、同类项目业绩、核心团队等',
-  },
-  {
-    key: 'technical',
-    label: '技术方案标',
-    desc: '核心技术与实施框架',
-    examples: '含：需求理解、总体架构方案、详细实施计划、质量安全与验收保障等',
-  },
-  {
-    key: 'commercial',
-    label: '商务报价标',
-    desc: '报价与商务响应框架',
-    examples: '含：开标一览表、分项报价明细、商务条款偏离响应表等',
-  },
-  {
-    key: 'service',
-    label: '售后服务方案',
-    desc: '质保与运维保障框架',
-    examples: '含：质保承诺、故障响应时效、客户培训计划、应急备品备件方案等',
-  },
-  {
-    key: 'military',
-    label: '部队采购标书（三册）',
-    desc: '资格文件 / 商务技术文件 / 价格文件三部分制式',
-    examples: '含：资格文件、商务技术文件、价格文件三册标准结构，导出页支持按分册拆分为独立 Word',
-  },
-];
-
 const GEN_MODE_SHORT_LABELS: Record<string, string> = {
   A: '知识库+目录',
   B: '仅用知识库',
@@ -314,6 +274,29 @@ const QUICK_OUTLINE_REVISION_CHIPS = [
   '强化售后服务、质保承诺与培训体系章节',
   '合并重复章节，重点突出高分评分项对应章节',
   '细化进度计划、里程碑与验收管理子节',
+];
+
+const QUICK_OUTLINE_SUPPLEMENT_CHIPS: Array<{ label: string; instruction: string }> = [
+  {
+    label: '补全投标函与声明',
+    instruction:
+      '融合补全投标函、投标函附录、法定代表人身份证明、授权委托书、投标保证金凭证及各类声明承诺书（置于目录靠前位置）',
+  },
+  {
+    label: '补全资格审查材料',
+    instruction:
+      '融合补全资格审查材料章节（含营业执照、行业资质证书、近三年财务审计、同类业绩、核心团队及社保纳税证明，与现有章节去重合并）',
+  },
+  {
+    label: '补全商务与报价',
+    instruction:
+      '融合补全商务条款偏离响应表、开标一览表、分项报价明细表及报价编制说明',
+  },
+  {
+    label: '补全售后服务方案',
+    instruction:
+      '融合补全售后服务方案（含质保承诺、响应时效、培训计划、应急预案及备品备件，若已有售后章节则仅补齐缺漏子节）',
+  },
 ];
 
 function serializeOutlineForRewrite(nodes: OutlineNode[]): Array<Record<string, unknown>> {
@@ -430,8 +413,6 @@ const EMPTY_TARGET_SUB_NODE_SET = new Set<string>();
 type PendingConfirmAction =
   | { type: 'generate_outline'; feedback?: string }
   | { type: 'save_outline'; nodes: OutlineNode[] }
-  | { type: 'replace_structure'; structureType: string; tplLabel: string; nodes: OutlineNode[] }
-  | { type: 'replace_structure_async'; structureType: string; tplLabel: string }
   | { type: 'switch_section'; targetSection: 'outline' | 'generate' }
   | { type: 'switch_chapter'; chapterId: string; targetSubNodeIds?: string[] }
   | { type: 'switch_subsection'; chapterId: string; subNodeId: string | null }
@@ -455,9 +436,6 @@ function getConfirmDialogCopy(action: PendingConfirmAction | null): {
   switch (action?.type) {
     case 'save_outline':
       return { title: '确认保存目录并删除章节', cancelLabel: '取消', confirmLabel: '确认删除并保存目录' };
-    case 'replace_structure':
-    case 'replace_structure_async':
-      return { title: '覆盖目录确认', cancelLabel: '取消', confirmLabel: '确认覆盖并替换目录' };
     case 'switch_section':
       return { title: '目录有未保存修改', cancelLabel: '留在目录页', confirmLabel: '继续切换' };
     case 'switch_chapter':
@@ -1981,7 +1959,7 @@ export default function GeneratePage() {
   const [error, setError] = useState<string>('');
   const errorBarRef = useRef<HTMLDivElement | null>(null);
 
-  // Tab 1: Outline & Template Library & Live Score Coverage
+  // Tab 1: Outline & Live Score Coverage
   const [loading, setLoading] = useState(false);
   const [outlineTaskId, setOutlineTaskId] = useState<string | null>(null);
   const [generatingProgress, setGeneratingProgress] = useState<string>('');
@@ -2009,17 +1987,6 @@ export default function GeneratePage() {
   editingNodeRef.current = editingNode;
   const [editText, setEditText] = useState<string>('');
 
-  // Standard directory template drawer inside Tab 1
-  const [showTemplateDrawer, setShowTemplateDrawer] = useState(false);
-  const [structureLoadingKey, setStructureLoadingKey] = useState<string | null>(null);
-  const [structureTaskId, setStructureTaskId] = useState<string | null>(null);
-  const [structureProgress, setStructureProgress] = useState<{
-    progress: number;
-    message: string;
-    elapsed: number;
-    label: string;
-  } | null>(null);
-  const structurePollTokenRef = useRef(0);
   const [showOverwriteConfirm, setShowOverwriteConfirm] = useState(false);
   const [overwriteMsg, setOverwriteMsg] = useState<string>('');
   const [pendingConfirmAction, setPendingConfirmAction] = useState<PendingConfirmAction | null>(null);
@@ -2640,7 +2607,6 @@ export default function GeneratePage() {
       projectSeqRef.current += 1;
       outlinePollTokenRef.current += 1;
       batchPollTokenRef.current += 1;
-      structurePollTokenRef.current += 1;
       expandPollTokenRef.current += 1;
       aiImageSessionGenRef.current += 1;
       aiImagePollTokensRef.current = {};
@@ -4202,162 +4168,6 @@ export default function GeneratePage() {
     [loadChapters, refreshSelectedChapterContent, refreshProjects],
   );
 
-  const pollStructureTask = useCallback(
-    async (
-      projectId: string,
-      taskId: string,
-      reqSeq: number,
-      initialTask?: Partial<BackgroundTaskResponse> | null,
-    ) => {
-      const pollToken = ++structurePollTokenRef.current;
-      const isStale = () =>
-        structurePollTokenRef.current !== pollToken ||
-        reqSeq !== projectSeqRef.current ||
-        selectedProjectIdRef.current !== projectId;
-
-      const initMeta = (initialTask?.meta || {}) as Record<string, unknown>;
-      const stType = String(initMeta.structure_type || '');
-      const applyMode = String(initMeta.apply_mode || 'append');
-      const tplLabel =
-        String(initMeta.structure_label || '') ||
-        STRUCTURE_TEMPLATES.find((t) => t.key === stType)?.label ||
-        stType ||
-        '标准目录骨架';
-      const toPct = (raw: unknown): number => {
-        const n = Number(raw ?? 0);
-        if (!Number.isFinite(n) || n <= 0) return 0;
-        return Math.min(100, Math.round(n <= 1 ? n * 100 : n));
-      };
-
-      setStructureTaskId(taskId);
-      if (stType) {
-        setStructureLoadingKey(`${stType}:${applyMode}`);
-      } else {
-        setStructureLoadingKey('structure:running');
-      }
-      setStructureProgress({
-        progress: Math.max(8, toPct(initialTask?.progress)),
-        message: String(initialTask?.progress_message || `正在生成「${tplLabel}」并自动同步目录...`),
-        elapsed: Math.round(Number(initialTask?.elapsed_seconds || 0)),
-        label: tplLabel,
-      });
-      useTaskStore.getState().notifyTaskStarted({
-        task_id: taskId,
-        task_type: 'structure_gen',
-        project_id: projectId,
-        status: initialTask?.status || 'running',
-        progress: initialTask?.progress ?? 0.1,
-        progress_message:
-          initialTask?.progress_message || `正在生成「${tplLabel}」标准目录骨架...`,
-        meta: initMeta,
-      });
-
-      try {
-        for (let i = 0; i < 240; i++) {
-          if (isStale()) return;
-          if (i > 0) {
-            await new Promise((r) => setTimeout(r, 1800));
-            if (isStale()) return;
-          }
-          try {
-            const res = await tasksApi.get(taskId);
-            if (isStale()) return;
-            const task = res.data;
-            const meta = (task.meta || {}) as Record<string, unknown>;
-            const curLabel =
-              String(meta.structure_label || '') || tplLabel;
-            setStructureProgress({
-              progress: Math.max(8, toPct(task.progress)),
-              message: String(task.progress_message || `正在生成「${curLabel}」...`),
-              elapsed: Math.round(Number(task.elapsed_seconds || 0)),
-              label: curLabel,
-            });
-
-            if (task.status === 'completed') {
-              useTaskStore.getState().markTaskConsumed(taskId);
-              setStructureTaskId(null);
-              setStructureLoadingKey(null);
-              setStructureProgress(null);
-
-              const r = (task.result || {}) as {
-                success?: boolean;
-                error?: string;
-                apply_mode?: string;
-                added_count?: number;
-                total_chapters?: number;
-                structure_label?: string;
-              };
-              if (r.success === false) {
-                setError(r.error || `套用「${curLabel}」失败，请重试`);
-                return;
-              }
-              await loadOutline(projectId);
-              if (isStale()) return;
-              await loadChapters(projectId);
-              if (isStale()) return;
-              void refreshChapterNodeIdMap(projectId, reqSeq);
-              void loadPipelineGates(projectId);
-              void refreshProjects().catch(() => undefined);
-
-              if (r.apply_mode === 'replace') {
-                coverageSeqRef.current += 1;
-                coveragePollTokenRef.current += 1;
-                coverageTaskIdRef.current = null;
-                setCoverageTaskId(null);
-                setCoverageProgress(null);
-                setScoreCoverage(null);
-                setCoverageStatus('idle');
-                setOutlineCoverageStale(false);
-              } else if ((r.added_count ?? 0) > 0) {
-                setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
-              } else if (!scoreCoverageRef.current) {
-                setOutlineCoverageStale(false);
-              }
-
-              const finalLabel = r.structure_label || curLabel;
-              const msg =
-                r.apply_mode === 'replace'
-                  ? `已使用「${finalLabel}」替换目录并自动保存（共 ${r.total_chapters ?? 0} 章）`
-                  : (r.added_count ?? 0) > 0
-                    ? `已从「${finalLabel}」目录库追加 ${r.added_count} 个章节并自动保存`
-                    : `「${finalLabel}」中的章节均已在目录中，无需重复追加`;
-              setOutlineSaveMsg({ type: 'success', text: msg });
-              setTimeout(() => {
-                if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
-              }, 4500);
-              return;
-            }
-
-            if (task.status === 'failed' || task.status === 'cancelled') {
-              useTaskStore.getState().markTaskConsumed(taskId);
-              setStructureTaskId(null);
-              setStructureLoadingKey(null);
-              setStructureProgress(null);
-              if (task.status === 'cancelled') {
-                setOutlineSaveMsg({ type: 'error', text: `已取消「${curLabel}」目录骨架套用` });
-              } else {
-                setError(task.error || `应用标准目录模板「${curLabel}」失败`);
-              }
-              return;
-            }
-          } catch {
-            if (isStale()) return;
-            // 瞬时轮询错误继续重试
-          }
-        }
-        if (!isStale()) {
-          setStructureTaskId(null);
-          setStructureLoadingKey(null);
-          setStructureProgress(null);
-          setError('套用标准目录模板等待超时，请稍后刷新查看或重试。');
-        }
-      } finally {
-        // 终态或超时分支均已清理状态
-      }
-    },
-    [loadOutline, loadChapters, refreshChapterNodeIdMap, loadPipelineGates, refreshProjects],
-  );
-
   const pollExpandTask = useCallback(
     async (
       projectId: string,
@@ -5151,7 +4961,6 @@ export default function GeneratePage() {
           project_id: projectId,
           task_types: [
             'outline_gen',
-            'structure_gen',
             'score_coverage_check',
             'multi_agent_pipeline',
             'batch_chapter_gen',
@@ -5166,7 +4975,6 @@ export default function GeneratePage() {
         const { isTaskConsumed, markTaskConsumed } = useTaskStore.getState();
 
         const activeOutline = activeList.find((t) => t.task_type === 'outline_gen');
-        const activeStructure = activeList.find((t) => t.task_type === 'structure_gen');
         const activeCoverage = activeList.find((t) => t.task_type === 'score_coverage_check');
         const activePipeline = activeList.find((t) => t.task_type === 'multi_agent_pipeline');
         const activeBatch = activeList.find((t) => t.task_type === 'batch_chapter_gen');
@@ -5324,32 +5132,7 @@ export default function GeneratePage() {
           }
         }
 
-        // 5) 标准目录骨架异步生成任务恢复 / 终态回显
-        if (activeStructure) {
-          if (!requestedTab && !hasGenerateJumpParam && !activeBatch && activeChapters.length === 0) {
-            setActiveSection('outline');
-          }
-          setShowTemplateDrawer(true);
-          void pollStructureTask(projectId, activeStructure.task_id, reqSeq, activeStructure);
-        } else {
-          const latestStructure = latestByType.structure_gen;
-          if (latestStructure && !isTaskConsumed(latestStructure.task_id)) {
-            if (!latestStructure.success && latestStructure.status !== 'cancelled') {
-              setError(latestStructure.error || '标准目录骨架应用失败，请重试');
-            } else if (latestStructure.status === 'completed') {
-              shouldSyncWorkflow = true;
-              void loadOutline(projectId);
-              void loadChapters(projectId);
-              setOutlineSaveMsg({
-                type: 'success',
-                text: latestStructure.progress_message || '常用章节模板已应用并保存',
-              });
-            }
-            markTaskConsumed(latestStructure.task_id);
-          }
-        }
-
-        // 6) AI 章节选区改写 / 量化精修任务恢复与对比预览回显
+        // 5) AI 章节选区改写 / 量化精修任务恢复与对比预览回显
         if (activeExpand) {
           const expandCid = String(activeExpand.meta?.chapter_id || '').trim();
           const activeExpMode = String(
@@ -5492,7 +5275,6 @@ export default function GeneratePage() {
       pollOutlineTask,
       pollPipelineTask,
       pollBatchTask,
-      pollStructureTask,
       pollScoreCoverageTask,
       pollExpandTask,
       pollAiImageTask,
@@ -5510,7 +5292,6 @@ export default function GeneratePage() {
     const reqSeq = projectSeqRef.current;
     outlinePollTokenRef.current += 1;
     batchPollTokenRef.current += 1;
-    structurePollTokenRef.current += 1;
     expandPollTokenRef.current += 1;
     aiImageSessionGenRef.current += 1;
     aiImagePollTokensRef.current = {};
@@ -5533,8 +5314,6 @@ export default function GeneratePage() {
     setBatchCurrentChapterId(null);
     setBatchActiveChapters([]);
     setBatchProgress(null);
-    setStructureTaskId(null);
-    setStructureProgress(null);
     setExpandTaskId(null);
     setExpandTaskChapterId(null);
     setExpandProgress(null);
@@ -5582,7 +5361,6 @@ export default function GeneratePage() {
     setRestoringOutlineVersionId(null);
     setEditingNode(null);
     setEditText('');
-    setStructureLoadingKey(null);
     setShowOverwriteConfirm(false);
     setOverwriteMsg('');
     setPendingConfirmAction(null);
@@ -6582,273 +6360,6 @@ export default function GeneratePage() {
     },
     [chapters],
   );
-
-  // 将标准目录库接口返回的 flatSections 转换为树形 OutlineNode[]（兼容扁平 1~4 级与嵌套 children）
-  const parseStructureSectionsToNodes = (
-    flatSections: Array<Record<string, unknown>>,
-    structureType: string,
-  ): OutlineNode[] => {
-    const roots: OutlineNode[] = [];
-    let lastLevel1: OutlineNode | null = null;
-    let lastLevel2: OutlineNode | null = null;
-    let lastLevel3: OutlineNode | null = null;
-    const toNode = (s: Record<string, unknown>, idx: number, fallbackLevel: number): OutlineNode => {
-      const level = Math.min(MAX_OUTLINE_LEVEL, Math.max(1, Number(s.level ?? fallbackLevel)));
-      const rawChildren = Array.isArray(s.children)
-        ? (s.children as Array<Record<string, unknown>>)
-        : [];
-      const rawIdPrefix =
-        typeof s.id === 'string' && s.id.trim() ? `tpl_${s.id.trim()}` : `tpl_${structureType}`;
-      const node: OutlineNode = {
-        id: allocateOutlineNodeId(rawIdPrefix, outlineNodes),
-        title: String(s.title ?? '').trim() || `标准章节 ${idx + 1}`,
-        level,
-        children: rawChildren.map((child, childIdx) => toNode(child, childIdx, level + 1)),
-        status: 'pending',
-        chapter_type: typeof s.chapter_type === 'string' ? s.chapter_type : undefined,
-        is_volume: typeof s.is_volume === 'boolean' ? s.is_volume : undefined,
-        format_locked: typeof s.format_locked === 'boolean' ? s.format_locked : undefined,
-        page_target: typeof s.page_target === 'number' ? s.page_target : undefined,
-      };
-      return node;
-    };
-    flatSections.forEach((s, idx) => {
-      const node = toNode(s, idx, 1);
-      if (node.level <= 1 || !lastLevel1) {
-        node.level = 1;
-        roots.push(node);
-        lastLevel1 = node;
-        lastLevel2 = null;
-        lastLevel3 = null;
-      } else if (node.level === 2 || !lastLevel2) {
-        node.level = 2;
-        lastLevel1.children.push(node);
-        lastLevel2 = node;
-        lastLevel3 = null;
-      } else if (node.level === 3 || !lastLevel3) {
-        node.level = 3;
-        lastLevel2.children.push(node);
-        lastLevel3 = node;
-      } else {
-        node.level = MAX_OUTLINE_LEVEL;
-        lastLevel3.children.push(node);
-      }
-    });
-    return roots;
-  };
-
-  const commitReplaceStructureTemplate = async (
-    structureType: string,
-    tplLabel: string,
-    nextNodes: OutlineNode[],
-  ) => {
-    if (!selectedProjectId) return;
-    const projectId = selectedProjectId;
-    const reqSeq = projectSeqRef.current;
-    const isStale = () =>
-      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
-
-    setStructureLoadingKey(`${structureType}:replace`);
-    setError('');
-    try {
-      const hadSyntheticIds = syntheticOutlineNodeIdsRef.current.size > 0;
-      const payloadNodes = prepareOutlineNodesForSave(nextNodes, syntheticOutlineNodeIdsRef.current);
-      setOutlineNodes(nextNodes);
-      setOutlineDirty(true);
-      setOutlineResult(null);
-      setOutlineBasis(null);
-      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
-      await generateApi.saveOutline(projectId, payloadNodes);
-      if (isStale()) return;
-      setOutlineDirty(false);
-      outlineDirtyRef.current = false;
-      setHasSavedOutline(true);
-      collectOutlineNodeIds(nextNodes, usedOutlineNodeIdsRef.current);
-      await loadChapters(projectId);
-      if (isStale()) return;
-      await refreshChapterNodeIdMap(projectId, reqSeq, {
-        syncPersistedNodes: hadSyntheticIds,
-      });
-      if (isStale()) return;
-      void loadOutlineVersions(projectId);
-      void loadPipelineGates(projectId);
-      coverageSeqRef.current += 1;
-      coveragePollTokenRef.current += 1;
-      coverageTaskIdRef.current = null;
-      setCoverageTaskId(null);
-      setCoverageProgress(null);
-      setScoreCoverage(null);
-      setCoverageStatus('idle');
-      setOutlineCoverageStale(false);
-
-      setOutlineSaveMsg({
-        type: 'success',
-        text: `已使用「${tplLabel}」替换目录并自动保存（共 ${nextNodes.length} 章）`,
-      });
-      setTimeout(() => {
-        if (projectSeqRef.current === reqSeq) setOutlineSaveMsg(null);
-      }, 4500);
-    } catch (e: unknown) {
-      if (isStale()) return;
-      setOutlineDirty(true);
-      setError(getApiErrorMessage(e, '替换目录并保存失败'));
-    } finally {
-      if (!isStale()) {
-        setStructureLoadingKey(null);
-      }
-    }
-  };
-
-  const handleCancelStructureTask = async () => {
-    const tid = structureTaskId;
-    structurePollTokenRef.current += 1;
-    setStructureTaskId(null);
-    setStructureLoadingKey(null);
-    setStructureProgress(null);
-    if (tid) {
-      try {
-        await tasksApi.cancel(tid);
-      } catch {
-        // 忽略已终态取消异常
-      }
-      useTaskStore.getState().markTaskConsumed(tid);
-    }
-  };
-
-  const startStructureTask = async (structureType: string, mode: 'append' | 'replace') => {
-    if (!selectedProjectId) return;
-    const projectId = selectedProjectId;
-    const reqSeq = projectSeqRef.current;
-    const isStale = () =>
-      reqSeq !== projectSeqRef.current || selectedProjectIdRef.current !== projectId;
-    const tplLabel = STRUCTURE_TEMPLATES.find((t) => t.key === structureType)?.label || structureType;
-    setStructureLoadingKey(`${structureType}:${mode}`);
-    setError('');
-    try {
-      const res =
-        mode === 'replace'
-          ? await api.post<{
-              task_id?: string;
-              status?: string;
-              data?: Record<string, unknown>;
-            }>(
-              `/generate/${projectId}/structure/${structureType}`,
-              { apply_mode: 'replace' },
-              { params: { async_mode: true }, timeout: 300000 },
-            )
-          : await generateApi.generateStructure(projectId, structureType, { asyncMode: true });
-      if (isStale()) return;
-
-      const taskId = (res.data as { task_id?: string } | undefined)?.task_id;
-      if (taskId) {
-        void pollStructureTask(projectId, taskId, reqSeq, {
-          task_id: taskId,
-          task_type: 'structure_gen',
-          status:
-            ((res.data as { status?: string } | undefined)?.status as BackgroundTaskResponse['status']) ||
-            'pending',
-          progress: 0.1,
-          progress_message: `已提交「${tplLabel}」目录骨架任务，正在后台生成并自动保存...`,
-          meta: {
-            structure_type: structureType,
-            structure_label: tplLabel,
-            apply_mode: mode,
-          },
-        });
-        return;
-      }
-
-      // 兼容旧版同步响应兜底
-      const payload = res.data?.data as Record<string, unknown> | undefined;
-      const structures = payload?.structures as
-        | Record<string, { sections?: Array<Record<string, unknown>> }>
-        | undefined;
-      const flatSections = structures?.[structureType]?.sections;
-      if (!Array.isArray(flatSections) || flatSections.length === 0) {
-        setError(`「${tplLabel}」目录骨架返回为空，请稍后重试`);
-        setStructureLoadingKey(null);
-        return;
-      }
-      const templateRoots = parseStructureSectionsToNodes(flatSections, structureType);
-      if (mode === 'replace') {
-        await commitReplaceStructureTemplate(structureType, tplLabel, templateRoots);
-        return;
-      }
-      let nextNodes: OutlineNode[];
-      let addedCount = templateRoots.length;
-      if (outlineNodes.length > 0) {
-        const existingTitles = collectOutlineTitles(outlineNodes);
-        const nonDupRoots = templateRoots.filter(
-          (node) => !existingTitles.has(node.title.trim().toLowerCase()),
-        );
-        addedCount = nonDupRoots.length;
-        if (addedCount === 0) {
-          setOutlineSaveMsg({
-            type: 'success',
-            text: `「${tplLabel}」中的章节均已在目录中，无需重复追加`,
-          });
-          setStructureLoadingKey(null);
-          return;
-        }
-        nextNodes = [...outlineNodes, ...nonDupRoots];
-      } else {
-        nextNodes = templateRoots;
-      }
-      const hadSyntheticIds = syntheticOutlineNodeIdsRef.current.size > 0;
-      const payloadNodes = prepareOutlineNodesForSave(nextNodes, syntheticOutlineNodeIdsRef.current);
-      setOutlineNodes(nextNodes);
-      setOutlineDirty(true);
-      clearOutlineResultCoverage();
-      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
-      await generateApi.saveOutline(projectId, payloadNodes);
-      if (isStale()) return;
-      setOutlineDirty(false);
-      outlineDirtyRef.current = false;
-      setHasSavedOutline(true);
-      collectOutlineNodeIds(nextNodes, usedOutlineNodeIdsRef.current);
-      await loadChapters(projectId);
-      if (isStale()) return;
-      await refreshChapterNodeIdMap(projectId, reqSeq, {
-        syncPersistedNodes: hadSyntheticIds,
-      });
-      if (isStale()) return;
-      void loadOutlineVersions(projectId);
-      void loadPipelineGates(projectId);
-      setOutlineCoverageStale(Boolean(scoreCoverageRef.current));
-      setOutlineSaveMsg({
-        type: 'success',
-        text: `已从「${tplLabel}」目录库追加 ${addedCount} 个章节并自动保存`,
-      });
-      setStructureLoadingKey(null);
-    } catch (e: unknown) {
-      if (isStale()) return;
-      setStructureLoadingKey(null);
-      setError(getApiErrorMessage(e, '应用标准目录模板失败'));
-    }
-  };
-
-  const handleApplyStructureTemplate = async (structureType: string, mode: 'append' | 'replace') => {
-    if (!selectedProjectId || structureLoadingKey) return;
-    const tplLabel = STRUCTURE_TEMPLATES.find((t) => t.key === structureType)?.label || structureType;
-    if (mode === 'replace' && outlineNodes.length > 0) {
-      const generatedCount = chapters.filter(
-        (c) => (isChapterCompleted(c.status) || c.status === 'partial') && (c.word_count || 0) > 0,
-      ).length;
-      setPendingConfirmAction({
-        type: 'replace_structure_async',
-        structureType,
-        tplLabel,
-      });
-      setOverwriteMsg(
-        generatedCount > 0
-          ? `确定要使用常用章节模板「${tplLabel}」替换当前目录吗？\n\n当前项目已有 ${outlineNodes.length} 个一级章节（含 ${generatedCount} 个已生成正文/草稿的章节），替换后不匹配的旧章节将被清除。如需保留现有章节，请改用「追加到末尾」。`
-          : `确定要使用常用章节模板「${tplLabel}」完全覆盖现有目录（当前有 ${outlineNodes.length} 个一级章节）吗？\n如需保留现有章节，请改用「追加到末尾」。`,
-      );
-      setShowOverwriteConfirm(true);
-      return;
-    }
-    await startStructureTask(structureType, mode);
-  };
 
   // 从评分覆盖表补齐单个缺失项 -> 有父章建议时优先作为子节点插入对应父章下，否则追加为一级章，立即保存并重算覆盖率
   const handleAddCoverageSection = async (item: CoverageAddItem) => {
@@ -7933,12 +7444,18 @@ export default function GeneratePage() {
     });
   };
 
-  const handleAppendOutlineFeedbackChip = (chip: string) => {
+  const handleAppendOutlineFeedbackChip = (chip: string, separator: '；' | '\n' = '；') => {
+    const cleanChip = chip.trim();
+    if (!cleanChip) return;
     setOutlineFeedback((prev) => {
       const trimmed = prev.trim();
-      if (!trimmed) return chip;
-      if (trimmed.includes(chip)) return trimmed;
-      return `${trimmed}；${chip}`;
+      if (!trimmed) return cleanChip;
+      if (trimmed.includes(cleanChip)) return prev;
+      if (separator === '\n') {
+        return `${trimmed}\n${cleanChip}`;
+      }
+      const sep = /[；;。\n]$/.test(trimmed) ? '' : '；';
+      return `${trimmed}${sep}${cleanChip}`;
     });
   };
 
@@ -10400,99 +9917,29 @@ export default function GeneratePage() {
       ══════════════════════════════════════════════════════════════════ */}
       {activeSection === 'outline' && (() => {
         const hasUnsavedOutline = outlineDirty || Boolean(editingNode);
-        const templateDrawerPanel = showTemplateDrawer ? (
-          <div
-            className={cn('bg-muted/50 px-4 py-3.5', outlineNodes.length > 0 && 'border-b border-b-border', outlineNodes.length === 0 ? 'mb-3.5 rounded-lg border' : 'mb-0 rounded-none')}
-          >
-            <div
-              className="mb-2 flex justify-between items-start gap-2.5"
-            >
-              <div>
-                <div
-                  className="flex items-center gap-1.5 text-sm font-semibold text-foreground"
-                >
-                  <Layers className="size-4 text-primary" />
-                  常用章节模板
-                </div>
-                <div className="mt-1 text-xs leading-normal text-muted-foreground">
-                  操作后自动保存
-                </div>
-              </div>
-              <Tooltip content="收起">
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  type="button"
-                  onClick={() => setShowTemplateDrawer(false)}
-                  aria-label="收起常用章节模板"
-                >
-                  <X />
-                </Button>
-              </Tooltip>
-            </div>
-
-            <div
-              className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(min(100%,230px),1fr))] gap-2.5"
-            >
-              {STRUCTURE_TEMPLATES.map((tpl) => {
-                const isAppending = structureLoadingKey === `${tpl.key}:append`;
-                const isReplacing = structureLoadingKey === `${tpl.key}:replace`;
-                const busy = structureLoadingKey !== null;
-                return (
-                  <div
-                    className="flex flex-col justify-between gap-2.5 rounded-md border bg-card px-3.5 py-3 shadow-xs"
-                    key={tpl.key}
+        const quickSupplementChipsBar = (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-medium text-muted-foreground">快捷补充指令：</span>
+            {QUICK_OUTLINE_SUPPLEMENT_CHIPS.map((item) => {
+              const isAdded = outlineFeedback.includes(item.instruction);
+              return (
+                <Tooltip key={item.label} content={item.instruction}>
+                  <Button
+                    variant={isAdded ? 'soft' : 'chip'}
+                    size="sm"
+                    type="button"
+                    disabled={loading}
+                    onClick={() => handleAppendOutlineFeedbackChip(item.instruction, '\n')}
+                    className="h-6.5 px-2 text-xs"
                   >
-                    <div>
-                      <div
-                        className="mb-1 text-sm font-semibold text-foreground"
-                      >
-                        {tpl.label}
-                      </div>
-                      <div
-                        className="text-xs leading-normal text-muted-foreground"
-                      >
-                        {tpl.desc}
-                      </div>
-                      <div
-                        className="mt-1.5 text-2xs leading-normal text-muted-foreground"
-                      >
-                        {tpl.examples}
-                      </div>
-                    </div>
-                    <div className="flex gap-1.5">
-                      <Button
-                        variant="soft"
-                        size="sm"
-                        type="button"
-                        disabled={busy || !selectedProjectId}
-                        onClick={() => void handleApplyStructureTemplate(tpl.key, 'append')}
-                        className="flex-1 h-7 px-2 py-0"
-                      >
-                        {isAppending ? (
-                          <Spinner aria-hidden="true" className="size-3" />
-                        ) : (
-                          <Plus />
-                        )}
-                        {isAppending ? '追加中...' : '追加到末尾'}
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        type="button"
-                        disabled={busy || !selectedProjectId}
-                        onClick={() => void handleApplyStructureTemplate(tpl.key, 'replace')}
-                        className="h-7 px-2 py-0"
-                      >
-                        {isReplacing ? '替换中...' : '替换目录'}
-                      </Button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                    {isAdded ? <Check className="size-3" /> : <Plus className="size-3" />}
+                    <span>{item.label}</span>
+                  </Button>
+                </Tooltip>
+              );
+            })}
           </div>
-        ) : null;
+        );
 
         return (
         <div className="flex flex-col gap-5">
@@ -10576,7 +10023,7 @@ export default function GeneratePage() {
                       )}
                       <Tooltip
                         title="重新生成"
-                        content="展开后留空可直接重新生成目录；填写要求则基于当前目录按要求调整（未涉及章节原样保留）。"
+                        content="展开后留空可直接重新生成目录；填写要求或点选快捷补充指令，可基于当前目录增量融合调整（未涉及章节原样保留）。"
                       >
                         <Button
                           variant={showRegenBar ? 'soft' : 'secondary'}
@@ -10685,6 +10132,8 @@ export default function GeneratePage() {
                   placeholder="选填：可直接输入大纲要求，例如“把采购需求文件第 12 页到第 25 页的标题作为大纲”或“按技术规范书 5-10 页编排，突出售后与运维保障”..."
                   className="min-h-17"
                 />
+
+                {quickSupplementChipsBar}
               </div>
             )}
 
@@ -10734,7 +10183,7 @@ export default function GeneratePage() {
                   </div>
                 ) : outlineVersions.length === 0 ? (
                   <div className="text-xs text-muted-foreground">
-                    暂无历史版本快照。每次保存目录修改、AI 重写或套用模板覆盖既有大纲时，系统会自动留存旧版供一键回退（最多保留 20 版）。
+                    暂无历史版本快照。每次保存目录修改、AI 重新生成或按要求调整既有大纲时，系统会自动留存旧版供一键回退（最多保留 20 版）。
                   </div>
                 ) : (
                   <div className="flex max-h-80 flex-col gap-2 overflow-y-auto pr-0.5">
@@ -10932,6 +10381,8 @@ export default function GeneratePage() {
                   placeholder="选填：留空直接重新生成目录；填写则按要求调整（支持说明某文件页码，例如“把采购需求第 12 页到第 25 页的标题作为大纲”或“增加应急保障章节、精简三级子目录”）..."
                   className="min-h-17"
                 />
+
+                {quickSupplementChipsBar}
               </div>
             )}
 
@@ -10968,43 +10419,8 @@ export default function GeneratePage() {
               </Alert>
             )}
 
-            {/* 目录区操作（生成 / 补齐 / 套用模板 / 重新加载）的错误就近显示在目录卡内 */}
+            {/* 目录区操作（生成 / 补齐 / 重新加载）的错误就近显示在目录卡内 */}
             {renderErrorBar('mb-3.5')}
-
-            {/* 标准目录骨架后台异步生成实时进度条 */}
-            {structureProgress && (
-              <Alert variant="info" className="mb-3">
-                <Spinner aria-hidden="true" />
-                <AlertDescription className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span className="font-semibold">
-                    正在应用「{structureProgress.label}」
-                  </span>
-                  <span className="text-xs opacity-90">
-                    {structureProgress.message}
-                  </span>
-                </AlertDescription>
-                <AlertAction className="gap-2.5">
-                  <span className="text-xs font-semibold tabular-nums">
-                    {structureProgress.progress}%
-                    {structureProgress.elapsed > 0 ? ` · ${structureProgress.elapsed}s` : ''}
-                  </span>
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    type="button"
-                    onClick={() => void handleCancelStructureTask()}
-                    className="h-6 px-2 py-0 text-2xs"
-                  >
-                    <Square /> 取消
-                  </Button>
-                </AlertAction>
-                <Progress
-                  aria-label="目录模板应用进度"
-                  value={Math.min(100, Math.max(8, structureProgress.progress))}
-                  className="col-span-full mt-1 h-1.25"
-                />
-              </Alert>
-            )}
 
             {/* 目录已保存但覆盖率尚未重新核对时的过期提示（未保存修改由头部徽标提示） */}
             {Boolean(scoreCoverage) &&
@@ -11243,7 +10659,7 @@ export default function GeneratePage() {
               <div
                 className="overflow-hidden rounded-lg border bg-card"
               >
-                {/* 目录树贴身子工具栏：常用模板 / 添加章节 / 折叠展开子节 */}
+                {/* 目录树贴身子工具栏：添加章节 / 折叠展开子节 */}
                 <div
                   className="flex flex-wrap items-center justify-between gap-2.5 border-b border-b-border bg-muted/50 px-3 py-2"
                 >
@@ -11252,27 +10668,7 @@ export default function GeneratePage() {
                   >
                     {outlineNodes.length} 章 · {countOutlineNodes(outlineNodes)} 节
                   </span>
-                  {/* 两组：编辑目录（模板、添加章节）与视图（折叠子节）；放不下时以组为单位换行 */}
                   <div className="flex flex-wrap items-center justify-end gap-1.5">
-                  <div className="flex flex-nowrap items-center gap-1.5">
-                    <Tooltip
-                      title="常用章节模板"
-                      content={`内置${STRUCTURE_TEMPLATES.map((tpl) => tpl.label).join('、')}共 ${STRUCTURE_TEMPLATES.length} 套模板，可追加到当前目录或替换整个目录。`}
-                    >
-                      <Button
-                        variant={showTemplateDrawer ? 'soft' : 'secondary'}
-                        size="sm"
-                        type="button"
-                        aria-expanded={showTemplateDrawer}
-                        onClick={() => setShowTemplateDrawer((v) => !v)}
-                        disabled={!selectedProjectId}
-                        className="h-6.5 px-2.5 py-0 text-xs"
-                      >
-                        <Layers />
-                        常用章节模板
-                        {showTemplateDrawer ? <ChevronDown /> : <ChevronRight />}
-                      </Button>
-                    </Tooltip>
                     <Button
                       variant="secondary"
                       size="sm"
@@ -11282,7 +10678,6 @@ export default function GeneratePage() {
                     >
                       <Plus /> 添加章节
                     </Button>
-                  </div>
                     {outlineParentIds.length > 0 && (
                       <Tooltip content={allOutlineCollapsed ? '展开全部子章节' : '折叠全部子章节'}>
                         <Button
@@ -11299,9 +10694,6 @@ export default function GeneratePage() {
                     )}
                   </div>
                 </div>
-
-                {/* 点击「常用章节模板」直接在此处展开，所见即所得 */}
-                {templateDrawerPanel}
 
                 <div className="p-2">
                   <DndContext
@@ -11336,64 +10728,50 @@ export default function GeneratePage() {
                 </div>
               </div>
             ) : (
-              <>
-                {templateDrawerPanel}
-                <Empty className="gap-2.5 border border-dashed border-input bg-muted/50">
-                  <ListTree className="size-7 text-muted-foreground/70" />
-                  <EmptyDescription className="max-w-135">
-                    {outlineResult
-                      ? '目录解析结果为空，请重新生成或手动添加章节'
-                      : outlineDirty && (hasSavedOutline || chapters.length > 0)
-                        ? '目录已清空（未保存）'
-                        : '暂无标书目录'}
-                  </EmptyDescription>
-                  {selectedProjectId && (
-                    <EmptyContent className="gap-2">
+              <Empty className="gap-2.5 border border-dashed border-input bg-muted/50">
+                <ListTree className="size-7 text-muted-foreground/70" />
+                <EmptyDescription className="max-w-135">
+                  {outlineResult
+                    ? '目录解析结果为空，请重新生成或手动添加章节'
+                    : outlineDirty && (hasSavedOutline || chapters.length > 0)
+                      ? '目录已清空（未保存）'
+                      : '暂无标书目录'}
+                </EmptyDescription>
+                {selectedProjectId && (
+                  <EmptyContent className="gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      type="button"
+                      onClick={handleAddRootOutlineNode}
+                    >
+                      <Plus />
+                      添加章节
+                    </Button>
+                    {(hasSavedOutline || chapters.length > 0) && (
                       <Button
-                        variant="secondary"
+                        variant="soft"
                         size="sm"
                         type="button"
-                        onClick={handleAddRootOutlineNode}
+                        onClick={() => {
+                          if (outlineDirty) {
+                            openConfirmDialog(
+                              { type: 'reload_outline' },
+                              '将放弃对目录的全部未保存修改，重新加载上次保存的目录。\n\n确定要继续吗？',
+                            );
+                            return;
+                          }
+                          void loadOutline(selectedProjectId, true);
+                        }}
+                        disabled={loading}
                       >
-                        <Plus />
-                        添加章节
+                        <RotateCcw />
+                        重新加载已存目录
                       </Button>
-                      {!showTemplateDrawer && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          type="button"
-                          onClick={() => setShowTemplateDrawer(true)}
-                        >
-                          <Layers />
-                          常用章节模板
-                        </Button>
-                      )}
-                      {(hasSavedOutline || chapters.length > 0) && (
-                        <Button
-                          variant="soft"
-                          size="sm"
-                          type="button"
-                          onClick={() => {
-                            if (outlineDirty) {
-                              openConfirmDialog(
-                                { type: 'reload_outline' },
-                                '将放弃对目录的全部未保存修改，重新加载上次保存的目录。\n\n确定要继续吗？',
-                              );
-                              return;
-                            }
-                            void loadOutline(selectedProjectId, true);
-                          }}
-                          disabled={loading}
-                        >
-                          <RotateCcw />
-                          重新加载已存目录
-                        </Button>
-                      )}
-                    </EmptyContent>
-                  )}
-                </Empty>
-              </>
+                    )}
+                  </EmptyContent>
+                )}
+              </Empty>
             )}
 
             {/* 底部折叠依据与长目录底端快捷推进（仅大纲较长时在底端重复推进/保存，短目录不冗余） */}
@@ -14668,14 +14046,6 @@ export default function GeneratePage() {
                 setPendingConfirmAction(null);
                 if (action?.type === 'save_outline') {
                   void doSaveOutline(action.nodes);
-                } else if (action?.type === 'replace_structure') {
-                  void commitReplaceStructureTemplate(
-                    action.structureType,
-                    action.tplLabel,
-                    action.nodes,
-                  );
-                } else if (action?.type === 'replace_structure_async') {
-                  void startStructureTask(action.structureType, 'replace');
                 } else if (action?.type === 'switch_section') {
                   setActiveSection(action.targetSection);
                 } else if (action?.type === 'switch_chapter') {

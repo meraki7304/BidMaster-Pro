@@ -5414,6 +5414,7 @@ def split_volume_chapter_content(
     *,
     field_map: dict[str, tuple[str, str]] | None = None,
     is_dark_bid: bool = False,
+    source_chapter_title: str | None = None,
 ) -> dict[str, Any]:
     """将顶层分册章节的正文拆分为独立分册的一级章列表（Heading 1），旗下层级顺次提升。
 
@@ -5425,6 +5426,7 @@ def split_volume_chapter_content(
     from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
 
     clean_vol_title = _normalize_export_text((volume_title or "").strip()) or "分册"
+    clean_source_title = _normalize_export_text((source_chapter_title or "").strip())
     sanitized = _normalize_export_text(strip_leaked_selfcheck(content or "")).strip()
     if not sanitized:
         return {
@@ -5436,9 +5438,15 @@ def split_volume_chapter_content(
         }
 
     lines = sanitized.splitlines()
-    # 剥离首行与分册标题本身重复的标题行
+    # 剥离首行与分册标题（或原章节标题）本身重复的标题行
     first_non_empty = next((i for i, ln in enumerate(lines) if ln.strip()), None)
-    if first_non_empty is not None and _is_duplicate_chapter_title(lines[first_non_empty].strip(), clean_vol_title):
+    if first_non_empty is not None and (
+        _is_duplicate_chapter_title(lines[first_non_empty].strip(), clean_vol_title)
+        or (
+            clean_source_title
+            and _is_duplicate_chapter_title(lines[first_non_empty].strip(), clean_source_title)
+        )
+    ):
         lines = lines[first_non_empty + 1 :]
 
     # 构建大纲子节点标题归一化集合
@@ -5684,6 +5692,7 @@ def build_volume_document(
     assembly_report: dict[str, Any] | None = None,
     is_draft: bool = False,
     draft_notice: str = "",
+    source_chapter_title: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """构建单个顶层分册的完全独立 Word 文档（专属封面 + 仅本册目录 + 顺次提升子节 + 独立页码从 1 起算）。"""
     from services.company_vault import resolve_profile_field_map
@@ -5695,6 +5704,7 @@ def build_volume_document(
         outline_children=outline_children,
         field_map=field_map,
         is_dark_bid=is_dark_bid,
+        source_chapter_title=source_chapter_title,
     )
     sections = split_info["sections"]
 
@@ -5727,6 +5737,308 @@ def build_volume_document(
     return doc, split_info
 
 
+def _collect_outline_child_levels(
+    outline_children: list[dict[str, Any]] | None,
+    *,
+    depth: int = 1,
+    out: dict[str, int] | None = None,
+) -> dict[str, int]:
+    """递归收集顶层章节下大纲子节点的归一化标题到相对深度映射（1->Heading 2，2->Heading 3）。"""
+    result = out if out is not None else {}
+    if not isinstance(outline_children, list) or depth > 5:
+        return result
+    for child in outline_children:
+        if isinstance(child, dict):
+            ct = str(child.get("title") or "").strip()
+            nested = child.get("children")
+        else:
+            ct = str(child or "").strip()
+            nested = None
+        if ct:
+            norm_c = _normalize_title_for_cmp(ct)
+            if norm_c and norm_c not in result:
+                result[norm_c] = depth
+        if isinstance(nested, list) and nested:
+            _collect_outline_child_levels(nested, depth=depth + 1, out=result)
+    return result
+
+
+def _normalize_chapter_body_for_merged_volume(
+    chapter_title: str,
+    content: str,
+    outline_children: list[dict[str, Any]] | None = None,
+) -> str:
+    """规范化多章合并分册中单个顶层章节的正文标题层级。
+
+    在多章合并分册内，每个顶层章本身作为 Heading 1 呈现；本函数确保：
+    1. 剔除正文首行与章标题重复的标题行，避免重复拼接标题；
+    2. 正文内 Markdown 标题（#..######）按最浅级别归零至 # 起算，进入 build_bid_document 后
+       精准落到 Heading 2 / Heading 3 / ...，不跳级也不被错降到目录之外；
+    3. 命中大纲子节点（outline_children）的无 # 前缀子标题按深度标记为 # / ## / ...；
+    4. 无 Markdown 且无中文“一、/（一）”标题、仅含小数编号（1.1 / 1.1.1）的章节显式标记 # / ##，
+       防止同分册其他章节存在中文序号时被 DocxFormatSkill 整体误降级。
+    """
+    from services.generate.skills.content_gen_skill import strip_leaked_selfcheck
+
+    clean_title = _normalize_export_text((chapter_title or "").strip())
+    sanitized = _normalize_export_text(strip_leaked_selfcheck(content or "")).strip()
+    if not sanitized:
+        return ""
+
+    lines = sanitized.splitlines()
+    first_non_empty = next((i for i, ln in enumerate(lines) if ln.strip()), None)
+    if (
+        first_non_empty is not None
+        and clean_title
+        and _is_duplicate_chapter_title(lines[first_non_empty].strip(), clean_title)
+    ):
+        lines = lines[first_non_empty + 1 :]
+
+    outline_levels = _collect_outline_child_levels(outline_children)
+
+    # 第一遍扫描：识别本章 Markdown 标题最浅级别以及纯文本编号体系
+    in_code = False
+    md_levels: list[int] = []
+    has_cn_in_ch = False
+    first_dec1_idx: int | None = None
+    first_dec2_idx: int | None = None
+
+    def _is_plain_dec1(text: str) -> bool:
+        return bool(
+            _RE_VOL_DEC_H3.match(text)
+            and not _RE_VOL_DEC_2.match(text)
+            and not _RE_VOL_DEC_3.match(text)
+            and not _RE_VOL_DEC_4.match(text)
+            and not re.match(r"^\d+[\.．]\d", text)
+        )
+
+    for idx, raw_ln in enumerate(lines):
+        st = raw_ln.strip()
+        if st.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not st or (st.startswith("|") and st.endswith("|") and st.count("|") >= 2):
+            continue
+        m_md = _RE_VOL_MD_HEADING.match(st)
+        if m_md:
+            md_levels.append(len(m_md.group(1)))
+            continue
+        clean_st = _clean_inline(st)
+        if _looks_like_plain_heading_line(clean_st):
+            if _RE_VOL_CN_H1.match(clean_st) or _RE_VOL_CN_H2.match(clean_st):
+                has_cn_in_ch = True
+            elif _RE_VOL_DEC_4.match(clean_st) or _RE_VOL_DEC_3.match(clean_st):
+                continue
+            elif _RE_VOL_DEC_2.match(clean_st):
+                if first_dec2_idx is None:
+                    first_dec2_idx = idx
+            elif _is_plain_dec1(clean_st) and first_dec1_idx is None:
+                first_dec1_idx = idx
+
+    md_shift = (min(md_levels) - 1) if md_levels else 0
+    normalize_plain_decimal = (not md_levels) and (not has_cn_in_ch) and (first_dec2_idx is not None)
+    dec1_before_dec2 = (
+        normalize_plain_decimal
+        and first_dec1_idx is not None
+        and first_dec1_idx < first_dec2_idx
+    )
+
+    out_lines: list[str] = []
+    in_code = False
+    for raw_ln in lines:
+        st = raw_ln.strip()
+        if st.startswith("```"):
+            in_code = not in_code
+            out_lines.append(raw_ln)
+            continue
+        if in_code or not st or (st.startswith("|") and st.endswith("|") and st.count("|") >= 2):
+            out_lines.append(raw_ln)
+            continue
+
+        m_md = _RE_VOL_MD_HEADING.match(st)
+        if m_md:
+            cur_lvl = len(m_md.group(1))
+            new_lvl = max(1, min(cur_lvl - md_shift, 6))
+            out_lines.append(f"{'#' * new_lvl} {m_md.group(2).strip()}")
+            continue
+
+        clean_st = _clean_inline(st)
+        if (
+            outline_levels
+            and len(clean_st) <= 68
+            and not any(ch in clean_st for ch in "。！？；")
+            and "：" not in clean_st
+            and ":" not in clean_st
+        ):
+            norm_st = _normalize_title_for_cmp(clean_st)
+            if norm_st and norm_st in outline_levels:
+                depth = max(1, min(outline_levels[norm_st], 6))
+                out_lines.append(f"{'#' * depth} {clean_st}")
+                continue
+
+        if normalize_plain_decimal and _looks_like_plain_heading_line(clean_st):
+            if dec1_before_dec2:
+                if _RE_VOL_DEC_4.match(clean_st):
+                    out_lines.append(f"#### {clean_st}")
+                    continue
+                if _RE_VOL_DEC_3.match(clean_st):
+                    out_lines.append(f"### {clean_st}")
+                    continue
+                if _RE_VOL_DEC_2.match(clean_st):
+                    out_lines.append(f"## {clean_st}")
+                    continue
+                if _is_plain_dec1(clean_st):
+                    out_lines.append(f"# {clean_st}")
+                    continue
+            else:
+                if _RE_VOL_DEC_4.match(clean_st):
+                    out_lines.append(f"### {clean_st}")
+                    continue
+                if _RE_VOL_DEC_3.match(clean_st):
+                    out_lines.append(f"## {clean_st}")
+                    continue
+                if _RE_VOL_DEC_2.match(clean_st):
+                    out_lines.append(f"# {clean_st}")
+                    continue
+
+        out_lines.append(raw_ln)
+
+    return "\n".join(out_lines).strip()
+
+
+def build_merged_volume_document(
+    project_name: str,
+    volume_title: str,
+    volume_chapters: list[tuple[str, str]],
+    *,
+    outline_children_by_idx: dict[int, list[dict[str, Any]]] | None = None,
+    chapter_images: dict[int, Path] | None = None,
+    include_toc: bool = True,
+    cover: dict[str, Any] | None = None,
+    company_profile: Any | None = None,
+    company_assets: list[Any] | None = None,
+    project_context: dict[str, Any] | None = None,
+    is_dark_bid: bool = False,
+    enable_watermark: bool = False,
+    watermark_text: str = "",
+    assembly_report: dict[str, Any] | None = None,
+    is_draft: bool = False,
+    draft_notice: str = "",
+) -> tuple[Any, dict[str, Any]]:
+    """构建包含多个顶层章节的合并分册独立 Word 文档。
+
+    - 拥有本分册唯一专属封面（分册名为 volume_title）、仅含本册全部章节的自动目录、从第 1 页起算的独立页码；
+    - 本册内每个顶层章节严格按顺序保留为一级大章节标题（Heading 1），内部子节规范为 Heading 2/3；
+    - 每个章节独立的 outline_children、章节配图、企业档案占位符与本册作用域证照去重均正确生效。
+    """
+    sections: list[tuple[str, str]] = []
+    for idx, (raw_ch_title, raw_ch_content) in enumerate(volume_chapters):
+        ch_title = _normalize_export_text((raw_ch_title or f"第{idx + 1}章").strip()) or f"第{idx + 1}章"
+        ch_children = (outline_children_by_idx or {}).get(idx)
+        norm_body = _normalize_chapter_body_for_merged_volume(
+            ch_title,
+            raw_ch_content or "",
+            outline_children=ch_children,
+        )
+        sections.append((ch_title, norm_body))
+
+    vol_img_map: dict[int, Path] = {}
+    for idx, img_path in (chapter_images or {}).items():
+        if img_path is not None and img_path.exists() and 0 <= idx < len(sections):
+            vol_img_map[idx] = img_path
+
+    effective_cover: dict[str, Any] | None = (
+        dict(cover) if (cover is not None and not is_dark_bid) else None
+    )
+
+    doc = build_bid_document(
+        project_name or "投标文件",
+        sections,
+        chapter_images=vol_img_map,
+        include_toc=include_toc,
+        cover=effective_cover,
+        company_profile=company_profile,
+        company_assets=company_assets,
+        project_context=project_context,
+        is_dark_bid=is_dark_bid,
+        enable_watermark=enable_watermark,
+        watermark_text=watermark_text,
+        assembly_report=assembly_report,
+        volume_title=volume_title,
+        is_draft=is_draft,
+        draft_notice=draft_notice,
+    )
+    meta = {
+        "sections": sections,
+        "sub_section_count": len(sections),
+        "cover_overrides": {},
+        "cover_extra_lines": [],
+        "merged_cover_section": False,
+    }
+    return doc, meta
+
+
+def _resolve_volume_groups(
+    volume_groups: Any,
+    all_chapters: list[Any],
+) -> list[tuple[str, list[Any]]] | None:
+    """校验并规范化自定义分册分组。
+
+    - 当 volume_groups 为 None 或空列表 [] 时返回 None（100% 保持原 1 章 1 册默认行为）。
+    - 当 volume_groups 非空时：
+      1. 过滤空 chapter_ids 的分组；若过滤后无有效分组则抛出 ValueError；
+      2. 校验所有 chapter_id 属于当前项目 all_chapters 且无重复分配；
+      3. 分册标题去首尾空白后为空则自动兜底“第N分册”。
+    """
+    if volume_groups is None:
+        return None
+    if not isinstance(volume_groups, (list, tuple)):
+        raise ValueError("分册分组参数格式错误：volume_groups 必须为列表")
+    if len(volume_groups) == 0:
+        return None
+
+    chapter_by_id = {str(ch.id): ch for ch in all_chapters}
+    resolved: list[tuple[str, list[Any]]] = []
+    seen_chapter_ids: set[str] = set()
+
+    for raw_group in volume_groups:
+        if isinstance(raw_group, dict):
+            raw_title = raw_group.get("title")
+            raw_ids = raw_group.get("chapter_ids")
+        else:
+            raw_title = getattr(raw_group, "title", "")
+            raw_ids = getattr(raw_group, "chapter_ids", None)
+
+        if raw_ids is None:
+            raw_ids = []
+        if not isinstance(raw_ids, (list, tuple)):
+            raise ValueError("分册分组配置格式错误：chapter_ids 必须为章节 ID 列表")
+        if len(raw_ids) == 0:
+            continue
+
+        group_chapters: list[Any] = []
+        for raw_cid in raw_ids:
+            cid = str(raw_cid or "").strip()
+            if not cid or cid not in chapter_by_id:
+                raise ValueError(f"分册分组包含不存在或不属于当前项目的章节 ID：{cid or '(空)'}")
+            ch = chapter_by_id[cid]
+            if cid in seen_chapter_ids:
+                ch_label = _normalize_export_text((ch.title or cid).strip()) or cid
+                raise ValueError(f"章节《{ch_label}》不能重复分配到多个分册，每个章节只能归属一个分册")
+            seen_chapter_ids.add(cid)
+            group_chapters.append(ch)
+
+        vol_idx = len(resolved) + 1
+        clean_title = _normalize_export_text(str(raw_title or "").strip())
+        vol_title = clean_title or f"第{vol_idx}分册"
+        resolved.append((vol_title, group_chapters))
+
+    if not resolved:
+        raise ValueError("分册分组中未包含任何有效章节，请至少为一个分册分配章节")
+
+    return resolved
+
+
 async def export_project_volumes(
     project_id: str,
     db: Any,
@@ -5746,8 +6058,9 @@ async def export_project_volumes(
     expected_export_version: str | None = None,
     user_id: str | None = None,
     llm: Any = None,
+    volume_groups: list[dict[str, Any]] | list[Any] | None = None,
 ) -> dict[str, Any]:
-    """按顶层目录将项目拆分为多个完全独立的 .docx（及可选 .pdf）分册文件，并打包为分册标书包 .zip。
+    """按顶层目录或自定义章节分组将项目拆分为多个完全独立的 .docx（及可选 .pdf）分册文件，并打包为分册标书包 .zip。
 
     所有产物均落在隔离批次目录 `exports/{project_id}/{export_id}/` 下，
     天然兼容 `GET /api/format/exports/{project_id}/{export_id}/download` 与 `GET /api/format/download?path=...`。
@@ -5808,7 +6121,13 @@ async def export_project_volumes(
         .order_by(Chapter.sort_order)
     )
     all_chapters = list(ch_res.scalars().all())
-    chapter_readiness = evaluate_chapters_export_readiness(all_chapters)
+    custom_groups = _resolve_volume_groups(volume_groups, all_chapters)
+    target_chapters = (
+        [ch for _, grp_chs in custom_groups for ch in grp_chs]
+        if custom_groups is not None
+        else all_chapters
+    )
+    chapter_readiness = evaluate_chapters_export_readiness(target_chapters)
 
     # 无论是否暗标均解析企业档案：暗标用于敏感身份词防泄密扫描与版本摘要，非暗标用于占位符与证照组装
     dark_primary_profile = None
@@ -5857,7 +6176,10 @@ async def export_project_volumes(
             },
         )
 
-    # A3：正式分册导出强制要求全部章节就绪；显式草稿导出允许导出当前有正文的章节
+    warnings: list[str] = []
+    volume_specs: list[tuple[str, list[Any]]] = []
+
+    # A3：正式分册导出强制要求参与本次导出的全部章节就绪；显式草稿导出允许导出当前有正文的章节
     if not is_draft:
         if not chapter_readiness["can_formal_export"]:
             err_code = "EXPORT_CHAPTERS_UNREADY" if chapter_readiness["can_draft_export"] else "EXPORT_NO_CONTENT"
@@ -5871,7 +6193,16 @@ async def export_project_volumes(
                 },
             )
         ready_id_set = set(chapter_readiness["ready_chapter_ids"])
-        chapters = [c for c in all_chapters if str(c.id) in ready_id_set]
+        if custom_groups is not None:
+            for grp_title, grp_chs in custom_groups:
+                ready_grp = [c for c in grp_chs if str(c.id) in ready_id_set]
+                if ready_grp:
+                    volume_specs.append((grp_title, ready_grp))
+        else:
+            ready_chs = [c for c in all_chapters if str(c.id) in ready_id_set]
+            for idx, ch in enumerate(ready_chs, start=1):
+                v_title = _normalize_export_text((ch.title or f"第{idx}分册").strip()) or f"第{idx}分册"
+                volume_specs.append((v_title, [ch]))
     else:
         if not chapter_readiness["can_draft_export"]:
             raise ExportBlockedError(
@@ -5883,9 +6214,32 @@ async def export_project_volumes(
                     "export_version": export_version,
                 },
             )
-        chapters = [c for c in all_chapters if c.content and c.content.strip()]
+        if custom_groups is not None:
+            for grp_title, grp_chs in custom_groups:
+                draft_grp = [c for c in grp_chs if c.content and c.content.strip()]
+                if draft_grp:
+                    volume_specs.append((grp_title, draft_grp))
+                else:
+                    warnings.append(f"分册《{grp_title}》所选章节均暂无正文，草稿导出已自动跳过")
+            if not volume_specs:
+                raise ExportBlockedError(
+                    chapter_readiness["blocking_reason"],
+                    code="EXPORT_NO_CONTENT",
+                    status_code=400,
+                    payload={
+                        **chapter_readiness,
+                        "export_version": export_version,
+                    },
+                )
+        else:
+            draft_chs = [c for c in all_chapters if c.content and c.content.strip()]
+            for idx, ch in enumerate(draft_chs, start=1):
+                v_title = _normalize_export_text((ch.title or f"第{idx}分册").strip()) or f"第{idx}分册"
+                volume_specs.append((v_title, [ch]))
 
-    # A4：暗标导出前强制扫描待导出章节与标题，命中企业身份信息立即阻断
+    chapters = [c for _, grp_chs in volume_specs for c in grp_chs]
+
+    # A4：暗标导出前强制扫描待导出章节与分册标题，命中企业身份信息立即阻断
     dark_probes: list[tuple[str, str]] = []
     if is_dark_bid:
         dark_probes = build_dark_bid_identity_probes(
@@ -5894,8 +6248,12 @@ async def export_project_volumes(
             project=project,
             cover=cover_override,
         )
+        dark_scan_targets: list[Any] = list(chapters)
+        if custom_groups is not None:
+            for g_idx, (v_title, _) in enumerate(volume_specs, start=1):
+                dark_scan_targets.append((f"volume_group:{g_idx}", v_title, ""))
         pre_leaks = scan_dark_bid_literal_leaks(
-            chapters,
+            dark_scan_targets,
             dark_primary_profile,
             probes=dark_probes,
         )
@@ -5995,47 +6353,90 @@ async def export_project_volumes(
 
     volumes_out: list[dict[str, Any]] = []
     zip_entries: list[tuple[Path, str]] = []
-    warnings: list[str] = []
     missing_items: list[dict[str, Any]] = []
 
     try:
         with tempfile.TemporaryDirectory(prefix="bid_vol_build_") as tmp_dir:
             tmp_root = Path(tmp_dir)
 
-            for vol_idx, ch in enumerate(chapters, start=1):
-                vol_title = _normalize_export_text((ch.title or f"第{vol_idx}分册").strip()) or f"第{vol_idx}分册"
+            for vol_idx, (vol_title, grp_chapters) in enumerate(volume_specs, start=1):
                 safe_vol_title = re.sub(r'[\\/:*?"<>|]', "_", vol_title).strip()[:40] or f"分册{vol_idx}"
                 vol_filename = f"{vol_idx:02d}_{safe_vol_title}{draft_suffix}.docx"
                 vol_final_path = (export_dir / vol_filename).resolve()
 
-                # 匹配本分册对应的大纲子节点
-                ch_children = (
-                    outline_children_map.get(f"title:{_normalize_title_for_cmp(vol_title)}")
-                    or (outline_children_map.get(f"id:{ch.outline_id}") if ch.outline_id else None)
-                )
-                ch_img = ill_dir / f"{ch.id}.png" if ill_dir.exists() else None
-                if ch_img is not None and not ch_img.exists():
-                    ch_img = None
+                grp_chapter_ids = [str(c.id) for c in grp_chapters]
+                grp_chapter_titles = [
+                    _normalize_export_text((c.title or f"第{c_idx}章").strip()) or f"第{c_idx}章"
+                    for c_idx, c in enumerate(grp_chapters, start=1)
+                ]
 
                 vol_report: dict[str, Any] = {}
-                doc, split_info = build_volume_document(
-                    project.name or "投标文件",
-                    vol_title,
-                    ch.content or "",
-                    outline_children=ch_children,
-                    chapter_image=ch_img,
-                    include_toc=include_toc,
-                    cover=base_cover,
-                    company_profile=company_profile,
-                    company_assets=company_assets,
-                    project_context=project_context,
-                    is_dark_bid=is_dark_bid,
-                    enable_watermark=effective_wm_enabled,
-                    watermark_text=effective_wm_text,
-                    assembly_report=vol_report,
-                    is_draft=is_draft,
-                    draft_notice=draft_notice,
-                )
+                if len(grp_chapters) == 1:
+                    ch = grp_chapters[0]
+                    ch_title_for_outline = grp_chapter_titles[0]
+                    ch_children = (
+                        outline_children_map.get(f"title:{_normalize_title_for_cmp(ch_title_for_outline)}")
+                        or outline_children_map.get(f"title:{_normalize_title_for_cmp(vol_title)}")
+                        or (outline_children_map.get(f"id:{ch.outline_id}") if ch.outline_id else None)
+                    )
+                    ch_img = ill_dir / f"{ch.id}.png" if ill_dir.exists() else None
+                    if ch_img is not None and not ch_img.exists():
+                        ch_img = None
+
+                    doc, split_info = build_volume_document(
+                        project.name or "投标文件",
+                        vol_title,
+                        ch.content or "",
+                        outline_children=ch_children,
+                        chapter_image=ch_img,
+                        include_toc=include_toc,
+                        cover=base_cover,
+                        company_profile=company_profile,
+                        company_assets=company_assets,
+                        project_context=project_context,
+                        is_dark_bid=is_dark_bid,
+                        enable_watermark=effective_wm_enabled,
+                        watermark_text=effective_wm_text,
+                        assembly_report=vol_report,
+                        is_draft=is_draft,
+                        draft_notice=draft_notice,
+                        source_chapter_title=ch_title_for_outline if ch_title_for_outline != vol_title else None,
+                    )
+                else:
+                    outline_children_by_idx: dict[int, list[dict[str, Any]]] = {}
+                    vol_chapter_images: dict[int, Path] = {}
+                    vol_chapter_pairs: list[tuple[str, str]] = []
+                    for c_idx, ch in enumerate(grp_chapters):
+                        c_title = grp_chapter_titles[c_idx]
+                        vol_chapter_pairs.append((c_title, ch.content or ""))
+                        c_children = (
+                            outline_children_map.get(f"title:{_normalize_title_for_cmp(c_title)}")
+                            or (outline_children_map.get(f"id:{ch.outline_id}") if ch.outline_id else None)
+                        )
+                        if c_children:
+                            outline_children_by_idx[c_idx] = c_children
+                        c_img = ill_dir / f"{ch.id}.png" if ill_dir.exists() else None
+                        if c_img is not None and c_img.exists():
+                            vol_chapter_images[c_idx] = c_img
+
+                    doc, split_info = build_merged_volume_document(
+                        project.name or "投标文件",
+                        vol_title,
+                        vol_chapter_pairs,
+                        outline_children_by_idx=outline_children_by_idx,
+                        chapter_images=vol_chapter_images,
+                        include_toc=include_toc,
+                        cover=base_cover,
+                        company_profile=company_profile,
+                        company_assets=company_assets,
+                        project_context=project_context,
+                        is_dark_bid=is_dark_bid,
+                        enable_watermark=effective_wm_enabled,
+                        watermark_text=effective_wm_text,
+                        assembly_report=vol_report,
+                        is_draft=is_draft,
+                        draft_notice=draft_notice,
+                    )
 
                 raw_tmp_path = tmp_root / f"vol_{vol_idx:02d}.docx"
                 doc.save(str(raw_tmp_path))
@@ -6167,7 +6568,8 @@ async def export_project_volumes(
                             missing_formats.append("pdf")
                             missing_items.append({
                                 "volume_index": vol_idx,
-                                "chapter_id": str(ch.id),
+                                "chapter_id": grp_chapter_ids[0],
+                                "chapter_ids": grp_chapter_ids,
                                 "volume_title": vol_title,
                                 "format": "pdf",
                                 "reason": pdf_error,
@@ -6182,22 +6584,27 @@ async def export_project_volumes(
                         missing_formats.append("pdf")
                         missing_items.append({
                             "volume_index": vol_idx,
-                            "chapter_id": str(ch.id),
+                            "chapter_id": grp_chapter_ids[0],
+                            "chapter_ids": grp_chapter_ids,
                             "volume_title": vol_title,
                             "format": "pdf",
                             "reason": pdf_error,
                         })
                         warnings.append(f"第 {vol_idx:02d} 册《{vol_title}》PDF 转换异常：{pdf_error}（当前仅包含 Word）")
 
-                word_count = (
-                    int(ch.word_count)
-                    if (ch.word_count is not None and int(ch.word_count) > 0)
-                    else len(re.sub(r"\s+", "", ch.content or ""))
+                word_count = sum(
+                    int(c.word_count)
+                    if (c.word_count is not None and int(c.word_count) > 0)
+                    else len(re.sub(r"\s+", "", c.content or ""))
+                    for c in grp_chapters
                 )
 
                 volumes_out.append({
                     "volume_index": vol_idx,
-                    "chapter_id": str(ch.id),
+                    "chapter_id": grp_chapter_ids[0],
+                    "chapter_ids": grp_chapter_ids,
+                    "chapter_titles": grp_chapter_titles,
+                    "chapter_count": len(grp_chapters),
                     "title": vol_title,
                     "docx_path": str(vol_final_path),
                     "docx_download_url": build_export_download_url(pid, effective_export_id, vol_filename),
@@ -6282,7 +6689,7 @@ async def export_project_volumes(
         "total_chapters": chapter_readiness["total_chapters"],
         "progress_ratio": chapter_readiness["progress_ratio"],
         "unready_chapters": chapter_readiness["unready_chapters"],
-        "generated_chapters": f"{len(chapters)}/{len(all_chapters)}",
+        "generated_chapters": f"{len(chapters)}/{len(target_chapters)}",
         "files": files_meta,
         "total_size": total_size,
         "warnings": warnings,

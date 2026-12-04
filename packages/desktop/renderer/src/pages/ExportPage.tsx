@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import {
@@ -29,6 +29,8 @@ import {
   Layers,
   Database,
   MapPin,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 import api, {
   generateApi,
@@ -50,6 +52,8 @@ import api, {
   type BidCoverConfig,
   type CompanyProfileSummary,
   type ExportReadinessReport,
+  type ExportVolumeGroup,
+  type ExportVolumesPayload,
   type ExportVolumesResponse,
   type PendingManualItem,
 } from '@/services/api';
@@ -207,6 +211,9 @@ interface ExtendedExportVolumeItem {
   pdf_error?: string | null;
   sub_section_count: number;
   word_count: number;
+  chapter_ids?: string[];
+  chapter_titles?: string[];
+  chapter_count?: number;
 }
 
 export interface ExtendedExportVolumesResponse extends Omit<ExportVolumesResponse, 'volumes'> {
@@ -284,6 +291,116 @@ function resolveExportDownloadPathForApi(downloadUrl: string): string {
   return trimmed.replace(/^\/api(?=\/)/, '');
 }
 
+export type VolumePresetMode = 'per_chapter' | 'three_volumes' | 'two_volumes';
+
+export interface EditableVolumeGroup {
+  id: string;
+  title: string;
+  chapterIds: string[];
+}
+
+const VOLUME_UNASSIGNED_SELECT_VALUE = '__unassigned__';
+
+const ALREADY_VOLUME_TITLE_RE =
+  /资格文件|商务技术文件|价格文件|商务资格文件|技术方案文件|第[一二三四五六七八九十\d]+(?:册|部分|分册)|(?:^|[\s（(【\-_])[上中下]册(?:$|[\s）)】\-_])/;
+const THREE_VOL_PRICE_RE = /报价|价格|费用|开标一览|预算|成本|优惠|让利/;
+const THREE_VOL_QUAL_RE =
+  /投标函|授权|法定代表人|资格|资质|营业执照|声明|承诺|业绩|信誉|团队|社保|纳税|财务/;
+const TWO_VOL_COMMERCIAL_QUAL_RE =
+  /投标函|资格|资质|商务|报价|价格|偏离|声明|承诺|业绩|授权|法定代表人|营业执照|开标一览|费用|财务|社保|纳税|信誉/;
+
+export function looksLikeVolumeOutline(chapters: Pick<ChapterInfo, 'title'>[]): boolean {
+  if (chapters.length === 0) return false;
+  const matched = chapters.filter((ch) => ALREADY_VOLUME_TITLE_RE.test(ch.title || '')).length;
+  return matched >= Math.ceil(chapters.length * 0.6);
+}
+
+export function buildPresetVolumeGroups(
+  mode: VolumePresetMode,
+  chapters: Pick<ChapterInfo, 'id' | 'title'>[],
+): EditableVolumeGroup[] {
+  if (chapters.length === 0) return [];
+  if (mode === 'per_chapter') {
+    return chapters.map((ch, idx) => ({
+      id: `vol-ch-${ch.id || idx + 1}`,
+      title: ch.title || `第${idx + 1}分册`,
+      chapterIds: [ch.id],
+    }));
+  }
+  if (mode === 'three_volumes') {
+    const qualIds: string[] = [];
+    const bizTechIds: string[] = [];
+    const priceIds: string[] = [];
+    for (const ch of chapters) {
+      const title = ch.title || '';
+      if (THREE_VOL_PRICE_RE.test(title)) {
+        priceIds.push(ch.id);
+      } else if (THREE_VOL_QUAL_RE.test(title)) {
+        qualIds.push(ch.id);
+      } else {
+        bizTechIds.push(ch.id);
+      }
+    }
+    return [
+      { id: 'vol-three-qual', title: '资格文件', chapterIds: qualIds },
+      { id: 'vol-three-biztech', title: '商务技术文件', chapterIds: bizTechIds },
+      { id: 'vol-three-price', title: '价格文件', chapterIds: priceIds },
+    ];
+  }
+  const commQualIds: string[] = [];
+  const techIds: string[] = [];
+  for (const ch of chapters) {
+    const title = ch.title || '';
+    if (TWO_VOL_COMMERCIAL_QUAL_RE.test(title)) {
+      commQualIds.push(ch.id);
+    } else {
+      techIds.push(ch.id);
+    }
+  }
+  return [
+    { id: 'vol-two-commqual', title: '商务资格文件', chapterIds: commQualIds },
+    { id: 'vol-two-tech', title: '技术方案文件', chapterIds: techIds },
+  ];
+}
+
+export function inferDefaultVolumePreset(
+  chapters: Pick<ChapterInfo, 'id' | 'title'>[],
+): VolumePresetMode {
+  if (chapters.length <= 4 || looksLikeVolumeOutline(chapters)) {
+    return 'per_chapter';
+  }
+  const threeGroups = buildPresetVolumeGroups('three_volumes', chapters);
+  if (threeGroups.filter((g) => g.chapterIds.length > 0).length >= 2) {
+    return 'three_volumes';
+  }
+  const twoGroups = buildPresetVolumeGroups('two_volumes', chapters);
+  if (twoGroups.filter((g) => g.chapterIds.length > 0).length >= 2) {
+    return 'two_volumes';
+  }
+  return 'per_chapter';
+}
+
+export function buildExportVolumeGroupsPayload(
+  presetMode: VolumePresetMode,
+  customized: boolean,
+  groups: EditableVolumeGroup[],
+): ExportVolumeGroup[] | undefined {
+  if (presetMode === 'per_chapter' && !customized) {
+    return undefined;
+  }
+  const nonEmpty = groups
+    .map((g) => ({
+      title: g.title.trim(),
+      chapter_ids: g.chapterIds.filter(Boolean),
+    }))
+    .filter((g) => g.chapter_ids.length > 0)
+    .map((g, idx) => ({
+      title: g.title || `第${idx + 1}分册`,
+      chapter_ids: g.chapter_ids,
+    }));
+  return nonEmpty.length > 0 ? nonEmpty : undefined;
+}
+
 interface ExportProjectSnapshot {
   formatChecking?: boolean;
   formatCheckProgress?: ExportTaskProgressState | null;
@@ -300,6 +417,9 @@ interface ExportProjectSnapshot {
   volumeIncludePdf?: boolean;
   volumeExportResult?: ExtendedExportVolumesResponse | null;
   volumeExportError?: string;
+  volumePresetMode?: VolumePresetMode;
+  volumeGroups?: EditableVolumeGroup[];
+  volumeGroupsCustomized?: boolean;
 }
 
 function mapExportTypeToKind(raw: unknown): 'docx' | 'pdf' | 'zip' {
@@ -369,6 +489,7 @@ export default function ExportPage() {
   const [chaptersLoading, setChaptersLoading] = useState(false);
   const [chaptersError, setChaptersError] = useState('');
   const [chaptersLoaded, setChaptersLoaded] = useState(false);
+  const [chaptersOwnerProjectId, setChaptersOwnerProjectId] = useState('');
   const [showChapterDetails, setShowChapterDetails] = useState(false);
 
   const [templates, setTemplates] = useState<Array<{ name: string; description: string }>>([]);
@@ -426,6 +547,9 @@ export default function ExportPage() {
   const [volumeExportResult, setVolumeExportResult] = useState<ExtendedExportVolumesResponse | null>(null);
   const [volumeExportError, setVolumeExportError] = useState('');
   const [volumeDownloadingKey, setVolumeDownloadingKey] = useState<string | null>(null);
+  const [volumePresetMode, setVolumePresetMode] = useState<VolumePresetMode>('per_chapter');
+  const [volumeGroups, setVolumeGroups] = useState<EditableVolumeGroup[]>([]);
+  const [volumeGroupsCustomized, setVolumeGroupsCustomized] = useState(false);
   const [showCoverForm, setShowCoverForm] = useState(false);
   const [showTemplateGrid, setShowTemplateGrid] = useState(false);
 
@@ -434,6 +558,26 @@ export default function ExportPage() {
   const readinessSeqRef = useRef(0);
   const formatPollTokenRef = useRef(0);
   const exportPollTokenRef = useRef(0);
+  const chaptersOwnerProjectIdRef = useRef('');
+  const volumeInitRef = useRef<{ projectId: string; chapterSignature: string }>({
+    projectId: '',
+    chapterSignature: '',
+  });
+  const volumeGroupSeqRef = useRef(0);
+  const volumeConfigRef = useRef<{
+    presetMode: VolumePresetMode;
+    customized: boolean;
+    groups: EditableVolumeGroup[];
+  }>({
+    presetMode: 'per_chapter',
+    customized: false,
+    groups: [],
+  });
+  volumeConfigRef.current = {
+    presetMode: volumePresetMode,
+    customized: volumeGroupsCustomized,
+    groups: volumeGroups,
+  };
   const selectedProjectIdRef = useRef(selectedProjectId);
   selectedProjectIdRef.current = selectedProjectId;
   const mountedRef = useRef(true);
@@ -782,8 +926,10 @@ export default function ExportPage() {
   const loadChapters = useCallback(async (projectId: string, seq?: number) => {
     const activeSeq = seq ?? projectSeqRef.current;
     if (!projectId) {
+      chaptersOwnerProjectIdRef.current = '';
       setChapters([]);
       setChaptersLoaded(false);
+      setChaptersOwnerProjectId('');
       setChaptersError('');
       return;
     }
@@ -791,18 +937,22 @@ export default function ExportPage() {
     setChaptersError('');
     try {
       const res = await generateApi.listChapters(projectId);
-      if (projectSeqRef.current !== activeSeq) return;
+      if (projectSeqRef.current !== activeSeq || selectedProjectIdRef.current !== projectId) return;
       const list = Array.isArray(res.data?.chapters) ? res.data.chapters : [];
       const sorted = [...list].sort((a, b) => a.sort_order - b.sort_order);
+      chaptersOwnerProjectIdRef.current = projectId;
       setChapters(sorted);
+      setChaptersOwnerProjectId(projectId);
       setChaptersLoaded(true);
       if (sorted.filter(isChapterGenerated).length === 0) {
         void refreshProjects().catch(() => undefined);
       }
     } catch (e) {
-      if (projectSeqRef.current !== activeSeq) return;
+      if (projectSeqRef.current !== activeSeq || selectedProjectIdRef.current !== projectId) return;
+      chaptersOwnerProjectIdRef.current = '';
       setChapters([]);
       setChaptersLoaded(false);
+      setChaptersOwnerProjectId('');
       setChaptersError(getApiErrorMessage(e, '加载项目章节失败'));
     } finally {
       if (projectSeqRef.current === activeSeq) {
@@ -1300,8 +1450,10 @@ export default function ExportPage() {
       ? useTaskStore.getState().getPageSnapshot<ExportProjectSnapshot>(getExportSnapshotKey(selectedProjectId))
       : undefined;
     const projName = useAppStore.getState().projects.find((p) => p.id === selectedProjectId)?.name || '';
+    chaptersOwnerProjectIdRef.current = '';
     setChapters([]);
     setChaptersLoaded(false);
+    setChaptersOwnerProjectId('');
     setChaptersError('');
     setCoverConfig({ ...DEFAULT_COVER_CONFIG });
     setCoverDirty(false);
@@ -1319,6 +1471,10 @@ export default function ExportPage() {
     setVolumeExportResult(snap?.volumeExportResult ?? null);
     setVolumeExportError(snap?.volumeExportError || '');
     setVolumeDownloadingKey(null);
+    volumeInitRef.current = { projectId: '', chapterSignature: '' };
+    setVolumePresetMode('per_chapter');
+    setVolumeGroups([]);
+    setVolumeGroupsCustomized(false);
     setTemplateSaveError('');
     setFormatChecking(Boolean(snap?.formatChecking));
     setFormatCheckProgress(snap?.formatCheckProgress ?? null);
@@ -1353,6 +1509,104 @@ export default function ExportPage() {
 
   const readyChapterCount = chapters.filter(isChapterGenerated).length;
   const draftContentChapterCount = chapters.filter(hasChapterDraftContent).length;
+
+  // 章节列表就绪或变化时，自动初始化/同步分册分组配置
+  useEffect(() => {
+    if (
+      !selectedProjectId ||
+      !chaptersLoaded ||
+      chaptersOwnerProjectId !== selectedProjectId ||
+      chaptersOwnerProjectIdRef.current !== selectedProjectId
+    ) {
+      return;
+    }
+    const chapterSignature = chapters.map((c) => `${c.id}:${c.title}`).join('|');
+    const validIds = new Set(chapters.map((c) => c.id));
+
+    if (volumeInitRef.current.projectId !== selectedProjectId) {
+      volumeInitRef.current = { projectId: selectedProjectId, chapterSignature };
+      if (chapters.length === 0) {
+        setVolumePresetMode('per_chapter');
+        setVolumeGroups([]);
+        setVolumeGroupsCustomized(false);
+        return;
+      }
+      const snap = useTaskStore
+        .getState()
+        .getPageSnapshot<ExportProjectSnapshot>(getExportSnapshotKey(selectedProjectId));
+      if (snap?.volumeGroupsCustomized && Array.isArray(snap.volumeGroups)) {
+        const snapTotalChapterIds = snap.volumeGroups.reduce(
+          (sum, g) => sum + (Array.isArray(g.chapterIds) ? g.chapterIds.length : 0),
+          0,
+        );
+        const seen = new Set<string>();
+        const reconciled = snap.volumeGroups.map((g, idx) => {
+          const filtered = (Array.isArray(g.chapterIds) ? g.chapterIds : []).filter((id) => {
+            if (!validIds.has(id) || seen.has(id)) return false;
+            seen.add(id);
+            return true;
+          });
+          return {
+            id: g.id || `vol-restored-${idx + 1}`,
+            title: typeof g.title === 'string' ? g.title : `第${idx + 1}分册`,
+            chapterIds: filtered,
+          };
+        });
+        if (snapTotalChapterIds === 0 || seen.size > 0) {
+          setVolumePresetMode(snap.volumePresetMode || 'per_chapter');
+          setVolumeGroups(reconciled);
+          setVolumeGroupsCustomized(true);
+          return;
+        }
+      }
+      if (snap?.volumePresetMode && !snap.volumeGroupsCustomized) {
+        const presetGroups = buildPresetVolumeGroups(snap.volumePresetMode, chapters);
+        setVolumePresetMode(snap.volumePresetMode);
+        setVolumeGroups(presetGroups);
+        setVolumeGroupsCustomized(false);
+        return;
+      }
+      const defaultMode = inferDefaultVolumePreset(chapters);
+      const defaultGroups = buildPresetVolumeGroups(defaultMode, chapters);
+      setVolumePresetMode(defaultMode);
+      setVolumeGroups(defaultGroups);
+      setVolumeGroupsCustomized(false);
+      return;
+    }
+
+    if (volumeInitRef.current.chapterSignature !== chapterSignature) {
+      volumeInitRef.current.chapterSignature = chapterSignature;
+      if (chapters.length === 0) {
+        setVolumePresetMode('per_chapter');
+        setVolumeGroups([]);
+        setVolumeGroupsCustomized(false);
+        return;
+      }
+      const current = volumeConfigRef.current;
+      if (!current.customized) {
+        setVolumeGroups(buildPresetVolumeGroups(current.presetMode, chapters));
+      } else {
+        const prevTotalIds = current.groups.reduce((sum, g) => sum + g.chapterIds.length, 0);
+        const seen = new Set<string>();
+        const reconciled = current.groups.map((g) => ({
+          ...g,
+          chapterIds: g.chapterIds.filter((id) => {
+            if (!validIds.has(id) || seen.has(id)) return false;
+            seen.add(id);
+            return true;
+          }),
+        }));
+        if (prevTotalIds > 0 && seen.size === 0) {
+          const defaultMode = inferDefaultVolumePreset(chapters);
+          setVolumePresetMode(defaultMode);
+          setVolumeGroups(buildPresetVolumeGroups(defaultMode, chapters));
+          setVolumeGroupsCustomized(false);
+        } else {
+          setVolumeGroups(reconciled);
+        }
+      }
+    }
+  }, [selectedProjectId, chaptersLoaded, chaptersOwnerProjectId, chapters]);
 
   // 当项目、章节、模板与企业档案绑定就绪后，自动运行统一导出前完整性、企业资料与暗标合规核验
   useEffect(() => {
@@ -2041,6 +2295,27 @@ export default function ExportPage() {
     const resolvedWatermarkText = watermarkText.trim() || getDefaultWatermarkText(projName);
     const exportVersion = exportReadiness?.export_version;
 
+    const validChapterIdSet = new Set(chapters.map((c) => c.id));
+    const currentNonEmptyGroups = volumeGroups.filter((g) =>
+      g.chapterIds.some((id) => validChapterIdSet.has(id)),
+    );
+    if (chapters.length > 0 && currentNonEmptyGroups.length === 0) {
+      const emptyErr = '当前所有分册均未分配章节，请先为至少一个分册分配章节后再导出';
+      setVolumeExportError(emptyErr);
+      patchProjectSnapshot(reqProjectId, { volumeExportError: emptyErr });
+      return;
+    }
+
+    const sanitizedGroups: EditableVolumeGroup[] = volumeGroups.map((g) => ({
+      ...g,
+      chapterIds: g.chapterIds.filter((id) => validChapterIdSet.has(id)),
+    }));
+    const effectiveVolumeGroups = buildExportVolumeGroupsPayload(
+      volumePresetMode,
+      volumeGroupsCustomized,
+      sanitizedGroups,
+    );
+
     setVolumeExportError('');
     patchProjectSnapshot(reqProjectId, { volumeExportError: '' });
     const savedOk = await saveCoverIfDirty(reqProjectId, reqSeq);
@@ -2055,32 +2330,20 @@ export default function ExportPage() {
       volumeIncludePdf,
     });
     try {
-      const hasExtraOpts =
-        isDraft ||
-        Boolean(exportVersion) ||
-        Boolean(!isDarkBidExport && selectedProfileId) ||
-        allowExpiredCerts;
-      const res = hasExtraOpts
-        ? await api.post<ExtendedExportVolumesResponse>(
-            `/format/export-volumes/${encodeURIComponent(reqProjectId)}`,
-            {
-              template: reqTemplate,
-              include_pdf: volumeIncludePdf,
-              is_draft: isDraft,
-              allow_expired_certs: isDraft ? true : allowExpiredCerts,
-              ...(!isDarkBidExport && selectedProfileId ? { company_profile_id: selectedProfileId } : {}),
-              ...(!isDarkBidExport ? { enable_watermark: enableWatermark } : {}),
-              ...(!isDarkBidExport && enableWatermark && resolvedWatermarkText
-                ? { watermark_text: resolvedWatermarkText }
-                : {}),
-              ...(exportVersion ? { export_version: exportVersion } : {}),
-            },
-            { timeout: 300000 },
-          )
-        : await formatApi.exportVolumes(reqProjectId, {
-            template: reqTemplate,
-            include_pdf: volumeIncludePdf,
-          });
+      const payload: ExportVolumesPayload = {
+        template: reqTemplate,
+        include_pdf: volumeIncludePdf,
+        ...(isDraft ? { is_draft: true } : {}),
+        ...(isDraft || allowExpiredCerts ? { allow_expired_certs: true } : {}),
+        ...(!isDarkBidExport && selectedProfileId ? { company_profile_id: selectedProfileId } : {}),
+        ...(!isDarkBidExport ? { enable_watermark: enableWatermark } : {}),
+        ...(!isDarkBidExport && enableWatermark && resolvedWatermarkText
+          ? { watermark_text: resolvedWatermarkText }
+          : {}),
+        ...(exportVersion ? { export_version: exportVersion } : {}),
+        ...(effectiveVolumeGroups ? { volume_groups: effectiveVolumeGroups } : {}),
+      };
+      const res = await formatApi.exportVolumes(reqProjectId, payload);
       const data = res.data as ExtendedExportVolumesResponse;
       patchProjectSnapshot(reqProjectId, {
         volumeExporting: false,
@@ -2269,6 +2532,190 @@ export default function ExportPage() {
     baseExportBusy ||
     !canDraftExport ||
     darkBidLeakBlocked;
+
+  const chapterById = useMemo(
+    () => new Map(chapters.map((ch) => [ch.id, ch])),
+    [chapters],
+  );
+  const chapterOrderMap = useMemo(
+    () => new Map(chapters.map((ch, idx) => [ch.id, idx])),
+    [chapters],
+  );
+  const unreadyChapterIdSet = useMemo(
+    () => new Set(unreadyChapters.map((u) => u.chapter_id)),
+    [unreadyChapters],
+  );
+  const assignedChapterIdSet = useMemo(() => {
+    const ids = new Set<string>();
+    for (const group of volumeGroups) {
+      for (const chId of group.chapterIds) {
+        if (chapterById.has(chId)) {
+          ids.add(chId);
+        }
+      }
+    }
+    return ids;
+  }, [volumeGroups, chapterById]);
+  const unassignedChapters = useMemo(
+    () => chapters.filter((ch) => !assignedChapterIdSet.has(ch.id)),
+    [chapters, assignedChapterIdSet],
+  );
+  const assignedChapters = useMemo(
+    () => chapters.filter((ch) => assignedChapterIdSet.has(ch.id)),
+    [chapters, assignedChapterIdSet],
+  );
+  const nonEmptyVolumeGroups = useMemo(
+    () => volumeGroups.filter((g) => g.chapterIds.some((id) => chapterById.has(id))),
+    [volumeGroups, chapterById],
+  );
+  const emptyVolumeGroupCount = volumeGroups.length - nonEmptyVolumeGroups.length;
+  const assignedUnreadyChapters = useMemo(
+    () => assignedChapters.filter((ch) => !isChapterGenerated(ch) || unreadyChapterIdSet.has(ch.id)),
+    [assignedChapters, unreadyChapterIdSet],
+  );
+  const volumeAssignedAllReady =
+    assignedChapters.length > 0 &&
+    assignedUnreadyChapters.length === 0 &&
+    (unassignedChapters.length > 0 || chaptersAllReady);
+  const volumeCanDraftExport =
+    assignedChapters.some(hasChapterDraftContent) && canDraftExport;
+  const volumeFormalExportDisabled =
+    baseExportBusy ||
+    volumeExporting ||
+    nonEmptyVolumeGroups.length === 0 ||
+    !volumeAssignedAllReady ||
+    darkBidLeakBlocked ||
+    (needsRiskConfirm && !ackRiskBeforeExport) ||
+    expiredCertBlocked;
+  const volumeDraftExportDisabled =
+    baseExportBusy ||
+    volumeExporting ||
+    nonEmptyVolumeGroups.length === 0 ||
+    !volumeCanDraftExport ||
+    darkBidLeakBlocked;
+
+  const commitVolumeConfig = useCallback(
+    (
+      nextGroups: EditableVolumeGroup[],
+      nextMode: VolumePresetMode,
+      nextCustomized: boolean,
+    ) => {
+      setVolumePresetMode(nextMode);
+      setVolumeGroups(nextGroups);
+      setVolumeGroupsCustomized(nextCustomized);
+      setVolumeExportError('');
+      if (selectedProjectId) {
+        patchProjectSnapshot(selectedProjectId, {
+          volumePresetMode: nextMode,
+          volumeGroups: nextGroups,
+          volumeGroupsCustomized: nextCustomized,
+          volumeExportError: '',
+        });
+      }
+    },
+    [selectedProjectId, patchProjectSnapshot],
+  );
+
+  const handleSelectVolumePreset = useCallback(
+    (nextValue: string) => {
+      if (
+        nextValue !== 'per_chapter' &&
+        nextValue !== 'three_volumes' &&
+        nextValue !== 'two_volumes'
+      ) {
+        return;
+      }
+      const nextGroups = buildPresetVolumeGroups(nextValue, chapters);
+      commitVolumeConfig(nextGroups, nextValue, false);
+    },
+    [chapters, commitVolumeConfig],
+  );
+
+  const handleRenameVolumeGroup = useCallback(
+    (groupId: string, nextTitle: string) => {
+      const nextGroups = volumeGroups.map((g) =>
+        g.id === groupId ? { ...g, title: nextTitle } : g,
+      );
+      commitVolumeConfig(nextGroups, volumePresetMode, true);
+    },
+    [volumeGroups, volumePresetMode, commitVolumeConfig],
+  );
+
+  const handleAddVolumeGroup = useCallback(() => {
+    volumeGroupSeqRef.current += 1;
+    const nextGroup: EditableVolumeGroup = {
+      id: `vol-custom-${Date.now()}-${volumeGroupSeqRef.current}`,
+      title: `第${volumeGroups.length + 1}分册`,
+      chapterIds: [],
+    };
+    commitVolumeConfig([...volumeGroups, nextGroup], volumePresetMode, true);
+  }, [volumeGroups, volumePresetMode, commitVolumeConfig]);
+
+  const handleAddVolumeWithChapter = useCallback(
+    (chapterId: string, defaultTitle: string) => {
+      volumeGroupSeqRef.current += 1;
+      const cleaned = volumeGroups.map((g) => ({
+        ...g,
+        chapterIds: g.chapterIds.filter((id) => id !== chapterId),
+      }));
+      const nextGroup: EditableVolumeGroup = {
+        id: `vol-custom-${Date.now()}-${volumeGroupSeqRef.current}`,
+        title: defaultTitle.trim() || `第${cleaned.length + 1}分册`,
+        chapterIds: [chapterId],
+      };
+      commitVolumeConfig([...cleaned, nextGroup], volumePresetMode, true);
+    },
+    [volumeGroups, volumePresetMode, commitVolumeConfig],
+  );
+
+  const handleDeleteVolumeGroup = useCallback(
+    (groupId: string) => {
+      const nextGroups = volumeGroups.filter((g) => g.id !== groupId);
+      commitVolumeConfig(nextGroups, volumePresetMode, true);
+    },
+    [volumeGroups, volumePresetMode, commitVolumeConfig],
+  );
+
+  const handleAssignChapterToVolume = useCallback(
+    (chapterId: string, targetGroupId: string) => {
+      const nextGroups = volumeGroups.map((g) => {
+        const without = g.chapterIds.filter((id) => id !== chapterId);
+        if (targetGroupId !== VOLUME_UNASSIGNED_SELECT_VALUE && g.id === targetGroupId) {
+          const merged = [...without, chapterId].sort(
+            (a, b) => (chapterOrderMap.get(a) ?? 0) - (chapterOrderMap.get(b) ?? 0),
+          );
+          return { ...g, chapterIds: merged };
+        }
+        return { ...g, chapterIds: without };
+      });
+      commitVolumeConfig(nextGroups, volumePresetMode, true);
+    },
+    [volumeGroups, volumePresetMode, chapterOrderMap, commitVolumeConfig],
+  );
+
+  const handleAssignAllUnassignedToLast = useCallback(() => {
+    if (unassignedChapters.length === 0) return;
+    const unassignedIds = unassignedChapters.map((c) => c.id);
+    if (volumeGroups.length === 0) {
+      volumeGroupSeqRef.current += 1;
+      const nextGroup: EditableVolumeGroup = {
+        id: `vol-custom-${Date.now()}-${volumeGroupSeqRef.current}`,
+        title: '第1分册',
+        chapterIds: unassignedIds,
+      };
+      commitVolumeConfig([nextGroup], volumePresetMode, true);
+      return;
+    }
+    const lastIdx = volumeGroups.length - 1;
+    const nextGroups = volumeGroups.map((g, idx) => {
+      if (idx !== lastIdx) return g;
+      const merged = Array.from(new Set([...g.chapterIds, ...unassignedIds])).sort(
+        (a, b) => (chapterOrderMap.get(a) ?? 0) - (chapterOrderMap.get(b) ?? 0),
+      );
+      return { ...g, chapterIds: merged };
+    });
+    commitVolumeConfig(nextGroups, volumePresetMode, true);
+  }, [unassignedChapters, volumeGroups, volumePresetMode, chapterOrderMap, commitVolumeConfig]);
 
   const templateOptions: TemplateCardOption[] = [
     {
@@ -4223,30 +4670,363 @@ export default function ExportPage() {
           </Alert>
         )}
 
-        {/* 分册独立导出（按顶层目录拆分为多个独立 Word 文件） */}
+        {/* 分册独立导出（支持预设分组与自定义分册拆分为多个独立 Word 文件） */}
         <div
           className="flex flex-col gap-3 rounded-lg border border-teal-border/80 bg-teal-soft/30 px-4 py-3.5"
           aria-label="分册独立导出"
         >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex min-w-0 flex-[1_1_280px] flex-col gap-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <Layers className="size-4 text-teal" />
-                <span className="text-base font-semibold text-foreground">
-                  分册独立导出（拆分为多个 Word 文件）
-                </span>
-                <Badge variant="teal" size="sm">独立封面 · 独立目录 · 独立页码</Badge>
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Layers className="size-4 text-teal" />
+              <span className="text-base font-semibold text-foreground">
+                分册独立导出（拆分为多个 Word 文件）
+              </span>
+              <Badge variant="teal" size="sm">独立封面 · 独立目录 · 独立页码</Badge>
+            </div>
+            <p className="m-0 text-xs leading-relaxed text-muted-foreground">
+              支持将普通多章大纲按预设（每章成册 / 智能三册 / 智能两册）或自定义分组拆分为多个完全独立的 .docx 文件，各自生成专属分册封面、仅含本册内容的自动目录与从第 1 页独立起算的页码，严禁串册。
+            </p>
+          </div>
+
+          {chapters.length > 0 && (
+            <div className="flex flex-col gap-2.5">
+              {/* 预设方案切换与新增分册工具栏 */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-border/80 bg-card/85 px-3 py-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">分册方案：</span>
+                  <ToggleGroup
+                    type="single"
+                    variant="segmented"
+                    size="sm"
+                    aria-label="分册预设方案"
+                    value={volumeGroupsCustomized ? '' : volumePresetMode}
+                    onValueChange={handleSelectVolumePreset}
+                  >
+                    <ToggleGroupItem value="per_chapter" disabled={volumeExporting}>
+                      按顶层每章成册
+                    </ToggleGroupItem>
+                    <ToggleGroupItem value="three_volumes" disabled={volumeExporting}>
+                      智能拆分为三册
+                    </ToggleGroupItem>
+                    <ToggleGroupItem value="two_volumes" disabled={volumeExporting}>
+                      智能拆分为两册
+                    </ToggleGroupItem>
+                  </ToggleGroup>
+                  {volumeGroupsCustomized && (
+                    <Badge variant="violet" size="sm">自定义分组</Badge>
+                  )}
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    顶层 {chapters.length} 章 · 已编排 {nonEmptyVolumeGroups.length} 册
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    type="button"
+                    disabled={volumeExporting}
+                    onClick={handleAddVolumeGroup}
+                  >
+                    <Plus />
+                    <span>新增分册</span>
+                  </Button>
+                </div>
               </div>
-              <p className="m-0 text-xs leading-relaxed text-muted-foreground">
-                当目录顶层按《资格文件》《商务技术文件》《价格文件》（或自定义多册）组织时，可一键拆分为多个完全独立的 .docx 文件，各自生成专属分册封面、仅含本册内容的自动目录与从第 1 页独立起算的页码，严禁串册。
-              </p>
+
+              {/* 分册编排列表 */}
+              {volumeGroups.length > 0 && (
+                <div
+                  className={cn(
+                    'flex flex-col gap-2',
+                    volumeGroups.length > 4 && 'max-h-[32rem] overflow-y-auto pr-1',
+                  )}
+                >
+                  {volumeGroups.map((group, idx) => {
+                    const groupChapters = group.chapterIds
+                      .map((id) => chapterById.get(id))
+                      .filter((ch): ch is ChapterInfo => Boolean(ch));
+                    const groupWords = groupChapters.reduce((sum, ch) => sum + (ch.word_count || 0), 0);
+                    const groupUnreadyCount = groupChapters.filter(
+                      (ch) => !isChapterGenerated(ch) || unreadyChapterIdSet.has(ch.id),
+                    ).length;
+                    const isEmptyGroup = groupChapters.length === 0;
+
+                    return (
+                      <div
+                        key={group.id}
+                        className={cn(
+                          'flex flex-col gap-2 rounded-md border bg-card px-3 py-2.5',
+                          isEmptyGroup && 'border-dashed bg-muted/35',
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-[1_1_240px] flex-wrap items-center gap-2">
+                            <Badge variant={isEmptyGroup ? 'neutral' : 'teal'} size="sm" className="tabular-nums">
+                              第 {String(idx + 1).padStart(2, '0')} 册
+                            </Badge>
+                            <Input
+                              size="sm"
+                              value={group.title}
+                              onChange={(e) => handleRenameVolumeGroup(group.id, e.target.value)}
+                              disabled={volumeExporting}
+                              placeholder={`第${idx + 1}分册`}
+                              aria-label={`第 ${idx + 1} 册名称`}
+                              className="w-52 max-w-full font-medium sm:w-64"
+                            />
+                            {isEmptyGroup ? (
+                              <Badge variant="neutral" size="sm">空分册 · 导出时跳过</Badge>
+                            ) : (
+                              <>
+                                <Badge variant="neutral" size="sm" className="tabular-nums">
+                                  {groupChapters.length} 章 · {groupWords.toLocaleString()} 字
+                                </Badge>
+                                {groupUnreadyCount > 0 && (
+                                  <Badge variant="warning" size="sm" className="tabular-nums">
+                                    {groupUnreadyCount} 章未就绪
+                                  </Badge>
+                                )}
+                              </>
+                            )}
+                          </div>
+                          <Tooltip content="删除该分册（所含章节将移入未分配列表）">
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              type="button"
+                              disabled={volumeExporting}
+                              onClick={() => handleDeleteVolumeGroup(group.id)}
+                              aria-label={`删除分册 ${group.title.trim() || `第${idx + 1}分册`}`}
+                              className="text-muted-foreground hover:not-disabled:text-destructive"
+                            >
+                              <Trash2 />
+                            </Button>
+                          </Tooltip>
+                        </div>
+
+                        {isEmptyGroup ? (
+                          <div className="rounded-sm border border-dashed border-border/80 bg-muted/20 px-2.5 py-1.5 text-xs text-muted-foreground">
+                            暂未分配章节，可在其他分册或下方未分配列表中选择归入本册；保持为空则导出时自动跳过。
+                          </div>
+                        ) : (
+                          <div className="divide-y divide-border/60 rounded-sm border border-border/70 bg-muted/20">
+                            {groupChapters.map((ch) => {
+                              const orderIdx = (chapterOrderMap.get(ch.id) ?? 0) + 1;
+                              const chReady = isChapterGenerated(ch) && !unreadyChapterIdSet.has(ch.id);
+                              const chPartial = isChapterPartial(ch);
+                              const chHasDraft = hasChapterDraftContent(ch);
+                              return (
+                                <div
+                                  key={ch.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"
+                                >
+                                  <div className="flex min-w-0 flex-[1_1_220px] items-center gap-2">
+                                    <span className="shrink-0 text-2xs font-medium text-muted-foreground tabular-nums">
+                                      {String(orderIdx).padStart(2, '0')}
+                                    </span>
+                                    <span
+                                      className="truncate text-xs font-medium text-foreground"
+                                      title={ch.title}
+                                    >
+                                      {ch.title}
+                                    </span>
+                                    {chReady ? (
+                                      <Badge variant="success" size="sm">已完成</Badge>
+                                    ) : chPartial ? (
+                                      <Badge variant="warning" size="sm">半章草稿</Badge>
+                                    ) : chHasDraft ? (
+                                      <Badge variant="warning" size="sm">草稿</Badge>
+                                    ) : (
+                                      <Badge variant="danger" size="sm">未生成</Badge>
+                                    )}
+                                    {(ch.word_count || 0) > 0 && (
+                                      <span className="hidden shrink-0 text-2xs text-muted-foreground tabular-nums sm:inline">
+                                        {(ch.word_count || 0).toLocaleString()} 字
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <Select
+                                      value={group.id}
+                                      onValueChange={(nextTarget) =>
+                                        handleAssignChapterToVolume(ch.id, nextTarget)
+                                      }
+                                      disabled={volumeExporting}
+                                    >
+                                      <SelectTrigger
+                                        size="sm"
+                                        className="w-40 sm:w-48"
+                                        aria-label={`调整「${ch.title}」所属分册`}
+                                      >
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        {volumeGroups.map((optGroup, optIdx) => (
+                                          <SelectItem key={optGroup.id} value={optGroup.id}>
+                                            {`第 ${String(optIdx + 1).padStart(2, '0')} 册 · ${optGroup.title.trim() || `第${optIdx + 1}分册`}`}
+                                          </SelectItem>
+                                        ))}
+                                        <SelectItem value={VOLUME_UNASSIGNED_SELECT_VALUE}>
+                                          移出分册（暂不导出）
+                                        </SelectItem>
+                                      </SelectContent>
+                                    </Select>
+                                    <Tooltip content="移出当前分册">
+                                      <Button
+                                        variant="ghost"
+                                        size="icon-sm"
+                                        type="button"
+                                        disabled={volumeExporting}
+                                        onClick={() =>
+                                          handleAssignChapterToVolume(ch.id, VOLUME_UNASSIGNED_SELECT_VALUE)
+                                        }
+                                        aria-label={`移出章节 ${ch.title}`}
+                                      >
+                                        <X />
+                                      </Button>
+                                    </Tooltip>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* 未分配章节温和提示（位于导出按钮上方，避免漏导） */}
+              {unassignedChapters.length > 0 && (
+                <Alert variant="warning" layout="stacked" className="gap-2 px-3 py-2.5">
+                  <AlertHeader>
+                    <AlertTitle className="text-xs">
+                      <AlertTriangle className="size-3.5" />
+                      <span>
+                        还有 {unassignedChapters.length} 个顶层章节尚未分配到任何分册（未分配章节本次不会导出）
+                      </span>
+                    </AlertTitle>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      type="button"
+                      disabled={volumeExporting}
+                      onClick={handleAssignAllUnassignedToLast}
+                    >
+                      <span>{volumeGroups.length > 0 ? '一键归入最后一册' : '新建分册并归入全部'}</span>
+                    </Button>
+                  </AlertHeader>
+                  <div className="flex flex-col gap-1.5">
+                    {unassignedChapters.map((ch) => {
+                      const orderIdx = (chapterOrderMap.get(ch.id) ?? 0) + 1;
+                      const chReady = isChapterGenerated(ch) && !unreadyChapterIdSet.has(ch.id);
+                      const chPartial = isChapterPartial(ch);
+                      const chHasDraft = hasChapterDraftContent(ch);
+                      return (
+                        <div
+                          key={ch.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-warning-border/70 bg-card/90 px-2.5 py-1.5"
+                        >
+                          <div className="flex min-w-0 flex-[1_1_200px] items-center gap-2">
+                            <span className="shrink-0 text-2xs font-medium text-muted-foreground tabular-nums">
+                              {String(orderIdx).padStart(2, '0')}
+                            </span>
+                            <span
+                              className="truncate text-xs font-medium text-foreground"
+                              title={ch.title}
+                            >
+                              {ch.title}
+                            </span>
+                            {chReady ? (
+                              <Badge variant="success" size="sm">已完成</Badge>
+                            ) : chPartial ? (
+                              <Badge variant="warning" size="sm">半章草稿</Badge>
+                            ) : chHasDraft ? (
+                              <Badge variant="warning" size="sm">草稿</Badge>
+                            ) : (
+                              <Badge variant="danger" size="sm">未生成</Badge>
+                            )}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {volumeGroups.length > 0 ? (
+                              <Select
+                                value=""
+                                onValueChange={(targetId) => {
+                                  if (targetId) {
+                                    handleAssignChapterToVolume(ch.id, targetId);
+                                  }
+                                }}
+                                disabled={volumeExporting}
+                              >
+                                <SelectTrigger
+                                  size="sm"
+                                  className="w-40 sm:w-48"
+                                  aria-label={`将「${ch.title}」归入分册`}
+                                >
+                                  <SelectValue placeholder="选择归入分册..." />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {volumeGroups.map((optGroup, optIdx) => (
+                                    <SelectItem key={optGroup.id} value={optGroup.id}>
+                                      {`第 ${String(optIdx + 1).padStart(2, '0')} 册 · ${optGroup.title.trim() || `第${optIdx + 1}分册`}`}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            ) : (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                type="button"
+                                disabled={volumeExporting}
+                                onClick={() => handleAddVolumeWithChapter(ch.id, ch.title)}
+                              >
+                                <Plus />
+                                <span>新建分册放入</span>
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </Alert>
+              )}
+
+              {/* 全部分册为空时的明确阻止提示 */}
+              {nonEmptyVolumeGroups.length === 0 && (
+                <Alert variant="danger" role="alert">
+                  <AlertTriangle />
+                  <AlertDescription className="text-xs">
+                    当前所有分册均未分配章节，无法执行分册导出。请先为至少一个分册分配章节，或点击上方预设方案重新分组。
+                  </AlertDescription>
+                </Alert>
+              )}
+            </div>
+          )}
+
+          {/* 分册导出操作底栏 */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-teal-border/60 pt-3">
+            <div className="flex min-w-0 flex-[1_1_220px] flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              {chapters.length === 0 ? (
+                <span>当前项目暂无顶层章节，请先生成目录与章节正文。</span>
+              ) : nonEmptyVolumeGroups.length === 0 ? (
+                <span className="text-destructive">暂无可导出的非空分册</span>
+              ) : (
+                <span className="tabular-nums">
+                  本次将导出 <strong className="text-foreground">{nonEmptyVolumeGroups.length}</strong> 个独立分册（包含{' '}
+                  <strong className="text-foreground">{assignedChapters.length}</strong>/{chapters.length} 个顶层章节
+                  {volumePresetMode === 'per_chapter' && !volumeGroupsCustomized ? ' · 默认按章成册' : ''}
+                  {emptyVolumeGroupCount > 0 ? ` · 自动跳过 ${emptyVolumeGroupCount} 个空分册` : ''}）
+                </span>
+              )}
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2.5">
               <div className="inline-flex items-center gap-1.5">
                 <Checkbox
                   id="export-volume-include-pdf"
                   checked={volumeIncludePdf}
-                  disabled={volumeExporting || (exportDisabled && draftExportDisabled)}
+                  disabled={volumeExporting || (volumeFormalExportDisabled && volumeDraftExportDisabled)}
                   onCheckedChange={(checked) => {
                     const nextVal = checked === true;
                     setVolumeIncludePdf(nextVal);
@@ -4262,12 +5042,12 @@ export default function ExportPage() {
                   同时生成各分册 PDF
                 </Label>
               </div>
-              {!chaptersAllReady && canDraftExport && (
+              {!volumeAssignedAllReady && volumeCanDraftExport && (
                 <Button
                   variant="secondary"
                   size="sm"
                   type="button"
-                  disabled={draftExportDisabled || volumeExporting}
+                  disabled={volumeDraftExportDisabled}
                   onClick={() => void handleExportVolumes({ isDraft: true })}
                 >
                   {volumeExporting ? <Spinner aria-hidden="true" /> : <Layers />}
@@ -4278,7 +5058,7 @@ export default function ExportPage() {
                 variant="primary"
                 size="sm"
                 type="button"
-                disabled={exportDisabled || volumeExporting}
+                disabled={volumeFormalExportDisabled}
                 onClick={() => void handleExportVolumes()}
               >
                 {volumeExporting ? <Spinner aria-hidden="true" /> : <Layers />}
@@ -4287,24 +5067,11 @@ export default function ExportPage() {
             </div>
           </div>
 
-          {generatedChapters.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-              <span>当前将按 {generatedChapters.length} 个已完成顶层目录拆册：</span>
-              {generatedChapters.map((ch, idx) => (
-                <Badge key={ch.id} variant="neutral" size="sm" className="max-w-55">
-                  <span className="truncate">
-                    {String(idx + 1).padStart(2, '0')} {ch.title}
-                  </span>
-                </Badge>
-              ))}
-            </div>
-          )}
-
           {volumeExporting && (
             <Alert variant="info" role="status">
               <Spinner aria-hidden="true" />
               <AlertDescription className="text-xs">
-                正在按顶层目录逐册生成独立封面、目录与页码，并打包分册 ZIP 压缩包，请稍候...
+                正在按当前分册方案逐册生成独立封面、目录与页码，并打包分册 ZIP 压缩包，请稍候...
               </AlertDescription>
             </Alert>
           )}
@@ -4413,8 +5180,9 @@ export default function ExportPage() {
                 {volumeExportResult.volumes.length > 0 && (
                   <div className="flex flex-col gap-2">
                     {volumeExportResult.volumes.map((vol) => {
-                      const docxKey = `vol-docx-${vol.volume_index}-${vol.chapter_id}`;
-                      const pdfKey = `vol-pdf-${vol.volume_index}-${vol.chapter_id}`;
+                      const volKeyId = vol.chapter_id || vol.title || String(vol.volume_index);
+                      const docxKey = `vol-docx-${vol.volume_index}-${volKeyId}`;
+                      const pdfKey = `vol-pdf-${vol.volume_index}-${volKeyId}`;
                       const actualFmts = Array.isArray(vol.actual_formats) && vol.actual_formats.length > 0
                         ? vol.actual_formats
                         : vol.pdf_path
@@ -4423,12 +5191,23 @@ export default function ExportPage() {
                       const pdfFailed =
                         vol.pdf_status === 'failed' ||
                         (Array.isArray(vol.missing_formats) && vol.missing_formats.includes('pdf'));
+                      const mergedTitles = Array.isArray(vol.chapter_titles)
+                        ? vol.chapter_titles.filter((t) => typeof t === 'string' && t.trim().length > 0)
+                        : [];
+                      const mergedCount =
+                        typeof vol.chapter_count === 'number' && vol.chapter_count > 0
+                          ? vol.chapter_count
+                          : mergedTitles.length > 0
+                            ? mergedTitles.length
+                            : Array.isArray(vol.chapter_ids) && vol.chapter_ids.length > 0
+                              ? vol.chapter_ids.length
+                              : 0;
                       return (
                         <div
-                          key={`${vol.volume_index}-${vol.chapter_id}`}
+                          key={`${vol.volume_index}-${volKeyId}`}
                           className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border bg-muted/40 px-3 py-2.5"
                         >
-                          <div className="flex min-w-0 flex-[1_1_220px] flex-col gap-1">
+                          <div className="flex min-w-0 flex-[1_1_220px] flex-col gap-1.5">
                             <div className="flex min-w-0 flex-wrap items-center gap-2">
                               <Badge variant="teal" size="sm" className="tabular-nums">
                                 第 {String(vol.volume_index).padStart(2, '0')} 册
@@ -4436,6 +5215,11 @@ export default function ExportPage() {
                               <span className="font-semibold text-sm text-foreground">
                                 {vol.title}
                               </span>
+                              {mergedCount > 0 && (
+                                <Badge variant={mergedCount > 1 ? 'primary' : 'neutral'} size="sm" className="tabular-nums">
+                                  {mergedCount > 1 ? `合并 ${mergedCount} 章` : '含 1 章'}
+                                </Badge>
+                              )}
                               {actualFmts.map((fmt) => (
                                 <Badge key={fmt} variant="neutral" size="sm">
                                   {fmt.toUpperCase()}
@@ -4456,6 +5240,25 @@ export default function ExportPage() {
                                 · {vol.sub_section_count} 个子节 · {vol.word_count.toLocaleString()} 字
                               </span>
                             </div>
+                            {mergedTitles.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                                <span className="shrink-0">
+                                  {mergedCount > 1 ? `合并章节（${mergedCount}）：` : '对应章节：'}
+                                </span>
+                                {mergedTitles.map((chapterTitle, titleIdx) => (
+                                  <Badge
+                                    key={`${vol.volume_index}-merged-${titleIdx}`}
+                                    variant="neutral"
+                                    size="sm"
+                                    className="max-w-60 font-normal"
+                                  >
+                                    <span className="truncate" title={chapterTitle}>
+                                      {chapterTitle}
+                                    </span>
+                                  </Badge>
+                                ))}
+                              </div>
+                            )}
                             {pdfFailed && vol.pdf_error && (
                               <div className="text-xs text-destructive">
                                 PDF 转换失败原因：{vol.pdf_error}
